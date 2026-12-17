@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 7 and 10 are done. Landing 8 is next.
+([Decisions](#decisions)). Landings 1 to 8 and 10 are done. Landing 9 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -64,12 +64,11 @@ pure test "computes tax in cents":
 
 ```text
 $ blorp test
-FAIL src/billing.test.brp:8:9 "computes tax in cents"
-  assert compute_tax(cents, rate) == want
-    left:  81
-    right: 80
-    where: cents = 1000, rate = 8
-src: 0 passed, 1 failed
+[FAIL] src/billing.test.brp:6:1 "computes tax in cents"
+  src/billing.test.brp:8:9: assert compute_tax(cents, rate) == want
+  left:  81
+  right: 80
+  where: cents = 1000, rate = 8
 total: 0 passed, 1 failed
 ```
 
@@ -504,34 +503,40 @@ The program's entry calls `_test_runner`, which user code cannot import.
 `blorp test` starts it as
 
 ```text
-program REPORT SECONDS [INDEX ...]
+program --blorp-test REPORT SECONDS quiet|verbose [NUMBER ...]
 ```
 
-and the program runs the tests with those indexes, or every test when none is
+and the program runs the tests with those numbers, or every test when none is
 given. `blorp test` starts no program when it selected no test. `REPORT` is a
-file in the run's temporary directory. The runner appends one line when a test
-starts and one when it ends:
+file in the run's temporary directory. The runner appends a line with how many tests
+it runs, and then one when a test starts and one when it ends:
 
 ```text
-start 4 src/parse.test.brp:40:1 "deep nesting"
-pass 4
-start 5 src/parse.test.brp:52:1 "unterminated string"
-fail 5
+tests 5
+start src/parse.test.brp:40:1 "deep nesting"
+pass
+start src/parse.test.brp:52:1 "unterminated string"
+fail
 ```
 
 The runner prints failures itself, right after anything the test printed. Output
 from tests passes straight through. `blorp test` reads the report for the counts
 and prints the total. A program built by `blorp compile --test-suite` and started
-without arguments runs every test and writes no report.
+without `--blorp-test` as its first argument runs every test, shows each one, and
+writes no report. The word is there so that a program is never made to write a report
+by whatever arguments a person happens to give it.
 
-A new builtin opens the report, and a second records a line. Recording also
-flushes standard output, as `write_test_line` does today, so a later crash cannot
-take earlier lines with it, and sets the time limit. If a line cannot be written, the program ends with a status
-of its own, so that a full disk is not blamed on a test. Both carry the
-`RuntimeTestOutput` authority that `MANIFEST_PERMISSIONS_PLAN.md` proposes, so
-only `_test_runner` can use them and a test never needs a permission for them.
-Neither needs a seed rotation: the compiler holds the library as text, and
-`945c7b952` and `f904b864f` added library builtins without one.
+One builtin, `test.record`, appends a line and sets the time limit, so that no call can
+do one without the other. It opens the report at its first call. A line is recorded
+before the result it stands for is shown, and standard output keeps no whole line back,
+even in a pipe, and is flushed before a test
+starts, so a later crash cannot take earlier results with it. If a line cannot be
+written, the program ends with a status of its own, so that a full disk is not blamed
+on a test. The builtin needs `FileWrite`, as any other that writes a file does. The
+entry allows it, with `Console`, to the function that shows and records a result, and
+to nothing else: a test that uses either without its own `allow` is refused.
+Neither `test.record` nor the runner needs a seed rotation: the compiler holds the
+library as text, and `945c7b952` and `f904b864f` added library builtins without one.
 
 ### Crashes and hangs
 
@@ -545,12 +550,14 @@ ended. `blorp test` names that test, says how many in the directory did not run,
 and goes on to the next directory:
 
 ```text
-FAIL src/parse.test.brp:40:1 "deep nesting"
-  crashed: signal 11 (a stack overflow ends this way)
+[FAIL] src/parse.test.brp:40:1 "deep nesting"
+  crashed: signal 11 (often a stack overflow)
 src: 12 passed, 1 failed, 6 not run
 ```
 
-A test stopped by the limit says `stopped after 60 s` instead.
+A test stopped by the limit says `stopped after 60 s` instead. One whose program exits
+before the test ends, as the runtime does when a write to standard output fails, says
+`ended the program with status 1`.
 
 Go treats a crash the same way. Revision 6 started the program again for the
 remaining tests. The reviews found three faults in that loop, one of them an
@@ -613,10 +620,10 @@ blorp test [OPTION ...] [PATH ...]
   --library-root DIRECTORY  --packages-root DIRECTORY   as for blorp run
 ```
 
-Failures and `--list` both begin with `FILE:LINE:COLUMN "DESCRIPTION"`, so tools
-can read them. `--filter '"adds"'`, with the quotes, selects one description
-exactly, and a whole line of `--list` selects its test. A run where everything passes prints one line for each directory and the
-total.
+A failure's first line and a line of `--list` both hold `FILE:LINE:COLUMN
+"DESCRIPTION"`, so tools can read them. `--filter '"adds"'`, with the quotes, selects one description
+exactly, and a whole line of `--list` selects its test. A run where everything passes prints a line for each directory, when there are
+several, and the total.
 
 | Status | When |
 | ---: | --- |
@@ -841,11 +848,36 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, +0.03% allocations, the same peak heap and +0.05%
   instructions; on own source, +0.48% allocations, +1.17% peak heap and +0.60%
   instructions. `src/` gained 1,044 lines and lost 526, so 518 net.
-- **Landing 8** also says, for a directory that did not compile, that its tests did
-  not run: the compiler's message names only the broken file, and not the sound ones
-  beside it. It also adds `SIGALRM` to the signals on which a program restores
-  the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
-  and unblocks `SIGALRM` before use, in case a parent ignored it.
+- **Landing 8** (done) differs from revision 9 in three ways. One builtin does the work
+  of two. It needs `FileWrite`, not an authority of its own: no manifest can yet say
+  which modules may use one, and the entry's narrow `allow` keeps it from tests. And a
+  failure's first line gives the place of the test, not of the `assert`, whose place
+  follows: the two lines then read the same for a crash, which has only the first, and a
+  failure in a `test func`, whose `assert` may be in another file.
+  Suites and test files go through one runner, which replaced `run_tests` and
+  `suites_exit_status` in `test.brp`. A suite's tests are named in results and crashes
+  too, without a file, which the assembled program does not know for them.
+  For a directory that did not compile, `blorp test` says that its tests did not run:
+  the compiler's message names only the broken file, and not the sound ones beside it.
+  `SIGALRM` is among the signals on which a program restores the terminal, and is reset
+  and unblocked before use, in case a parent ignored or blocked it.
+  The reviews led to `--blorp-test`, so that a program does not decide from the
+  number of its arguments whether to write a report; to a check that the program
+  planned every test that `blorp test` selected; to standard output kept line by line,
+  so that a crash keeps what the test printed; and to no directory line when the run
+  has one directory, which the total already describes.
+  Cost (`self-compile-cost a88134b29 3c8538b40 --rounds 5`, Apple M4, macOS, idle): on
+  fixed input, identical C, the same allocations and peak heap, and +0.03%
+  instructions; on own source, +0.29% allocations, +0.96% peak heap and +0.44%
+  instructions. A first run with three rounds, beside the Docker jobs, gave +0.66%
+  on fixed input, where the base alone varied by 0.9% between rounds.
+  `src/` gained 676 lines and lost 334, so 342 net, over the figure of 250, which
+  came from a sketch. The growth audit: `directory_end.brp` is 238 lines, of which 95
+  judge each pair of a program's end and its report, 37 read the report and 44 count
+  and word the totals; `test_command.brp` grew by 102 for `--verbose`, `--timeout`,
+  reading the report and the directory and total lines; the C of `test.record` is
+  44, and wiring the builtin 33; the entry in `assemble.brp` shrank by 76. Each part
+  is a case the plan or a review asked for, so the figure is corrected to 342.
 
 **Landing 13 in more detail.**
 
@@ -856,7 +888,7 @@ is written when its turn comes, from the sources of that day.
   the main checkout. Better failure messages come later, as people edit.
 - The driver stays, with its shards, sanitizer builds, `-Werror` flags and e2e
   cases. It builds test files through `blorp compile --test-suite`, starts each
-  program with a report and no indexes, and reads the report, so a crash in CI
+  program with a report and no numbers, and reads the report, so a crash in CI
   names its test. `blorp test` does not replace it: one shard took 177–226 s
   where four took 93–107 s (T5b's baseline).
 - The driver's check that every test file belongs to a suite recognizes only

@@ -219,8 +219,8 @@ done.
     `is_user_code`, 4, test files with `test` and `assert`, 5, `assert` in nested
     statements, 6, refusing `?=` in a `test`, and 10, `test func` with `?=` for any
     `Result` or `Option`, and 7, finding the test files of a folder, with `--filter`,
-    `--list` and `--exclude`, are done; landing 8, totals, crashes and the time limit,
-    is next.
+    `--list` and `--exclude`, and 8, totals, the test that crashed and the time limit, are
+    done; landing 9, which keeps linked programs between runs, is next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

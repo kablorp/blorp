@@ -9,7 +9,7 @@ import:
         ModulePath,
         ParsedModule,
         ParsedModuleContents
-    ../syntax/permissions: Permission(Console)
+    ../syntax/permissions: Permission(Console, FileWrite)
     ../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
     ../syntax/source:
         ModuleId,
@@ -52,6 +52,7 @@ import:
         ParsedConstant,
         ParsedFunction,
         ParsedParameter,
+        ParsedQualified,
         ParsedRecord,
         ParsedUnion,
         ParsedBlock,
@@ -161,9 +162,15 @@ pure func written_place(source: TestSource, offset: Int) -> String:
 record ListedTest {
     number: Int,
     path: String,
-    place: String,
-    description: String
+    description: String,
+    shown: String
 }
+
+
+-- A test as --list and its results show it. The description is as source writes it, so
+-- that a line break in it ends no line.
+private pure func shown_test(source: TestSource, test: FileTest) -> String:
+    "${source.written_place(test.start.start)} ${debug.to_string(test.description)}"
 
 
 -- Every test of the program, in the order it runs them.
@@ -177,8 +184,8 @@ pure func listed_tests(program: ParsedProgram) -> List[ListedTest]:
                     listed = listed.append({
                         number = test.number,
                         path = source.path,
-                        place = source.written_place(test.start.start),
-                        description = test.description
+                        description = test.description,
+                        shown = source.shown_test(test)
                     })
         None:
             void
@@ -572,29 +579,19 @@ private pure func test_functions(
 private SUITE_DECLARATION: String = "TESTS: TestSuite = { description = ..., tests = [...] }"
 
 
--- What the entry runs for one root: `run_suite_with` on its suite, or
--- `run_tests` on a test file's path, its tests, each with its number and its
--- description, and the program's arguments, which say which tests to run.
-private record RootRun {
-    runner: NameId,
-    operands: List[ValueExpression]
-}
-
-
 -- A suite is a `TESTS` constant that the root itself declares. Assembly holds
 -- every module's declarations, so an imported name or no declaration is rejected
 -- here, before the entry names the suite. A function cannot be named `TESTS`: the
 -- parser gives functions lower_snake_case names. `named` is how the entry refers to
--- a declaration of that root.
-private pure func root_run(
+-- a declaration of that root, and `suite_tests` is the runner's function that gives a
+-- suite's tests.
+private pure func root_tests(
     builder: ProgramBuilder,
     row: ParsedModuleRow,
     suite: NameId,
-    suite_runner: NameId,
-    test_runner: NameId,
-    arguments: WrittenName,
+    suite_tests: ParsedQualified,
     named: pure (WrittenName) -> ExpressionBase
-) -> Result[RootRun, Diagnostic]:
+) -> Result[ValueExpression, Diagnostic]:
     end = row.end
 
     test_file = builder.test_sources.find(
@@ -618,7 +615,7 @@ private pure func root_run(
             tests = file.tests.map(
                 pure func(test: FileTest) -> ValueExpression: TupleExpression([
                     StringExpression("${test.number}").written_value(end),
-                    StringExpression(test.description).written_value(end),
+                    StringExpression(file.shown_test(test)).written_value(end),
                     named(test.function).written_value(end)
                 ]).written_value(end)
             )
@@ -632,19 +629,16 @@ private pure func root_run(
                     )
                 )
             else:
-                Ok({
-                    runner = test_runner,
-                    operands = [
-                        StringExpression(file.path).written_value(end),
-                        ListExpression(tests).written_value(end),
-                        NameExpression(arguments).written_value(end)
-                    ]
-                })
+                Ok(ListExpression(tests).written_value(end))
         (None, Some(_)):
-            Ok({
-                runner = suite_runner,
-                operands = [named({ id = suite, span = end }).written_value(end)]
-            })
+            -- A `TESTS` of the wrong type is reported where the call's name is.
+            runner = { suite_tests | name = { suite_tests.name | span = end } }
+
+            Ok(
+                QualifiedApplication(runner, [named({ id = suite, span = end }).written_value(end)]).written_value(
+                    end
+                )
+            )
         (None, None):
             Err(
                 diagnostic(
@@ -667,77 +661,38 @@ private pure func entry_alias(
         None: unwritable
 
 
--- The CLI has no written call token: each implicit suite operand points to its
--- own root's real EOF, so ordinary suite diagnostics name the declaring file.
--- The writer lambda is inlined directly (no local binding) so test callbacks
--- start default-deny while suite output runs inside `allow Console:`.
-private pure func suite_run(
-    library: WrittenName,
-    run: RootRun,
-    write_line: NameId,
-    line_param: NameId,
-    end: Span,
+-- `func(EVENT): allow Console, FileWrite: RUNNER.report_event(ARGUMENTS, EVENT)`. The
+-- permissions are for showing and recording alone: a test starts with none. It is
+-- written in the entry's call, with no binding, so that they reach nothing else.
+private pure func event_reporter(
+    report_event: ParsedQualified,
+    arguments: WrittenName,
+    event: WrittenName,
     internal: Span
 ) -> ValueExpression:
-    line_ref: ValueExpression = {
-        base = NameExpression({ id = line_param, span = internal }),
-        base_span = internal,
-        applications = [],
-        parentheses = [],
-        span = internal
-    }
+    call = QualifiedApplication(report_event, [
+        NameExpression(arguments).written_value(internal),
+        NameExpression(event).written_value(internal)
+    ]).written_value(internal)
 
-    write_call: ValueExpression = {
-        base = QualifiedApplication(
-            { module = library, name = { id = write_line, span = internal } },
-            [line_ref]
-        ),
-        base_span = internal,
-        applications = [],
-        parentheses = [],
+    reported = PermissionExpression({
+        kind = AllowScope,
+        permissions = [
+            { permission = Console, span = internal },
+            { permission = FileWrite, span = internal }
+        ],
+        body = { statements = [], value = Some(call), span = internal },
+        header_end = internal.start,
         span = internal
-    }
+    }).written_value(internal)
 
-    scoped_write: ValueExpression = {
-        base = PermissionExpression({
-            kind = AllowScope,
-            permissions = [{ permission = Console, span = internal }],
-            body = { statements = [], value = Some(write_call), span = internal },
-            header_end = internal.start,
-            span = internal
-        }),
-        base_span = internal,
-        applications = [],
-        parentheses = [],
+    LambdaExpression({
+        purity = Impure,
+        parameters = [{ binder = NamedBinder(event), annotation = None }],
+        return_type = None,
+        body = BlockBody({ statements = [], value = Some(reported), span = internal }),
         span = internal
-    }
-
-    writer: ValueExpression = {
-        base = LambdaExpression({
-            purity = Impure,
-            parameters = [
-                { binder = NamedBinder({ id = line_param, span = internal }), annotation = None }
-            ],
-            return_type = None,
-            body = BlockBody({ statements = [], value = Some(scoped_write), span = internal }),
-            span = internal
-        }),
-        base_span = internal,
-        applications = [],
-        parentheses = [],
-        span = internal
-    }
-
-    {
-        base = QualifiedApplication(
-            { module = library, name = { id = run.runner, span = end } },
-            run.operands.append(writer)
-        ),
-        base_span = end,
-        applications = [],
-        parentheses = [],
-        span = end
-    }
+    }).written_value(internal)
 
 
 -- Test entry is ordinary syntax before the one declaration-ID publication.
@@ -777,22 +732,21 @@ pure func prepare_test_entry(
         "<test entry>",
         "<test library>",
         "TESTS",
-        "test",
-        "run_suite_with",
-        "write_test_line",
-        "<line>",
-        "suites_exit_status",
+        "_test_runner",
+        "suite_tests",
+        "run_tests",
+        "report_event",
+        "<event>",
         "Int",
         "<test types>",
         "_base",
-        "run_tests",
         "<arguments>",
         "List",
         "String"
     ])
 
     match words.ids:
-        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name, test_runner_id, arguments_id, list_id, string_id]:
+        [entry_id, alias_id, suite_id, library_name, suite_tests_id, run_tests_id, report_event_id, event_id, integer_id, types_alias_id, types_name, arguments_id, list_id, string_id]:
             internal: Span = COMPILER_SPAN
             library_alias = root.imports.entry_alias(library, { id = alias_id, span = internal })
             types_alias = root.imports.entry_alias(types, { id = types_alias_id, span = internal })
@@ -815,36 +769,30 @@ pure func prepare_test_entry(
                 }
             ]
 
-            -- List elements are evaluated in source order, so the suites run
-            -- and print in command-line order, the root's own first.
-            var runs: List[ValueExpression] = []
+            -- The tests of each root, in command-line order, the root's own first. No
+            -- source has the call that runs them, so each points to its own root's end,
+            -- and a diagnostic about a suite names the file that declares it.
+            suite_tests: ParsedQualified = {
+                module = library_alias,
+                name = { id = suite_tests_id, span = internal }
+            }
+
+            var tests: List[ValueExpression] = []
             var failure: Option[Diagnostic] = None
 
-            match builder.root_run(
+            match builder.root_tests(
                 root,
                 suite_id,
-                runner_id,
-                test_runner_id,
-                arguments,
+                suite_tests,
                 pure func(name: WrittenName) -> ExpressionBase: NameExpression(name)
             ):
-                Ok(run):
-                    runs = [
-                        library_alias.suite_run(
-                            run,
-                            write_line_id,
-                            line_param_id,
-                            root.end,
-                            internal
-                        )
-                    ]
-                Err(error):
-                    failure = Some(error)
+                Ok(own): tests = [own]
+                Err(error): failure = Some(error)
 
             var names = words.names
 
             for module in grouped:
-                interned = names.intern_names(["<suite ${runs.length()}>"])
+                interned = names.intern_names(["<suite ${tests.length()}>"])
                 names = interned.names
 
                 match (builder.modules.get(module.module_number()), interned.ids):
@@ -862,27 +810,17 @@ pure func prepare_test_entry(
                             span = internal
                         })
 
-                        match builder.root_run(
+                        match builder.root_tests(
                             row,
                             suite_id,
-                            runner_id,
-                            test_runner_id,
-                            arguments,
+                            suite_tests,
                             pure func(name: WrittenName) -> ExpressionBase: QualifiedName({
                                 module = suite_alias,
                                 name = name
                             })
                         ):
-                            Ok(run):
-                                runs = runs.append(
-                                    library_alias.suite_run(
-                                        run,
-                                        write_line_id,
-                                        line_param_id,
-                                        row.end,
-                                        internal
-                                    )
-                                )
+                            Ok(later):
+                                tests = tests.append(later)
                             Err(error):
                                 if failure.is_none():
                                     failure = Some(error)
@@ -914,51 +852,35 @@ pure func prepare_test_entry(
                 ):
                     imports = imports.append(wanted)
 
-            results: ValueExpression = {
-                base = ListExpression(runs),
-                base_span = root.end,
-                applications = [],
-                parentheses = [],
-                span = root.end
+            report_event: ParsedQualified = {
+                module = library_alias,
+                name = { id = report_event_id, span = internal }
             }
 
-            call: ValueExpression = {
-                base = QualifiedApplication(
-                    { module = library_alias, name = { id = status_id, span = root.end } },
-                    [results]
-                ),
-                base_span = root.end,
-                applications = [],
-                parentheses = [],
-                span = root.end
-            }
-
-            -- Only tests are selected by number, so a program of suites takes none.
-            parameters: List[ParsedParameter] = if builder.test_sources.all(
-                pure func(source): source.tests.is_empty()
-            ):
-                []
-            else:
+            call = QualifiedApplication(
+                { module = library_alias, name = { id = run_tests_id, span = root.end } },
                 [
-                    {
-                        binder = NamedBinder(arguments),
-                        scoped_qualifier = None,
-                        type_name = QualifiedType(
-                            { module = types_alias, name = { id = list_id, span = internal } },
-                            [
-                                QualifiedType(
-                                    {
-                                        module = types_alias,
-                                        name = { id = string_id, span = internal }
-                                    },
-                                    [],
-                                    internal
-                                )
-                            ],
-                            internal
-                        )
-                    }
+                    NameExpression(arguments).written_value(root.end),
+                    ListExpression(tests).written_value(root.end),
+                    report_event.event_reporter(
+                        arguments,
+                        { id = event_id, span = internal },
+                        internal
+                    )
                 ]
+            ).written_value(root.end)
+
+            texts = TypeSyntax.QualifiedType(
+                { module = types_alias, name = { id = list_id, span = internal } },
+                [
+                    QualifiedType(
+                        { module = types_alias, name = { id = string_id, span = internal } },
+                        [],
+                        internal
+                    )
+                ],
+                internal
+            )
 
             entry: ParsedFunction = {
                 start = internal,
@@ -969,7 +891,9 @@ pure func prepare_test_entry(
                 for_tests = False,
                 function_name = { id = entry_id, span = root.end },
                 type_parameters = [],
-                parameters = parameters,
+                parameters = [
+                    { binder = NamedBinder(arguments), scoped_qualifier = None, type_name = texts }
+                ],
                 return_type = QualifiedType(
                     { module = types_alias, name = { id = integer_id, span = internal } },
                     [],

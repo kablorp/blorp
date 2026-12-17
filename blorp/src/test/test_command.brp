@@ -1,13 +1,22 @@
 ---
 `blorp test`: reads its options into a request, and runs the request: find the test
 files, and for each directory that holds some load them as one program, link it with
-memory diagnostics and run it on this terminal under the leak check.
+memory diagnostics and run it on this terminal under the leak check. The program
+shows the tests that fail and reports every test to a file, from which blorp counts
+them and names one that ended the program.
 ---
 import:
+    console/output: flush
+    files/read: ReadError(NotFound), read_text
     path: Path, parent
-    terminal: INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled)
+    terminal: RunExit
     ../common/analysis/assemble: ListedTest, listed_tests
-    ../common/analysis/load/load: LibrarySource, PackagesSource, chosen_sources, load_test_program
+    ../common/analysis/load/load:
+        LibrarySource,
+        LoadedProgram,
+        PackagesSource,
+        chosen_sources,
+        load_test_program
     ../common/cli/source_walk:
         SourceWalk,
         normalized_paths,
@@ -15,7 +24,7 @@ import:
         walk_roots,
         walk_sources
     ../common/cli/usage:
-        EXIT_INTERNAL,
+        EXIT_PATH,
         EXIT_REJECTED,
         EXIT_USAGE,
         error_message,
@@ -25,17 +34,27 @@ import:
         unknown_option
     ../common/launch/launch:
         CommandFailure,
-        KILL_SIGNAL,
         LaunchOptions,
         NO_LAUNCH_OPTIONS,
-        REPORT_HELP,
         RunOutcome(ExitWith, StopWith, Interrupted),
+        TEMPORARY_PARENT,
         command_status,
+        file_in,
         launch_program,
         read_launch_options,
-        report_load_failure,
-        signal_outcome
+        report_load_failure
     ../common/syntax/source: is_test_file
+    ./directory_end:
+        DirectoryEnd,
+        NO_COUNTS,
+        Remark(NoRemark, CutShort, Fault),
+        TestCounts,
+        TestReport,
+        UNCOMPILED,
+        directory_end,
+        plus,
+        read_report,
+        summary
 
 
 -- `roots` and `excluded` are normalized; `roots` is never empty.
@@ -45,6 +64,9 @@ record TestRequest {
     -- What a test's file and description must contain for the test to be selected.
     filter: Option[String],
     list_only: Bool,
+    -- How long one test may run, where 0 is for ever.
+    limit_seconds: Int,
+    verbose: Bool,
     c_compiler: Option[Path],
     library: LibrarySource,
     packages: PackagesSource,
@@ -65,11 +87,17 @@ TEST_HELP: String =
     |program leaks memory. A named file with another name may declare its tests in a
     |TESTS constant.
     |
+    |A run shows each test that fails, a line for each directory when there are several,
+    |and the total. A test that crashes or runs too long ends its program, so the tests
+    |after it in that directory do not run. The processes that a test started go on.
+    |
     |options:
     |  --filter TEXT             run only the tests whose FILE "DESCRIPTION" contains TEXT,
     |                            in the same case, or the one whose --list line is TEXT
     |  --list                    list the tests as FILE:LINE:COLUMN "DESCRIPTION" and
     |                            run none
+    |  --verbose                 show each test that passes too
+    |  --timeout SECONDS         stop a test that runs longer (default 60; 0 is no limit)
     |  --exclude PATH            skip a file, or a directory and everything below it;
     |                            repeat it for several paths
     |  --cc PATH                 the C compiler to link with (default: cc on PATH)
@@ -80,10 +108,10 @@ TEST_HELP: String =
     |                            ones built into blorp
     |  -h, --help                show this help
     |
-    |exit status: 0 every test passed; 1 a test failed or crashed, memory leaked, the
-    |code needs fixing or no test was selected; 2 bad usage; 3 a path could not be read
-    |or written, or no C compiler was found; 4 a fault in blorp (report it). With
-    |several directories it is the highest. Ctrl-C ends blorp by that signal
+    |exit status: 0 every test passed; 1 a test failed, crashed or ran too long, memory
+    |leaked, the code needs fixing or no test was selected; 2 bad usage; 3 a path could
+    |not be read or written, or no C compiler was found; 4 a fault in blorp (report it).
+    |With several directories it is the highest. Ctrl-C ends blorp by that signal
 
 
 private record TestOptions {
@@ -91,8 +119,33 @@ private record TestOptions {
     paths: List[String],
     excluded: List[String],
     filter: Option[String],
-    list_only: Bool
+    list_only: Bool,
+    limit_seconds: Option[Int],
+    verbose: Bool
 }
+
+
+private DEFAULT_LIMIT_SECONDS: Int = 60
+
+
+-- A day: alarm(2) takes no more than some systems' own limit.
+private MAXIMUM_LIMIT_SECONDS: Int = 86400
+
+
+private pure func limit_argument(text: String) -> Result[Int, String]:
+    seconds = text
+        .parse_int()
+        .get_or(-1)
+
+    if (seconds >= 0).and(seconds <= MAXIMUM_LIMIT_SECONDS):
+        Ok(seconds)
+    else:
+        Err(
+            error_message(
+                "`--timeout` takes whole seconds, not `${text}`",
+                "write 0 for no limit, or at most ${MAXIMUM_LIMIT_SECONDS}"
+            )
+        )
 
 
 -- Options may stand before, between and after the paths, since a test takes no
@@ -126,6 +179,21 @@ private pure func read_test_options(
                 Err(given_twice("--list"))
             else:
                 later.read_test_options({ options | launch = launch, list_only = True })
+        ["--verbose", ...later]:
+            if options.verbose:
+                Err(given_twice("--verbose"))
+            else:
+                later.read_test_options({ options | launch = launch, verbose = True })
+        ["--timeout", ...later]:
+            single_option_value("--timeout", "SECONDS", options.limit_seconds, later)
+                .and_then(limit_argument)
+                .and_then(
+                    pure func(seconds: Int): later
+                        .drop(1)
+                        .read_test_options(
+                            { options | launch = launch, limit_seconds = Some(seconds) }
+                        )
+                )
         [word, ...later]:
             if word.starts_with("-"):
                 Err(unknown_option(word, "test"))
@@ -141,7 +209,9 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
         paths = [],
         excluded = [],
         filter = None,
-        list_only = False
+        list_only = False,
+        limit_seconds = None,
+        verbose = False
     })
 
     roots ?= options.paths.walk_roots()
@@ -154,68 +224,13 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
         excluded = excluded,
         filter = options.filter,
         list_only = options.list_only,
+        limit_seconds = options.limit_seconds.get_or(DEFAULT_LIMIT_SECONDS),
+        verbose = options.verbose,
         c_compiler = launch.c_compiler,
         library = library,
         packages = packages,
         release = launch.release
     })
-
-
--- How a test program exits: `suites_exit_status` in standard_library/test.brp
--- gives the first two, and the memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS is
--- the third, whatever the tests did.
-private PASSED_STATUS: Int = 0
-
-private FAILED_STATUS: Int = 1
-
-private LEAKED_STATUS: Int = 99
-
-
-private pure func crashed(signal: Int, directory: Path) -> CommandFailure:
-    {
-        outcome = ExitWith(EXIT_REJECTED),
-        message = error_message(
-            "the tests in ${directory} crashed: signal ${signal}",
-            "look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
-        )
-    }
-
-
--- What blorp does once the test program of `directory` has ended. The program has
--- already written which tests failed, or what leaked.
-pure func test_outcome(exit: RunExit, directory: Path) -> Result[RunOutcome, CommandFailure]:
-    match exit:
-        Exited(status):
-            if status == PASSED_STATUS:
-                Ok(ExitWith(0))
-            else if status == FAILED_STATUS:
-                Ok(ExitWith(EXIT_REJECTED))
-            else if status == LEAKED_STATUS:
-                Err({
-                    outcome = ExitWith(EXIT_REJECTED),
-                    message = error_message(
-                        "the tests in ${directory} leaked memory",
-                        "Blorp code should not be able to leak; report this with the suite"
-                    )
-                })
-            else:
-                Err({
-                    outcome = ExitWith(EXIT_INTERNAL),
-                    message = error_message(
-                        "the test program of ${directory} ended with status ${status}",
-                        REPORT_HELP
-                    )
-                })
-        Signaled(signal):
-            if signal == INTERRUPT_SIGNAL:
-                Ok(Interrupted)
-            else:
-                match signal.signal_outcome(EXIT_REJECTED):
-                    StopWith(status): Ok(StopWith(status))
-                    _: Err(crashed(signal, directory))
-        -- `blorp test` starts no task, so Cancelled is unreachable here.
-        Cancelled:
-            Err(crashed(KILL_SIGNAL, directory))
 
 
 -- The test files of one directory, which become one program.
@@ -243,12 +258,6 @@ private pure func by_directory(files: List[Path]) -> List[DirectoryTests]:
     directories.values()
 
 
--- As --list shows a test. The description is as source writes it, so that a line break
--- in it ends no line.
-private pure func list_line(test: ListedTest) -> String:
-    "${test.place} ${debug.to_string(test.description)}"
-
-
 -- A whole line of --list selects its test. Part of one does not, since a number would
 -- then match positions.
 private pure func is_selected(test: ListedTest, filter: Option[String]) -> Bool:
@@ -256,16 +265,109 @@ private pure func is_selected(test: ListedTest, filter: Option[String]) -> Bool:
         Some(text):
             "${test.path} \"${test.description}\""
                 .contains(text)
-                .or(test.list_line() == text)
+                .or(test.shown == text)
         None:
             True
 
 
+private REPORT_FILE: String = "report"
+
+
+-- A program that ended before its first test may have left no report.
+private func directory_report(directory: Path, selected: Int) -> Result[TestReport, CommandFailure]:
+    path ?= directory.file_in(REPORT_FILE)
+
+    match path.read_text():
+        Ok(text):
+            Ok(text.read_report(selected))
+        Err(NotFound):
+            Ok("".read_report(selected))
+        Err(error):
+            Err({
+                outcome = StopWith(EXIT_PATH),
+                message = error_message(
+                    "could not read ${path}: ${error}",
+                    "make ${TEMPORARY_PARENT} readable"
+                )
+            })
+
+
+-- Runs the program of `tests`, with the selected tests' numbers or with none, which
+-- runs them all, and shows what it could not show itself.
+private func run_directory(
+    request: TestRequest,
+    tests: DirectoryTests,
+    program: LoadedProgram,
+    selected: List[ListedTest]
+) -> (RunOutcome, TestCounts):
+    shown = if request.verbose:
+        "verbose"
+    else:
+        "quiet"
+
+    numbers = match request.filter:
+        Some(_): selected.map(pure func(test) -> String: "${test.number}")
+        None: []
+
+    launched = program.launch_program(
+        {
+            command_word = "test",
+            c_compiler = request.c_compiler,
+            release = request.release,
+            memory_diagnostics = True,
+            -- `read_request` of standard_library/_test_runner.brp reads these.
+            arguments = pure func(directory: Path) -> List[String]: [
+                "--blorp-test",
+                "${directory}/${REPORT_FILE}",
+                "${request.limit_seconds}",
+                shown
+            ].concat(numbers),
+            -- Not strict, which writes its report even when nothing leaked.
+            environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
+        },
+        func(exit: RunExit, directory: Path) -> Result[DirectoryEnd, CommandFailure]:
+            directory
+                .directory_report(selected.length())
+                .map(
+                    pure func(report: TestReport) -> DirectoryEnd: exit.directory_end(
+                        report,
+                        tests.directory,
+                        request.limit_seconds
+                    )
+                )
+    )
+
+    match launched:
+        Err(outcome):
+            (outcome, UNCOMPILED)
+        Ok(end):
+            match end.remark:
+                NoRemark: void
+                CutShort(test): print(test)
+                Fault(message): print_error(message)
+
+            (end.outcome, end.counts)
+
+
+-- Flushed, so that when both streams go to one file, the errors of the next directory
+-- come after it.
+private func show_directory(directory: Path, counts: TestCounts) -> Void:
+    if counts.uncompiled > 0:
+        print("${directory}: did not compile, so its tests did not run")
+    else:
+        print("${directory}: ${counts.summary()}")
+
+    flush()
+
+
 -- None when the filter selects none of the directory's tests.
-private func test_directory(request: TestRequest, tests: DirectoryTests) -> Option[RunOutcome]:
+private func test_directory(
+    request: TestRequest,
+    tests: DirectoryTests
+) -> Option[(RunOutcome, TestCounts)]:
     match tests.first.load_test_program(tests.later, request.library, request.packages):
         Err(failure):
-            Some(ExitWith(failure.report_load_failure()))
+            Some((ExitWith(failure.report_load_failure()), UNCOMPILED))
         Ok(program):
             selected = program.program
                 .listed_tests()
@@ -279,30 +381,11 @@ private func test_directory(request: TestRequest, tests: DirectoryTests) -> Opti
                 None
             else if request.list_only:
                 for test in selected:
-                    print(test.list_line())
+                    print(test.shown)
 
-                Some(ExitWith(0))
+                Some((ExitWith(0), NO_COUNTS))
             else:
-                numbers = match request.filter:
-                    Some(_): selected.map(pure func(test) -> String: "${test.number}")
-                    None: []
-
-                ended = program.launch_program(
-                    {
-                        command_word = "test",
-                        c_compiler = request.c_compiler,
-                        release = request.release,
-                        memory_diagnostics = True,
-                        arguments = numbers,
-                        -- Not strict, which writes its report even when nothing leaked.
-                        environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
-                    },
-                    pure func(exit: RunExit) -> Result[RunOutcome, CommandFailure]: exit.test_outcome(
-                        tests.directory
-                    )
-                )
-
-                Some(ended)
+                Some(request.run_directory(tests, program, selected))
 
 
 -- The files to test, or the usage message to print. A suite names its tests in an
@@ -354,18 +437,37 @@ func test_request(request: TestRequest) -> Int:
         Ok(walk):
             var status: Int = walk.report_unreadable()
             var selected: Bool = False
+            var stopped: Bool = False
+            var total: TestCounts = NO_COUNTS
 
-            for tests in walk.files.by_directory():
+            directories = walk.files.by_directory()
+
+            -- The total says all there is to say of a single directory.
+            shows_directories = (directories.length() > 1).and(request.list_only.not())
+
+            for tests in directories:
                 match request.test_directory(tests):
                     None:
                         void
-                    Some(outcome):
+                    Some((outcome, counts)):
                         selected = True
                         status = status.max(outcome.command_status())
+                        total = total.plus(counts)
 
                         match outcome:
-                            ExitWith(_): void
-                            StopWith(_) | Interrupted: break
+                            ExitWith(_):
+                                if shows_directories:
+                                    tests.directory.show_directory(counts)
+                            StopWith(_) | Interrupted:
+                                stopped = True
+                                break
+
+            if (
+                selected
+                    .and(stopped.not())
+                    .and(request.list_only.not())
+            ):
+                print("total: ${total.summary()}")
 
             if selected.or(status != 0):
                 status

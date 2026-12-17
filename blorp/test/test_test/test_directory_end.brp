@@ -1,0 +1,195 @@
+---
+What a test program's end and its report mean for `blorp test`.
+---
+import:
+    path: to_path
+    terminal: RunExit(Exited, Signaled, Cancelled)
+    test: TestSuite
+    ../../src/common/launch/launch: RunOutcome(ExitWith, StopWith, Interrupted)
+    ../../src/test/directory_end:
+        DirectoryEnd,
+        Remark(NoRemark, CutShort, Fault),
+        TestCounts,
+        TestReport,
+        directory_end,
+        read_report,
+        summary
+
+
+private ALL_RAN: String = "tests 2\nstart a\npass\nstart b\nfail\n"
+
+
+private CUT_SHORT: String = "tests 3\nstart a\npass\nstart b c\n"
+
+
+pure func test_a_report_counts_the_tests_and_names_the_one_that_runs() -> Bool:
+    ran: TestReport = { planned = 2, passed = 1, failed = 1, running = None }
+    cut_short: TestReport = { planned = 3, passed = 1, failed = 0, running = Some("b c") }
+    missing: TestReport = { planned = 4, passed = 0, failed = 0, running = None }
+
+    (ALL_RAN.read_report(0) == ran)
+        .and(CUT_SHORT.read_report(3) == cut_short)
+        .and("".read_report(4) == missing)
+
+
+-- Blorp selected three, so a program that plans two leaves one out.
+pure func test_a_program_that_plans_too_few_tests_has_some_that_did_not_run() -> Bool:
+    short: TestReport = { planned = 3, passed = 1, failed = 1, running = None }
+    ALL_RAN.read_report(3) == short
+
+
+-- What blorp makes of a program's end, in src/parse and with a limit of 60 seconds.
+private pure func end_of(exit: RunExit, report: String) -> Option[DirectoryEnd]:
+    match "src/parse".to_path():
+        Ok(directory): Some(exit.directory_end(report.read_report(0), directory, 60))
+        Err(_): None
+
+
+private pure func counts(passed: Int, failed: Int, not_run: Int) -> TestCounts:
+    { passed = passed, failed = failed, not_run = not_run, uncompiled = 0 }
+
+
+private pure func ends(
+    exit: RunExit,
+    report: String,
+    outcome: RunOutcome,
+    tests: TestCounts,
+    remark: Remark
+) -> Bool:
+    expected: DirectoryEnd = { outcome = outcome, counts = tests, remark = remark }
+
+    end_of(exit, report) == Some(expected)
+
+
+pure func test_a_run_with_its_tests_reported_says_nothing_more() -> Bool:
+    ends(Exited(0), "tests 1\nstart a\npass\n", ExitWith(0), counts(1, 0, 0), NoRemark).and(
+        ends(Exited(1), ALL_RAN, ExitWith(1), counts(1, 1, 0), NoRemark)
+    )
+
+
+pure func test_a_leak_fails_the_run() -> Bool:
+    ends(
+        Exited(99),
+        ALL_RAN,
+        ExitWith(1),
+        counts(1, 1, 0),
+        Fault(
+            "blorp: error: the tests in src/parse leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite"
+        )
+    )
+
+
+-- The report and the program's end disagree, or no test was running when it ended.
+pure func test_an_end_that_the_report_does_not_explain_is_a_fault_in_blorp() -> Bool:
+    unexplained = pure func(exit: RunExit, report: String, tests: TestCounts, how: String) -> Bool:
+        ends(
+            exit,
+            report,
+            ExitWith(4),
+            tests,
+            Fault(
+                "blorp: error: the test program of src/parse ${how}, which its report does not explain\nhelp: this is a fault in blorp; report it"
+            )
+        )
+
+    unexplained(Exited(2), ALL_RAN, counts(1, 1, 0), "ended with status 2")
+        .and(unexplained(Exited(0), ALL_RAN, counts(1, 1, 0), "ended with status 0"))
+        .and(unexplained(Exited(0), "tests 2\n", counts(0, 0, 2), "ended with status 0"))
+        .and(
+            unexplained(
+                Exited(1),
+                "tests 1\nstart a\npass\n",
+                counts(1, 0, 0),
+                "ended with status 1"
+            )
+        )
+        .and(unexplained(Signaled(11), ALL_RAN, counts(1, 1, 0), "was ended by signal 11"))
+
+
+private pure func cuts_short(exit: RunExit, reason: String) -> Bool:
+    ends(exit, CUT_SHORT, ExitWith(1), counts(1, 1, 1), CutShort("[FAIL] b c\n  ${reason}"))
+
+
+-- Even a status that has a meaning once every test has run, such as a leak's.
+pure func test_a_test_that_ends_the_program_fails_by_name() -> Bool:
+    cuts_short(Signaled(6), "crashed: signal 6")
+        .and(cuts_short(Signaled(11), "crashed: signal 11 (often a stack overflow)"))
+        .and(cuts_short(Signaled(14), "stopped after 60 s (--timeout sets the limit)"))
+        .and(cuts_short(Exited(0), "ended the program with status 0"))
+        .and(cuts_short(Exited(99), "ended the program with status 99"))
+
+
+pure func test_an_unwritten_report_stops_the_run_and_blames_no_test() -> Bool:
+    ends(
+        Exited(98),
+        CUT_SHORT,
+        StopWith(3),
+        counts(1, 0, 2),
+        Fault(
+            "blorp: error: the tests in src/parse could not write their report in /tmp\nhelp: make /tmp writable, and free some space if it is full"
+        )
+    )
+
+
+-- SIGINT is signal 2, and Ctrl-\ sends SIGQUIT, signal 3.
+pure func test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash() -> Bool:
+    ends(Signaled(2), CUT_SHORT, Interrupted, counts(1, 0, 2), NoRemark).and(
+        ends(Signaled(3), CUT_SHORT, StopWith(131), counts(1, 0, 2), NoRemark)
+    )
+
+
+pure func test_a_summary_leaves_out_what_there_is_none_of() -> Bool:
+    (counts(2, 0, 0).summary() == "2 passed")
+        .and(counts(0, 1, 2).summary() == "0 passed, 1 failed, 2 not run")
+        .and(
+            (
+                { counts(5, 0, 0) | uncompiled = 1 }.summary()
+                == "5 passed, 1 directory did not compile"
+            )
+        )
+        .and(
+            (
+                { counts(5, 0, 0) | uncompiled = 2 }.summary()
+                == "5 passed, 2 directories did not compile"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "the end of a directory's tests",
+    tests = [
+        (
+            "a report counts the tests and names the one that runs",
+            test_a_report_counts_the_tests_and_names_the_one_that_runs
+        ),
+        (
+            "a program that plans too few tests has some that did not run",
+            test_a_program_that_plans_too_few_tests_has_some_that_did_not_run
+        ),
+        (
+            "a run with its tests reported says nothing more",
+            test_a_run_with_its_tests_reported_says_nothing_more
+        ),
+        ("a leak fails the run", test_a_leak_fails_the_run),
+        (
+            "an end that the report does not explain is a fault in blorp",
+            test_an_end_that_the_report_does_not_explain_is_a_fault_in_blorp
+        ),
+        (
+            "a test that ends the program fails by name",
+            test_a_test_that_ends_the_program_fails_by_name
+        ),
+        (
+            "an unwritten report stops the run and blames no test",
+            test_an_unwritten_report_stops_the_run_and_blames_no_test
+        ),
+        (
+            "Ctrl-C and Ctrl-backslash stop the run and are no crash",
+            test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash
+        ),
+        (
+            "a summary leaves out what there is none of",
+            test_a_summary_leaves_out_what_there_is_none_of
+        )
+    ]
+}

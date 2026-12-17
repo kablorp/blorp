@@ -1,17 +1,14 @@
 ---
-Tests for `blorp test`: how its words are read, and what the test program's end
-means for blorp.
+Tests for how the words of `blorp test` are read.
 ---
 import:
     bool: and
-    path: Path, to_path
-    terminal: RunExit(Exited, Signaled, Cancelled)
+    path: Path
     test: TestSuite
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary, LibraryDirectory),
         PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
-    ../../src/common/launch/launch: CommandFailure, RunOutcome(ExitWith, StopWith, Interrupted)
-    ../../src/test/test_command: parse_test, test_outcome
+    ../../src/test/test_command: parse_test
 
 
 -- What `blorp test` asks for, as `parse_test` reads it, with `roots` and `excluded` as
@@ -21,6 +18,8 @@ private record Expected {
     excluded: List[String],
     filter: Option[String],
     list_only: Bool,
+    limit_seconds: Int,
+    verbose: Bool,
     c_compiler: Option[String],
     library: LibrarySource,
     packages: PackagesSource,
@@ -33,6 +32,8 @@ private DEFAULTS: Expected = {
     excluded = [],
     filter = None,
     list_only = False,
+    limit_seconds = 60,
+    verbose = False,
     c_compiler = None,
     library = EmbeddedLibrary,
     packages = EmbeddedPackages,
@@ -53,6 +54,8 @@ private pure func reads_as(words: List[String], expected: Expected) -> Bool:
                     excluded = request.excluded.written(),
                     filter = request.filter,
                     list_only = request.list_only,
+                    limit_seconds = request.limit_seconds,
+                    verbose = request.verbose,
                     c_compiler = request.c_compiler.map(pure func(path) -> String: "${path}"),
                     library = request.library,
                     packages = request.packages,
@@ -88,7 +91,10 @@ pure func test_options_may_stand_before_between_and_after_the_paths() -> Bool:
         "--filter",
         "adds",
         "other",
+        "--timeout",
+        "0",
         "--release",
+        "--verbose",
         "--list",
         "--exclude",
         "./other/a.test.brp",
@@ -101,6 +107,8 @@ pure func test_options_may_stand_before_between_and_after_the_paths() -> Bool:
         excluded = ["src/slow", "other/a.test.brp"],
         filter = Some("adds"),
         list_only = True,
+        limit_seconds = 0,
+        verbose = True,
         c_compiler = Some("gcc"),
         library = LibraryDirectory("lib"),
         packages = PackagesDirectory("pkgs"),
@@ -124,8 +132,8 @@ pure func test_a_value_after_an_equals_sign_is_explained() -> Bool:
 
 pure func test_an_unknown_option_is_named() -> Bool:
     rejected(
-        ["src", "--verbose"],
-        "unknown option `--verbose` for blorp test",
+        ["src", "--quiet"],
+        "unknown option `--quiet` for blorp test",
         "run blorp help test to list its options"
     )
 
@@ -167,6 +175,21 @@ pure func test_each_option_is_given_once_and_with_its_value() -> Bool:
         .and(rejected(["--list", "--list"], "`--list` was given twice", "give `--list` once"))
         .and(
             rejected(
+                ["--verbose", "--verbose"],
+                "`--verbose` was given twice",
+                "give `--verbose` once"
+            )
+        )
+        .and(rejected(["--timeout"], "`--timeout` needs a value", "write --timeout SECONDS"))
+        .and(
+            rejected(
+                ["--timeout", "1", "--timeout", "2"],
+                "`--timeout` was given twice",
+                "give `--timeout` once"
+            )
+        )
+        .and(
+            rejected(
                 ["--release", "--release"],
                 "`--release` was given twice",
                 "give `--release` once"
@@ -174,61 +197,19 @@ pure func test_each_option_is_given_once_and_with_its_value() -> Bool:
         )
 
 
-private pure func outcome(exit: RunExit) -> Option[Result[RunOutcome, CommandFailure]]:
-    match "src/parse".to_path():
-        Ok(directory): Some(exit.test_outcome(directory))
-        Err(_): None
-
-
-pure func test_a_run_with_its_tests_reported_says_nothing_more() -> Bool:
-    (outcome(Exited(0)) == Some(Ok(ExitWith(0)))).and(outcome(Exited(1)) == Some(Ok(ExitWith(1))))
-
-
-pure func test_a_leak_fails_the_run() -> Bool:
-    (
-        outcome(Exited(99))
-        == Some(
-            Err({
-                outcome = ExitWith(1),
-                message = "blorp: error: the tests in src/parse leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite"
-            })
+-- A day is the longest limit.
+pure func test_a_time_limit_is_a_whole_number_of_seconds() -> Bool:
+    ["--timeout", "86400"]
+        .reads_as({ DEFAULTS | limit_seconds = 86400 })
+        .and(
+            ["86401", "1.5", "10s", ""].all(pure func(text: String) -> Bool:
+                rejected(
+                    ["--timeout", text],
+                    "`--timeout` takes whole seconds, not `${text}`",
+                    "write 0 for no limit, or at most 86400"
+                )
+            )
         )
-    )
-
-
-pure func test_any_other_status_is_a_fault_in_blorp() -> Bool:
-    (
-        outcome(Exited(2))
-        == Some(
-            Err({
-                outcome = ExitWith(4),
-                message = "blorp: error: the test program of src/parse ended with status 2\nhelp: this is a fault in blorp; report it"
-            })
-        )
-    )
-
-
-private pure func crash(signal: Int) -> Bool:
-    (
-        outcome(Signaled(signal))
-        == Some(
-            Err({
-                outcome = ExitWith(1),
-                message = "blorp: error: the tests in src/parse crashed: signal ${signal}\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
-            })
-        )
-    )
-
-
-pure func test_a_crash_fails_the_run_and_names_the_signal() -> Bool:
-    crash(6).and(crash(11))
-
-
--- SIGINT is signal 2, and Ctrl-\ sends SIGQUIT, signal 3.
-pure func test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash() -> Bool:
-    (outcome(Signaled(2)) == Some(Ok(Interrupted))).and(
-        outcome(Signaled(3)) == Some(Ok(StopWith(131)))
-    )
 
 
 TESTS: TestSuite = {
@@ -254,18 +235,8 @@ TESTS: TestSuite = {
             test_each_option_is_given_once_and_with_its_value
         ),
         (
-            "a run with its tests reported says nothing more",
-            test_a_run_with_its_tests_reported_says_nothing_more
-        ),
-        ("a leak fails the run", test_a_leak_fails_the_run),
-        ("any other status is a fault in blorp", test_any_other_status_is_a_fault_in_blorp),
-        (
-            "a crash fails the run and names the signal",
-            test_a_crash_fails_the_run_and_names_the_signal
-        ),
-        (
-            "Ctrl-C and Ctrl-backslash stop the run and are no crash",
-            test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash
+            "a time limit is a whole number of seconds",
+            test_a_time_limit_is_a_whole_number_of_seconds
         )
     ]
 }

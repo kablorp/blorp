@@ -93,7 +93,8 @@ record Launch {
     release: Bool,
     -- Counts allocations, which the leak check needs.
     memory_diagnostics: Bool,
-    arguments: List[String],
+    -- Given the run's temporary directory.
+    arguments: pure (Path) -> List[String],
     -- As in TerminalCommand: what differs from this process's environment.
     environment: Dict[String, Option[String]]
 }
@@ -141,7 +142,7 @@ KILL_SIGNAL: Int = 9
 
 
 -- Named: with no environment read there is no TMPDIR to ask.
-private TEMPORARY_PARENT: String = "/tmp"
+TEMPORARY_PARENT: String = "/tmp"
 
 private C_FILE: String = "program.c"
 
@@ -169,7 +170,7 @@ private pure func invalid_path(error: PathError) -> CommandFailure:
     }
 
 
-private pure func file_in(directory: Path, name: String) -> Result[Path, CommandFailure]:
+pure func file_in(directory: Path, name: String) -> Result[Path, CommandFailure]:
     "${directory}/${name}"
         .to_path()
         .map_err(invalid_path)
@@ -297,6 +298,7 @@ private func link_and_start(
     directory: Path
 ) -> Result[RunExit, CommandFailure]:
     command_word = launch.command_word
+    program_arguments = launch.arguments
     c_file ?= file_in(directory, C_FILE)
     binary ?= file_in(directory, BINARY_FILE)
 
@@ -330,7 +332,11 @@ private func link_and_start(
 
     match linked:
         Exited(0):
-            run({ terminal_command(binary, launch.arguments) | environment = launch.environment }).map_err(
+            run(
+                { terminal_command(binary, program_arguments(directory)) |
+                    environment = launch.environment
+                }
+            ).map_err(
                 pure func(error: RunError) -> CommandFailure: error.start_failure(command_word)
             )
         -- The C compiler's own diagnostics are on the terminal already.
@@ -346,11 +352,13 @@ private func link_and_start(
             Err(c_compiler_stopped(KILL_SIGNAL, command_word))
 
 
--- Finds the C compiler first, so that a missing one makes no directory.
+-- Finds the C compiler first, so that a missing one makes no directory. `ended` runs
+-- before the directory is removed.
 private func linked_and_started(
     launch: Launch,
-    generated: EmittedProgram
-) -> Result[RunExit, CommandFailure]:
+    generated: EmittedProgram,
+    ended: (RunExit, Path) -> Result[end, CommandFailure]
+) -> Result[end, CommandFailure]:
     c_compiler ?= c_compiler_path(launch.c_compiler, launch.command_word)
 
     parent ?= TEMPORARY_PARENT
@@ -360,7 +368,11 @@ private func linked_and_started(
     with_temporary_directory(
         parent,
         "blorp-${launch.command_word}-",
-        func(directory: Path): launch.link_and_start(c_compiler, generated, directory),
+        func(directory: Path) -> Result[end, CommandFailure]:
+            match launch.link_and_start(c_compiler, generated, directory):
+                Ok(exit): ended(exit, directory)
+                Err(failure): Err(failure)
+        ,
         directory_failure
     )
 
@@ -384,24 +396,21 @@ func report_load_failure(failure: LoadFailure) -> Int:
     failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
 
 
--- Runs a loaded program and reports what went wrong. `outcome` says what the program's
--- end means for the command.
+-- Runs a loaded program, and returns what `ended` makes of its end, given the run's
+-- temporary directory too. Otherwise reports what went wrong, and returns where blorp
+-- ends up.
 func launch_program(
     program: LoadedProgram,
     launch: Launch,
-    outcome: pure (RunExit) -> Result[RunOutcome, CommandFailure]
-) -> RunOutcome:
+    ended: (RunExit, Path) -> Result[end, CommandFailure]
+) -> Result[end, RunOutcome]:
     match program.program.generate_program_with_release(launch.release):
         Err(errors):
-            ExitWith(program.sources.report_failure(errors))
+            Err(ExitWith(program.sources.report_failure(errors)))
         Ok(generated):
-            match (
-                launch
-                    .linked_and_started(generated)
-                    .and_then(outcome)
-            ):
+            match launch.linked_and_started(generated, ended):
+                Ok(end):
+                    Ok(end)
                 Err(failure):
                     print_error(failure.message)
-                    failure.outcome
-                Ok(ended):
-                    ended
+                    Err(failure.outcome)

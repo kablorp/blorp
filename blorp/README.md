@@ -59,18 +59,18 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
-`blorp test [--filter TEXT] [--list] [--exclude PATH]... [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
+`blorp test [--filter TEXT] [--list] [--verbose] [--timeout SECONDS] [--exclude PATH]... [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
 runs the tests of the `.test.brp` files that it is given or finds
 ([Choosing tests](#choosing-tests)). The test files of one directory become one
 program, linked as `blorp run` links one but with memory diagnostics. A directory
 that does not compile is reported, and the others still run. The status is 0 when
-every test passed, and 1 when one failed or crashed, when a program leaked memory,
-for a compile error, or when no test was selected. A crash ends its directory's run:
-`blorp` names the signal, and the test that crashed is the first without a result
-line. Bad usage is 2, a path that cannot be read or a C compiler that cannot start is
-3, and C that fails to compile or link, or a status that no test run gives, is 4, a
-fault in `blorp`. With several directories the status is the highest. Ctrl-C ends
-`blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the directories that follow.
+every test passed, and 1 when one failed, crashed or ran too long, when a program
+leaked memory, for a compile error, or when no test was selected. Bad usage is 2, a
+path that cannot be read or written or a C compiler that cannot start is 3, and C
+that fails to compile or link, or a program that ends in a way its tests do not
+explain, is 4, a fault in `blorp`. With several directories the status is the
+highest. Ctrl-C ends `blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the
+directories that follow, and the total.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
@@ -2533,7 +2533,8 @@ Terminal gotchas:
   with `bg`, it stops again until `fg`. Neither changes the terminal while the
   shell has it.
 - The terminal comes back when the body returns, at `exit`, on SIGINT, SIGQUIT,
-  SIGTERM and SIGHUP, on a fault or a failed allocation, and around Ctrl-Z,
+  SIGTERM and SIGHUP, at a [test](#tests)'s time limit, on a fault or a failed
+  allocation, and around Ctrl-Z,
   `fg` and `bg`, the shell's screen and the cursor included. After SIGKILL,
   SIGSTOP or SIGSEGV, such as a stack overflow, it stays raw, on the alternate
   screen if it was: type `reset`. A second Ctrl-C or Ctrl-Z typed in the
@@ -2784,18 +2785,34 @@ blorp test prices.test.brp
 ```
 
 ```
->> prices.test.brp
-  [PASS] a discount never goes below zero
-  [FAIL] tax is rounded to the nearest cent
-         prices.test.brp:12:9: assert tax(cents, rate) == want
-         left:  22
-         right: 23
-         where: cents = 250, rate = 9
-  [FAIL] every customer gets an invoice
-         prices.test.brp:17:9: assert bill(["ada", "grace"]) == 3
-         left:  2
-         right: 3
+[FAIL] prices.test.brp:10:1 "tax is rounded to the nearest cent"
+  prices.test.brp:12:9: assert tax(cents, rate) == want
+  left:  22
+  right: 23
+  where: cents = 250, rate = 9
+[FAIL] prices.test.brp:15:1 "every customer gets an invoice"
+  prices.test.brp:17:9: assert bill(["ada", "grace"]) == 3
+  left:  2
+  right: 3
+total: 1 passed, 2 failed
 ```
+
+A run shows each test that fails, beside anything the tests print, then the total.
+When it tests several directories, a line for each comes before the total. `--verbose` shows the tests that pass too, as `[PASS]`
+lines.
+
+A test that crashes, or that runs for more than 60 seconds, ends its program. `blorp`
+names it, counts the tests of that directory that did not run, and goes on to the next
+directory:
+
+```
+[FAIL] src/parse.test.brp:40:1 "deep nesting"
+  crashed: signal 11 (often a stack overflow)
+src: 12 passed, 1 failed, 6 not run
+```
+
+`--timeout SECONDS` changes the limit for each test, and `--timeout 0` takes it away.
+The limit ends the test program, and not the processes that a test started.
 
 #### Choosing tests
 
@@ -2844,7 +2861,8 @@ repeated. After `got = tax(cents, rate)`, the condition `got == want` names neit
 `cents` nor `rate`, so write the call in the `assert`, or name the case in the
 message.
 
-The message is a `String`, evaluated only when the condition fails.
+The message is a `String`, evaluated only when the condition fails, and shown before
+the condition: `prices.test.brp:7:5: ten off twenty: assert discounted(20, 10) == 10`.
 
 A test cannot use `?=`, at any depth, since it has no result for `?=` to return.
 Compare the whole value, as in `assert parse_int(text) == Some(3)`, assert its
@@ -2884,10 +2902,10 @@ pure test "a total counts every order":
 ```
 
 ```
-  [FAIL] a total counts every order
-         orders.test.brp:6:5: order ?= parse_order(text), in expect_order("fig x"), in adds_up(7)
-         value: Err("not a quantity: x")
-         where: text = "fig x"
+[FAIL] orders.test.brp:18:1 "a total counts every order"
+  orders.test.brp:6:5: order ?= parse_order(text), in expect_order("fig x"), in adds_up(7)
+  value: Err("not a quantity: x")
+  where: text = "fig x"
 ```
 
 It is called as any function is, `expect_order(text)` or `text.expect_order()`. It
@@ -2945,12 +2963,13 @@ blorp/build/blorp test blorp/test/test_common/test_utils/test_text.brp [MORE_SUI
 ```
 
 `blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c` writes the C of
-one program with all of them, and stops. The generated entry runs each file's suite with `run_suite_with` (printing suite
-output via `write_test_line` inside `allow Console:`) in command-line order and
-exits with `suites_exit_status`: 0 when no case failed, otherwise 1. Test
-callbacks start default-deny and enclose any impure operations they need in their
-own `allow` blocks. Callbacks may be pure or impure. They run in registration order
-and continue after a failure, and an empty suite passes. `--test-suite` takes a path
+one program with all of them, and stops. Started by a person, that program runs
+every file's tests in command-line order, shows each of them, as `--verbose` does, and
+how many passed and failed, and exits 0 when none failed, otherwise 1. It has no time
+limit. Test callbacks start default-deny and enclose any impure operations they need in
+their own `allow` blocks. Callbacks may be pure or impure. They run in registration
+order and continue after a failure, and an empty suite passes. A result shows a
+callback as `"DESCRIPTION: NAME"`, without its file. `--test-suite` takes a path
 only once, and a `private TESTS` constant is accepted only in a program's first file.
 
 ### Mocking functions in tests (`mock`)

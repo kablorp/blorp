@@ -1,0 +1,212 @@
+-- Runs the tests of the program that `blorp test` or `blorp compile --test-suite`
+-- builds. Only the entry that the compiler writes for that program calls this module.
+import:
+    _base: Bool(False, True), Int, List, Option(None, Some), Result(Err, Ok), String, Void
+    console/output: flush, print
+    debug as debug
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    result: Result methods
+    string: String methods, parse_int
+    test: TestSuite
+    testing: TestFailure
+
+
+-- What a run says, in this order: how many tests it runs, then each test's start and
+-- how it ended, then how many passed and failed.
+union TestEvent:
+    Planned(Int)
+    Started(String)
+    Passed(String)
+    Failed(String, TestFailure)
+    Finished(Int, Int)
+
+
+-- A test program's exit statuses. `test_command.brp` in the compiler reads them.
+private PASSED_STATUS: Int = 0
+
+private FAILED_STATUS: Int = 1
+
+private UNREPORTED_STATUS: Int = 98
+
+
+-- What `blorp test` asks for, which `test_command.brp` writes as this program's
+-- arguments: the file to report to, the seconds that a test may take (0 is no limit),
+-- whether to show the tests that pass, and the numbers of the tests to run.
+private record RunRequest {
+    report: String,
+    limit_seconds: Int,
+    verbose: Bool,
+    numbers: List[String]
+}
+
+
+-- None for a program that a person or another tool started. It runs and shows every
+-- test, with no limit and no report.
+private pure func read_request(arguments: List[String]) -> Option[RunRequest]:
+    match arguments:
+        [_, "--blorp-test", report, limit, shown, ...numbers]:
+            limit
+                .parse_int()
+                .map(
+                    pure func(limit_seconds: Int) -> RunRequest: {
+                        report = report,
+                        limit_seconds = limit_seconds,
+                        verbose = shown == "verbose",
+                        numbers = numbers
+                    }
+                )
+        _:
+            None
+
+
+---
+The tests of a `TESTS` suite, as `run_tests` takes them. They have no number, since a
+command line selects only the tests of test files.
+---
+pure func suite_tests(suite: TestSuite) -> List[(String, String, () -> Result[Void, TestFailure])]:
+    suite.tests.map(
+        pure func(test: (String, () -> Bool)) -> (String, String, () -> Result[Void, TestFailure]):
+            (name, passes) = test
+
+            ended = func() -> Result[Void, TestFailure]:
+                if passes():
+                    Ok(void)
+                else:
+                    Err({ message = "returned False", detail = None, location = None })
+
+            ("", debug.to_string("${suite.description}: ${name}"), ended)
+    )
+
+
+---
+Runs the tests of each root of the program, in order, and returns the program's exit
+status. A test is its number, what shows it and its body. The program's `arguments`
+say which tests to run. A run stops when `report` returns False, which says that an
+event could not be recorded.
+---
+func run_tests(
+    arguments: List[String],
+    roots: List[List[(String, String, () -> Result[Void, TestFailure])]],
+    report: (TestEvent) -> Bool
+) -> Int:
+    numbers = match arguments.read_request():
+        Some(request): request.numbers
+        None: []
+
+    tests = roots
+        .fold(
+            [],
+            pure func(
+                all: List[(String, String, () -> Result[Void, TestFailure])],
+                root: List[(String, String, () -> Result[Void, TestFailure])]
+            ): all.concat(root)
+        )
+        .filter(pure func(test: (String, String, () -> Result[Void, TestFailure])) -> Bool:
+            (number, _, _) = test
+
+            numbers
+                .is_empty()
+                .or(numbers.contains(number))
+        )
+
+    var recorded: Bool = report(Planned(tests.length()))
+    var passed: Int = 0
+    var failed: Int = 0
+
+    for (_, name, body) in tests:
+        if recorded:
+            recorded = report(Started(name))
+
+        if recorded.not():
+            break
+
+        match body():
+            Ok(_):
+                passed = passed + 1
+                recorded = report(Passed(name))
+            Err(failure):
+                failed = failed + 1
+                recorded = report(Failed(name, failure))
+
+    if recorded:
+        recorded = report(Finished(passed, failed))
+
+    if recorded.not():
+        UNREPORTED_STATUS
+    else if failed > 0:
+        FAILED_STATUS
+    else:
+        PASSED_STATUS
+
+
+private pure func failure_lines(failure: TestFailure) -> List[String]:
+    -- There for every test file's test: only an `assert` ends one, and it fills the
+    -- location in.
+    located = match failure.location:
+        Some(location): "${location}: ${failure.message}"
+        None: failure.message
+
+    match failure.detail:
+        Some(detail): "${located}\n${detail}".split("\n")
+        None: located.split("\n")
+
+
+private func native_record(report: String, line: String, limit_seconds: Int) -> Result[Void, Int]:
+    builtin("test.record", FileWrite)
+
+
+-- Adds a line to the report, if one is asked for. It ends the time limit of the last
+-- test, and starts the next one's unless `limit_seconds` is 0.
+private func record_line(request: Option[RunRequest], line: String, limit_seconds: Int) -> Bool:
+    match request:
+        Some(asked): native_record(asked.report, line + "\n", limit_seconds).is_ok()
+        None: True
+
+
+---
+Shows and records one event of a run, and returns whether it was recorded.
+---
+func report_event(arguments: List[String], event: TestEvent) -> Bool:
+    request = arguments.read_request()
+
+    match event:
+        Planned(count):
+            request.record_line("tests ${count}", 0)
+        Started(name):
+            -- A crash would take along a line that an earlier test left unfinished.
+            flush()
+
+            limit_seconds = match request:
+                Some(asked): asked.limit_seconds
+                None: 0
+
+            request.record_line("start ${name}", limit_seconds)
+        -- Recorded before it is shown, since a full pipe may hold up the writing, and
+        -- that time is not the test's.
+        Passed(name):
+            recorded = request.record_line("pass", 0)
+
+            verbose = match request:
+                Some(asked): asked.verbose
+                None: True
+
+            if verbose:
+                print("[PASS] ${name}")
+
+            recorded
+        Failed(name, failure):
+            recorded = request.record_line("fail", 0)
+            print("[FAIL] ${name}")
+
+            for line in failure.failure_lines():
+                print("  ${line}")
+
+            recorded
+        Finished(passed, failed):
+            -- `blorp test` counts from the report, for every directory.
+            if request.is_none():
+                print("${passed} passed, ${failed} failed")
+
+            True

@@ -921,6 +921,9 @@ static int ending_signal = 0;
 /* On the alternate screen, standard output is the terminal too, and a frame waits in stdio's buffer as the child
  * ends. */
 static void enter_then_end(void) {
+    /* As `blorp test` sets it. The child inherited the handler of this case's own alarm, and a scope leaves a
+     * handler that is already there alone. */
+    REQUIRE(signal(SIGALRM, SIG_DFL) != SIG_ERR, "signal");
     put_on(ending_terminal.device, STDIN_FILENO);
     if (entering_the_screen) {
         put_on(ending_terminal.device, STDOUT_FILENO);
@@ -1003,9 +1006,10 @@ static void abort_the_program(void) {
     abort();
 }
 
-/* SIGABRT is there for abort(), which a fault and a failed allocation call, and which skips the exit handler. */
+/* SIGABRT is there for abort(), which a fault and a failed allocation call, and which skips the exit handler, and
+ * SIGALRM for the time limit of `blorp test`. */
 static void each_fatal_signal(void) {
-    const int endings[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT};
+    const int endings[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT, SIGALRM};
     for (size_t index = 0; index < sizeof endings / sizeof endings[0]; index++) {
         ending_signal = endings[index];
         const int status = status_after_ending(raise_the_signal, NULL, "a fatal signal left the terminal raw");

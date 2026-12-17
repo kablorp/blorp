@@ -1,9 +1,10 @@
 /* The driver of termination's e2e cases (test/test_compile/termination.brp), and of `blorp run`'s interrupted link
- * (test/test_main/cli.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
+ * and the time limit of `blorp test` (test/test_main/cli.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
  * and output on pipes, its own standard error, no signal blocked, and SIGTERM, SIGINT and SIGQUIT at their defaults, whatever
  * this driver inherited. Then it takes each of STEPS, a comma-separated list that may be empty, in turn:
  *
  *   ignore  only first: the program starts with SIGINT ignored, as a shell starts a background job;
+ *   alarm   only first: the program starts with SIGALRM ignored and blocked;
  *   read    reads a line the program writes, and prints it;
  *   line    writes a line to the program's standard input;
  *   TERM    sends the program SIGTERM;
@@ -46,9 +47,11 @@ static void on_alarm(int number) {
 }
 
 /* In the child, before its exec: the dispositions and mask the program starts with. */
-static void start_program(int ignore_interrupts, char **arguments) {
-    sigset_t none;
-    if (setpgid(0, 0) != 0 || sigemptyset(&none) != 0 || sigprocmask(SIG_SETMASK, &none, NULL) != 0) _exit(DRIVER_FAILED);
+static void start_program(int ignore_interrupts, int refuse_alarms, char **arguments) {
+    sigset_t blocked;
+    if (setpgid(0, 0) != 0 || sigemptyset(&blocked) != 0) _exit(DRIVER_FAILED);
+    if (refuse_alarms && (sigaddset(&blocked, SIGALRM) != 0 || signal(SIGALRM, SIG_IGN) == SIG_ERR)) _exit(DRIVER_FAILED);
+    if (sigprocmask(SIG_SETMASK, &blocked, NULL) != 0) _exit(DRIVER_FAILED);
     if (signal(SIGTERM, SIG_DFL) == SIG_ERR || signal(SIGPIPE, SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
     if (signal(SIGQUIT, SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
     if (signal(SIGINT, ignore_interrupts ? SIG_IGN : SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
@@ -81,7 +84,8 @@ int main(int argc, char **argv) {
     strcpy(steps, argv[1]);
     char *step = strtok(steps, ",");
     const int ignore_interrupts = step != NULL && strcmp(step, "ignore") == 0;
-    if (ignore_interrupts) step = strtok(NULL, ",");
+    const int refuse_alarms = step != NULL && strcmp(step, "alarm") == 0;
+    if (ignore_interrupts || refuse_alarms) step = strtok(NULL, ",");
 
     /* `started` closes as the program execs, so reading its end waits until the program leads its group. Only the child
      * calls setpgid: when the parent did too, Darwin returned EPERM to whichever lost the race, about once in 4,000. */
@@ -97,7 +101,7 @@ int main(int argc, char **argv) {
         close(output[0]);
         close(output[1]);
         close(started[0]);
-        start_program(ignore_interrupts, argv + 2);
+        start_program(ignore_interrupts, refuse_alarms, argv + 2);
     }
     if (close(input[0]) != 0 || close(output[1]) != 0 || close(started[1]) != 0) fail("close");
     program_group = (sig_atomic_t)child;
