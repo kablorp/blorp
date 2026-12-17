@@ -4553,9 +4553,22 @@ a scope's leave; it now says the runtime calls `exit()` only before
   fiber live.
 - **The tail stall.** A helper goes back on the idle list before its
   completion's tail, so a stall in a mid-program tail delays the next job
-  handed to that helper, not the exit. `normal_exit_tail_stalled` arms
-  the stall for the program's last job, once the carrier sleeps, and the
-  exit comes before the stall ends.
+  handed to that helper, not the exit. `normal_exit_tail_stalled` stalls
+  the helper of the program's last job in that tail:
+  - the stall is armed once every helper has finished its last job's tail,
+    so no earlier job's helper can take it;
+  - the last job prints only once the carrier waits on its idle condition,
+    read under the carrier's idle mutex, so its completion must notify the
+    carrier;
+  - the stall is recorded just before that notify's unlock, after which the
+    exit may come at any time;
+  - the stall never ends, so an exit that waits for the helper hangs until
+    the child's 10 s alarm. An exit that gave up waiting sooner would pass.
+
+  The first form had none of these guarantees, and failed in about 1 run in
+  80 on a loaded Linux host (found 2026-12-17). Its limit of 3 s on the
+  whole case would have caught an exit that waited between 3 and 10 s, but
+  also failed when the host paused.
 - **Retirement, in direct C:** `helper_retires_after_idle`,
   `submit_races_retirement` and `notify_races_retirement`, on the ASan,
   `-O2` and ThreadSanitizer probes. Wrappers land a submit exactly when an

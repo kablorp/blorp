@@ -79,12 +79,11 @@ static const struct exit_case *the_case;
 static pthread_t main_thread;
 static int has_reports(void) { return the_case->terminal == REPORTS_LEFT || the_case->terminal == REPORTS_AT_EXIT; }
 enum {
-    ALARM_SECONDS = 10, BLOCKED_ALARM_SECONDS = 4, /* the child's alarm: a blocked print's case hangs if it goes wrong */
+    ALARM_SECONDS = 10, BLOCKED_ALARM_SECONDS = 4, /* the child's alarm: a blocked print's or a stalled tail's case hangs if it goes wrong */
     MID_LINE_MS = 5,         /* a printer's stall between the halves of each line, when the subject waits for mid-line */
     BLOCKED_MS = 200,        /* how long a printer's write must have waited before the subject takes it as blocked */
     GATE_MS = 300,           /* how long exit_interrupted's flush waits for the racing print's half line */
     RACER_WAIT_MS = 5000,    /* how long the racing print waits after its half line: past the child's end */
-    TAIL_STALL_MS = 3000,    /* a helper's stall in its tail, which the whole case must end within */
     PRINTERS_WAIT_MS = 3000, /* how long the subject waits for a printer to reach its state */
     NOT_REACHED_EXIT = 90, FAULT_RETURNED_EXIT = 92
 };
@@ -157,15 +156,15 @@ static int probe_pthread_create(pthread_t *thread, const pthread_attr_t *attribu
     return pthread_create(thread, attributes, routine, argument);
 }
 /* Armed with the carrier's idle mutex before the last job: the helper whose completion's notify unlocks it stalls
- * there, in its tail, after the waiter is queued and the helper is back on the idle list. */
+ * there, in its tail, after the waiter is queued and the helper is back on the idle list. It records the stall before the
+ * unlock, which lets the carrier run on to the exit before the helper runs again. The stall never ends: an exit that waits
+ * for the helper hangs until the alarm, where a limit on the case's time would also fail on a host that pauses. */
 static int probe_pthread_mutex_unlock(pthread_mutex_t *mutex) {
-    const int result = pthread_mutex_unlock(mutex);
     pthread_mutex_t *armed = atomic_load(&tail_mutex);
-    if (armed == mutex && !pthread_equal(pthread_self(), main_thread) && atomic_compare_exchange_strong(&tail_mutex, &armed, NULL)) {
-        atomic_store(&tail_stalled, 1);
-        sleep_ms(TAIL_STALL_MS);
-        atomic_store(&tail_stalled, 2);
-    }
+    const int stalls = armed == mutex && !pthread_equal(pthread_self(), main_thread) && atomic_compare_exchange_strong(&tail_mutex, &armed, NULL);
+    if (stalls) atomic_store(&tail_stalled, 1);
+    const int result = pthread_mutex_unlock(mutex);
+    while (stalls) pause();
     return result;
 }
 /* A terminal give-back's settings, and the leave's report drain, which in a scope with reports must run on main with no
@@ -194,9 +193,16 @@ static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout);
 #undef select
 #undef poll
 
+/* The carrier counts itself a sleeper, then looks at the epoch once more, holding the mutex until it waits. So a count
+ * read without the mutex may be of a carrier that will find the epoch moved, and go on to the exit with no notify. */
 static void await_carrier_asleep(void) {
-    for (const long long until = now_ms() + PRINTERS_WAIT_MS; now_ms() < until; sleep_ms(1))
-        if (atomic_load(&blorp_inbox.idle.sleepers) != 0) return;
+    for (const long long until = now_ms() + PRINTERS_WAIT_MS;; sleep_ms(1)) {
+        pthread_mutex_lock(&blorp_inbox.idle.sleep);
+        const int asleep = atomic_load(&blorp_inbox.idle.sleepers) != 0;
+        pthread_mutex_unlock(&blorp_inbox.idle.sleep);
+        if (asleep) return;
+        if (now_ms() >= until) break;
+    }
     say("the carrier never slept\n");
     _exit(NOT_REACHED_EXIT);
 }
@@ -259,13 +265,25 @@ static void wait_for_printers(void) {
     say("no printer reached the state the subject waits for\n");
     _exit(NOT_REACHED_EXIT);
 }
+/* Once no job is left: whether every helper has finished its last job's tail, and so waits for another. One still in its
+ * tail could take the tail stall meant for the last job, and be handed that job too, which would then never run. */
+static int helpers_past_tails(void) {
+    int past = 1;
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    for (struct blorp_helper *helper = blorp_blocking_pool.idle; helper != NULL; helper = helper->next_idle)
+        past = past && atomic_load(&helper->idle.sleepers) != 0;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return past;
+}
 static void subject(void *argument) {
     (void)argument;
     const int lines = the_case->wait == WAIT_BLOCKED ? 0 : SUBJECT_LINES;
     for (int seq = 0; seq < lines; seq++) {
-        /* The tail stall is armed for the program's last job: this line, once every printer is done. */
-        while (the_case->tail_stall && seq == lines - 1 && atomic_load(&printers_done) < the_case->printers) yield();
-        if (the_case->tail_stall && seq == lines - 1) atomic_store(&tail_mutex, &blorp_inbox.idle.sleep);
+        /* The tail stall is armed for the program's last job: this line, once every printer and every helper is done. */
+        if (the_case->tail_stall && seq == lines - 1) {
+            while (atomic_load(&printers_done) < the_case->printers || !helpers_past_tails()) yield();
+            atomic_store(&tail_mutex, &blorp_inbox.idle.sleep);
+        }
         print_line('s', 0, seq);
     }
     if (the_case->wait == WAIT_MID_LINE || the_case->wait == WAIT_BLOCKED) wait_for_printers();
@@ -288,7 +306,7 @@ static void subject(void *argument) {
 }
 /* Registered first, so it runs last: after the terminal's exit handler and stdout's close. Every helper started must be
  * on the idle list or, once its idle wait gave up, the retired one, none handed a job, and nothing queued; a tail stall
- * must still be under way; and the exit steps of a scope with reports must have run, the drain only on a leave. */
+ * must have begun; and the exit steps of a scope with reports must have run, the drain only on a leave. */
 static void check_at_exit(void) {
     int idle = 0, handed = 0, retired = 0;
     blorp_kernel_lock(&blorp_blocking_pool.lock);
@@ -302,7 +320,7 @@ static void check_at_exit(void) {
     if (idle + retired != atomic_load(&helpers_started) || handed != 0 || queued)
         say("at exit: %d helpers, %d idle, %d retired, %d handed a job, %d queued\n", atomic_load(&helpers_started), idle,
             retired, handed, queued);
-    if (the_case->tail_stall && atomic_load(&tail_stalled) != 1) say("at exit: no helper was stalled in its tail\n");
+    if (the_case->tail_stall && !atomic_load(&tail_stalled)) say("at exit: no helper was stalled in its tail\n");
     if (has_reports() && (atomic_load(&cooked) == 0 || (atomic_load(&drains) != 0) != (the_case->terminal == REPORTS_LEFT)))
         say("at exit: %d give-backs and %d report drains\n", atomic_load(&cooked), atomic_load(&drains));
 }
@@ -479,7 +497,6 @@ static int check_run(void) {
     if (problem == NULL && !fault && the_case->output != TO_CLOSED_PIPE)
         problem = lines_problem(the_case->signal == 0, the_case->end == END_EXIT_INTERRUPTED_JOB && the_case->signal == 0);
     if (problem == NULL && the_case->output == TO_PTY && !cooked_again()) problem = "the pty left raw";
-    if (problem == NULL && the_case->tail_stall && run.elapsed_ms >= TAIL_STALL_MS) problem = "an exit that waited for the stalled helper";
     if (problem == NULL) return 0;
     say("%s: %s; expected %s %d, got %s %d after %lld ms, stderr [%.*s], %zu bytes of stdout ending [%.*s]\n",
         the_case->name, problem, the_case->signal != 0 ? "signal" : "exit", the_case->signal != 0 ? the_case->signal : the_case->status,
