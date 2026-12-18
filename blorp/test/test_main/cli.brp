@@ -2644,14 +2644,44 @@ private TEST_FUNCTIONS_OUTPUT: String =
     |
 
 
--- `blorp test --library-root LIBRARY_ROOT WORDS`.
+-- `blorp test --library-root LIBRARY_ROOT --no-cache WORDS`. A kept program would
+-- go to the driver's directory, and be found by the next run of the suite.
 private func run_tests(
     compiler: String,
     prefix: String,
     words: List[String],
     status: Int
 ) -> Result[Captured, String]:
-    run(compiler, ["test", "--library-root", LIBRARY_ROOT].concat(words), prefix, status)
+    run(
+        compiler,
+        ["test", "--library-root", LIBRARY_ROOT, "--no-cache"].concat(words),
+        prefix,
+        status
+    )
+
+
+-- Starts blorp in the directory `$1` as `$2 test --library-root $3`, followed by the
+-- other arguments. Both paths were relative to this directory, so they are made
+-- absolute first.
+private TEST_FROM_A_DIRECTORY: String = "compiler=$(cd \"$(dirname \"$2\")\" && pwd)/$(basename \"$2\"); library=$(cd \"$3\" && pwd); cd \"$1\" && shift 3 && exec \"$compiler\" test --library-root \"$library\" \"$@\""
+
+
+-- The shell's words for `blorp test WORDS` in `directory`, where it keeps its programs.
+private pure func test_from(
+    compiler: String,
+    directory: String,
+    words: List[String]
+) -> List[String]:
+    ["-c", TEST_FROM_A_DIRECTORY, "sh", directory, compiler, LIBRARY_ROOT].concat(words)
+
+
+private func run_tests_in(
+    compiler: String,
+    directory: String,
+    words: List[String],
+    status: Int
+) -> Result[Captured, String]:
+    run(SHELL, test_from(compiler, directory, words), directory, status)
 
 
 -- Nothing on stderr: the leak check ran, and is silent when nothing leaked.
@@ -3037,19 +3067,7 @@ private func test_searches_the_current_directory(
     root = "${work_directory}/cli_test_current"
     _ ?= build_test_tree(root)
 
-    output ?= run(
-        "/bin/sh",
-        [
-            "-c",
-            "compiler=$(cd \"$(dirname \"$2\")\" && pwd)/$(basename \"$2\"); library=$(cd \"$3\" && pwd); cd \"$1\" && exec \"$compiler\" test --library-root \"$library\" --verbose --exclude sub",
-            "sh",
-            root,
-            compiler,
-            LIBRARY_ROOT
-        ],
-        root,
-        0
-    )
+    output ?= run_tests_in(compiler, root, ["--verbose", "--exclude", "sub"], 0)
 
     expect_output(
         output,
@@ -3192,6 +3210,7 @@ private func test_stops_a_test_at_its_limit(
         "test",
         "--library-root",
         LIBRARY_ROOT,
+        "--no-cache",
         "--timeout",
         "1",
         root
@@ -3454,6 +3473,7 @@ private func test_quit_stops_the_directories_that_follow(
         "test",
         "--library-root",
         LIBRARY_ROOT,
+        "--no-cache",
         "--cc",
         substituting,
         root
@@ -3482,6 +3502,7 @@ private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
         "test",
         "--library-root",
         LIBRARY_ROOT,
+        "--no-cache",
         "--cc",
         substituting,
         prefix
@@ -3491,6 +3512,232 @@ private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
     _ ?= contents_are(prefix + ".started", "started\n")
     recorded ?= read_file(substituting + ".directory")
     directory_is_gone(recorded)
+
+
+private ONE_PASSED: String = "total: 1 passed\n"
+
+
+-- A C compiler that links, adding a line to `PATH.links` beside itself. Before what
+-- `cc -v` says of itself, it says the text of `PATH.version`, which a test changes.
+private func versioned_c_compiler(prefix: String) -> Result[String, String]:
+    _ ?= written(prefix + "_cc.version", "first\n")
+
+    scripted_c_compiler(
+        prefix,
+        "if [ \"$1\" = -v ]; then cat \"$0.version\" >&2; exec cc -v; fi\necho linked >> \"$0.links\"\nexec cc \"$@\"\n"
+    )
+
+
+-- Runs `blorp test --cc COUNTING WORDS` in `root`, which must pass and print `stdout`,
+-- and requires that `counting` has linked `links` times in all.
+private func passes_after_linking(
+    compiler: String,
+    root: String,
+    counting: String,
+    words: List[String],
+    stdout: String,
+    links: Int
+) -> Result[Void, String]:
+    output ?= run_tests_in(compiler, root, ["--cc", counting].concat(words), 0)
+    _ ?= expect_output(output, stdout, "")
+    contents_are(counting + ".links", repeat("linked\n", links).join(""))
+
+
+private func in_directory(root: String, script: String) -> Result[Captured, String]:
+    run(SHELL, ["-c", "cd \"$1\" && " + script, "sh", root], root + "_script", 0)
+
+
+-- How many programs blorp keeps for the directories that it tested in `root`.
+private func kept_programs(root: String) -> Result[String, String]:
+    listed ?= in_directory(root, "ls .blorp-cache/test/* | wc -l | tr -d ' '")
+    Ok(listed.stdout)
+
+
+-- A run links nothing when the C and how it is linked are as before. A change of the
+-- code, of what the C compiler says of itself, or of a flag links again. The directory
+-- keeps only the newest program.
+private func test_keeps_a_program_until_what_made_it_changes(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_kept"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    two = "total: 2 passed\n"
+
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= contents_are("${root}/.blorp-cache/.gitignore", "*\n")
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= written("${root}/a.test.brp", ADDS_TWO_AND_THREE)
+    _ ?= passes_after_linking(compiler, root, counting, [], two, 2)
+    _ ?= written(counting + ".version", "second\n")
+    _ ?= passes_after_linking(compiler, root, counting, [], two, 3)
+    _ ?= passes_after_linking(compiler, root, counting, ["--release"], two, 4)
+    _ ?= passes_after_linking(compiler, root, counting, ["--release"], two, 4)
+    kept ?= kept_programs(root)
+    expect(kept, "1\n", "programs kept")
+
+
+-- Breaks the program kept in `root` with the shell command `damage`, when `counting`
+-- has linked `links` times. The next run links its C in a temporary directory and
+-- removes the broken program, and the run after that keeps a new one.
+private func passes_after_damage(
+    compiler: String,
+    root: String,
+    counting: String,
+    damage: String,
+    links: Int
+) -> Result[Void, String]:
+    _ ?= in_directory(root, damage)
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, links + 1)
+    kept ?= kept_programs(root)
+    _ ?= expect(kept, "0\n", "programs kept after `${damage}`")
+    passes_after_linking(compiler, root, counting, [], ONE_PASSED, links + 2)
+
+
+-- A missing program is linked into the cache again. One that is empty, may not run, or
+-- ends before it reports is replaced on the run after.
+private func test_still_passes_when_the_kept_program_is_broken(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_kept_broken"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    programs = ".blorp-cache/test/*/program-*"
+
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= in_directory(root, "rm ${programs}")
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 2)
+    kept ?= kept_programs(root)
+    _ ?= expect(kept, "1\n", "programs kept after one went missing")
+
+    _ ?= passes_after_damage(
+        compiler,
+        root,
+        counting,
+        "for program in ${programs}; do : > \"$program\"; done",
+        2
+    )
+
+    _ ?= passes_after_damage(compiler, root, counting, "chmod a-x ${programs}", 4)
+
+    passes_after_damage(
+        compiler,
+        root,
+        counting,
+        "for program in ${programs}; do printf '#!/bin/sh\\nexit 1\\n' > \"$program\"; done",
+        6
+    )
+
+
+-- A file in place of `.blorp-cache`, or of its `test` directory, and a cache that may
+-- not be written: each run passes, says nothing of it, and links in a temporary
+-- directory. A run as root may write the cache all the same.
+private func test_still_passes_when_nothing_can_be_kept(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_kept_nowhere"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    _ ?= written("${root}/.blorp-cache", "")
+    counting ?= versioned_c_compiler(root)
+
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 1)
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 2)
+    _ ?= in_directory(root, "rm .blorp-cache && mkdir .blorp-cache && : > .blorp-cache/test")
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 3)
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 4)
+    _ ?= in_directory(root, "rm .blorp-cache/test")
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 5)
+    _ ?= in_directory(root, "chmod -R a-w .blorp-cache")
+    _ ?= written("${root}/a.test.brp", ADDS_TWO_AND_THREE)
+    changed = run_tests_in(compiler, root, ["--cc", counting], 0)
+    _ ?= in_directory(root, "chmod -R u+w .blorp-cache")
+    output ?= changed
+    expect_output(output, "total: 2 passed\n", "")
+
+
+-- Two runs of one directory at once, one with --release, so that each links a program
+-- of its own into the same place in the cache; then how each ended and what it printed.
+private TWO_AT_ONCE: String =
+    |compiler=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    |library=$(cd "$3" && pwd)
+    |cd "$1" || exit 1
+    |"$compiler" test --library-root "$library" > plain.out 2>&1 & plain=$!
+    |"$compiler" test --library-root "$library" --release > release.out 2>&1 & release=$!
+    |wait $plain
+    |echo "plain $?"
+    |wait $release
+    |echo "release $?"
+    |cat plain.out release.out
+    |
+
+
+private func test_two_runs_at_once_both_pass(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_kept_twice"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    output ?= run(SHELL, ["-c", TWO_AT_ONCE, "sh", root, compiler, LIBRARY_ROOT], root, 0)
+    expect_output(output, "plain 0\nrelease 0\n" + ONE_PASSED + ONE_PASSED, "")
+
+
+-- A kept program that Ctrl-C ends before it reports is not run again, and its C is not
+-- linked again: the run ends as Ctrl-C ends it.
+private func test_interrupted_kept_program_is_not_run_again(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    name = "cli_test_kept_interrupted"
+    root = "${work_directory}/${name}"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(compiler, root, counting, [], ONE_PASSED, 1)
+
+    _ ?= written(
+        root + "_interrupting",
+        "#!/bin/sh\necho started >> '${root}.started'\nkill -s INT -- \"-$PPID\"\nexec sleep 30\n"
+    )
+
+    _ ?= in_directory(
+        root,
+        "for program in .blorp-cache/test/*/program-*; do cp '${root}_interrupting' \"$program\"; done"
+    )
+
+    output ?= run_in_a_group_of_its_own(
+        SHELL,
+        c_compiler,
+        work_directory,
+        name,
+        "",
+        test_from(compiler, root, ["--cc", counting])
+    )
+
+    _ ?= expect_output(output, "signal 2\n", "")
+    _ ?= contents_are(root + ".started", "started\n")
+    contents_are(counting + ".links", "linked\n")
+
+
+-- --no-cache links on every run and makes no .blorp-cache.
+private func test_no_cache_keeps_nothing(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_no_cache"
+    _ ?= make_directories(root)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    counting ?= versioned_c_compiler(root)
+    _ ?= passes_after_linking(compiler, root, counting, ["--no-cache"], ONE_PASSED, 1)
+    _ ?= passes_after_linking(compiler, root, counting, ["--no-cache"], ONE_PASSED, 2)
+    directory_is_gone("${root}/.blorp-cache")
 
 
 -- `Makefile` compiles `scripts/embed_library.brp` with the pinned seed, so this
@@ -4165,6 +4412,42 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                         work_directory
                     )
                 )
+            ),
+            (
+                "test keeps a program until what made it changes",
+                func(): reported(
+                    test_keeps_a_program_until_what_made_it_changes(compiler, work_directory)
+                )
+            ),
+            (
+                "test still passes when the kept program is broken",
+                func(): reported(
+                    test_still_passes_when_the_kept_program_is_broken(compiler, work_directory)
+                )
+            ),
+            (
+                "test still passes when nothing can be kept",
+                func(): reported(
+                    test_still_passes_when_nothing_can_be_kept(compiler, work_directory)
+                )
+            ),
+            (
+                "test passes in two runs at once",
+                func(): reported(test_two_runs_at_once_both_pass(compiler, work_directory))
+            ),
+            (
+                "test runs a kept program that Ctrl-C ended only once",
+                func(): reported(
+                    test_interrupted_kept_program_is_not_run_again(
+                        compiler,
+                        c_compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "test --no-cache keeps nothing",
+                func(): reported(test_no_cache_keeps_nothing(compiler, work_directory))
             ),
             (
                 "no command prints the overview to stderr and exits 2",

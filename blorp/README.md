@@ -59,10 +59,11 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
-`blorp test [--filter TEXT] [--list] [--verbose] [--timeout SECONDS] [--exclude PATH]... [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
+`blorp test [--filter TEXT] [--list] [--verbose] [--timeout SECONDS] [--exclude PATH]... [--no-cache] [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
 runs the tests of the `.test.brp` files that it is given or finds
 ([Choosing tests](#choosing-tests)). The test files of one directory become one
-program, linked as `blorp run` links one but with memory diagnostics. A directory
+program, linked as `blorp run` links one but with memory diagnostics, and kept for
+the next run ([Kept programs](#kept-programs)). A directory
 that does not compile is reported, and the others still run. The status is 0 when
 every test passed, and 1 when one failed, crashed or ran too long, when a program
 leaked memory, for a compile error, or when no test was selected. Bad usage is 2, a
@@ -2862,6 +2863,19 @@ src: 12 passed, 1 failed, 6 not run
 
 `--timeout SECONDS` changes the limit for each test, and `--timeout 0` takes it away.
 The limit ends the test program, and not the processes that a test started.
+
+#### Kept programs
+
+`blorp test` keeps each directory's program in `.blorp-cache`, in the current
+directory, which keeps itself out of git; a run from another directory keeps its
+own. It still compiles every directory, but links one only when its C, the C
+compiler or the flags have changed. One program is kept for each directory, so
+switching between `--release` and the default, or between C compilers, links each
+time. Every selected test runs every time: no result is kept. A kept program that
+is damaged, or that cannot run where it is, is removed, and that run links in a
+temporary directory, as `--no-cache` does on every run. A run killed with SIGKILL
+while it links may leave a file behind, which no later run removes. Deleting
+`.blorp-cache` is always safe.
 
 #### Choosing tests
 

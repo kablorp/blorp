@@ -1,13 +1,21 @@
 ---
 Runs a loaded program on this terminal: generates its C, links it with the C
-compiler in a temporary directory, starts it and removes the directory. `blorp
+compiler in a temporary directory, starts it and removes the directory. A command
+may keep the program instead, and link only when its C or its link is new. `blorp
 run` and `blorp test` share this, and each says what its program's end means.
 ---
 import:
+    bytes: String methods
+    files/create_directory: create_directories
+    files/entry: EntryKind(File), entry_kind
+    files/list: list_directory
+    files/remove_file: remove_file
+    files/rename: rename
     files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
     files/write: WriteError, write_text
     path: Path, PathError, to_path
-    process: FindProgramError, find_program
+    process: FindProgramError, capture, command, find_program, succeeded
+    sha256: Sha256Digest, sha256
     terminal:
         INTERRUPT_SIGNAL,
         RunError(LaunchFailed, NotExecutable),
@@ -84,6 +92,18 @@ pure func read_launch_options(
             Ok((options, words))
 
 
+-- Where a command keeps its linked program between runs, so that a run whose C and
+-- link are as before links nothing.
+record Keeping {
+    -- Holds the newest program, named by a digest of all that made it.
+    directory: Path,
+    -- A file that the program makes in the run's temporary directory when it starts.
+    -- A kept program that ends without making it is broken, or on a volume that
+    -- forbids running it.
+    started_sign: String
+}
+
+
 -- How a command links its program and starts it.
 record Launch {
     -- The command's word, such as "run", for the messages that name it.
@@ -96,7 +116,9 @@ record Launch {
     -- Given the run's temporary directory.
     arguments: pure (Path) -> List[String],
     -- As in TerminalCommand: what differs from this process's environment.
-    environment: Dict[String, Option[String]]
+    environment: Dict[String, Option[String]],
+    -- None links the program in the temporary directory on every run.
+    keeping: Option[Keeping]
 }
 
 
@@ -219,23 +241,23 @@ pure func platform_link_arguments(system: HostSystem, links: LinkRequirements) -
     [probe].concat(library_arguments(system, links))
 
 
--- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
--- sanitizers, which are the repository's checks and not a user's. -w, because the
--- C compiler writes on this terminal, and its user cannot act on a warning about
--- the C that blorp generated.
-private pure func link_arguments(
-    c_file: Path,
-    binary: Path,
-    release: Bool,
-    memory_diagnostics: Bool,
-    extra: List[String]
+-- The C compiler's arguments after the paths of the C and of the program, which
+-- come first, so that these are the same on every run and a kept program's digest
+-- can cover them. The libraries still follow the C. -O0 keeps dev linking fast;
+-- --release links at -O2. No -Werror and no sanitizers, which are the repository's
+-- checks and not a user's. -w, because the C compiler writes on this terminal, and
+-- its user cannot act on a warning about the C that blorp generated.
+private pure func link_flags(
+    launch: Launch,
+    system: HostSystem,
+    links: LinkRequirements
 ) -> List[String]:
-    optimization = if release:
+    optimization = if launch.release:
         "-O2"
     else:
         "-O0"
 
-    diagnostics = if memory_diagnostics:
+    diagnostics = if launch.memory_diagnostics:
         "1"
     else:
         "0"
@@ -245,12 +267,9 @@ private pure func link_arguments(
         "-w",
         optimization,
         "-DBLORP_MEMORY_DIAGNOSTICS=${diagnostics}",
-        "${c_file}",
-        "-o",
-        "${binary}",
         "-lm",
         "-lpthread"
-    ].concat(extra)
+    ].concat(platform_link_arguments(system, links))
 
 
 private REJECTED_C: CommandFailure = {
@@ -287,20 +306,278 @@ private pure func start_failure(error: RunError, command_word: String) -> Comman
     }
 
 
+-- A link, but for where it writes the program.
+private record Link {
+    c_compiler: Path,
+    c_file: Path,
+    flags: List[String],
+    command_word: String
+}
+
+
+-- How a link that did not fail ended.
+private fixed union LinkEnd:
+    Linked
+    -- Ctrl-C ended the C compiler, which ends blorp as Ctrl-C in the program would.
+    LinkInterrupted
+
+
+-- The C compiler runs on this terminal, as the program does. Ctrl-C then ends it and
+-- returns here, so that the temporary directory is removed.
+private func link_into(link: Link, binary: Path) -> Result[LinkEnd, CommandFailure]:
+    arguments = ["${link.c_file}", "-o", "${binary}"].concat(link.flags)
+
+    linked ?= run(terminal_command(link.c_compiler, arguments)).map_err(
+        pure func(error: RunError) -> CommandFailure: c_compiler_missing(
+            "${link.c_compiler}",
+            "${error}",
+            link.command_word
+        )
+    )
+
+    match linked:
+        Exited(0):
+            Ok(Linked)
+        -- The C compiler's own diagnostics are on the terminal already.
+        Exited(_):
+            Err(REJECTED_C)
+        Signaled(signal):
+            if signal == INTERRUPT_SIGNAL:
+                Ok(LinkInterrupted)
+            else:
+                Err(c_compiler_stopped(signal, link.command_word))
+        -- blorp starts no task here, so Cancelled is unreachable.
+        Cancelled:
+            Err(c_compiler_stopped(KILL_SIGNAL, link.command_word))
+
+
+private func start(
+    launch: Launch,
+    binary: Path,
+    directory: Path
+) -> Result[RunExit, CommandFailure]:
+    program_arguments = launch.arguments
+    command_word = launch.command_word
+
+    run(
+        { terminal_command(binary, program_arguments(directory)) |
+            environment = launch.environment
+        }
+    ).map_err(pure func(error: RunError) -> CommandFailure: error.start_failure(command_word))
+
+
+-- What Ctrl-C makes of a link: the end that Ctrl-C gives the program.
+private INTERRUPTED_EXIT: RunExit = Signaled(INTERRUPT_SIGNAL)
+
+
+private func linked_in_temporary_directory(
+    launch: Launch,
+    link: Link,
+    directory: Path
+) -> Result[RunExit, CommandFailure]:
+    binary ?= file_in(directory, BINARY_FILE)
+    linked ?= link.link_into(binary)
+
+    match linked:
+        Linked: launch.start(binary, directory)
+        LinkInterrupted: Ok(INTERRUPTED_EXIT)
+
+
+-- A program in a command's cache, once its name is known.
+private record KeptProgram {
+    keeping: Keeping,
+    path: Path
+}
+
+
+private PROGRAM_PREFIX: String = "program-"
+
+
+private pure func text_digest(text: String) -> String:
+    text
+        .to_bytes()
+        .sha256()
+        .to_hex()
+
+
+-- The kept program is named by a digest of the C compiler, of what it says of itself
+-- with -v, which names its version and target, of the flags and of the C. The C holds
+-- all that the compiler and the library contributed. None when the C compiler cannot
+-- say what it is.
+private func kept_program(
+    keeping: Keeping,
+    c_compiler: Path,
+    flags: List[String],
+    c_source: String
+) -> Option[KeptProgram]:
+    described ?= capture(command(c_compiler, ["-v"])).to_option()
+
+    if described.exit.succeeded():
+        -- Each part follows its length, so that no two lists of parts read alike.
+        parts = ["${c_compiler}", described.stdout + described.stderr, c_source.text_digest()]
+            .concat(flags)
+            .map(pure func(part: String) -> String: "${part.byte_length()}:${part}")
+
+        digest = parts
+            .join("")
+            .text_digest()
+
+        keeping.directory
+            .file_in(PROGRAM_PREFIX + digest)
+            .to_option()
+            .map(pure func(path: Path) -> KeptProgram: { keeping = keeping, path = path })
+    else:
+        None
+
+
+-- The kept program, ready to start, or why there is none.
+private fixed union Kept:
+    Ready
+    -- Ctrl-C ended the C compiler as it linked into the cache.
+    KeptInterrupted
+    -- The cache cannot hold the program now.
+    NotKept
+
+
+-- Where a run links before it renames: in the cache, under the name of its temporary
+-- directory, which no other run has. None when that cannot be written, which is
+-- tried first, so that the C compiler says nothing of it.
+private func own_file(keeping: Keeping, directory: Path) -> Option[Path]:
+    own_name ?= directory.name()
+
+    own ?= keeping.directory
+        .file_in(own_name)
+        .to_option()
+
+    _ ?= keeping.directory
+        .create_directories()
+        .to_option()
+
+    _ ?= own
+        .write_text("")
+        .to_option()
+
+    Some(own)
+
+
+-- Removes what may not be there, or may be removed by another run.
+private func remove_quietly(path: Path) -> Void:
+    match path.remove_file():
+        Ok(_): void
+        Err(_): void
+
+
+-- Gives the program linked as `own` its kept name, and removes every other program in
+-- the cache, so that the cache holds the newest one and needs no index or clock. Only
+-- programs: another run's partial file, or its C compiler's own temporary file, is
+-- left alone.
+private func renamed(kept: KeptProgram, own: Path) -> Kept:
+    match own.rename(kept.path):
+        Err(_):
+            own.remove_quietly()
+            NotKept
+        Ok(_):
+            for entry in (
+                kept.keeping.directory
+                    .list_directory()
+                    .get_or([])
+            ):
+                if (
+                    entry.name
+                        .starts_with(PROGRAM_PREFIX)
+                        .and(kept.path.name() != Some(entry.name))
+                ):
+                    match kept.keeping.directory.file_in(entry.name):
+                        Ok(older): older.remove_quietly()
+                        Err(_): void
+
+            Ready
+
+
+-- Links the kept program when the cache lacks it, under a name of its own and then
+-- renamed, so that no run starts a partial program.
+private func linked_kept(kept: KeptProgram, link: Link, directory: Path) -> Kept:
+    match kept.path.entry_kind():
+        Ok(Some(File)):
+            Ready
+        _:
+            match kept.keeping.own_file(directory):
+                None:
+                    NotKept
+                Some(own):
+                    match link.link_into(own):
+                        Ok(Linked):
+                            kept.renamed(own)
+                        Ok(LinkInterrupted):
+                            own.remove_quietly()
+                            KeptInterrupted
+                        Err(_):
+                            own.remove_quietly()
+                            NotKept
+
+
+-- Whether Ctrl-C or Ctrl-\ ended a program, which asks blorp to stop.
+private pure func asks_to_stop(exit: RunExit) -> Bool:
+    match exit:
+        Signaled(signal): (signal == INTERRUPT_SIGNAL).or(signal == QUIT_SIGNAL)
+        _: False
+
+
+private func left_sign(keeping: Keeping, directory: Path) -> Bool:
+    match directory.file_in(keeping.started_sign):
+        Ok(sign):
+            match sign.entry_kind():
+                Ok(Some(_)): True
+                _: False
+        Err(_):
+            False
+
+
+-- Starts the kept program, linking it first if it is not kept yet. One rule covers
+-- every fault: if the cache cannot hold the program, or the program does not start
+-- or ends without the sign that it started, it is removed and the C is linked in the
+-- temporary directory, once. A program that the user stopped is not run again.
+private func kept_and_started(
+    launch: Launch,
+    kept: KeptProgram,
+    link: Link,
+    directory: Path
+) -> Result[RunExit, CommandFailure]:
+    started = match kept.linked_kept(link, directory):
+        Ready:
+            match launch.start(kept.path, directory):
+                Ok(exit):
+                    stopped = exit.asks_to_stop()
+
+                    if stopped.or(kept.keeping.left_sign(directory)):
+                        Some(exit)
+                    else:
+                        None
+                Err(_):
+                    None
+        KeptInterrupted:
+            Some(INTERRUPTED_EXIT)
+        NotKept:
+            None
+
+    match started:
+        Some(exit):
+            Ok(exit)
+        None:
+            kept.path.remove_quietly()
+            launch.linked_in_temporary_directory(link, directory)
+
+
 -- The temporary directory's whole use: write the C, link it, start the program.
--- The C compiler runs on this terminal, as the program does. Ctrl-C then ends it
--- and returns here, so that the temporary directory is removed, and it means what
--- Ctrl-C in the program means.
 private func link_and_start(
     launch: Launch,
     c_compiler: Path,
+    flags: List[String],
     generated: EmittedProgram,
+    kept: Option[KeptProgram],
     directory: Path
 ) -> Result[RunExit, CommandFailure]:
-    command_word = launch.command_word
-    program_arguments = launch.arguments
     c_file ?= file_in(directory, C_FILE)
-    binary ?= file_in(directory, BINARY_FILE)
 
     _ ?= c_file
         .write_text(generated.c_source)
@@ -314,52 +591,32 @@ private func link_and_start(
             }
         )
 
-    arguments = link_arguments(
-        c_file,
-        binary,
-        launch.release,
-        launch.memory_diagnostics,
-        platform_link_arguments(host_system(), generated.links)
-    )
+    link: Link = {
+        c_compiler = c_compiler,
+        c_file = c_file,
+        flags = flags,
+        command_word = launch.command_word
+    }
 
-    linked ?= run(terminal_command(c_compiler, arguments)).map_err(
-        pure func(error: RunError) -> CommandFailure: c_compiler_missing(
-            "${c_compiler}",
-            "${error}",
-            command_word
-        )
-    )
-
-    match linked:
-        Exited(0):
-            run(
-                { terminal_command(binary, program_arguments(directory)) |
-                    environment = launch.environment
-                }
-            ).map_err(
-                pure func(error: RunError) -> CommandFailure: error.start_failure(command_word)
-            )
-        -- The C compiler's own diagnostics are on the terminal already.
-        Exited(_):
-            Err(REJECTED_C)
-        Signaled(signal):
-            if signal == INTERRUPT_SIGNAL:
-                Ok(linked)
-            else:
-                Err(c_compiler_stopped(signal, command_word))
-        -- blorp starts no task here, so Cancelled is unreachable.
-        Cancelled:
-            Err(c_compiler_stopped(KILL_SIGNAL, command_word))
+    match kept:
+        Some(program): launch.kept_and_started(program, link, directory)
+        None: launch.linked_in_temporary_directory(link, directory)
 
 
--- Finds the C compiler first, so that a missing one makes no directory. `ended` runs
--- before the directory is removed.
+-- Finds the C compiler first, so that a missing one makes no directory, and asks it
+-- what it is before the directory is made, so that Ctrl-C then leaves nothing behind.
+-- `ended` runs before the directory is removed.
 private func linked_and_started(
     launch: Launch,
     generated: EmittedProgram,
     ended: (RunExit, Path) -> Result[end, CommandFailure]
 ) -> Result[end, CommandFailure]:
     c_compiler ?= c_compiler_path(launch.c_compiler, launch.command_word)
+    flags = launch.link_flags(host_system(), generated.links)
+
+    kept = match launch.keeping:
+        Some(keeping): keeping.kept_program(c_compiler, flags, generated.c_source)
+        None: None
 
     parent ?= TEMPORARY_PARENT
         .to_path()
@@ -369,7 +626,7 @@ private func linked_and_started(
         parent,
         "blorp-${launch.command_word}-",
         func(directory: Path) -> Result[end, CommandFailure]:
-            match launch.link_and_start(c_compiler, generated, directory):
+            match launch.link_and_start(c_compiler, flags, generated, kept, directory):
                 Ok(exit): ended(exit, directory)
                 Err(failure): Err(failure)
         ,

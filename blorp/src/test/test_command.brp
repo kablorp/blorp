@@ -1,14 +1,20 @@
 ---
 `blorp test`: reads its options into a request, and runs the request: find the test
 files, and for each directory that holds some load them as one program, link it with
-memory diagnostics and run it on this terminal under the leak check. The program
-shows the tests that fail and reports every test to a file, from which blorp counts
-them and names one that ended the program.
+memory diagnostics, or take the one kept from an earlier run, and run it on this
+terminal under the leak check. The program shows the tests that fail and reports
+every test to a file, from which blorp counts them and names one that ended the
+program.
 ---
 import:
+    bytes: String methods
     console/output: flush
+    files/create_directory: create_directories
+    files/entry: entry_kind
     files/read: ReadError(NotFound), read_text
-    path: Path, parent
+    files/write: write_text
+    path: Path, parent, to_path
+    sha256: Sha256Digest, sha256
     terminal: RunExit
     ../common/analysis/assemble: ListedTest, listed_tests
     ../common/analysis/load/load:
@@ -34,6 +40,7 @@ import:
         unknown_option
     ../common/launch/launch:
         CommandFailure,
+        Keeping,
         LaunchOptions,
         NO_LAUNCH_OPTIONS,
         RunOutcome(ExitWith, StopWith, Interrupted),
@@ -67,6 +74,8 @@ record TestRequest {
     -- How long one test may run, where 0 is for ever.
     limit_seconds: Int,
     verbose: Bool,
+    -- Whether each directory's program is kept in .blorp-cache for the next run.
+    keeps_programs: Bool,
     c_compiler: Option[Path],
     library: LibrarySource,
     packages: PackagesSource,
@@ -82,10 +91,11 @@ TEST_HELP: String =
     |searching, names that begin with a dot and symbolic links are skipped.
     |
     |The test files of one directory and the modules they import become one program,
-    |linked in a temporary directory and run on this terminal. A directory that does
-    |not compile is reported, and the others still run. A run also fails when a
-    |program leaks memory. A named file with another name may declare its tests in a
-    |TESTS constant.
+    |which runs on this terminal. It is kept in .blorp-cache, in the current directory,
+    |so that the next run links it only if its C, the C compiler or the flags, such as
+    |--release, have changed. A directory that does not compile is reported, and the
+    |others still run. A run also fails when a program leaks memory. A named file with
+    |another name may declare its tests in a TESTS constant.
     |
     |A run shows each test that fails, a line for each directory when there are several,
     |and the total. A test that crashes or runs too long ends its program, so the tests
@@ -100,6 +110,8 @@ TEST_HELP: String =
     |  --timeout SECONDS         stop a test that runs longer (default 60; 0 is no limit)
     |  --exclude PATH            skip a file, or a directory and everything below it;
     |                            repeat it for several paths
+    |  --no-cache                link each program in a temporary directory, and keep
+    |                            none
     |  --cc PATH                 the C compiler to link with (default: cc on PATH)
     |  --release                 elide debug.log calls and link at -O2, not -O0
     |  --library-root DIRECTORY  use this standard library directory instead of the one
@@ -121,7 +133,8 @@ private record TestOptions {
     filter: Option[String],
     list_only: Bool,
     limit_seconds: Option[Int],
-    verbose: Bool
+    verbose: Bool,
+    keeps_programs: Bool
 }
 
 
@@ -184,6 +197,11 @@ private pure func read_test_options(
                 Err(given_twice("--verbose"))
             else:
                 later.read_test_options({ options | launch = launch, verbose = True })
+        ["--no-cache", ...later]:
+            if options.keeps_programs:
+                later.read_test_options({ options | launch = launch, keeps_programs = False })
+            else:
+                Err(given_twice("--no-cache"))
         ["--timeout", ...later]:
             single_option_value("--timeout", "SECONDS", options.limit_seconds, later)
                 .and_then(limit_argument)
@@ -211,7 +229,8 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
         filter = None,
         list_only = False,
         limit_seconds = None,
-        verbose = False
+        verbose = False,
+        keeps_programs = True
     })
 
     roots ?= options.paths.walk_roots()
@@ -226,6 +245,7 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
         list_only = options.list_only,
         limit_seconds = options.limit_seconds.get_or(DEFAULT_LIMIT_SECONDS),
         verbose = options.verbose,
+        keeps_programs = options.keeps_programs,
         c_compiler = launch.c_compiler,
         library = library,
         packages = packages,
@@ -292,6 +312,52 @@ private func directory_report(directory: Path, selected: Int) -> Result[TestRepo
             })
 
 
+-- In the current directory, so that each place that tests are run from has its own.
+private CACHE_DIRECTORY: String = ".blorp-cache"
+
+-- Keeps everything in the cache out of git, this file too.
+private CACHE_IGNORE: String = "*\n"
+
+
+-- Where the program of `directory` is kept: under a digest of its path, which may be
+-- long or hold `..`. None when the cache cannot be made, or kept out of git, so that
+-- the program is linked in a temporary directory instead.
+private func kept_in(directory: Path) -> Option[Keeping]:
+    cache ?= CACHE_DIRECTORY
+        .to_path()
+        .to_option()
+
+    _ ?= cache
+        .create_directories()
+        .to_option()
+
+    ignore ?= cache
+        .file_in(".gitignore")
+        .to_option()
+
+    existing ?= ignore
+        .entry_kind()
+        .to_option()
+
+    _ ?= match existing:
+        Some(_):
+            Some(void)
+        None:
+            ignore
+                .write_text(CACHE_IGNORE)
+                .to_option()
+
+    directory_digest = "${directory}"
+        .to_bytes()
+        .sha256()
+
+    kept ?= "${cache}/test/${directory_digest}"
+        .to_path()
+        .to_option()
+
+    Some({ directory = kept, started_sign = REPORT_FILE })
+
+
 -- Runs the program of `tests`, with the selected tests' numbers or with none, which
 -- runs them all, and shows what it could not show itself.
 private func run_directory(
@@ -309,6 +375,11 @@ private func run_directory(
         Some(_): selected.map(pure func(test) -> String: "${test.number}")
         None: []
 
+    keeping = if request.keeps_programs:
+        tests.directory.kept_in()
+    else:
+        None
+
     launched = program.launch_program(
         {
             command_word = "test",
@@ -323,7 +394,8 @@ private func run_directory(
                 shown
             ].concat(numbers),
             -- Not strict, which writes its report even when nothing leaked.
-            environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
+            environment = { "BLORP_LEAK_CHECK" => Some("quiet") },
+            keeping = keeping
         },
         func(exit: RunExit, directory: Path) -> Result[DirectoryEnd, CommandFailure]:
             directory

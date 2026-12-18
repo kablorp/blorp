@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 8 and 10 are done. Landing 9 is next.
+([Decisions](#decisions)). Landings 1 to 10 are done. Landing 11 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -576,23 +576,32 @@ the C is new:
 ```
 
 The digest covers the C, the C compiler's path, what `cc -v` prints, and the link
-arguments. `cc -v` names the target; `cc --version` does not, and GCC prints the
-same version text on arm64 and amd64. The C holds everything the compiler and the
-library contributed, so the cache needs no compiler fingerprint and no list of
-source files.
+arguments other than the two paths, which come first. `cc -v` names the target;
+`cc --version` does not, and GCC prints the same version text on arm64 and amd64.
+The C holds everything the compiler and the library contributed, so the cache needs
+no compiler fingerprint and no list of source files. `cc -v` is asked before the
+temporary directory is made, so that Ctrl-C then leaves nothing behind; if it fails,
+nothing is kept.
 
 - The C and the report go in a temporary directory, as for `blorp run`. Two runs
   at once therefore never share a report.
 - A link writes to a name of its own, the random name of the run's temporary
-  directory, and then renames. A partial file is therefore never used. After
-  that, the other files in the directory are removed. The cache holds one
-  program for each directory, and needs no index, clock or eviction rule.
+  directory, and then renames. A partial file is therefore never used. The run
+  writes that name before the C compiler starts, so that a cache it may not write
+  sends it to the temporary directory without a word from the C compiler, and
+  removes it if the link fails. After the rename, the other programs in the
+  directory are removed. Only programs: another run's partial file, or its
+  linker's own temporary file, is left alone. The cache holds one program for each
+  directory, and needs no index, clock or eviction rule.
 - **One rule covers every fault.** If a link into the cache fails for any reason,
   or a kept program does not start, `blorp test` removes the kept program, links
   in the temporary directory and runs that, once. "Did not start" means that it
   left no report: it was missing, damaged, removed by another run, or on a volume
   that forbids running programs. A failure there is status 4. A program that
-  Ctrl-C ended is never tried again; that is checked first.
+  Ctrl-C or Ctrl-\ ended is never tried again; that is checked first. The run
+  after a damaged program keeps a new one. A run killed with `SIGKILL` while it
+  links leaves its partial file, as it leaves its temporary directory: nothing can
+  tell it from a run still linking without a clock or a lock.
 - `--no-cache` goes straight to the temporary directory. Deleting the cache is
   always safe.
 
@@ -614,7 +623,7 @@ blorp test [OPTION ...] [PATH ...]
   --timeout SECONDS         stop a test that runs longer (default 60; 0: never)
   --verbose                 also print each passing test
   --exclude PATH            leave a file or directory out of the walk
-  --no-cache                link in a temporary directory
+  --no-cache                link each program in a temporary directory, and keep none
   --release                 drop debug.log and link at -O2
   --cc PATH                 the C compiler (default: cc on PATH)
   --library-root DIRECTORY  --packages-root DIRECTORY   as for blorp run
@@ -879,6 +888,52 @@ is written when its turn comes, from the sources of that day.
   44, and wiring the builtin 33; the entry in `assemble.brp` shrank by 76. Each part
   is a case the plan or a review asked for, so the figure is corrected to 342.
 
+- **Landing 9** (done) keeps one program for each directory in
+  `.blorp-cache/test/<sha256 of the directory's path>/program-<digest>`. It differs
+  from revision 9 in four details, now written into
+  [Keeping linked programs](#keeping-linked-programs). After a link, only the other
+  programs are removed, not every other file, so that one run never deletes
+  another's partial file or its linker's temporary file. A run writes its own name
+  into the cache before the C compiler starts, so that a cache it may not write
+  sends it to the temporary directory without a word from the C compiler. `cc -v`
+  is asked before the temporary directory is made. A damaged program is removed and
+  the run links in the temporary directory, as the fault rule says, so the run
+  after keeps a new one; row 9 of [Testing](#testing) had said that it links
+  nothing. The C compiler now gets the two paths first, so that the flags are the
+  same on every run. Every older case of `blorp test` in `test/test_main/cli.brp`
+  passes `--no-cache`, since the suite starts `blorp` in the driver's directory.
+  With the digest made to ignore the C, the case for a change of code failed:
+  landing 8's check that a program plans every selected test caught the stale
+  program, with status 4.
+  The reviews found no blocker. The soundness review's one finding to fix, the
+  partial file of a run killed with `SIGKILL`, is documented in the README, since
+  telling it from a run still linking needs a clock or a lock, which K4 leaves out.
+  Its nits stay as they are: a directory spelled two ways, such as relative and
+  absolute, keeps two programs; a directory named as the program makes every run
+  link in the temporary directory; and the digest leaves out environment variables
+  that steer the C compiler, such as `SDKROOT`, which `--no-cache` or deleting the
+  cache covers. The ergonomics review led to the README and help saying that
+  switching `--release` or the C compiler links again, and that each current
+  directory has its own cache.
+  Time (Apple M4, macOS): for a one-test suite, a repeated run takes 0.02 to 0.04 s
+  with its kept program, and 0.27 to 0.32 s with `--no-cache`; for
+  `test_asserts.brp`, with 24.7 MB of C, 4.3 s and 7.7 s. The run that links into
+  the cache takes as long as one with `--no-cache`, so hashing the C costs little.
+  Cost (`self-compile-cost ff965b13f 66f8ea3b7 --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, the same allocations and peak heap, and -0.10%
+  instructions; on own source, +0.57% allocations, +0.45% peak heap and +0.63%
+  instructions.
+  `src/` gained 405 lines and lost 75, so 330 net, over the figure of 200, which came
+  from comparing with other landings. The growth audit: in `launch.brp`, 86 lines
+  link into the cache under the run's own name, rename and remove the older
+  programs; 52 apply the fault rule and the check for Ctrl-C; 47 name the program
+  by its digest; about 40 split linking from starting, which both the kept and the
+  temporary paths use; and 35 are imports, records and fields. `test_command.brp`
+  gained 72: 45 for the place in `.blorp-cache` and its `.gitignore`, 10 for
+  `--no-cache`, and the rest for help and fields. Each part is a case that the plan
+  or a review asked for, and no simpler form was found, so the figure is corrected
+  to 330.
+
 **Landing 13 in more detail.**
 
 - 349 files under `test/` hold a `TESTS` suite. They move one directory at a
@@ -954,7 +1009,7 @@ programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them:
 | 10, `?=` | Each error type; `Result` and `Option`; an annotation that decides nothing and one that the right side needed; a helper's own location is kept; inside `mock` and `allow`; annotated `?=` in ordinary functions is unchanged |
 | 7 | A directory that fails to compile does not stop the others; a filter that matches nothing exits 1; a file path runs that file alone |
 | 8 | A stack overflow, a pure endless loop and a blocked read are each named; tests before them are counted and those after are "not run"; the next directory runs; the terminal is restored; a report that cannot be written gives 3 and blames no test |
-| 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is replaced, so the run after links nothing; Ctrl-C during the first launch ends the run |
+| 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is removed, so the run after keeps a new one; Ctrl-C during the first launch ends the run |
 | 10 | A production call, method call, function value and constant are each rejected; a test calls a helper both ways, declared beside it, imported by name and brought by a type; a helper that clashes with a production method gives today's error, and a private one does not clash; production completion and method lists leave helpers out; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server; a resource and a scoped function in a condition are left out of the `where` line |
 | 11 | Each kind of private declaration opens, through each row of the table under [Private access](#private-access); each closed case has a failing program, with `ResourceMatchedOutsideModule`'s message for a `match` on a resource union |
 | 12 | The existing LSP suites, with a test file open |
