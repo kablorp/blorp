@@ -592,7 +592,10 @@ done.
     Blorp as the judge on Linux.
     Landing 6 (2026-12-18): a head or trailers past the client's limits is
     `ResponseHeadersTooLarge`, not an `InvalidResponse` that asked for a larger limit.
-  - **Next:** stage 3, AES and P-256, which needs a plan of its own. Left from landing 4:
+  - **Next:** stage 3, AES-128-GCM and P-256, proposed in
+    [`AES_AND_P256_PLAN.md`](AES_AND_P256_PLAN.md) (2026-12-18): Microsoft's sites accept
+    nothing else. Keith approved it on 2026-12-18, S1 to S3 as recommended; landing 1,
+    AES-128-GCM, landed on 2026-12-18, and landing 2, P-256, is next. Left from landing 4:
     `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library

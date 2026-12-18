@@ -4,7 +4,8 @@ Status: approved, 2026-12-15 (T1 to T5, each (a)). Stage 1 landed on 2026-12-16
 ("Results by landing"). A security review found a blocker, and the plan has its fix
 and the others ("Review"). It replaces the version for macOS that HC1 (b) approved,
 through Secure Transport, which was built and did not land. Stage 2, for Linux, landed
-with it and has its own plan, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md).
+with it and has its own plan, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md). Stage 3 has
+its own too, [`AES_AND_P256_PLAN.md`](AES_AND_P256_PLAN.md).
 
 ## Problem
 

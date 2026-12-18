@@ -7,7 +7,8 @@
 import:
     _base: Int, UInt8, List, Bool, Option(None, Some)
     _bytes32: Bytes32
-    _sha_blocks: WORD_MASK, rotate_left, same_bytes
+    _record_nonce: Nonce
+    _sha_blocks: WORD_MASK, rotate_left, same_bytes, word_le_at
     bytes: Bytes, from_list
     int64: Int methods
     list: List methods, repeat
@@ -40,31 +41,6 @@ private pure func quarter(a: Int, b: Int, c: Int, d: Int) -> Quarter:
     c2 = (c1 + d2).bit_and(WORD_MASK)
     b2 = rotate_left(b1.bit_xor(c2), 7)
     { a = a2, b = b2, c = c2, d = d2 }
-
-
--- The little-endian word of the four bytes from `at`.
-private pure func word_at(data: List[UInt8], at: Int) -> Int:
-    data
-        .get_or(at, 0)
-        .to_int()
-        .bit_or(
-            data
-                .get_or(at + 1, 0)
-                .to_int()
-                .shift_left(8)
-        )
-        .bit_or(
-            data
-                .get_or(at + 2, 0)
-                .to_int()
-                .shift_left(16)
-        )
-        .bit_or(
-            data
-                .get_or(at + 3, 0)
-                .to_int()
-                .shift_left(24)
-        )
 
 
 private pure func put_word(to: List[UInt8], word: Int) -> List[UInt8]:
@@ -152,11 +128,12 @@ private pure func block(key: List[Int], counter: Int, nonce: List[Int]) -> List[
     ]
 
 
-private pure func words_of(data: List[UInt8], count: Int) -> List[Int]:
+private pure func words_of(data: Bytes, count: Int) -> List[Int]:
+    values = data.to_list()
     var words: List[Int] = []
 
     for index in 0..count:
-        words = words.append(word_at(data, index * 4))
+        words = words.append(word_le_at(values, index * 4))
 
     words
 
@@ -172,7 +149,7 @@ private pure func stream_xor(key: List[Int], nonce: List[Int], data: List[UInt8]
         for place in 0..BLOCK_WORDS:
             result = put_word(
                 result,
-                word_at(data, index * BLOCK_BYTES + place * 4).bit_xor(stream.get_or(place, 0))
+                word_le_at(data, index * BLOCK_BYTES + place * 4).bit_xor(stream.get_or(place, 0))
             )
 
     last = block(key, whole + 1, nonce)
@@ -411,10 +388,10 @@ pure func tag_of_blocks(once: List[Int], data: List[UInt8]) -> List[UInt8]:
         tag = absorb(
             tag,
             key,
-            word_at(data, at),
-            word_at(data, at + 4),
-            word_at(data, at + 8),
-            word_at(data, at + 12)
+            word_le_at(data, at),
+            word_le_at(data, at + 4),
+            word_le_at(data, at + 8),
+            word_le_at(data, at + 12)
         )
 
     tag_bytes(tag, once.slice(4, 8))
@@ -463,90 +440,28 @@ private pure func tag_for(
         )
 
 
--- The 12 bytes that TLS makes each record's nonce from. A type of its own, so that it
--- and the key cannot change places.
-union Iv:
-    private First12(Bytes32)
-
-
--- The first 12 bytes of `expanded`. The label that HKDF expands a secret with holds the
--- length asked for, so `expanded` must be the answer for 12 bytes.
-pure func to_iv(expanded: Bytes32) -> Iv:
-    First12(expanded)
-
-
-private pure func iv_words(iv: Iv) -> List[Int]:
-    match iv:
-        First12(expanded):
-            words_of(
-                expanded
-                    .to_bytes()
-                    .to_list(),
-                NONCE_WORDS
-            )
-
-
--- The nonce's three words: `iv`, the last 8 bytes XORed with `number` written
--- big-endian (RFC 8446, section 5.3).
-private pure func nonce_words(iv: Iv, number: Int) -> List[Int]:
-    words = iv.iv_words()
-
-    [
-        words.get_or(0, 0),
-        words
-            .get_or(1, 0)
-            .bit_xor(reversed_bytes(number.shift_right(32))),
-        words
-            .get_or(2, 0)
-            .bit_xor(reversed_bytes(number.bit_and(WORD_MASK)))
-    ]
-
-
-private pure func reversed_bytes(word: Int) -> Int:
-    word
-        .shift_right(24)
-        .bit_or(
-            word
-                .shift_right(8)
-                .bit_and(0xFF00)
-        )
-        .bit_or(
-            word
-                .bit_and(0xFF00)
-                .shift_left(8)
-        )
-        .bit_or(
-            word
-                .bit_and(0xFF)
-                .shift_left(24)
-        )
-
-
 private pure func key_words(key: Bytes32) -> List[Int]:
-    words_of(
-        key
-            .to_bytes()
-            .to_list(),
-        KEY_WORDS
-    )
+    words_of(key.to_bytes(), KEY_WORDS)
 
 
--- `plain` encrypted, then the 16 bytes of its tag, which also covers `extra`.
--- The nonce is made from `iv` and `number`. Two calls with one key and nonce let
--- anyone who sees both forge more, so a caller counts `number` up. `plain` must be
--- shorter than 2^38 - 64 bytes, where the block counter would start again.
-pure func seal(key: Bytes32, iv: Iv, number: Int, extra: Bytes, plain: Bytes) -> Bytes:
+-- `plain` encrypted, then the 16 bytes of its tag, which also covers `extra`. Two calls
+-- with one key and nonce let anyone who sees both forge more, so a caller makes each
+-- nonce from a new record number. `plain` must be shorter than 2^38 - 64 bytes, where
+-- the block counter would start again.
+pure func seal(key: Bytes32, nonce: Nonce, extra: Bytes, plain: Bytes) -> Bytes:
     words = key.key_words()
-    nonce = iv.nonce_words(number)
-    sealed = stream_xor(words, nonce, plain.to_list())
-    from_list(sealed.concat(tag_for(words, nonce, extra.to_list(), sealed)))
+
+    nonce_words = words_of(nonce.to_bytes(), NONCE_WORDS)
+    sealed = stream_xor(words, nonce_words, plain.to_list())
+    from_list(sealed.concat(tag_for(words, nonce_words, extra.to_list(), sealed)))
 
 
 -- The bytes that `seal` was given, or None when the tag is not theirs. Nothing of
 -- them is worked out until the tag is known to be right.
-pure func open(key: Bytes32, iv: Iv, number: Int, extra: Bytes, sealed: Bytes) -> Option[Bytes]:
+pure func open(key: Bytes32, nonce: Nonce, extra: Bytes, sealed: Bytes) -> Option[Bytes]:
     words = key.key_words()
-    nonce = iv.nonce_words(number)
+
+    nonce_words = words_of(nonce.to_bytes(), NONCE_WORDS)
     count = sealed.length() - TAG_BYTES
 
     if count < 0:
@@ -556,9 +471,9 @@ pure func open(key: Bytes32, iv: Iv, number: Int, extra: Bytes, sealed: Bytes) -
             .to_list()
             .slice(0, count)
 
-        tag = tag_for(words, nonce, extra.to_list(), content)
+        tag = tag_for(words, nonce_words, extra.to_list(), content)
 
         if from_list(tag).same_bytes(sealed.slice(count, sealed.length())):
-            Some(from_list(stream_xor(words, nonce, content)))
+            Some(from_list(stream_xor(words, nonce_words, content)))
         else:
             None

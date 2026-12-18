@@ -1,9 +1,14 @@
-"""wycheproof.py PROGRAM VECTORS -- gives PROGRAM every vector of the four files in the folder
+"""wycheproof.py PROGRAM VECTORS -- gives PROGRAM every vector of the five files in the folder
 VECTORS and judges its answers. Run with python3 -I, since the vectors are downloaded."""
 import collections, json, pathlib, subprocess, sys
 
 program, vectors = sys.argv[1], pathlib.Path(sys.argv[2])
 NONCE_BYTES, TAG_BITS = 12, 256
+# What TLS_AES_128_GCM_SHA256 takes (RFC 5116, section 5.1), and why a vector with
+# another size does not apply. A vector is counted under the first that it misses.
+AES_GCM_SIZES = [("key", 16, "an AES key of another size"),
+                 ("iv", NONCE_BYTES, "an AES-GCM nonce of another size"),
+                 ("tag", 16, "an AES-GCM tag of another size")]
 lines, judges, skipped = [], {}, collections.Counter()
 
 
@@ -26,16 +31,29 @@ def exactly(*answer):
     return lambda given: given == list(answer)
 
 
+def aead(kind, test, good):
+    """Asks PROGRAM to seal the plain bytes and open the sealed ones: a valid vector seals
+    to its bytes and opens to its plain ones, and an invalid one does neither."""
+    sealed = test["ct"] + test["tag"]
+    opened = f"some:{test['msg']}" if good else "none"
+    ask(kind, test,
+        lambda given, sealed=sealed, good=good, opened=opened: (given[0] == sealed) == good and given[1:] == [opened],
+        test["key"], test["iv"], test["aad"], test["msg"], sealed)
+
+
 for _, test, good in tests("chacha20_poly1305"):
     if len(test["iv"]) != 2 * NONCE_BYTES:
         assert test["result"] == "invalid" and "InvalidNonceSize" in test["flags"]
         skipped["a nonce that the library's type cannot hold"] += 1
         continue
-    sealed = test["ct"] + test["tag"]
-    opened = f"some:{test['msg']}" if good else "none"
-    ask("aead", test,
-        lambda given, sealed=sealed, good=good, opened=opened: (given[0] == sealed) == good and given[1:] == [opened],
-        test["key"], test["iv"], test["aad"], test["msg"], sealed)
+    aead("chacha20_poly1305", test, good)
+
+for _, test, good in tests("aes_gcm"):
+    unfit = next((reason for field, size, reason in AES_GCM_SIZES if len(test[field]) != 2 * size), None)
+    if unfit:
+        skipped[unfit] += 1
+        continue
+    aead("aes_gcm", test, good)
 
 for _, test, _ in tests("x25519"):
     # RFC 8446, section 7.4.2: a share that gives zeros is refused.

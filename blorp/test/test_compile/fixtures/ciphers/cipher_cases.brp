@@ -2,9 +2,11 @@
 -- compiles this module as part of a copy of the library. The numbers are from the RFCs,
 -- or from Python's integers where a comment says so.
 import:
+    _aes_gcm as aes_gcm: AesKey, encrypted_block, to_aes_key
     _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some)
     _bytes32: Bytes32, bytes32
-    _chacha20_poly1305: Iv, open, seal, tag_of_blocks, to_iv
+    _chacha20_poly1305: open, seal, tag_of_blocks
+    _record_nonce: Iv, Nonce, nonce, to_iv
     _x25519: share, shared_secret
     binary: uint32_le_at
     bytes: Bytes, from_list, String methods
@@ -13,6 +15,7 @@ import:
     list: List methods, repeat
     option: Option methods
     sha256: Sha256Digest, sha256
+    string: String methods
     test: TestSuite
 
 
@@ -29,9 +32,20 @@ private pure func key_of(text: String) -> Bytes32:
         None: key_of(repeat("00", 32).join(""))
 
 
--- A nonce of 12 bytes: number 0 leaves the first 12 bytes of an iv as they are.
-private pure func iv_of(nonce: String) -> Iv:
-    key_of(nonce + repeat("00", 20).join("")).to_iv()
+-- An iv whose first 12 bytes are `start`, and whose 20 after them are zeros.
+private pure func iv_of(start: String) -> Iv:
+    key_of(start + repeat("00", 20).join("")).to_iv()
+
+
+-- A nonce of 12 bytes as written: number 0 leaves the first 12 bytes of an iv as they are.
+private pure func nonce_of(start: String) -> Nonce:
+    nonce(iv_of(start), 0)
+
+
+-- An iv whose first 12 bytes count from 1 to 12, and whose 20 after them, which no
+-- nonce reads, go on counting.
+private pure func counting_iv() -> Iv:
+    key_of("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20").to_iv()
 
 
 private SUNSCREEN: Bytes = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".to_bytes()
@@ -69,11 +83,11 @@ private pure func sunscreen_sealed() -> Bytes:
 
 
 private pure func sealed_with(keys: Keys, plain: Bytes) -> Bytes:
-    seal(keys.key, keys.iv, keys.number, keys.extra, plain)
+    seal(keys.key, nonce(keys.iv, keys.number), keys.extra, plain)
 
 
 private pure func opened_with(keys: Keys, sealed: Bytes) -> Option[Bytes]:
-    open(keys.key, keys.iv, keys.number, keys.extra, sealed)
+    open(keys.key, nonce(keys.iv, keys.number), keys.extra, sealed)
 
 
 private pure func test_rfc_8439_example_seals_and_opens() -> Bool:
@@ -115,7 +129,7 @@ private pure func test_rfc_8439_decryption_example_opens() -> Bool:
 private pure func test_a_record_number_changes_the_nonce() -> Bool:
     keys: Keys = {
         key = key_of("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
-        iv = key_of("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20").to_iv(),
+        iv = counting_iv(),
         number = 0x102030405060708,
         extra = unhex("")
     }
@@ -228,7 +242,7 @@ private LONGEST_RECORD: Int = 16_385
 -- that is sealed is Python's.
 private pure func test_every_length_to_130_bytes() -> Bool:
     key = key_of("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
-    iv = key_of("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20").to_iv()
+    iv = counting_iv()
     var all = unhex("")
     var opened = True
 
@@ -236,11 +250,11 @@ private pure func test_every_length_to_130_bytes() -> Bool:
         extra = counted(0, count % 40)
         number = count * 0x0123_4567_89AB_CDEF
         plain = counted(count, count)
-        sealed = seal(key, iv, number, extra, plain)
+        sealed = seal(key, nonce(iv, number), extra, plain)
         all = all + sealed
-        opened = opened.and(open(key, iv, number, extra, sealed) == Some(plain))
+        opened = opened.and(open(key, nonce(iv, number), extra, sealed) == Some(plain))
 
-    all = all + seal(key, iv, 1, counted(0, 5), counted(0, LONGEST_RECORD))
+    all = all + seal(key, nonce(iv, 1), counted(0, 5), counted(0, LONGEST_RECORD))
 
     opened.and(
         (
@@ -415,6 +429,224 @@ private pure func test_keys_are_equal_only_byte_for_byte() -> Bool:
     told_apart
 
 
+-- An AES key from 16 bytes of hex. Text of any other length is a mistake in a case, and
+-- gives the key of zeros.
+private pure func aes_key_of(text: String) -> AesKey:
+    key_of(text + repeat("00", 16).join("")).to_aes_key()
+
+
+-- FIPS 197, appendix C.1.
+private pure func test_fips_197_example() -> Bool:
+    (
+        aes_key_of("000102030405060708090a0b0c0d0e0f")
+            .encrypted_block(unhex("00112233445566778899aabbccddeeff"))
+            .to_hex()
+        == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    )
+
+
+private pure func gcm_seals_and_opens(
+    key: String,
+    start: String,
+    extra: String,
+    plain: String,
+    sealed: String
+) -> Bool:
+    aes = aes_key_of(key)
+    made = aes_gcm.seal(aes, nonce_of(start), unhex(extra), unhex(plain))
+    opened = aes_gcm.open(aes, nonce_of(start), unhex(extra), made)
+    (made.to_hex() == sealed).and(opened == Some(unhex(plain)))
+
+
+private GCM_KEY: String = "feffe9928665731c6d6a8f9467308308"
+private GCM_NONCE: String = "cafebabefacedbaddecaf888"
+
+
+private GCM_PLAIN: String = [
+    "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+    "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+].join("")
+
+
+private GCM_SEALED: String = [
+    "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e",
+    "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"
+].join("")
+
+
+private GCM_EXTRA: String = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+
+
+-- McGrew and Viega, "The Galois/Counter Mode of Operation", test cases 1 to 4.
+private pure func test_gcm_test_cases_1_to_4() -> Bool:
+    zeros = repeat("00", 16).join("")
+    zero_nonce = repeat("00", 12).join("")
+
+    gcm_seals_and_opens(zeros, zero_nonce, "", "", "58e2fccefa7e3061367f1d57a4e7455a")
+        .and(
+            gcm_seals_and_opens(
+                zeros,
+                zero_nonce,
+                "",
+                zeros,
+                "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
+            )
+        )
+        .and(
+            gcm_seals_and_opens(
+                GCM_KEY,
+                GCM_NONCE,
+                "",
+                GCM_PLAIN,
+                GCM_SEALED + "4d5c2af327cd64a62cf35abd2ba6fab4"
+            )
+        )
+        .and(
+            gcm_seals_and_opens(
+                GCM_KEY,
+                GCM_NONCE,
+                GCM_EXTRA,
+                GCM_PLAIN.slice(0, 120),
+                GCM_SEALED.slice(0, 120) + "5bc94fbc3221a5db94fae95ae7121a47"
+            )
+        )
+
+
+-- RFC 8446, section 5.3, as for ChaCha20: a number is XORed into the nonce's last 8
+-- bytes, big-endian.
+private pure func test_aes_gcm_numbers_change_the_nonce() -> Bool:
+    aes = aes_key_of(GCM_KEY)
+    plain = unhex(GCM_PLAIN)
+
+    numbered = aes_gcm.seal(
+        aes,
+        nonce(iv_of(GCM_NONCE), 0x0102_0304_0506_0708),
+        unhex(GCM_EXTRA),
+        plain
+    )
+
+    xored = aes_gcm.seal(aes, nonce_of("cafebabefbccd8a9dbccff80"), unhex(GCM_EXTRA), plain)
+
+    (numbered == xored).and(
+        numbered != aes_gcm.seal(aes, nonce_of(GCM_NONCE), unhex(GCM_EXTRA), plain)
+    )
+
+
+-- Every length on both sides of a block's edge and of four blocks', the step that AES
+-- takes, with the extra bytes' lengths and the record numbers as for ChaCha20; then a
+-- record as long as TLS allows, whose counter passes 256. The digest of all that is
+-- sealed is that of Python's cryptography package, which is OpenSSL's.
+private pure func test_aes_gcm_seals_every_length_to_130_bytes() -> Bool:
+    aes = aes_key_of("030a11181f262d343b424950575e656c")
+    iv = counting_iv()
+    var all = unhex("")
+    var opened = True
+
+    for count in 0..131:
+        extra = counted(0, count % 40)
+        numbered = nonce(iv, count * 0x0123_4567_89AB_CDEF)
+        plain = counted(count, count)
+        sealed = aes_gcm.seal(aes, numbered, extra, plain)
+        all = all + sealed
+        opened = opened.and(aes_gcm.open(aes, numbered, extra, sealed) == Some(plain))
+
+    all = all + aes_gcm.seal(aes, nonce(iv, 1), counted(0, 5), counted(0, LONGEST_RECORD))
+
+    opened.and(
+        (
+            all
+                .sha256()
+                .to_hex()
+            == "44f5411bd06d157fdd22418c82d483652a252b280d094b3b7570e6a98d63b4d5"
+        )
+    )
+
+
+private pure func test_aes_gcm_refuses_changes_and_cuts() -> Bool:
+    aes = aes_key_of(GCM_KEY)
+    extra = unhex(GCM_EXTRA)
+    sealed = aes_gcm.seal(aes, nonce_of(GCM_NONCE), extra, unhex(GCM_PLAIN.slice(0, 120)))
+    var refused = True
+
+    for place in 0..sealed.length():
+        changed = with_changed_byte(sealed, place)
+        refused = refused.and(aes_gcm.open(aes, nonce_of(GCM_NONCE), extra, changed) == None)
+
+    for place in 0..extra.length():
+        changed = with_changed_byte(extra, place)
+        refused = refused.and(aes_gcm.open(aes, nonce_of(GCM_NONCE), changed, sealed) == None)
+
+    for count in 0..sealed.length():
+        cut = sealed.slice(0, count)
+        refused = refused.and(aes_gcm.open(aes, nonce_of(GCM_NONCE), extra, cut) == None)
+
+    refused
+        .and(
+            (
+                aes_gcm.open(
+                    aes_key_of(repeat("00", 16).join("")),
+                    nonce_of(GCM_NONCE),
+                    extra,
+                    sealed
+                )
+                == None
+            )
+        )
+        .and(aes_gcm.open(aes, nonce(iv_of(GCM_NONCE), 1), extra, sealed) == None)
+
+
+-- RFC 8446, section 5.3, for numbers past 32 bits: a number fills the nonce's last 8
+-- bytes, big-endian. The nonces are written out by hand.
+private pure func test_the_nonce_past_32_bits() -> Bool:
+    iv = counting_iv()
+
+    [
+        (0, "0102030405060708090a0b0c"),
+        (1, "0102030405060708090a0b0d"),
+        (0xFFFF_FFFF, "0102030405060708f6f5f4f3"),
+        (0x1_0000_0000, "0102030405060709090a0b0c"),
+        (0x1_0000_0001, "0102030405060709090a0b0d"),
+        (0x100_0000_0000_0000, "0102030404060708090a0b0c"),
+        (0x7FFF_FFFF_FFFF_FFFF, "010203047af9f8f7f6f5f4f3"),
+        ((1).shift_left(63), "0102030485060708090a0b0c"),
+        (-1, "01020304faf9f8f7f6f5f4f3")
+    ]
+        .all(pure func(one: (Int, String)) -> Bool: nonce(iv, one[0]).to_bytes() == unhex(one[1]))
+        .and(nonce(iv, 0x1_0000_0000).to_bytes() != nonce(iv, 0).to_bytes())
+
+
+-- Each cipher seals under the number 2^32 as under the iv with that number's bytes
+-- XORed in, and otherwise than under the number 0.
+private pure func test_both_ciphers_take_numbers_past_32_bits() -> Bool:
+    numbered = nonce(counting_iv(), 0x1_0000_0000)
+    xored = nonce_of("0102030405060709090a0b0c")
+    first = nonce(counting_iv(), 0)
+    key = key_of(SECRET)
+    aes = aes_key_of(GCM_KEY)
+    extra = unhex(GCM_EXTRA)
+    chacha_sealed = seal(key, numbered, extra, SUNSCREEN)
+    aes_sealed = aes_gcm.seal(aes, numbered, extra, SUNSCREEN)
+
+    (chacha_sealed == seal(key, xored, extra, SUNSCREEN))
+        .and(chacha_sealed != seal(key, first, extra, SUNSCREEN))
+        .and(aes_sealed == aes_gcm.seal(aes, xored, extra, SUNSCREEN))
+        .and(aes_sealed != aes_gcm.seal(aes, first, extra, SUNSCREEN))
+
+
+private pure func sealed_under(expanded: String) -> Bytes:
+    aes_gcm.seal(key_of(expanded).to_aes_key(), nonce_of(GCM_NONCE), unhex(GCM_EXTRA), SUNSCREEN)
+
+
+-- TLS expands a key's label to 32 bytes, of which AES-128's key is the first 16: the 16
+-- after them change nothing, and the 16th changes the key.
+private pure func test_an_aes_key_is_its_first_16_bytes() -> Bool:
+    key = GCM_KEY + repeat("00", 16).join("")
+    past = GCM_KEY + repeat("ff", 16).join("")
+    last = GCM_KEY.slice(0, 30) + "09" + repeat("00", 16).join("")
+
+    (sealed_under(key) == sealed_under(past)).and(sealed_under(key) != sealed_under(last))
+
+
 CASES: TestSuite = {
     description = "Ciphers",
     tests = [
@@ -430,6 +662,14 @@ CASES: TestSuite = {
         ("shares past the prime, and the top bit", test_unusual_shares),
         ("shares that fix the secret are refused", test_shares_that_fix_the_secret_are_refused),
         ("only 32 bytes make a key", test_only_32_bytes_make_a_key),
-        ("keys are equal only byte for byte", test_keys_are_equal_only_byte_for_byte)
+        ("keys are equal only byte for byte", test_keys_are_equal_only_byte_for_byte),
+        ("FIPS 197's AES-128 example", test_fips_197_example),
+        ("GCM's test cases 1 to 4", test_gcm_test_cases_1_to_4),
+        ("AES-GCM's numbers change the nonce", test_aes_gcm_numbers_change_the_nonce),
+        ("AES-GCM seals every length to 130 bytes", test_aes_gcm_seals_every_length_to_130_bytes),
+        ("AES-GCM refuses changes and cuts", test_aes_gcm_refuses_changes_and_cuts),
+        ("an AES key is its first 16 bytes", test_an_aes_key_is_its_first_16_bytes),
+        ("the nonce past 32 bits", test_the_nonce_past_32_bits),
+        ("both ciphers take numbers past 32 bits", test_both_ciphers_take_numbers_past_32_bits)
     ]
 }

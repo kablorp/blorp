@@ -31,7 +31,7 @@ None is in this repository, and `run` downloads none.
 
 | Suite | Version | Where |
 | --- | --- | --- |
-| Wycheproof | commit `cb2308fa39a7451e03405ef4796d62dc9924d82d` | `testvectors_v1` in github.com/C2SP/wycheproof, in one folder, `VECTORS`: `chacha20_poly1305_test.json`, `x25519_test.json`, `hkdf_sha256_test.json`, `hmac_sha256_test.json`, and the 26 that `FILES` in `signatures.py` names |
+| Wycheproof | commit `cb2308fa39a7451e03405ef4796d62dc9924d82d` | `testvectors_v1` in github.com/C2SP/wycheproof, in one folder, `VECTORS`: `chacha20_poly1305_test.json`, `aes_gcm_test.json`, `x25519_test.json`, `hkdf_sha256_test.json`, `hmac_sha256_test.json`, and the 26 that `FILES` in `signatures.py` names |
 | x509-limbo, with BetterTLS | commit `068418658109075319b041766881190bc9e0c813` | `limbo.json` in github.com/C2SP/x509-limbo: 42 MB, with SHA-256 `4ef5dbe53e2289afa6b8705be0bcc3fa81850290218ab7d5fabfc1a391e58ad8` |
 | NIST's path validation suite | the copy in Go 1.27.1 | `src/crypto/x509/testdata/nist-pkits` in Go's source, and so in an installed Go |
 | TLS-Anvil | `sha256:7137ab5b38cde07c697b9950a55bb1361e367b67cb328a11f7581d6f9272042a` | `docker pull` of `ghcr.io/tls-attacker/tlsanvil@` and that digest: 352 MB, for amd64 |
@@ -40,7 +40,9 @@ None is in this repository, and `run` downloads none.
 
 - **Wycheproof:** `wycheproof.brp` works out each answer inside a copy of the library,
   and `wycheproof.py` judges it. HKDF is written there over the library's HMAC, since
-  the library has only the form that TLS uses.
+  the library has only the form that TLS uses. TLS's AES-GCM has a key of 16 bytes, a
+  nonce of 12 and a tag of 16, so a vector of AES-GCM with another key, nonce or tag size
+  does not apply, and is counted under the first of them that it misses.
 - **Signatures and certificates:** `signatures.py` and `chains.py` write the vectors and
   the chains as lines for the program of our own `certificates` suite, which asks the
   library. This is the code that judges a server on Linux, and it is tried on macOS too.
@@ -65,9 +67,11 @@ None is in this repository, and `run` downloads none.
 All under ASan and UBSan, on an M4 with macOS 26: TLS-Anvil on 2026-12-15, and the others
 on 2026-12-16, then also on Ubuntu 26.04 for arm64 with GCC, with the same answers.
 
-**Wycheproof's ciphers:** all 1,094 vectors that apply pass: 316 of ChaCha20-Poly1305, 518
-of X25519, 86 of HKDF and 174 of HMAC. Nine more have a nonce that is not 12 bytes, which
-the library's type cannot hold.
+**Wycheproof's ciphers:** all 1,161 vectors that apply pass: 316 of ChaCha20-Poly1305, 67
+of AES-128-GCM (on 2026-12-18, on macOS alone), 518 of X25519, 86 of HKDF and 174 of
+HMAC. Nine more of ChaCha20-Poly1305 have a nonce that is not 12 bytes, which the
+library's type cannot hold. Of AES-GCM's, 208 have a key of 24 or 32 bytes and 41 a nonce
+of another size; every tag in the file is 16 bytes.
 
 **Wycheproof's signatures:** all 6,804 that apply pass.
 

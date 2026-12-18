@@ -1,0 +1,1017 @@
+-- AES-128-GCM (FIPS 197; NIST SP 800-38D): `seal` encrypts bytes and adds a tag, and
+-- `open` gives them back only when the tag is theirs. Internal to TLS, and not API.
+--
+-- No branch, index or division depends on the key, the nonce or the bytes, so that the
+-- time taken tells nothing of them. test_compile/ciphers.brp checks the compiled program.
+-- So AES reads no table: it encrypts four blocks at once, held as eight planes of 64 bits
+-- that each have one bit of all 64 bytes, and its S-box is a circuit of ANDs and XORs.
+-- GHASH multiplies with Int's wrapping `*`, on bits kept so far apart that no carry
+-- reaches a bit that counts. Words are Ints whose bits above the low 32 are zero; planes,
+-- lanes and halves use all 64.
+import:
+    _base: Int, UInt8, List, Option(None, Some)
+    _bytes32: Bytes32
+    _record_nonce: Nonce
+    _sha_blocks: WORD_MASK, same_bytes, word_le_at
+    binary: append_int64_be
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    order: min
+    uint8: UInt8 methods
+
+
+private BLOCK_BYTES: Int = 16
+private TAG_BYTES: Int = 16
+private HALF_BYTES: Int = 8
+-- AES encrypts four blocks at a time: 64 bytes, or 16 words.
+private STEP_BLOCKS: Int = 4
+private STEP_BYTES: Int = 64
+-- SP 800-38D, section 7.1: counter block 1 encrypts the tag, and the data's start at 2.
+private TAG_COUNTER: Int = 1
+private DATA_COUNTER: Int = 2
+
+
+-- Four blocks, as the planes of their bits: `bit0` holds bit 0 of each of their 64 bytes,
+-- and so on. Byte j of block k, in row j % 4 and column j / 4 of AES's state (FIPS 197,
+-- section 3.4), is bit 16 * row + 4 * column + k of each plane. A row is a lane of 16
+-- bits, then, and a plane turned by 16 bits brings each byte the one in its next row.
+private fixed record Planes {
+    bit0: Int,
+    bit1: Int,
+    bit2: Int,
+    bit3: Int,
+    bit4: Int,
+    bit5: Int,
+    bit6: Int,
+    bit7: Int
+}
+
+
+-- The same 64 bytes as eight words of eight byte lanes. Word k holds block k's columns 0
+-- and 2, and word 4 + k its columns 1 and 3: row r of the first column in lane 2r, and
+-- of the second in lane 2r + 1.
+private fixed record Lanes {
+    word0: Int,
+    word1: Int,
+    word2: Int,
+    word3: Int,
+    word4: Int,
+    word5: Int,
+    word6: Int,
+    word7: Int
+}
+
+
+private fixed record Pair {
+    low: Int,
+    high: Int
+}
+
+
+-- `low` and `high` with bits traded: `low` keeps its bits in `mask` and takes those of
+-- `high`, moved up by `shift`; `high` keeps its bits in `mask` moved up, and takes the
+-- rest of `low`'s, moved down.
+private pure func swapped(low: Int, high: Int, mask: Int, shift: Int) -> Pair:
+    {
+        low = low
+            .bit_and(mask)
+            .bit_or(
+                high
+                    .bit_and(mask)
+                    .shift_left(shift)
+            ),
+        high = low
+            .shift_right(shift)
+            .bit_and(mask)
+            .bit_or(high.bit_and(mask.shift_left(shift)))
+    }
+
+
+-- The eight words of lanes as planes: bit b of byte m of word n becomes bit n of byte m
+-- of plane b. Done twice, this gives back the words, so `lanes_of` is the same.
+private pure func planes_of(
+    w0: Int,
+    w1: Int,
+    w2: Int,
+    w3: Int,
+    w4: Int,
+    w5: Int,
+    w6: Int,
+    w7: Int
+) -> Planes:
+    a01 = swapped(w0, w1, 0x5555_5555_5555_5555, 1)
+    a23 = swapped(w2, w3, 0x5555_5555_5555_5555, 1)
+    a45 = swapped(w4, w5, 0x5555_5555_5555_5555, 1)
+    a67 = swapped(w6, w7, 0x5555_5555_5555_5555, 1)
+    b02 = swapped(a01.low, a23.low, 0x3333_3333_3333_3333, 2)
+    b13 = swapped(a01.high, a23.high, 0x3333_3333_3333_3333, 2)
+    b46 = swapped(a45.low, a67.low, 0x3333_3333_3333_3333, 2)
+    b57 = swapped(a45.high, a67.high, 0x3333_3333_3333_3333, 2)
+    c04 = swapped(b02.low, b46.low, 0x0F0F_0F0F_0F0F_0F0F, 4)
+    c15 = swapped(b13.low, b57.low, 0x0F0F_0F0F_0F0F_0F0F, 4)
+    c26 = swapped(b02.high, b46.high, 0x0F0F_0F0F_0F0F_0F0F, 4)
+    c37 = swapped(b13.high, b57.high, 0x0F0F_0F0F_0F0F_0F0F, 4)
+
+    {
+        bit0 = c04.low,
+        bit1 = c15.low,
+        bit2 = c26.low,
+        bit3 = c37.low,
+        bit4 = c04.high,
+        bit5 = c15.high,
+        bit6 = c26.high,
+        bit7 = c37.high
+    }
+
+
+private pure func lanes_of(planes: Planes) -> Lanes:
+    words = planes_of(
+        planes.bit0,
+        planes.bit1,
+        planes.bit2,
+        planes.bit3,
+        planes.bit4,
+        planes.bit5,
+        planes.bit6,
+        planes.bit7
+    )
+
+    {
+        word0 = words.bit0,
+        word1 = words.bit1,
+        word2 = words.bit2,
+        word3 = words.bit3,
+        word4 = words.bit4,
+        word5 = words.bit5,
+        word6 = words.bit6,
+        word7 = words.bit7
+    }
+
+
+-- The four bytes of a word, each moved to twice its place in a lanes word.
+private pure func spread(word: Int) -> Int:
+    halves = word
+        .bit_or(word.shift_left(16))
+        .bit_and(0x0000_FFFF_0000_FFFF)
+
+    halves
+        .bit_or(halves.shift_left(8))
+        .bit_and(0x00FF_00FF_00FF_00FF)
+
+
+-- The lanes word of two columns, each a word: `first` in the even lanes and `second` in
+-- the odd.
+private pure func interleaved(first: Int, second: Int) -> Int:
+    spread(first).bit_or(spread(second).shift_left(8))
+
+
+-- The column in the even lanes of `lanes`, as `spread` was given it.
+private pure func gathered(lanes: Int) -> Int:
+    bytes = lanes.bit_and(0x00FF_00FF_00FF_00FF)
+
+    halves = bytes
+        .bit_or(bytes.shift_right(8))
+        .bit_and(0x0000_FFFF_0000_FFFF)
+
+    halves
+        .bit_or(halves.shift_right(16))
+        .bit_and(WORD_MASK)
+
+
+-- SubBytes (FIPS 197, section 5.1.1) on all 64 bytes at once, by the circuit of 34 ANDs
+-- and 94 XORs and XNORs in Boyar and Peralta, "A depth-16 circuit for the AES S-box"
+-- (2012), with its names. Its inputs U0 to U7, and its outputs S0 to S7, are the bits
+-- from the top one down.
+private pure func substituted(state: Planes) -> Planes:
+    u0 = state.bit7
+    u1 = state.bit6
+    u2 = state.bit5
+    u3 = state.bit4
+    u4 = state.bit3
+    u5 = state.bit2
+    u6 = state.bit1
+    u7 = state.bit0
+    t1 = u0.bit_xor(u3)
+    t2 = u0.bit_xor(u5)
+    t3 = u0.bit_xor(u6)
+    t4 = u3.bit_xor(u5)
+    t5 = u4.bit_xor(u6)
+    t6 = t1.bit_xor(t5)
+    t7 = u1.bit_xor(u2)
+    t8 = u7.bit_xor(t6)
+    t9 = u7.bit_xor(t7)
+    t10 = t6.bit_xor(t7)
+    t11 = u1.bit_xor(u5)
+    t12 = u2.bit_xor(u5)
+    t13 = t3.bit_xor(t4)
+    t14 = t6.bit_xor(t11)
+    t15 = t5.bit_xor(t11)
+    t16 = t5.bit_xor(t12)
+    t17 = t9.bit_xor(t16)
+    t18 = u3.bit_xor(u7)
+    t19 = t7.bit_xor(t18)
+    t20 = t1.bit_xor(t19)
+    t21 = u6.bit_xor(u7)
+    t22 = t7.bit_xor(t21)
+    t23 = t2.bit_xor(t22)
+    t24 = t2.bit_xor(t10)
+    t25 = t20.bit_xor(t17)
+    t26 = t3.bit_xor(t16)
+    t27 = t1.bit_xor(t12)
+    m1 = t13.bit_and(t6)
+    m2 = t23.bit_and(t8)
+    m3 = t14.bit_xor(m1)
+    m4 = t19.bit_and(u7)
+    m5 = m4.bit_xor(m1)
+    m6 = t3.bit_and(t16)
+    m7 = t22.bit_and(t9)
+    m8 = t26.bit_xor(m6)
+    m9 = t20.bit_and(t17)
+    m10 = m9.bit_xor(m6)
+    m11 = t1.bit_and(t15)
+    m12 = t4.bit_and(t27)
+    m13 = m12.bit_xor(m11)
+    m14 = t2.bit_and(t10)
+    m15 = m14.bit_xor(m11)
+    m16 = m3.bit_xor(m2)
+    m17 = m5.bit_xor(t24)
+    m18 = m8.bit_xor(m7)
+    m19 = m10.bit_xor(m15)
+    m20 = m16.bit_xor(m13)
+    m21 = m17.bit_xor(m15)
+    m22 = m18.bit_xor(m13)
+    m23 = m19.bit_xor(t25)
+    m24 = m22.bit_xor(m23)
+    m25 = m22.bit_and(m20)
+    m26 = m21.bit_xor(m25)
+    m27 = m20.bit_xor(m21)
+    m28 = m23.bit_xor(m25)
+    m29 = m28.bit_and(m27)
+    m30 = m26.bit_and(m24)
+    m31 = m20.bit_and(m23)
+    m32 = m27.bit_and(m31)
+    m33 = m27.bit_xor(m25)
+    m34 = m21.bit_and(m22)
+    m35 = m24.bit_and(m34)
+    m36 = m24.bit_xor(m25)
+    m37 = m21.bit_xor(m29)
+    m38 = m32.bit_xor(m33)
+    m39 = m23.bit_xor(m30)
+    m40 = m35.bit_xor(m36)
+    m41 = m38.bit_xor(m40)
+    m42 = m37.bit_xor(m39)
+    m43 = m37.bit_xor(m38)
+    m44 = m39.bit_xor(m40)
+    m45 = m42.bit_xor(m41)
+    m46 = m44.bit_and(t6)
+    m47 = m40.bit_and(t8)
+    m48 = m39.bit_and(u7)
+    m49 = m43.bit_and(t16)
+    m50 = m38.bit_and(t9)
+    m51 = m37.bit_and(t17)
+    m52 = m42.bit_and(t15)
+    m53 = m45.bit_and(t27)
+    m54 = m41.bit_and(t10)
+    m55 = m44.bit_and(t13)
+    m56 = m40.bit_and(t23)
+    m57 = m39.bit_and(t19)
+    m58 = m43.bit_and(t3)
+    m59 = m38.bit_and(t22)
+    m60 = m37.bit_and(t20)
+    m61 = m42.bit_and(t1)
+    m62 = m45.bit_and(t4)
+    m63 = m41.bit_and(t2)
+    l0 = m61.bit_xor(m62)
+    l1 = m50.bit_xor(m56)
+    l2 = m46.bit_xor(m48)
+    l3 = m47.bit_xor(m55)
+    l4 = m54.bit_xor(m58)
+    l5 = m49.bit_xor(m61)
+    l6 = m62.bit_xor(l5)
+    l7 = m46.bit_xor(l3)
+    l8 = m51.bit_xor(m59)
+    l9 = m52.bit_xor(m53)
+    l10 = m53.bit_xor(l4)
+    l11 = m60.bit_xor(l2)
+    l12 = m48.bit_xor(m51)
+    l13 = m50.bit_xor(l0)
+    l14 = m52.bit_xor(m61)
+    l15 = m55.bit_xor(l1)
+    l16 = m56.bit_xor(l0)
+    l17 = m57.bit_xor(l1)
+    l18 = m58.bit_xor(l8)
+    l19 = m63.bit_xor(l4)
+    l20 = l0.bit_xor(l1)
+    l21 = l1.bit_xor(l7)
+    l22 = l3.bit_xor(l12)
+    l23 = l18.bit_xor(l2)
+    l24 = l15.bit_xor(l9)
+    l25 = l6.bit_xor(l10)
+    l26 = l7.bit_xor(l9)
+    l27 = l8.bit_xor(l10)
+    l28 = l11.bit_xor(l14)
+    l29 = l11.bit_xor(l17)
+
+    {
+        bit7 = l6.bit_xor(l24),
+        bit6 = l16
+            .bit_xor(l26)
+            .bit_not(),
+        bit5 = l19
+            .bit_xor(l28)
+            .bit_not(),
+        bit4 = l6.bit_xor(l21),
+        bit3 = l20.bit_xor(l22),
+        bit2 = l25.bit_xor(l29),
+        bit1 = l13
+            .bit_xor(l27)
+            .bit_not(),
+        bit0 = l6
+            .bit_xor(l23)
+            .bit_not()
+    }
+
+
+-- Row r of a plane turned left by r columns (FIPS 197, section 5.1.2): its lane r turned
+-- right by 4r bits.
+private pure func shifted(plane: Int) -> Int:
+    plane
+        .bit_and(0xFFFF)
+        .bit_or(
+            plane
+                .shift_right(4)
+                .bit_and(0x0FFF_0000)
+        )
+        .bit_or(
+            plane
+                .shift_left(12)
+                .bit_and(0xF000_0000)
+        )
+        .bit_or(
+            plane
+                .shift_right(8)
+                .bit_and(0x00FF_0000_0000)
+        )
+        .bit_or(
+            plane
+                .shift_left(8)
+                .bit_and(0xFF00_0000_0000)
+        )
+        .bit_or(
+            plane
+                .shift_left(4)
+                .bit_and(0xFFF0_0000_0000_0000)
+        )
+        .bit_or(
+            plane
+                .shift_right(12)
+                .bit_and(0x000F_0000_0000_0000)
+        )
+
+
+private pure func shifted_rows(state: Planes) -> Planes:
+    {
+        bit0 = shifted(state.bit0),
+        bit1 = shifted(state.bit1),
+        bit2 = shifted(state.bit2),
+        bit3 = shifted(state.bit3),
+        bit4 = shifted(state.bit4),
+        bit5 = shifted(state.bit5),
+        bit6 = shifted(state.bit6),
+        bit7 = shifted(state.bit7)
+    }
+
+
+private pure func turned(plane: Int, count: Int) -> Int:
+    plane
+        .shift_right(count)
+        .bit_or(plane.shift_left(64 - count))
+
+
+-- MixColumns (FIPS 197, section 5.1.3): each byte becomes 2a + 3b + c + d of itself and
+-- the next three in its column, which is 2(a + b) + b + (c + d), and c + d is a + b two
+-- rows on. Doubling moves each bit up one, and the top bit comes back as 0x1B.
+private pure func mixed_columns(state: Planes) -> Planes:
+    n0 = turned(state.bit0, 16)
+    n1 = turned(state.bit1, 16)
+    n2 = turned(state.bit2, 16)
+    n3 = turned(state.bit3, 16)
+    n4 = turned(state.bit4, 16)
+    n5 = turned(state.bit5, 16)
+    n6 = turned(state.bit6, 16)
+    n7 = turned(state.bit7, 16)
+    s0 = state.bit0.bit_xor(n0)
+    s1 = state.bit1.bit_xor(n1)
+    s2 = state.bit2.bit_xor(n2)
+    s3 = state.bit3.bit_xor(n3)
+    s4 = state.bit4.bit_xor(n4)
+    s5 = state.bit5.bit_xor(n5)
+    s6 = state.bit6.bit_xor(n6)
+    s7 = state.bit7.bit_xor(n7)
+
+    {
+        bit0 = s7
+            .bit_xor(n0)
+            .bit_xor(turned(s0, 32)),
+        bit1 = s0
+            .bit_xor(s7)
+            .bit_xor(n1)
+            .bit_xor(turned(s1, 32)),
+        bit2 = s1
+            .bit_xor(n2)
+            .bit_xor(turned(s2, 32)),
+        bit3 = s2
+            .bit_xor(s7)
+            .bit_xor(n3)
+            .bit_xor(turned(s3, 32)),
+        bit4 = s3
+            .bit_xor(s7)
+            .bit_xor(n4)
+            .bit_xor(turned(s4, 32)),
+        bit5 = s4
+            .bit_xor(n5)
+            .bit_xor(turned(s5, 32)),
+        bit6 = s5
+            .bit_xor(n6)
+            .bit_xor(turned(s6, 32)),
+        bit7 = s6
+            .bit_xor(n7)
+            .bit_xor(turned(s7, 32))
+    }
+
+
+-- AddRoundKey (FIPS 197, section 5.1.4).
+private pure func added(state: Planes, key: Planes) -> Planes:
+    {
+        bit0 = state.bit0.bit_xor(key.bit0),
+        bit1 = state.bit1.bit_xor(key.bit1),
+        bit2 = state.bit2.bit_xor(key.bit2),
+        bit3 = state.bit3.bit_xor(key.bit3),
+        bit4 = state.bit4.bit_xor(key.bit4),
+        bit5 = state.bit5.bit_xor(key.bit5),
+        bit6 = state.bit6.bit_xor(key.bit6),
+        bit7 = state.bit7.bit_xor(key.bit7)
+    }
+
+
+-- AES-128's 11 round keys, each the same for the four blocks.
+private fixed record RoundKeys {
+    round0: Planes,
+    round1: Planes,
+    round2: Planes,
+    round3: Planes,
+    round4: Planes,
+    round5: Planes,
+    round6: Planes,
+    round7: Planes,
+    round8: Planes,
+    round9: Planes,
+    round10: Planes
+}
+
+
+-- Rounds 1 to 9 (FIPS 197, section 5.1).
+private pure func middle_round(state: Planes, key: Planes) -> Planes:
+    state
+        .substituted()
+        .shifted_rows()
+        .mixed_columns()
+        .added(key)
+
+
+-- The four blocks of `state`, encrypted (FIPS 197, section 5.1).
+private pure func encrypted(state: Planes, keys: RoundKeys) -> Planes:
+    state
+        .added(keys.round0)
+        .middle_round(keys.round1)
+        .middle_round(keys.round2)
+        .middle_round(keys.round3)
+        .middle_round(keys.round4)
+        .middle_round(keys.round5)
+        .middle_round(keys.round6)
+        .middle_round(keys.round7)
+        .middle_round(keys.round8)
+        .middle_round(keys.round9)
+        .substituted()
+        .shifted_rows()
+        .added(keys.round10)
+
+
+-- The four words of a round key, bytes 4i to 4i + 3 in word i, the first lowest.
+private fixed record KeyWords {
+    w0: Int,
+    w1: Int,
+    w2: Int,
+    w3: Int
+}
+
+
+-- SubWord (FIPS 197, section 5.2): the S-box on each byte of `word`, in the first lanes
+-- word. The other lanes hold zeros, whose results are dropped.
+private pure func sub_word(word: Int) -> Int:
+    planes_of(word, 0, 0, 0, 0, 0, 0, 0)
+        .substituted()
+        .lanes_of().word0
+        .bit_and(WORD_MASK)
+
+
+-- The next round key's words (FIPS 197, section 5.2), with the round's constant.
+private pure func next_words(words: KeyWords, constant: Int) -> KeyWords:
+    -- RotWord: the word's bytes turned down by one.
+    rotated = words.w3
+        .shift_right(8)
+        .bit_or(words.w3.shift_left(24))
+        .bit_and(WORD_MASK)
+
+    w0 = words.w0
+        .bit_xor(sub_word(rotated))
+        .bit_xor(constant)
+
+    w1 = words.w1.bit_xor(w0)
+    w2 = words.w2.bit_xor(w1)
+    { w0 = w0, w1 = w1, w2 = w2, w3 = words.w3.bit_xor(w2) }
+
+
+private pure func key_planes(words: KeyWords) -> Planes:
+    even = interleaved(words.w0, words.w2)
+    odd = interleaved(words.w1, words.w3)
+    planes_of(even, even, even, even, odd, odd, odd, odd)
+
+
+-- FIPS 197, section 5.2, with its round constants.
+private pure func round_keys(key: List[UInt8]) -> RoundKeys:
+    words0: KeyWords = {
+        w0 = word_le_at(key, 0),
+        w1 = word_le_at(key, 4),
+        w2 = word_le_at(key, 8),
+        w3 = word_le_at(key, 12)
+    }
+
+    words1 = next_words(words0, 0x01)
+    words2 = next_words(words1, 0x02)
+    words3 = next_words(words2, 0x04)
+    words4 = next_words(words3, 0x08)
+    words5 = next_words(words4, 0x10)
+    words6 = next_words(words5, 0x20)
+    words7 = next_words(words6, 0x40)
+    words8 = next_words(words7, 0x80)
+    words9 = next_words(words8, 0x1B)
+    words10 = next_words(words9, 0x36)
+
+    {
+        round0 = key_planes(words0),
+        round1 = key_planes(words1),
+        round2 = key_planes(words2),
+        round3 = key_planes(words3),
+        round4 = key_planes(words4),
+        round5 = key_planes(words5),
+        round6 = key_planes(words6),
+        round7 = key_planes(words7),
+        round8 = key_planes(words8),
+        round9 = key_planes(words9),
+        round10 = key_planes(words10)
+    }
+
+
+private pure func reversed_bytes(word: Int) -> Int:
+    word
+        .shift_right(24)
+        .bit_or(
+            word
+                .shift_right(8)
+                .bit_and(0xFF00)
+        )
+        .bit_or(
+            word
+                .bit_and(0xFF00)
+                .shift_left(8)
+        )
+        .bit_or(
+            word
+                .bit_and(0xFF)
+                .shift_left(24)
+        )
+
+
+-- The last column of the counter block `counter` (SP 800-38D, section 6.2): its 32 bits
+-- big-endian, counted round when they overflow.
+private pure func counter_column(counter: Int) -> Int:
+    counter
+        .bit_and(WORD_MASK)
+        .reversed_bytes()
+
+
+-- 64 bytes of key stream, as 16 words, from the counter block of `counter` and the next
+-- three (SP 800-38D, section 6.5). Each block is the nonce's 12 bytes and the counter, so
+-- its first and third columns are `even` for all four.
+private pure func key_stream(keys: RoundKeys, even: Int, second: Int, counter: Int) -> List[Int]:
+    lanes = planes_of(
+        even,
+        even,
+        even,
+        even,
+        interleaved(second, counter_column(counter)),
+        interleaved(second, counter_column(counter + 1)),
+        interleaved(second, counter_column(counter + 2)),
+        interleaved(second, counter_column(counter + 3))
+    )
+        .encrypted(keys)
+        .lanes_of()
+
+    [
+        gathered(lanes.word0),
+        gathered(lanes.word4),
+        gathered(lanes.word0.shift_right(8)),
+        gathered(lanes.word4.shift_right(8)),
+        gathered(lanes.word1),
+        gathered(lanes.word5),
+        gathered(lanes.word1.shift_right(8)),
+        gathered(lanes.word5.shift_right(8)),
+        gathered(lanes.word2),
+        gathered(lanes.word6),
+        gathered(lanes.word2.shift_right(8)),
+        gathered(lanes.word6.shift_right(8)),
+        gathered(lanes.word3),
+        gathered(lanes.word7),
+        gathered(lanes.word3.shift_right(8)),
+        gathered(lanes.word7.shift_right(8))
+    ]
+
+
+-- `data` XORed with the key stream from the counter block of `first` (SP 800-38D, section
+-- 6.5), for the nonce whose three words are `nonce`.
+private pure func stream_xor(
+    keys: RoundKeys,
+    nonce: List[Int],
+    first: Int,
+    data: List[UInt8]
+) -> List[UInt8]:
+    even = interleaved(nonce.get_or(0, 0), nonce.get_or(2, 0))
+    var result: List[UInt8] = []
+
+    for step in 0..(data.length() + STEP_BYTES - 1) / STEP_BYTES:
+        stream = key_stream(keys, even, nonce.get_or(1, 0), first + step * STEP_BLOCKS)
+        start = step * STEP_BYTES
+
+        for index in start..min(start + STEP_BYTES, data.length()):
+            place = index - start
+
+            result = result.append(
+                data
+                    .get_or(index, 0)
+                    .bit_xor(
+                        stream
+                            .get_or(place / 4, 0)
+                            .shift_right(place % 4 * 8)
+                            .wrapped_to_uint8()
+                    )
+            )
+
+    result
+
+
+-- A 16-byte block of GHASH (SP 800-38D, section 6.3) read big-endian, in two halves.
+private fixed record Element {
+    high: Int,
+    low: Int
+}
+
+
+private ZERO_ELEMENT: Element = { high = 0, low = 0 }
+
+
+-- GHASH's key H, and what each product by it reads: the XOR of its halves, for
+-- Karatsuba's third product, and the three with their bits reversed.
+private fixed record HashKey {
+    high: Int,
+    low: Int,
+    sum: Int,
+    high_reversed: Int,
+    low_reversed: Int,
+    sum_reversed: Int
+}
+
+
+private pure func reversed_bits(word: Int) -> Int:
+    ones = word
+        .shift_right(1)
+        .bit_and(0x5555_5555_5555_5555)
+        .bit_or(
+            word
+                .bit_and(0x5555_5555_5555_5555)
+                .shift_left(1)
+        )
+
+    twos = ones
+        .shift_right(2)
+        .bit_and(0x3333_3333_3333_3333)
+        .bit_or(
+            ones
+                .bit_and(0x3333_3333_3333_3333)
+                .shift_left(2)
+        )
+
+    fours = twos
+        .shift_right(4)
+        .bit_and(0x0F0F_0F0F_0F0F_0F0F)
+        .bit_or(
+            twos
+                .bit_and(0x0F0F_0F0F_0F0F_0F0F)
+                .shift_left(4)
+        )
+
+    bytes = fours
+        .shift_right(8)
+        .bit_and(0x00FF_00FF_00FF_00FF)
+        .bit_or(
+            fours
+                .bit_and(0x00FF_00FF_00FF_00FF)
+                .shift_left(8)
+        )
+
+    halves = bytes
+        .shift_right(16)
+        .bit_and(0x0000_FFFF_0000_FFFF)
+        .bit_or(
+            bytes
+                .bit_and(0x0000_FFFF_0000_FFFF)
+                .shift_left(16)
+        )
+
+    halves
+        .shift_right(32)
+        .bit_or(halves.shift_left(32))
+
+
+-- The low 64 bits of the product of `x` and `y` without carries. Each is split in four
+-- parts whose bits are four apart, and a product of two parts sums at most 15 ones at
+-- any bit below 60, which fits below the next bit of that part, and 16 only at a bit
+-- from 60, whose carry leaves the word. So Int's wrapping `*` sums each bit kept, and
+-- the lowest bit of a sum is the XOR.
+private pure func carryless_low(x: Int, y: Int) -> Int:
+    x0 = x.bit_and(0x1111_1111_1111_1111)
+    x1 = x.bit_and(0x2222_2222_2222_2222)
+    x2 = x.bit_and(0x4444_4444_4444_4444)
+    x3 = x.bit_and(0x8888_8888_8888_8888)
+    y0 = y.bit_and(0x1111_1111_1111_1111)
+    y1 = y.bit_and(0x2222_2222_2222_2222)
+    y2 = y.bit_and(0x4444_4444_4444_4444)
+    y3 = y.bit_and(0x8888_8888_8888_8888)
+
+    (x0 * y0)
+        .bit_xor(x1 * y3)
+        .bit_xor(x2 * y2)
+        .bit_xor(x3 * y1)
+        .bit_and(0x1111_1111_1111_1111)
+        .bit_or(
+            (x0 * y1)
+                .bit_xor(x1 * y0)
+                .bit_xor(x2 * y3)
+                .bit_xor(x3 * y2)
+                .bit_and(0x2222_2222_2222_2222)
+        )
+        .bit_or(
+            (x0 * y2)
+                .bit_xor(x1 * y1)
+                .bit_xor(x2 * y0)
+                .bit_xor(x3 * y3)
+                .bit_and(0x4444_4444_4444_4444)
+        )
+        .bit_or(
+            (x0 * y3)
+                .bit_xor(x1 * y2)
+                .bit_xor(x2 * y1)
+                .bit_xor(x3 * y0)
+                .bit_and(0x8888_8888_8888_8888)
+        )
+
+
+-- The high bits of a product of 64 bits without carries, from the low bits of the
+-- product of the two reversed: those, reversed back, are bits 63 to 126.
+private pure func high_from_reversed(low_of_reversed: Int) -> Int:
+    low_of_reversed
+        .reversed_bits()
+        .shift_right(1)
+
+
+-- `x` times H (SP 800-38D, section 6.3). Karatsuba makes the product of 128 bits from
+-- three of 64. GCM's bits run from the top, so the product of the two read big-endian
+-- is the true one reversed over 255 bits: shifted up by one, it is reversed over 256,
+-- so that d0 and d1 hold x^128 to x^255, which reduce with x^128 = x^7 + x^2 + x + 1 as
+-- shifts down.
+private pure func times(x: Element, key: HashKey) -> Element:
+    high_reversed = x.high.reversed_bits()
+    low_reversed = x.low.reversed_bits()
+    lows = carryless_low(x.low, key.low)
+    highs = carryless_low(x.high, key.high)
+    sums = carryless_low(x.high.bit_xor(x.low), key.sum)
+    lows_reversed = carryless_low(low_reversed, key.low_reversed)
+    highs_reversed = carryless_low(high_reversed, key.high_reversed)
+
+    sums_reversed = carryless_low(high_reversed.bit_xor(low_reversed), key.sum_reversed)
+
+    -- The product's four words, the lowest first.
+    c0 = lows
+
+    c1 = high_from_reversed(lows_reversed)
+        .bit_xor(sums)
+        .bit_xor(lows)
+        .bit_xor(highs)
+
+    c2 = high_from_reversed(
+        sums_reversed
+            .bit_xor(lows_reversed)
+            .bit_xor(highs_reversed)
+    ).bit_xor(highs)
+
+    c3 = high_from_reversed(highs_reversed)
+    d0 = c0.shift_left(1)
+
+    d1 = c1
+        .shift_left(1)
+        .bit_or(c0.shift_right(63))
+
+    d2 = c2
+        .shift_left(1)
+        .bit_or(c1.shift_right(63))
+
+    d3 = c3
+        .shift_left(1)
+        .bit_or(c2.shift_right(63))
+
+    -- d0's bits that its shifts by 1, 2 and 7 move out of x^128 to x^255, folded into d1
+    -- first.
+    folded = d1
+        .bit_xor(d0.shift_left(63))
+        .bit_xor(d0.shift_left(62))
+        .bit_xor(d0.shift_left(57))
+
+    {
+        high = d3
+            .bit_xor(folded)
+            .bit_xor(folded.shift_right(1))
+            .bit_xor(folded.shift_right(2))
+            .bit_xor(folded.shift_right(7)),
+        low = d2
+            .bit_xor(d0)
+            .bit_xor(d0.shift_right(1))
+            .bit_xor(d0.shift_right(2))
+            .bit_xor(d0.shift_right(7))
+            .bit_xor(folded.shift_left(63))
+            .bit_xor(folded.shift_left(62))
+            .bit_xor(folded.shift_left(57))
+    }
+
+
+-- Half a block: the big-endian Int of the eight bytes from `at`, zeros past the end.
+private pure func half_at(data: List[UInt8], at: Int) -> Int:
+    var half = 0
+
+    for index in at..at + HALF_BYTES:
+        half = half
+            .shift_left(8)
+            .bit_or(
+                data
+                    .get_or(index, 0)
+                    .to_int()
+            )
+
+    half
+
+
+private pure func hash_key_of(block: List[UInt8]) -> HashKey:
+    high = half_at(block, 0)
+    low = half_at(block, HALF_BYTES)
+
+    {
+        high = high,
+        low = low,
+        sum = high.bit_xor(low),
+        high_reversed = high.reversed_bits(),
+        low_reversed = low.reversed_bits(),
+        sum_reversed = high
+            .bit_xor(low)
+            .reversed_bits()
+    }
+
+
+-- GHASH (SP 800-38D, section 6.4) of `data` after `start`, its last block filled with
+-- zeros.
+private pure func hashed(start: Element, key: HashKey, data: List[UInt8]) -> Element:
+    var sum = start
+
+    for block in 0..(data.length() + BLOCK_BYTES - 1) / BLOCK_BYTES:
+        at = block * BLOCK_BYTES
+
+        sum = times(
+            {
+                high = sum.high.bit_xor(half_at(data, at)),
+                low = sum.low.bit_xor(half_at(data, at + HALF_BYTES))
+            },
+            key
+        )
+
+    sum
+
+
+-- AES-128's round keys and GHASH's key, H = AES(key, 0^128), made once for a key.
+union AesKey:
+    private Expanded(RoundKeys, HashKey)
+
+
+private ZERO_NONCE: List[Int] = [0, 0, 0]
+private ZERO_BLOCK: List[UInt8] = repeat(0, BLOCK_BYTES)
+
+
+-- The key in the first 16 bytes of `expanded`. The label that HKDF expands a secret with
+-- holds the length asked for, so `expanded` must be the answer for 16 bytes. Counter block
+-- 0 of the nonce of zeros is the block of zeros, so its key stream is H.
+pure func to_aes_key(expanded: Bytes32) -> AesKey:
+    keys = expanded
+        .to_bytes()
+        .to_list()
+        .round_keys()
+
+    Expanded(keys, hash_key_of(stream_xor(keys, ZERO_NONCE, 0, ZERO_BLOCK)))
+
+
+-- The three words that begin a counter block, from the first 12 bytes of `start`: the
+-- nonce's.
+private pure func nonce_words(start: Bytes) -> List[Int]:
+    values = start.to_list()
+    [word_le_at(values, 0), word_le_at(values, 4), word_le_at(values, 8)]
+
+
+-- `block` encrypted with AES alone. Not private, so that FIPS 197's example can reach
+-- AES without GCM: a block is a counter block of its first 12 bytes and its last 4.
+pure func encrypted_block(key: AesKey, block: Bytes) -> Bytes:
+    match key:
+        Expanded(keys, _):
+            counter = reversed_bytes(word_le_at(block.to_list(), 12))
+            from_list(stream_xor(keys, nonce_words(block), counter, ZERO_BLOCK))
+
+
+-- The tag of `extra` and the encrypted `data` (SP 800-38D, section 7.1): GHASH of each
+-- filled to whole blocks, then of their lengths in bits, encrypted with the nonce's
+-- first counter block.
+private pure func tag_for(
+    keys: RoundKeys,
+    hash_key: HashKey,
+    nonce: List[Int],
+    extra: List[UInt8],
+    data: List[UInt8]
+) -> List[UInt8]:
+    sum = ZERO_ELEMENT
+        .hashed(hash_key, extra)
+        .hashed(hash_key, data)
+
+    lengths = times(
+        { high = sum.high.bit_xor(extra.length() * 8), low = sum.low.bit_xor(data.length() * 8) },
+        hash_key
+    )
+
+    stream_xor(
+        keys,
+        nonce,
+        TAG_COUNTER,
+        from_list([])
+            .append_int64_be(lengths.high)
+            .append_int64_be(lengths.low)
+            .to_list()
+    )
+
+
+-- `plain` encrypted, then the 16 bytes of its tag, which also covers `extra`. Two calls
+-- with one key and nonce let anyone who sees both forge more, so a caller makes each
+-- nonce from a new record number. `plain` must be shorter than 2^36 - 32 bytes, where
+-- the counter would come round again.
+pure func seal(key: AesKey, nonce: Nonce, extra: Bytes, plain: Bytes) -> Bytes:
+    match key:
+        Expanded(keys, hash_key):
+            words = nonce_words(nonce.to_bytes())
+            sealed = stream_xor(keys, words, DATA_COUNTER, plain.to_list())
+            from_list(sealed.concat(tag_for(keys, hash_key, words, extra.to_list(), sealed)))
+
+
+-- The bytes that `seal` was given, or None when the tag is not theirs. Nothing of
+-- them is worked out until the tag is known to be right.
+pure func open(key: AesKey, nonce: Nonce, extra: Bytes, sealed: Bytes) -> Option[Bytes]:
+    match key:
+        Expanded(keys, hash_key):
+            words = nonce_words(nonce.to_bytes())
+            count = sealed.length() - TAG_BYTES
+
+            if count < 0:
+                None
+            else:
+                content = sealed
+                    .to_list()
+                    .slice(0, count)
+
+                tag = tag_for(keys, hash_key, words, extra.to_list(), content)
+
+                if from_list(tag).same_bytes(sealed.slice(count, sealed.length())):
+                    Some(from_list(stream_xor(keys, words, DATA_COUNTER, content)))
+                else:
+                    None
