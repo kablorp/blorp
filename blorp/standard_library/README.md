@@ -1778,10 +1778,12 @@ Anything else strict RFC 9112 refuses is refused.
 
 `Limits` sets how far the reader goes: `method_bytes` (501), `target_bytes` (414),
 `header_section_bytes` (431; it counts the empty line before the request line, and
-each trailer section), `body_bytes` (413; 0 allows no content) and
+each trailer section), `header_fields` (431: the fields in one header, trailer or
+interim section, 100 by default, which a client's responses must keep to as well; 0
+allows none), `body_bytes` (413; 0 allows no content) and
 `chunk_line_bytes` (400: a chunk's size digits and extensions together, up to the
 CR; 1,024 by default). `DEFAULT_LIMITS` allows a request line of 8,000 bytes, a 16
-KiB header section and 1 MiB of content; change one limit with
+KiB header section of 100 fields and 1 MiB of content; change one limit with
 `{ DEFAULT_LIMITS | body_bytes = 10_000_000 }`, and pass the same limits to both
 steps. The body step checks a limit as bytes arrive; the head step, and the body step
 for a trailer section, when the parse runs (above). A limit below 0 acts as 0. A chunk
@@ -1793,9 +1795,11 @@ section 6.5.1); the reader returns them as read.
 
 #### Writing a response
 
-`write_response` turns a `Response` (a `Status`, fields and the body) into the bytes of
-an HTTP/1.1 response to the request an `Exchange` describes: the request's head, whether
-its content was read (`body_read`), and whether the server is closing (`closing`). The
+`write_response` turns a `Response` (a `Status`, fields and the body) into a
+`WrittenResponse`, the `head` and the `content` of an HTTP/1.1 response to the request
+an `Exchange` describes; the content is the response's body as framed. Send the head,
+then the content: kept apart, the content is not copied to follow the head. An `Exchange` holds the request's head, whether its
+content was read (`body_read`), and whether the server is closing (`closing`). The
 server sends the bytes, and closes the connection when `keeps_connection(exchange)`
 is False. `now` is the current time, written as the `date` field, or None for a
 server without a clock, which must not write one (RFC 9110, section 6.6.1).
@@ -1857,7 +1861,8 @@ pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> O
                 content_read = content_read + part.length()
             Complete(End(_), _):
                 exchange = { head = head, body_read = True, closing = False }
-                result = Some(respond(head).write_response(exchange, None))
+                written = respond(head).write_response(exchange, None)
+                result = Some(written.head + written.content)
                 reading = False
             Incomplete:
                 reading = False
@@ -1889,7 +1894,7 @@ way; and a request without `Host` gives
 
 | Function | Result |
 | --- | --- |
-| `response.write_response(exchange, now)` | `Bytes`: a final response, status line, `date` (when `now` is `Some`), the response's fields, the framing fields, an empty line and the content |
+| `response.write_response(exchange, now)` | `WrittenResponse`: a final response's `head` (status line, `date` when `now` is `Some`, the response's fields, the framing fields and an empty line) and its `content`, which is empty for `HEAD`, 204, 205 and 304 |
 | `rejection.write_rejection(now)` | `Bytes`: the rejection's `response_status`, no content, `content-length: 0` and `connection: close`, for any method; the server closes after sending it, and logs `"${rejection}"` |
 | `CONTINUE_RESPONSE` | `Bytes`: `HTTP/1.1 100 Continue` and an empty line, for a request whose `expects_continue` is True, before its content is read |
 | `exchange.keeps_connection()` | `Bool`: the request allows it, its content was read or it had none, and the server is not `closing` |
@@ -2013,9 +2018,14 @@ function runs on each connection; it reads each request whole with `network/http
 calls `answer` once per request, writes the response, and keeps the connection
 open for the next request when HTTP allows, including a pipelined one.
 
-**Not yet for untrusted clients:** serve only clients you trust, such as on
-loopback, until a review that attacks the server has passed. A hostile client may
-cost the server more time and memory than its settings suggest.
+**Clients you do not trust.** The settings bound what one client can hold. A
+connection keeps its place for at most `request_timeout` until a request is whole,
+its first request included; `idle_timeout` between requests; and `send_timeout` for
+a response it does not read; then half a second while the server closes. A client
+that keeps sending valid requests keeps its place, and nothing limits the connections
+from one address. So choose `limit` from memory (below), lower `idle_timeout` to what
+your clients need, and when clients may be hostile, put the server behind a reverse
+proxy that buffers whole requests and caps the connections from each address.
 
 ```blorp
 import:
@@ -2055,12 +2065,17 @@ second signal ends it at once.
 - **Settings** are a record, changed by record update:
   `{ DEFAULT_SERVER_SETTINGS | idle_timeout = seconds(5) }`. `idle_timeout` is how long
   a kept connection waits for its next request's first byte, `request_timeout` how
-  long a request may take to arrive (one deadline for its head and body together),
+  long a request may take to arrive (one deadline for its head and body together; for
+  a connection's first request it starts at the accept, so a client that sends nothing
+  holds its place for `request_timeout`, not `idle_timeout`),
   `send_timeout` how long one response's send may take, `limits` how large a request
   may be, and `on_rejection` is called with each refused request, after its answer.
-- **Memory:** a connection can hold a whole request, so the worst case is the serving
-  `limit` times `limits.header_section_bytes + limits.body_bytes`: about 1 GiB at a
-  `limit` of 1,000 with `DEFAULT_LIMITS`. Choose the two together.
+- **Memory:** a connection that holds a whole request can use up to about 64 KB of
+  its own, three times `limits.header_section_bytes` for its head, twice
+  `limits.body_bytes` while its body arrives, and 192 KiB of pipelined requests not
+  yet read: about 2.4 MB with `DEFAULT_LIMITS`, so about 2.4 GB at a `limit` of 1,000.
+  The response `answer` makes comes on top. Choose `limit` from the memory the server
+  can spare: `connection_ceiling()` bounds threads and descriptors, not memory.
 - **A refused request** gets the status its `Rejection` names, such as 413 for a
   body over `limits.body_bytes`, with `connection: close`. A request that times out
   or is cut off mid-way is closed with no answer.

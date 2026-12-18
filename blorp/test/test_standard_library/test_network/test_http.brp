@@ -39,6 +39,7 @@ import:
             WhitespaceBeforeColon,
             InvalidFieldValue,
             HeaderSectionTooLarge,
+            TooManyFields,
             InvalidContentLength,
             RepeatedContentLength,
             ConflictingLengths,
@@ -77,6 +78,7 @@ import:
         to_field,
         keeps_connection,
         write_response,
+        WrittenResponse,
         write_rejection,
         CONTINUE_RESPONSE,
         to_http_date,
@@ -382,6 +384,7 @@ private pure func test_every_rejection_maps_to_its_status() -> Bool:
         (InvalidMessage(WhitespaceBeforeColon), 400),
         (InvalidMessage(InvalidFieldValue), 400),
         (InvalidMessage(HeaderSectionTooLarge), 431),
+        (InvalidMessage(TooManyFields), 431),
         (MissingHost, 400),
         (RepeatedHost, 400),
         (InvalidHost, 400),
@@ -996,6 +999,7 @@ private pure func test_the_largest_limits_do_not_wrap() -> Bool:
         method_bytes = int_max,
         target_bytes = int_max,
         header_section_bytes = int_max,
+        header_fields = int_max,
         body_bytes = int_max,
         chunk_line_bytes = int_max
     }
@@ -1579,6 +1583,118 @@ private pure func test_a_trailer_section_is_limited_like_a_header_section() -> B
         )
 
 
+private pure func field_lines(count: Int) -> String:
+    repeated_text("X: y\r\n", count)
+
+
+private pure func test_a_header_section_may_hold_header_fields_fields_and_no_more() -> Bool:
+    -- The request's own `Host` counts, so Host and two others are three fields.
+    three: Limits = { DEFAULT_LIMITS | header_fields = 3 }
+    at_limit = get(field_lines(2))
+    one_over = get(field_lines(3))
+
+    (head_with(at_limit, three).contains("used="))
+        .and(head_with(one_over, three) == "rejected 431")
+        .and(refusal_of_with(one_over, three) == Some(InvalidMessage(TooManyFields)))
+        .and(head_with(get(""), { DEFAULT_LIMITS | header_fields = 0 }) == "rejected 431")
+        .and(head_with(get(""), { DEFAULT_LIMITS | header_fields = 1 }).contains("used="))
+        .and(head_with(get(""), { DEFAULT_LIMITS | header_fields = 0 - 5 }) == "rejected 431")
+        .and(head_with(get(field_lines(100)), DEFAULT_LIMITS) == "rejected 431")
+        .and(head_with(get(field_lines(99)), DEFAULT_LIMITS).contains("used="))
+        .and(
+            (
+                "${MessageFault.TooManyFields}"
+                == "the header section has more fields than the limit: send fewer fields, or raise header_fields"
+            )
+        )
+
+
+private pure func refusal_of_with(text: String, limits: Limits) -> Option[Rejection]:
+    match (
+        text
+            .to_bytes()
+            .read_request_head(0, 0, False, limits)
+    ):
+        Rejected(rejection): Some(rejection)
+        _: None
+
+
+private pure func test_a_trailer_section_and_a_response_head_are_limited_in_fields_too() -> Bool:
+    two: Limits = { DEFAULT_LIMITS | header_fields = 2 }
+    none: Limits = { DEFAULT_LIMITS | header_fields = 0 }
+    too_many = Some(ResponseFault.InvalidMessage(TooManyFields))
+    interim = "HTTP/1.1 102 Processing\r\nA: b\r\n\r\n"
+    final = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+    (refusal_in(Chunked, "0\r\nA: b\r\nC: d\r\n\r\n", two) == None)
+        .and(refusal_in(Chunked, "0\r\nA: b\r\nC: d\r\nE: f\r\n\r\n", two) == Some(TooManyFields))
+        .and(refusal_in(Chunked, "0\r\nA: b\r\n\r\n", none) == Some(TooManyFields))
+        .and(refusal_in(Chunked, "0\r\n\r\n", none) == None)
+        .and(reply_fault(GET, "HTTP/1.1 200 OK\r\nA: b\r\nContent-Length: 0\r\n\r\n", two) == None)
+        .and(
+            (
+                reply_fault(
+                    GET,
+                    "HTTP/1.1 200 OK\r\nA: b\r\nC: d\r\nContent-Length: 0\r\n\r\n",
+                    two
+                )
+                == too_many
+            )
+        )
+        .and(reply_fault(GET, "${interim}${final}", two) == None)
+        .and(reply_fault(GET, "${interim}${final}", none) == too_many)
+
+
+private pure func test_a_written_response_keeps_its_content_apart_from_its_head() -> Bool:
+    get_content = "hello".to_bytes()
+    ok: Response = { status = OK, fields = [], body = get_content }
+    no_content: Response = { status = NO_CONTENT, fields = [], body = get_content }
+    not_modified: Response = { status = NOT_MODIFIED, fields = [], body = get_content }
+    reset: Response = { status = RESET_CONTENT, fields = [], body = get_content }
+
+    match (
+        exchange_of("GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False),
+        exchange_of("HEAD / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False)
+    ):
+        (Some(get_exchange), Some(head_exchange)):
+            from_get = ok.write_response(get_exchange, None)
+            from_head = ok.write_response(head_exchange, None)
+
+            (text_of(from_get.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+                .and(from_get.content == get_content)
+                .and(text_of(from_head.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+                .and(from_head.content.is_empty())
+                .and(
+                    (
+                        text_of(no_content.write_response(get_exchange, None).head)
+                        == "HTTP/1.1 204 No Content\r\n\r\n"
+                    )
+                )
+                .and(
+                    no_content
+                        .write_response(get_exchange, None).content
+                        .is_empty()
+                )
+                .and(
+                    (
+                        text_of(not_modified.write_response(get_exchange, None).head)
+                        == "HTTP/1.1 304 Not Modified\r\n\r\n"
+                    )
+                )
+                .and(
+                    not_modified
+                        .write_response(get_exchange, None).content
+                        .is_empty()
+                )
+                .and(
+                    reset
+                        .write_response(get_exchange, None).content
+                        .is_empty()
+                )
+        _:
+            False
+
+
 private pure func test_the_body_step_gives_the_same_result_one_byte_at_a_time() -> Bool:
     full = "4;foo=bar\r\nWiki\r\n5\r\npedia\r\n0\r\nExpires: Never\r\n\r\n"
     zero = "0;x=y\r\nA: b\r\nC: d\r\n\r\n"
@@ -2107,6 +2223,11 @@ private pure func text_of(data: Bytes) -> String:
         .get_or("<not UTF-8>")
 
 
+-- The head and the content of a written response, as the wire carries them.
+private pure func on_the_wire(written: WrittenResponse) -> Bytes:
+    written.head + written.content
+
+
 private pure func exchange_of(request: Bytes, body_read: Bool, closing: Bool) -> Option[Exchange]:
     match request.read_request_head(0, 0, False, DEFAULT_LIMITS):
         Complete(head, _): Some({ head = head, body_read = body_read, closing = closing })
@@ -2121,8 +2242,14 @@ private pure func written_for(
     now: Option[Instant]
 ) -> String:
     match exchange_of(request.to_bytes(), body_read, closing):
-        Some(exchange): text_of(response.write_response(exchange, now))
-        None: "no head in [${request}]"
+        Some(exchange):
+            text_of(
+                response
+                    .write_response(exchange, now)
+                    .on_the_wire()
+            )
+        None:
+            "no head in [${request}]"
 
 
 -- A case whose request's content was read and whose server keeps connections.
@@ -2561,7 +2688,12 @@ private pure func copied_fields_reply(request: String) -> String:
     match exchange_of(request.to_bytes(), True, False):
         Some(exchange):
             copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
-            text_of(copy.write_response(exchange, None))
+
+            text_of(
+                copy
+                    .write_response(exchange, None)
+                    .on_the_wire()
+            )
         None:
             "no head in [${request}]"
 
@@ -2598,7 +2730,13 @@ private pure func test_a_request_field_with_obs_text_is_written_back_as_its_byte
     match exchange_of(request, True, False):
         Some(exchange):
             copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
-            copy.write_response(exchange, None) == expected
+
+            (
+                copy
+                    .write_response(exchange, None)
+                    .on_the_wire()
+                == expected
+            )
         None:
             False
 
@@ -2758,6 +2896,10 @@ private pure func test_a_rejection_writes_its_status_with_no_content_and_close()
             InvalidMessage(HeaderSectionTooLarge),
             "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
+        (
+            InvalidMessage(TooManyFields),
+            "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
         (MissingHost, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
         (
             RepeatedHost,
@@ -2855,7 +2997,13 @@ pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> O
                 content_read = content_read + part.length()
             Complete(End(_), _):
                 exchange: Exchange = { head = head, body_read = True, closing = False }
-                result = Some(respond(head).write_response(exchange, None))
+
+                result = Some(
+                    respond(head)
+                        .write_response(exchange, None)
+                        .on_the_wire()
+                )
+
                 reading = False
             Incomplete:
                 reading = False
@@ -3726,6 +3874,18 @@ TESTS: TestSuite = {
             test_persistence_follows_the_version_and_connection
         ),
         ("empty list elements are skipped", test_empty_list_elements_are_skipped),
+        (
+            "a header section may hold header_fields fields and no more",
+            test_a_header_section_may_hold_header_fields_fields_and_no_more
+        ),
+        (
+            "a trailer section and a response head are limited in fields too",
+            test_a_trailer_section_and_a_response_head_are_limited_in_fields_too
+        ),
+        (
+            "a written response keeps its content apart from its head",
+            test_a_written_response_keeps_its_content_apart_from_its_head
+        ),
         (
             "the header section limit is checked at its bound",
             test_the_header_section_limit_is_checked_at_its_bound

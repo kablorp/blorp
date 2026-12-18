@@ -11,7 +11,12 @@
  *   trailers      chunked content and its trailer fields, sent a byte per write, are read to their end, and so is
  *                 the next request on that connection;
  *   malformed     a malformed request line is answered 400, the connection closes, and the server reports the rejection;
- *   idle          a connection that sends nothing is closed, with no response;
+ *   slow start    a connection that sends nothing is closed, with no response, at the server's request timeout (one
+ *                 second), not at its idle timeout (three);
+ *   burst         2,000 requests sent in one stream, from a child so that the replies are read as they come, are
+ *                 answered in order and in full;
+ *   large         content longer than the server sends with its head arrives whole, and the reply to a request sent
+ *                 after it on the connection follows it;
  *   clean close   clients that close after one reply leave the server serving the next;
  *   closing       once the server reports that it is answering a request for SLOW_PATH, SIGTERM cancels its serve,
  *                 and that request is answered with `connection: close`, and the connection closes.
@@ -56,7 +61,16 @@ enum {
     DATE_MOST = 64,
     /* How much older than the client's clock a reply's date may be: the time from the server writing the reply to
        the client reading its head, which takes milliseconds, and is far below this on any machine the tests run on. */
-    DATE_SLACK_SECONDS = 5
+    DATE_SLACK_SECONDS = 5,
+    /* The server closes a connection that sent nothing after one second (its request timeout), and after three if
+       it waited its idle timeout instead: this is between, with a margin of a second each way. */
+    SLOW_START_MOST_MILLISECONDS = 2000,
+    SLOW_START_LEAST_MILLISECONDS = 500,
+    MILLISECONDS_PER_SECOND = 1000,
+    BURST_REQUESTS = 2000,
+    /* The content the server answers LARGE_PATH with: more than the 16 KiB it sends with its head. */
+    LARGE_BYTES = 100000,
+    LARGE_FILL = 'x'
 };
 
 /* The server's limit on content is 64 bytes: this is the length that is over it. */
@@ -67,6 +81,7 @@ enum {
 #define GET_REQUEST "GET / HTTP/1.1\r\n" HOST_LINE "\r\n"
 /* The server answers this path only once its serve is cancelled. */
 #define SLOW_PATH "/slow"
+#define LARGE_PATH "/large"
 #define CLOSING_FIELD "\r\nconnection: close\r\n"
 
 static pid_t server = -1;
@@ -142,11 +157,13 @@ struct reply {
     size_t content_length;
 };
 
-static const char *header_end(const struct reader *reader) {
-    for (size_t at = 0; at + 4 <= reader->held; at++)
-        if (memcmp(reader->bytes + at, "\r\n\r\n", 4) == 0) return reader->bytes + at;
+/* Where the first `\r\n\r\n` of `held` bytes starts, or NULL. */
+static const char *head_end_in(const char *bytes, size_t held) {
+    for (size_t at = 0; at + 4 <= held; at++)
+        if (memcmp(bytes + at, "\r\n\r\n", 4) == 0) return bytes + at;
     return NULL;
 }
+static const char *header_end(const struct reader *reader) { return head_end_in(reader->bytes, reader->held); }
 /* Where the bytes from `head` to `end` hold `text`, ignoring case, or NULL. */
 static const char *find_text(const char *head, const char *end, const char *text) {
     const size_t length = strlen(text);
@@ -362,13 +379,98 @@ static void malformed_check(void) {
     printf("malformed: a malformed request line was answered 400, the connection closed, and the server reported it\n");
 }
 
-static void idle_check(void) {
+static long milliseconds_now(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) fail("clock_gettime");
+    return (long)now.tv_sec * MILLISECONDS_PER_SECOND + now.tv_nsec / (1000 * 1000);
+}
+
+static void slow_start_check(void) {
     const int client = connected();
     struct reader reader;
     start_reading(&reader, client);
-    expect_close(&reader, "idle");
+    const long started = milliseconds_now();
+    expect_close(&reader, "slow start");
+    const long waited = milliseconds_now() - started;
+    if (waited > SLOW_START_MOST_MILLISECONDS || waited < SLOW_START_LEAST_MILLISECONDS) {
+        char got[STATUS_MOST];
+        snprintf(got, sizeof got, "a close after %ld milliseconds", waited);
+        fail_expecting("slow start", "a close at the request timeout, about 1000 milliseconds", got);
+    }
     close_client(client);
-    printf("idle: a connection that sent nothing was closed without a response\n");
+    printf("slow start: a connection that sent nothing was closed at the request timeout, not the idle timeout\n");
+}
+
+/* Sends every request of the burst in one stream and ends with the stream's last byte. It runs in a child, so that
+   a server that has not read everything yet, while it waits for us to read its replies, cannot stop the sending. */
+static void send_burst(int client) {
+    char request[CONTENT_MOST];
+    for (int index = 0; index < BURST_REQUESTS; index++) {
+        char content[16];
+        snprintf(content, sizeof content, "%04d", index);
+        post_request(request, sizeof request, content);
+        send_text(client, request);
+    }
+}
+
+static void burst_check(void) {
+    const int client = connected();
+    const pid_t sender = fork();
+    if (sender < 0) fail("fork");
+    if (sender == 0) {
+        send_burst(client);
+        _exit(0);
+    }
+    struct reader reader;
+    start_reading(&reader, client);
+    for (int index = 0; index < BURST_REQUESTS; index++) {
+        char content[16];
+        snprintf(content, sizeof content, "%04d", index);
+        expect_reply(&reader, "burst", OK_STATUS, content);
+    }
+    int status = 0;
+    while (waitpid(sender, &status, 0) < 0)
+        if (errno != EINTR) fail("waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail_because("burst: the sender failed");
+    close_client(client);
+    printf("burst: %d pipelined requests in one write were answered in order and in full\n", BURST_REQUESTS);
+}
+
+static void large_check(void) {
+    static char bytes[LARGE_BYTES + REPLY_MOST];
+    const int client = connected();
+    send_text(client, "GET " LARGE_PATH " HTTP/1.1\r\n" HOST_LINE "\r\n" GET_REQUEST);
+    size_t held = 0;
+    const char *end = NULL;
+    size_t reply_length = 0;
+    while (end == NULL || held < reply_length) {
+        if (held == sizeof bytes) fail_expecting("large", "a reply that fits", "a longer one");
+        const ssize_t got = recv(client, bytes + held, sizeof bytes - held, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) fail_expecting("large", "bytes", "nothing in time");
+        if (got < 0) fail("recv");
+        if (got == 0) fail_expecting("large", "the whole content", "the connection closing first");
+        held += (size_t)got;
+        if (end == NULL && (end = head_end_in(bytes, held)) != NULL)
+            reply_length = (size_t)(end - bytes) + 4 + declared_length(bytes, end);
+    }
+    if (strncmp(bytes, OK_STATUS "\r\n", strlen(OK_STATUS) + 2) != 0) fail_expecting("large", OK_STATUS, "another status");
+    char date[DATE_MOST];
+    if (!date_value(bytes, end, date, sizeof date, "large")) fail_expecting("large", "a date", "none");
+    if (!is_recent_date(date, time(NULL))) fail_expecting("large", "the date it was sent", date);
+    const size_t head_length = (size_t)(end - bytes) + 4;
+    if (reply_length - head_length != LARGE_BYTES) fail_expecting("large", "content-length: 100000", "another length");
+    for (size_t at = head_length; at < reply_length; at++)
+        if (bytes[at] != LARGE_FILL) fail_expecting("large", "content of x", "another byte");
+    /* What arrived after the large reply is the start of the next one. */
+    struct reader reader;
+    start_reading(&reader, client);
+    if (held - reply_length > sizeof reader.bytes) fail_expecting("large", "a short next reply", "a long one");
+    memcpy(reader.bytes, bytes + reply_length, held - reply_length);
+    reader.held = held - reply_length;
+    expect_reply(&reader, "large, next", OK_STATUS, ANSWER);
+    close_client(client);
+    printf("large: content longer than the head's send arrived whole, and the next reply followed it\n");
 }
 
 static void clean_close_check(void) {
@@ -474,7 +576,9 @@ int main(int argc, char **argv) {
     one_byte_check();
     trailers_check();
     malformed_check();
-    idle_check();
+    slow_start_check();
+    burst_check();
+    large_check();
     clean_close_check();
     closing_check();
 

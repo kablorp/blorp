@@ -17,7 +17,8 @@ import:
         Reading(Read, Refused, DeadlinePassed, CutOff),
         read_body,
         receive_plainly,
-        receive_until_read
+        receive_until_read,
+        unread_from
     network/http:
         Limits,
         DEFAULT_LIMITS,
@@ -30,7 +31,8 @@ import:
         read_request_head,
         CONTINUE_RESPONSE,
         write_rejection,
-        write_response
+        write_response,
+        WrittenResponse
     network/ip_address: IpAddress
     network/tcp:
         Connection,
@@ -63,8 +65,9 @@ record ServerSettings {
     -- How long a kept connection may wait for its next request's first byte.
     idle_timeout: Duration,
     -- How long a request may take to arrive, from when the server starts reading
-    -- it (its first byte, or the end of the previous response for one already
-    -- buffered) to its last byte.
+    -- it to its last byte: for a connection's first request, from its accept; for a
+    -- later one, from its first byte, or from the end of the previous response when
+    -- it is already buffered.
     request_timeout: Duration,
     -- How long one response's send may take.
     send_timeout: Duration,
@@ -91,6 +94,13 @@ DEFAULT_SERVER_SETTINGS: ServerSettings = {
 private LINGER_TIMEOUT: Duration = milliseconds(500)
 
 
+-- The most content a response sends with its head, as one piece. Below it a second
+-- send costs more than the copy: sending every response in two took the server 5.6%
+-- more CPU per kept-alive GET. Above it, the content is not copied, so a slow reader
+-- of a large response holds one copy of it, not two.
+private JOINED_CONTENT_BYTES: Int = 16_384
+
+
 ---
 The handler that serves HTTP/1.1 on each connection, calling `answer` once per
 request. Pass it to `serve_at` or `serve`.
@@ -102,11 +112,15 @@ pure func http_handler(
     func(connection: Connection) -> Void: exchange(connection, settings, answer)
 
 
--- What a connection does after one request.
+-- What a connection does next.
 private union Next:
-    -- The response was sent and the connection stays open; these are the bytes
-    -- after the request, which may be the start of a pipelined one.
-    KeepOpen(Bytes)
+    -- Just accepted: the first request must arrive whole, its first byte included,
+    -- within `request_timeout` of now (Go's `ReadHeaderTimeout`), so that a client
+    -- that sends nothing holds a place for no longer than a slow one does.
+    Opened
+    -- The response was sent and the connection stays open. The bytes of the buffer
+    -- from the offset on, if any, start the next request, which may be pipelined.
+    KeepOpen(Bytes, Int)
     Close
 
 
@@ -115,12 +129,16 @@ private func exchange(
     settings: ServerSettings,
     answer: (Request) -> Response
 ) -> Void:
-    var next = Next.KeepOpen(from_list([]))
+    var next = Next.Opened
 
     while stays_open(next):
         next = match next:
-            KeepOpen(buffered): serve_request(connection, settings, answer, buffered)
-            Close: Close
+            Opened:
+                serve_first_request(connection, settings, answer)
+            KeepOpen(buffered, start):
+                serve_next_request(connection, settings, answer, buffered, start)
+            Close:
+                Close
 
     connection.finish_sending()
     connection.discard_input(LINGER_TIMEOUT)
@@ -128,42 +146,66 @@ private func exchange(
 
 private pure func stays_open(next: Next) -> Bool:
     match next:
-        KeepOpen(_): True
+        Opened: True
+        KeepOpen(_, _): True
         Close: False
 
 
--- Reads one request, answers it, and says whether the connection stays open.
-private func serve_request(
+-- Reads a connection's first request, which must arrive within `request_timeout`.
+private func serve_first_request(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response
+) -> Next:
+    deadline = elapsed() + settings.request_timeout
+
+    match receive_first(connection, settings.request_timeout):
+        Some(bytes): serve_head(connection, settings, answer, bytes, 0, deadline)
+        None: Close
+
+
+-- Reads a kept connection's next request: from the bytes already buffered, or else
+-- from the first chunk to arrive within `idle_timeout`.
+private func serve_next_request(
     connection: Connection,
     settings: ServerSettings,
     answer: (Request) -> Response,
-    buffered: Bytes
+    buffered: Bytes,
+    start: Int
 ) -> Next:
-    match first_bytes(connection, settings.idle_timeout, buffered):
-        Some(bytes):
-            deadline = elapsed() + settings.request_timeout
-            serve_head(connection, settings, answer, bytes, deadline)
-        None:
-            Close
-
-
--- The bytes of the next request: those already buffered, or else the first chunk
--- to arrive within `idle_timeout`. None when the connection is idle, the client
--- closed it, or the task was cancelled.
-private func first_bytes(
-    connection: Connection,
-    idle_timeout: Duration,
-    buffered: Bytes
-) -> Option[Bytes]:
-    if buffered.is_empty():
-        match receive(connection, idle_timeout):
-            Ok(Received.Chunk(data)): Some(data)
-            Ok(Received.NothingYet): None
-            Ok(Received.EndOfInput): None
-            Ok(Received.Cancelled): None
-            Err(_): None
+    if start < buffered.length():
+        serve_head(
+            connection,
+            settings,
+            answer,
+            buffered,
+            start,
+            elapsed() + settings.request_timeout
+        )
     else:
-        Some(buffered)
+        match receive_first(connection, settings.idle_timeout):
+            Some(bytes):
+                serve_head(
+                    connection,
+                    settings,
+                    answer,
+                    bytes,
+                    0,
+                    elapsed() + settings.request_timeout
+                )
+            None:
+                Close
+
+
+-- The first chunk to arrive within `timeout`. None when none does, the client
+-- closed the connection, or the task was cancelled.
+private func receive_first(connection: Connection, timeout: Duration) -> Option[Bytes]:
+    match receive(connection, timeout):
+        Ok(Received.Chunk(data)): Some(data)
+        Ok(Received.NothingYet): None
+        Ok(Received.EndOfInput): None
+        Ok(Received.Cancelled): None
+        Err(_): None
 
 
 private func serve_head(
@@ -171,21 +213,22 @@ private func serve_head(
     settings: ServerSettings,
     answer: (Request) -> Response,
     received: Bytes,
+    start: Int,
     deadline: Duration
 ) -> Next:
     head_step = pure func(
         bytes: Bytes,
-        start: Int,
+        head_start: Int,
         previous: Int
     ) -> ReadOutcome[RequestHead, Rejection]:
-        read_request_head(bytes, start, previous, False, settings.limits)
+        read_request_head(bytes, head_start, previous, False, settings.limits)
 
     more = func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
         connection,
         left
     )
 
-    match receive_until_read(more, void, received, 0, deadline, head_step):
+    match receive_until_read(more, void, received, start, deadline, head_step):
         Ok((_, Read(head, buffer, after))):
             serve_body(connection, settings, answer, head, buffer, after, deadline)
         Ok((_, Refused(rejection))):
@@ -267,14 +310,40 @@ private func respond(
     received: Bytes,
     after: Int
 ) -> Next:
+    -- What is unread is kept now, so that a large request's buffer is not held
+    -- through `answer` and the send.
+    (kept, start) = unread_from(received, after)
     response = answer({ head = head, body = body, peer = connection.peer_address() })
     state: Exchange = { head = head, body_read = True, closing = cancelled() }
 
-    match send(connection, write_response(response, state, Some(now())), settings.send_timeout):
+    match send_response(
+        connection,
+        write_response(response, state, Some(now())),
+        settings.send_timeout
+    ):
         Ok(_):
             if keeps_connection(state):
-                KeepOpen(received.slice(after, received.length()))
+                KeepOpen(kept, start)
             else:
                 Close
         Err(_):
             Close
+
+
+-- Sends the response within `timeout` in all: content up to `JOINED_CONTENT_BYTES` in
+-- one send with the head, and larger content in a send of its own, so that it is not
+-- copied to follow the head. A send that has no time left is `TimedOut` once the
+-- socket will not take its bytes at once.
+private func send_response(
+    connection: Connection,
+    written: WrittenResponse,
+    timeout: Duration
+) -> Result[Void, ConnectionError]:
+    if written.content.length() <= JOINED_CONTENT_BYTES:
+        send(connection, written.head + written.content, timeout)
+    else:
+        deadline = elapsed() + timeout
+
+        match send(connection, written.head, timeout):
+            Ok(_): send(connection, written.content, deadline - elapsed())
+            Err(failure): Err(failure)

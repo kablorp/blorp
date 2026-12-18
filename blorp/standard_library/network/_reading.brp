@@ -100,8 +100,20 @@ func receive_until_read(
             )
 
 
--- How far into its buffer `read_body` reads before it drops what it has read: 128 KiB.
+-- How far into a buffer a connection reads before it drops what it has read: 128 KiB.
 private BUFFER_TRIM_BYTES: Int = 131_072
+
+
+---
+The bytes of `buffer` from `offset`, as a buffer and the offset to read on from: the
+same buffer while `offset` is at most 128 KiB, and past that a copy of what follows
+it, so that a connection does not keep what it has read.
+---
+pure func unread_from(buffer: Bytes, offset: Int) -> (Bytes, Int):
+    if offset > BUFFER_TRIM_BYTES:
+        (buffer.slice(offset, buffer.length()), 0)
+    else:
+        (buffer, offset)
 
 
 ---
@@ -142,16 +154,21 @@ func read_body(
         match receive_until_read(receive, state, buffer, offset, deadline, part_step):
             Ok((next, Read(Content(data), grown, next_offset))):
                 state = next
-                body = body + data
 
-                if next_offset > BUFFER_TRIM_BYTES:
-                    -- Bytes already read are dropped, so that a body that arrives in
-                    -- parts of little content cannot make the buffer outgrow the limit.
-                    buffer = grown.slice(next_offset, grown.length())
-                    offset = 0
+                -- The first part is the body itself: appending it to the empty body
+                -- would copy it.
+                body = if body.is_empty():
+                    data
                 else:
-                    buffer = grown
-                    offset = next_offset
+                    body + data
+
+                -- Bytes already read are dropped, so that a body that arrives in
+                -- parts of little content cannot make the buffer outgrow the limit.
+                -- A tuple binding cannot assign the loop's vars, so the pair is matched.
+                match unread_from(grown, next_offset):
+                    (unread, unread_offset):
+                        buffer = unread
+                        offset = unread_offset
             Ok((next, Read(End(_), grown, next_offset))):
                 outcome = Some(Ok((next, Read(body, grown, next_offset))))
                 break

@@ -172,6 +172,10 @@ record Limits {
     -- each interim response and the header section. Larger is 431 (RFC 6585,
     -- section 5).
     header_section_bytes: Int,
+    -- The fields in one header or trailer section; more is 431 for a request (RFC 6585,
+    -- section 5), as Apache's `LimitRequestFields`. A parsed field costs memory beyond
+    -- its bytes, so the count is limited as well as the size. 0 allows none.
+    header_fields: Int,
     -- All content; more is 413 (RFC 9110, section 15.5.14). 0 allows no content.
     body_bytes: Int,
     -- One chunk's size line, from its first digit to the CR: the size digits, leading
@@ -182,11 +186,12 @@ record Limits {
 
 
 -- The request line of at least 8,000 octets that section 3 recommends supporting, a
--- header section of 16 KiB, and a megabyte of content.
+-- header section of 16 KiB and 100 fields, and a megabyte of content.
 DEFAULT_LIMITS: Limits = {
     method_bytes = 32,
     target_bytes = 8_000,
     header_section_bytes = 16_384,
+    header_fields = 100,
     body_bytes = 1_048_576,
     chunk_line_bytes = 1_024
 }
@@ -210,6 +215,7 @@ fixed union MessageFault:
     WhitespaceBeforeColon
     InvalidFieldValue
     HeaderSectionTooLarge
+    TooManyFields
     InvalidContentLength
     RepeatedContentLength
     ConflictingLengths
@@ -293,6 +299,8 @@ implements Stringable for MessageFault:
                 "a field value holds a control character: only tab and printable characters are allowed"
             HeaderSectionTooLarge:
                 "the header section is larger than the limit: send fewer or shorter fields, or raise header_section_bytes"
+            TooManyFields:
+                "the header section has more fields than the limit: send fewer fields, or raise header_fields"
             InvalidContentLength:
                 "invalid Content-Length: it is one number written in digits"
             RepeatedContentLength:
@@ -1068,11 +1076,13 @@ private pure func field_line_at(
 -- `first_blank` is the fault for whitespace that starts the first line, which cannot
 -- continue a field. Later, whitespace is a fold (section 5.2): `reads_folds` reads it
 -- as one space, as a client must, and otherwise it is `FoldedLine`, which a server
--- refuses.
+-- refuses. A section of more than `most_fields` fields is `TooManyFields`, refused
+-- before the field that passes the count is kept.
 private pure func field_section(
     received: Bytes,
     start: Int,
     bound: Bound,
+    most_fields: Int,
     first_blank: MessageFault,
     reads_folds: Bool
 ) -> Result[Section, Halt]:
@@ -1088,6 +1098,10 @@ private pure func field_section(
 
         match received.field_line_at(position, bound, blank_fault, reads_folds):
             Ok(Line(field, next)):
+                if fields.length() >= most_fields:
+                    failure = Some(Refused(TooManyFields))
+                    break
+
                 fields = fields.append(field)
                 position = next
             Ok(SectionEnd(next)):
@@ -1357,7 +1371,7 @@ private pure func head_of(
     bound: Bound = Limited(offset_after(line.end, section_bytes - (line_start - start)))
 
     section ?= received
-        .field_section(line.end, bound, WhitespaceBeforeField, False)
+        .field_section(line.end, bound, limits.header_fields.max(0), WhitespaceBeforeField, False)
         .map_err(in_request)
 
     host ?= values_of(section.fields, "host")
@@ -1695,10 +1709,11 @@ private pure func chunk_data_part(
 private pure func trailer_part(
     received: Bytes,
     start: Int,
-    section_bytes: Int
+    section_bytes: Int,
+    most_fields: Int
 ) -> Result[(BodyPart, Int), Halt]:
     bound: Bound = Limited(offset_after(start, section_bytes))
-    section ?= received.field_section(start, bound, FoldedLine, False)
+    section ?= received.field_section(start, bound, most_fields, FoldedLine, False)
 
     Ok((End(section.fields), section.end))
 
@@ -1727,7 +1742,7 @@ private pure func chunked_part(
             previously_received,
             offset_after(data_start - start, section_bytes)
         ):
-            received.trailer_part(data_start, section_bytes)
+            received.trailer_part(data_start, section_bytes, limits.header_fields.max(0))
         else:
             Err(MoreBytes)
     else:
@@ -1943,6 +1958,7 @@ private pure func message_status(fault: MessageFault) -> Status:
         WhitespaceBeforeColon: BAD_REQUEST
         InvalidFieldValue: BAD_REQUEST
         HeaderSectionTooLarge: REQUEST_HEADER_FIELDS_TOO_LARGE
+        TooManyFields: REQUEST_HEADER_FIELDS_TOO_LARGE
         InvalidContentLength: BAD_REQUEST
         RepeatedContentLength: BAD_REQUEST
         ConflictingLengths: BAD_REQUEST
@@ -2005,8 +2021,7 @@ private record Message {
     -- The `content-length` to write, if any.
     length: Option[Int],
     -- The `connection` option to write, if any.
-    connection: Option[String],
-    content: Bytes
+    connection: Option[String]
 }
 
 
@@ -2160,10 +2175,10 @@ pure func to_http_date(moment: Instant) -> String:
     "${name}, ${zero_padded(on.day(), 2)} ${month_name} ${zero_padded(on.year(), 4)} ${time_text} GMT"
 
 
--- The message's bytes (RFC 9112, section 4): the status line, the `date` when there is a
--- clock, the caller's fields but the owned ones, then the framing fields, the empty
--- line and the content.
-private pure func message_bytes(message: Message, now: Option[Instant]) -> Bytes:
+-- The message's head (RFC 9112, section 4): the status line, the `date` when there is a
+-- clock, the caller's fields but the owned ones, then the framing fields and the empty
+-- line.
+private pure func head_bytes(message: Message, now: Option[Instant]) -> Bytes:
     phrase = reason_phrase(message.status.code)
     var written = "HTTP/1.1 ${message.status.code} ${phrase}\r\n".to_bytes()
 
@@ -2187,7 +2202,7 @@ private pure func message_bytes(message: Message, now: Option[Instant]) -> Bytes
         Some(option): written = written + field_line("connection", option)
         None: written = written
 
-    written + CRLF + message.content
+    written + CRLF
 
 
 -- The `connection` field to write: `close` when the connection will not be kept, and
@@ -2217,22 +2232,38 @@ private pure func framed_content(code: Int, method: Method, body: Bytes) -> (Opt
 
 
 ---
-The bytes of a final response to the request `exchange` describes. `now` is the
-current time, or None for a server without a clock.
+A final response as written: its head, from the status line through the empty line, and
+the content to send after it, which is empty for a `HEAD` request and for 204, 205 and
+304. Send the head, then the content; kept apart, the content is not copied.
 ---
-pure func write_response(response: Response, exchange: Exchange, now: Option[Instant]) -> Bytes:
+record WrittenResponse {
+    head: Bytes,
+    content: Bytes
+}
+
+
+---
+A final response to the request `exchange` describes, written. `now` is the current
+time, or None for a server without a clock.
+---
+pure func write_response(
+    response: Response,
+    exchange: Exchange,
+    now: Option[Instant]
+) -> WrittenResponse:
     (length, content) = framed_content(response.status.code, exchange.head.method, response.body)
 
-    message_bytes(
+    head = head_bytes(
         {
             status = response.status,
             fields = response.fields,
             length = length,
-            connection = connection_option(exchange),
-            content = content
+            connection = connection_option(exchange)
         },
         now
     )
+
+    { head = head, content = content }
 
 
 ---
@@ -2241,13 +2272,12 @@ content, and `connection: close`. The server closes the connection after sending
 them, and logs `"${rejection}"`.
 ---
 pure func write_rejection(rejection: Rejection, now: Option[Instant]) -> Bytes:
-    message_bytes(
+    head_bytes(
         {
             status = response_status(rejection),
             fields = [],
             length = Some(0),
-            connection = Some("close"),
-            content = NO_BYTES
+            connection = Some("close")
         },
         now
     )
@@ -2461,7 +2491,8 @@ private pure func response_framing(
 private pure func interim_end(
     received: Bytes,
     start: Int,
-    bound: Bound
+    bound: Bound,
+    most_fields: Int
 ) -> Result[Option[Int], ResponseHalt]:
     line ?= received
         .status_line_at(start, bound)
@@ -2471,7 +2502,7 @@ private pure func interim_end(
         Err(RefusedResponse(UnexpectedUpgrade))
     else if line.code < FIRST_FINAL_STATUS:
         received
-            .field_section(line.end, bound, WhitespaceBeforeField, True)
+            .field_section(line.end, bound, most_fields, WhitespaceBeforeField, True)
             .map_err(in_response)
             .map(pure func(section: Section) -> Option[Int]: Some(section.end))
     else:
@@ -2482,13 +2513,14 @@ private pure func interim_end(
 private pure func final_response_start(
     received: Bytes,
     start: Int,
-    bound: Bound
+    bound: Bound,
+    most_fields: Int
 ) -> Result[Int, ResponseHalt]:
     var position = start
     var failure: Option[ResponseHalt] = None
 
     while True:
-        match received.interim_end(position, bound):
+        match received.interim_end(position, bound, most_fields):
             Ok(Some(end)):
                 position = end
             Ok(None):
@@ -2511,14 +2543,14 @@ private pure func final_head_of(
     limits: Limits
 ) -> Result[(ResponseHead, Int), ResponseHalt]:
     bound: Bound = Limited(offset_after(start, limits.header_section_bytes.max(0)))
-    final_start ?= received.final_response_start(start, bound)
+    final_start ?= received.final_response_start(start, bound, limits.header_fields.max(0))
 
     line ?= received
         .status_line_at(final_start, bound)
         .map_err(in_response)
 
     section ?= received
-        .field_section(line.end, bound, WhitespaceBeforeField, True)
+        .field_section(line.end, bound, limits.header_fields.max(0), WhitespaceBeforeField, True)
         .map_err(in_response)
 
     framing ?= response_framing(

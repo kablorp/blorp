@@ -564,8 +564,13 @@ done.
   - **N3b done:** `serve` races in `first:` on a lent listener, under a
     process-wide `connection_ceiling()`, and a handler fiber that cannot be
     made closes its connection instead of aborting (the plan's N3b record).
-  - **Next:** a review that attacks the server, before it is called fit for
-    untrusted clients.
+  - **N5c done:** a review attacked the server, and N5c fixed what it found:
+    pipelining that copied per request, memory per connection, a first request
+    that waited `idle_timeout`, and a copy of each response's body. The README
+    now says how to serve clients the server does not trust (the plan's "The
+    server's attack review").
+  - **Next:** nothing in this plan is due; landing 8 waits for a workload that
+    needs it.
 
 - **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It

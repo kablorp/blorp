@@ -15,7 +15,9 @@ then N4's `wait_for_termination` ("N4's results"). Revision 6 brings the
 rest up to date with what has landed since, and N5b added the response's
 `date` with it ("N5b's results"). N3b finished N3: `serve` races in
 `first:` on a lent listener, under a process-wide ceiling ("N3b's
-results"). Next: a review that attacks the server ("Landings", "Order").
+results"). A review then attacked the server, and N5c fixed what it found,
+so the README now says how to serve clients it does not trust ("The
+server's attack review"). No landing of this plan is due ("Order").
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -1757,6 +1759,7 @@ typing rules.
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
 | N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
 | N5b | the response's `date`, through `network/_clock.brp` (§7) | N5 | +20 (+40); +10 (actual) | +40 (+80); +39 (actual) |
+| N5c | the attack review's fixes: pipelined requests read from an offset, `header_fields`, a body copied once, the first request's deadline from the accept, and a large response's content sent on its own ("The server's attack review") | N3b, N5b | +70 (+120); +118 (actual) | +200 (+320); +284 (actual) |
 | 8 | readiness I/O, only if NW7 says so | SN1, N3 | `CONCURRENCY_PLAN.md`'s own | |
 
 **N3 is split** (coordinator correction, 2026-12-11). N3 became N3a, which is
@@ -1805,6 +1808,10 @@ AGENTS.md, passing one stops the landing for a growth audit.
 - **N4's test ceiling** (Keith, 2026-12-14): +380 to +690, for the C
   signal driver, since no harness run can signal a running program, the pty
   cases and the fixture without a terminal scope ("N4's results").
+- **N5c's production ceiling,** coordinator correction (2026-12-18): +110
+  to +120. Joining content of up to 16 KiB to its head, which the
+  throughput measurement called for, brought N5c to +118 ("The server's
+  attack review").
 - **N3b's production ceiling** (Keith, 2026-12-18, "Accept both"): +700
   to +850, when N3b measured +845. The growth audit found the capture
   diagnostic's forms and the Linux readers, cgroups included ("N3b's
@@ -1819,13 +1826,10 @@ whose native goes through the same phases.
   exist, though nothing cancels them before 5f.
 - **N3a** needs N2 and 5g. **N3b** is done ("N3b's results").
 - **N5b** is done ("N5b's results").
-- **Before untrusted clients,** now that N3b and N5b are done, a review
-  attacks `http_server` through `serve`, as HTTP client landing 4's review
-  attacked the client. Its brief carries what that review found: work that
-  reads again what has arrived at every arrival (trailer fields, interim
-  responses), clients that send slowly, and memory per connection at the
-  limits. Until it passes, the README says the server is not for untrusted
-  clients; N5b added that line.
+- **The attack review** is done, and N5c fixed what it found ("The
+  server's attack review"). The README now says how to serve clients the
+  server does not trust, in place of N5b's line that it was not for them.
+- **Landing 8** waits for a workload that needs it (NW7).
 - **N4** waits for 5e, and for N3 only for its e2e test.
 
 **No seed rotation.** `src` imports none of `ip_address`, `tcp`,
@@ -1874,6 +1878,98 @@ importers:
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**The server's attack review** (2026-12-18), on `faba1ad5c`, and **N5c**,
+which fixed what it found.
+- **The review** (Opus) attacked `http_server` through `serve` as HTTP
+  client landing 4's review attacked the client, with clients written in
+  C, on macOS arm64 and in Docker on Linux arm64. It ran ASan, UBSan and
+  strict leak checking for aborts, and `-O2` for cost. Its probes and
+  report were scratch files, outside the repository.
+- **What held:**
+  - no abort, memory error or leak, through 73 malformed requests, resets
+    and half-closes at every stage, floods past `limit` and a lowered
+    ceiling, and SIGTERM under load;
+  - all 44 request-smuggling forms were refused, or accepted only where
+    RFC 9112 requires;
+  - a head, its fields and trailers sent a byte at a time cost CPU in
+    proportion, 15 to 20 µs a byte, most of it the helper thread that
+    each receive wakes;
+  - every wait within a request ended at its timeout and the 0.5 s
+    linger.
+- **What it found,** each fixed by N5c:
+  - **B1, a blocker: pipelining.** `respond` sliced the rest of the buffer
+    after each request, a copy of up to 64 KiB per request, so the cost
+    was quadratic within a receive. 2,000 pipelined `GET`s took 2,959 M
+    instructions, and eight such clients raised another client's median
+    wait from 0.23 to 0.9 ms. Now `KeepOpen` carries the buffer and an
+    offset, and `_reading.brp`'s `unread_from` drops what was read only
+    past 128 KiB: 644 M, about 0.3 M per request at 2,000 and at 16,000.
+    The other client's wait is 0.21 to 0.23 ms.
+  - **S1: memory per connection.** 3,270 tiny fields in 16 KiB took
+    657 KB, a body was copied twice, and the buffer stayed alive through
+    `answer`. Now `Limits.header_fields` (100, as Apache's
+    `LimitRequestFields`) refuses one more field in any header or trailer
+    section with `TooManyFields`, 431; `read_body` takes a first part as
+    the body; and `respond` drops a large buffer before `answer`. The
+    largest head now takes 49 KB on macOS and 64 KB on Linux, and with a
+    held 1 MiB body 1.48 MB, from 1.91 (Linux 1.08, from 1.70). At the
+    defaults and a `limit` of 1,000 that is about 1.1 GB on Linux and
+    1.5 GB on macOS (2.2 GB by peak heap), from 1.7 to 1.9 GB. At
+    `connection_ceiling()` it is still far past any machine's memory
+    (71 GB on Linux), so the README gives the formula and says to choose
+    `limit` from memory.
+  - **S2: the first request waited `idle_timeout`.** A client that sent
+    nothing held its place 60.5 s at the defaults, and 90.5 s with one byte
+    sent just before the idle timeout. Now a connection's first request
+    has `request_timeout` from the accept, as Go's `ReadHeaderTimeout`
+    sets. With the timeouts scaled to 2 s and 3 s, both cases hold the
+    place 2.2 s, from 3.2 and 5.0.
+  - **S3: every response copied its body,** and held the copy until its
+    send ended. 1,000 clients that never read an 8 MiB response took the
+    server to 2.4 GB on macOS and 3.9 GB on Linux. Now `write_response`
+    gives a `WrittenResponse`, the head and the content apart, and the
+    server sends content over 16 KiB on its own: 43 MB and 28 MB.
+- **Not fixed,** the review's nits:
+  - a chunk's size line is checked again at each arrival, about 2 µs more
+    each with a 1 KiB line: linear, and bounded by `chunk_line_bytes`;
+  - a client that sends a valid request within each `idle_timeout` keeps
+    its place, with no cap on requests per connection, which the README
+    says;
+  - an HTTP/1.0 request in origin form without `Host` is refused 400,
+    since `network/http` needs an authority for the target URL.
+- **Joined sends.** Every response sent in two cost the server 5.6% more
+  CPU per kept-alive `GET`: 47.1 against 44.6 µs, medians of five runs of
+  10,000 on loopback. Content up to 16 KiB (`JOINED_CONTENT_BYTES`) now
+  goes with its head in one send: 44.9 µs. Allocations per kept-alive
+  `GET` are 117, from 116.
+- **Tests:**
+  - `test_http.brp`: `header_fields` at and past the limit in a request
+    head, a trailer section, a response head and an interim response, and
+    at 0; `write_response`'s head and content for `GET`, `HEAD`, 204, 205
+    and 304. The field-count tests were checked to fail without the
+    count.
+  - `http_clients.c`:
+    - `slow start`: a connection that sends nothing is closed at the
+      request timeout (1 s), not the idle timeout (3 s). It failed before
+      the fix.
+    - `burst`: 2,000 pipelined `POST`s are answered in order.
+    - `large`: a 100,000-byte response arrives whole, with the next reply
+      after it. It fails when the separate send is dropped.
+- **The review's probes, rerun on N5c,** closed B1, S2 and S3, and S1 but
+  for the ceiling, which the README answers. The sanitizer runs were clean
+  on both platforms, the 431 path included.
+- **Lines,** against `faba1ad5c`: production +118 (estimate +70, ceiling
+  +110, corrected to +120), and tests +284 (estimate +200, ceiling +320).
+- **One review** (Sonnet): 0 blockers, 1 should-fix and 5 nits. The
+  README's memory formula now names and adds each term, and three nits were
+  taken. Two were declined: `serve_next_request` calls `serve_head` in two
+  arms, and `send_response` matches where `?=` cannot go, inside an `if`.
+  - **The client** keeps to `header_fields` too: a response head of more
+    than 100 fields is refused, which the README says.
+- **Cost:** library files only. The e2e server fixture compiles with
+  745,436 allocations, from 736,823 with the old library (+1.2%), under
+  its ceiling of 808,045.
 
 **N3b's results** (2026-12-18): the rest of N3, on `4e760dc76`. Two
 workers built it at once, one the checking and one the runtime, and it

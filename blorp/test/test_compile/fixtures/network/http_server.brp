@@ -2,16 +2,18 @@
 -- a loopback port the system chooses, writes `port N` to standard error, which is
 -- not buffered, for fixtures/network/http_clients.c to read, and serves HTTP/1.1
 -- on each connection: a POST gets its own content back, a GET of SLOW_PATH gets
--- `answer` only once the serve is cancelled, and anything else gets `answer` at
--- once. The limits are small so that the tests send little: 64 bytes of content,
--- and a connection that is idle for 200 milliseconds is closed. A refused request
+-- `answer` only once the serve is cancelled, a GET of LARGE_PATH gets LARGE_BYTES
+-- of content, and anything else gets `answer` at once. The limits are small so that the tests send little: 64 bytes of content,
+-- a request that is not whole a second after its connection was accepted is closed,
+-- and a kept connection is closed after three seconds without a request. A refused request
 -- is reported on standard error as `rejected: ` and the rejection, after its
 -- answer is sent. SIGTERM ends the other branch of a `first:` block, which
 -- cancels the serve, so the program drains its connections and returns.
 import:
-    bytes: Bytes, to_bytes
+    bytes: Bytes, from_list, to_bytes
     console/output: print_error
     first: First(Finished, Timeout)
+    list: repeat
     network/http: DEFAULT_LIMITS, OK, POST, Rejection, Response
     network/http_server: DEFAULT_SERVER_SETTINGS, Request, ServerSettings, http_handler
     network/ip_address: IpAddress, LOOPBACK_IPV4
@@ -24,13 +26,26 @@ private ANSWER: String = "the answer\n"
 
 private BODY_BYTES_LIMIT: Int = 64
 
-private IDLE_TIMEOUT_MS: Int = 200
+-- Three times REQUEST_TIMEOUT_MS, so that http_clients.c can tell which one closed a
+-- connection that sent nothing.
+private IDLE_TIMEOUT_MS: Int = 3_000
+
+private REQUEST_TIMEOUT_MS: Int = 1_000
 
 private HANDLERS: Int = 8
 
 -- A request for this path is still being answered when the clients send
 -- SIGTERM, so its response is the one a closing server sends.
 private SLOW_PATH: String = "/slow"
+
+-- A GET of this path is answered with LARGE_BYTES of LARGE_FILL: more content than
+-- the server sends with its head, so it goes in a send of its own.
+private LARGE_PATH: String = "/large"
+
+private LARGE_BYTES: Int = 100_000
+
+-- `x`.
+private LARGE_FILL: UInt8 = 120
 
 -- Longer than http_clients.c's alarm, so only the serve's cancel ends the sleep.
 private SLOW_SECONDS: Int = 60
@@ -41,6 +56,8 @@ func answer(request: Request) -> Response:
         request.body
     else if request.head.target.path == SLOW_PATH:
         answer_slowly()
+    else if request.head.target.path == LARGE_PATH:
+        from_list(repeat(LARGE_FILL, LARGE_BYTES))
     else:
         ANSWER.to_bytes()
 
@@ -63,6 +80,7 @@ func serve_http(listener: Listener) -> Result[Void, ListenError]:
     settings: ServerSettings = { DEFAULT_SERVER_SETTINGS |
         limits = { DEFAULT_LIMITS | body_bytes = BODY_BYTES_LIMIT },
         idle_timeout = milliseconds(IDLE_TIMEOUT_MS),
+        request_timeout = milliseconds(REQUEST_TIMEOUT_MS),
         on_rejection = report_rejection
     }
 
