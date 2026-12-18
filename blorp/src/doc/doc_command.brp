@@ -5,12 +5,12 @@ is lexed and parsed on its own, so code that does not type-check still has
 documentation.
 ---
 import:
-    bool: and, not
+    bool: and, not, or
     files/entry: entry_kind
     files/read: ReadError, read_text
     json: Json(Null, Boolean, Number, Text, Array, Object), integer, render
     list: repeat
-    path: Path, normalize, to_path
+    path: Path, is_within, join, normalize, parent, to_path
     ../common/analysis/load/load:
         EMBEDDED_LIBRARY_FILES,
         EMBEDDED_PACKAGE_FILES,
@@ -40,6 +40,7 @@ import:
     ../common/syntax/names: PROGRAM_NAMES, name_spelling
     ../common/syntax/parse:
         ImportOrigin(RelativeImport, LibraryImport),
+        ImportSelection(NamedSelection, ConstructorSelection, MethodsSelection),
         ParsedImport,
         ParsedModuleContents,
         module_contents,
@@ -47,6 +48,7 @@ import:
     ../common/syntax/positions: line_index, line_of
     ../common/syntax/source: ModuleKind(UserModule), ROOT_MODULE_ID, SourceInputs, module_source
     ../common/syntax/syntax:
+        Comment,
         Diagnostic,
         Diagnostics,
         LexFailure,
@@ -54,6 +56,7 @@ import:
         WrittenName,
         diagnostic,
         singleton_diagnostic
+    ./links: has_scheme, markdown_links
 
 
 record DocRequest {
@@ -237,7 +240,11 @@ record DocumentedModule {
     text: String,
     -- As each import writes its module.
     imports: List[String],
-    documentation: ModuleDocumentation
+    -- The declarations its imports name, as written.
+    imported_names: List[String],
+    documentation: ModuleDocumentation,
+    -- Every block, from its opening fence to its closing one.
+    blocks: List[Span]
 }
 
 
@@ -254,6 +261,13 @@ private pure func import_spelling(contents: ParsedModuleContents, request: Parse
         RelativeImport(parents): "${repeat("../", parents).join("")}${path}"
 
 
+-- The declaration an import names: a function, a constant or a type, or the
+-- type whose variants or methods it brings.
+private pure func selected(selection: ImportSelection) -> WrittenName:
+    match selection:
+        NamedSelection(name) | ConstructorSelection(name, _) | MethodsSelection(name, _): name
+
+
 -- `for_importers` leaves out what other modules cannot see.
 pure func documented(
     name: String,
@@ -268,6 +282,18 @@ pure func documented(
 
     parsed ?= lexed.parse_module(ROOT_MODULE_ID)
     contents = parsed.module_contents()
+    var imported_names: List[String] = []
+
+    -- Every name's span came from lexing `text`, so each slice is in range.
+    for request in contents.imports:
+        for selection in request.symbols:
+            imported = selected(selection).span
+
+            imported_names = imported_names.append(
+                text
+                    .byte_slice(imported.start, imported.end)
+                    .get_or("")
+            )
 
     Ok({
         name = name,
@@ -275,7 +301,11 @@ pure func documented(
         imports = contents.imports.map(
             pure func(request) -> String: contents.import_spelling(request)
         ),
-        documentation = lexed.module_documentation(contents, for_importers)
+        imported_names = imported_names,
+        documentation = lexed.module_documentation(contents, for_importers),
+        blocks = lexed.comments
+            .filter(pure func(comment: Comment) -> Bool: comment.documentation)
+            .map(pure func(comment: Comment) -> Span: comment.span)
     })
 
 
@@ -449,18 +479,113 @@ pure func documentation_json(modules: List[Json]) -> String:
     render(Object({ "version" => Number(integer(JSON_VERSION)), "modules" => Array(modules) }))
 
 
--- What --check reports in a module: each block that describes nothing.
-pure func documentation_problems(module: DocumentedModule) -> List[Diagnostic]:
-    module.documentation.unattached.map(pure func(unattached) -> Diagnostic:
-        help = match unattached.declaration_below:
-            Some(name):
-                line = line_of(module.text.line_index(), name.span.start) + 1
-                "remove the blank lines between this block and `${module.spelled(name)}` on line ${line}"
-            None:
-                "put it directly above the declaration it describes, or write it as -- comments"
+-- What a link's destination points at. Module files are named as imports
+-- name them, so a link into code needs no percent-decoding.
+private union LinkTarget:
+    -- `#name`: in a block a declaration, in a README a heading.
+    Fragment(String)
+    -- A relative path to a module, and perhaps `#` and one of its declarations.
+    IntoCode(String, Option[String])
+    -- A URL, another page or a folder: never checked or fetched.
+    Elsewhere
 
-        diagnostic(unattached.block, "this documentation block describes nothing", help)
+
+private pure func link_target(destination: String) -> LinkTarget:
+    (path, fragment) = match destination.split_once("#"):
+        Some((before, after)): (before, Some(after))
+        None: (destination, None)
+
+    match (path.is_empty(), fragment):
+        (True, Some(name)):
+            Fragment(name)
+        _:
+            -- `./pricing.brp#` links to the module, as `./pricing.brp` does.
+            declaration: Option[String] = if fragment == Some(""):
+                None
+            else:
+                fragment
+
+            if and(path.ends_with(".${SOURCE_EXTENSION}"), not(destination.has_scheme())):
+                IntoCode(path, declaration)
+            else:
+                Elsewhere
+
+
+private pure func declared_names(module: DocumentedModule) -> List[String]:
+    module.documentation.declarations.map(
+        pure func(row: WrittenDeclaration) -> String: module.spelled(row.name)
     )
+
+
+-- Each link in a block that --check reports: a `#` that names nothing its
+-- module declares or imports, and a path, since a block names a declaration
+-- by `#` alone.
+private pure func block_link_problems(module: DocumentedModule) -> List[Diagnostic]:
+    names = module
+        .declared_names()
+        .concat(module.imported_names)
+
+    var found: List[Diagnostic] = []
+
+    for block in module.blocks:
+        -- As `module_documentation` reads a block: its opening fence's line,
+        -- its text, then its closing fence's line. The span came from lexing
+        -- this text, so the slice is in range.
+        lines = module.text
+            .byte_slice(block.start, block.end)
+            .get_or("")
+            .split("\n")
+
+        match lines:
+            [fence, ...rest]:
+                start = block.start + fence.byte_length() + 1
+
+                body = rest
+                    .take(rest.length() - 1)
+                    .join("\n")
+
+                for link in body.markdown_links():
+                    span = { block | start = start + link.start, end = start + link.end }
+
+                    match link.destination.link_target():
+                        Fragment(name):
+                            if not(names.contains(name)):
+                                message = "`#${name}` names nothing this module declares or imports"
+                                help = "check its spelling, or import it from the module that declares it"
+                                found = found.append(diagnostic(span, message, help))
+                        IntoCode(_, declaration):
+                            help = match declaration:
+                                Some(name):
+                                    "write #${name}"
+                                None:
+                                    "write # and the name of a declaration this module declares or imports"
+
+                            message = "a documentation block links to a declaration by # alone, never to a file"
+                            found = found.append(diagnostic(span, message, help))
+                        Elsewhere:
+                            void
+            []:
+                void
+
+    found
+
+
+-- What --check reports in a module, in written order: each block that
+-- describes nothing, and each link in a block that points nowhere.
+pure func documentation_problems(module: DocumentedModule) -> List[Diagnostic]:
+    module.documentation.unattached
+        .map(pure func(unattached) -> Diagnostic:
+            help = match unattached.declaration_below:
+                Some(name):
+                    line = line_of(module.text.line_index(), name.span.start) + 1
+                    "remove the blank lines between this block and `${module.spelled(name)}` on line ${line}"
+                None:
+                    "put it directly above the declaration it describes, or write it as -- comments"
+
+            diagnostic(unattached.block, "this documentation block describes nothing", help)
+        )
+        .concat(module.block_link_problems())
+        .sort_by(pure func(found: Diagnostic) -> Int: found.span.start)
 
 
 -- What --undocumented lists in a module: the module, then each declaration
@@ -676,6 +801,97 @@ private func is_a_path_here(written: String) -> Bool:
         .or("${written}.${SOURCE_EXTENSION}".exists())
 
 
+-- A folder's documentation page.
+private FOLDER_PAGE: String = "README.md"
+
+
+-- Whether `path`'s last component is a folder's page.
+private pure func is_folder_page(path: Path) -> Bool:
+    "/${path}".ends_with("/${FOLDER_PAGE}")
+
+
+-- Prints what --check and --undocumented found in the file read from `path`,
+-- and gives its status.
+private func reported_findings(path: String, text: String, found: List[Diagnostic]) -> Int:
+    match found:
+        []: 0
+        [first, ...remaining]: reported(path, text, { first = first, remaining = remaining })
+
+
+-- What --check reports about a README's link into code at `span`: a path
+-- that leaves the README's folder, a file it cannot read, or a declaration
+-- that module does not have.
+private func code_link_problems(
+    span: Span,
+    folder: Path,
+    written: String,
+    declaration: Option[String]
+) -> List[Diagnostic]:
+    unreadable = "link to a module below this folder, by its path from the README"
+
+    match written.to_path():
+        Err(error):
+            [diagnostic(span, "`${written}` cannot be read: ${error}", unreadable)]
+        Ok(relative):
+            module_file = folder
+                .join(relative)
+                .normalize()
+
+            if or(relative.is_absolute(), not(module_file.is_within(folder.normalize()))):
+                message = "`${written}` is outside this README's folder"
+
+                [
+                    diagnostic(
+                        span,
+                        message,
+                        "a folder's README links only into its folder and below"
+                    )
+                ]
+            else:
+                match module_file.read_text():
+                    Err(error):
+                        [diagnostic(span, "`${written}` cannot be read: ${error}", unreadable)]
+                    Ok(module_text):
+                        -- A module that does not parse is reported where the
+                        -- walk reads it, since it is below the README.
+                        match (declaration, documented(written, module_text, False)):
+                            (Some(wanted), Ok(module)):
+                                declared = module.declared_names()
+
+                                if declared.contains(wanted):
+                                    []
+                                else:
+                                    message = "`${written}` declares no `${wanted}`"
+                                    help = "link to one of its declarations by its current name"
+                                    [diagnostic(span, message, help)]
+                            _:
+                                []
+
+
+-- Reports what --check finds in the README read from `page`: its links into
+-- code. Its other links, to headings, pages and URLs, are left alone.
+private func check_page(page: Path, text: String) -> Int:
+    folder = page.parent()
+    var found: List[Diagnostic] = []
+
+    for link in text.markdown_links():
+        match link.destination.link_target():
+            IntoCode(written, declaration):
+                span: Span = {
+                    source = module_source(ROOT_MODULE_ID),
+                    start = link.start,
+                    end = link.end
+                }
+
+                found = found.concat(span.code_link_problems(folder, written, declaration))
+            Fragment(_) | Elsewhere:
+                void
+
+    page
+        .to_string()
+        .reported_findings(text, found)
+
+
 -- Whether --check or --undocumented replaces the pages.
 private pure func checks(request: DocRequest) -> Bool:
     request.check.or(request.undocumented)
@@ -696,11 +912,7 @@ private func check_module(request: DocRequest, path: String, text: String) -> In
             if request.undocumented:
                 found = found.concat(module.undocumented(request.with_private))
 
-            match found:
-                []:
-                    0
-                [first, ...remaining]:
-                    reported(path, text, { first = first, remaining = remaining })
+            path.reported_findings(text, found)
 
 
 -- What a NAME names: a module by its name, the path it is read from and its
@@ -800,17 +1012,23 @@ private func named_module(
             Err(printed(Err(usage)))
 
 
--- Checks your file at `written`, or each one below your folder there, or
--- gives the status after saying why it cannot.
+-- Checks your file at `written`, or each one below your folder there, with
+-- --check each folder's README too, or gives the status after saying why it
+-- cannot.
 private func check_below(request: DocRequest, written: String) -> Result[Int, Int]:
     roots ?= normalized_paths([written]).or_usage()
-    walk ?= walk_sources(roots, [], is_source).or_usage()
+
+    wanted = pure func(path: Path) -> Bool:
+        or(path.is_source(), and(request.check, path.is_folder_page()))
+
+    walk ?= walk_sources(roots, [], wanted).or_usage()
     var status = walk.report_unreadable()
 
     for path in walk.files:
-        checked = match path.read_text():
-            Ok(text): request.check_module(path.to_string(), text)
-            Err(error): could_not_read(path.to_string(), error)
+        checked = match (path.read_text(), path.is_folder_page()):
+            (Ok(text), True): path.check_page(text)
+            (Ok(text), False): request.check_module(path.to_string(), text)
+            (Err(error), _): could_not_read(path.to_string(), error)
 
         status = status.max(checked)
 

@@ -4,7 +4,9 @@ Status: proposed on 2026-12-17, against main `a88134b29`. "Settled" holds
 Keith's choices. Landing 1 landed as `ff965b13f` on 2026-12-17 (see "Landing 1
 results"), and landing 2 as `4e760dc76` the same day (see "Landing 2
 results"). Landings 3 and 4 landed on 2026-12-18 (see "Landing 3 results"
-and "Landing 4 results").
+and "Landing 4 results"). Landing 5 is split: 5a, the link finder and
+checked links, landed on 2026-12-18 (see "Landing 5a results"), and 5b,
+folder pages, is next.
 
 ## Problem
 
@@ -312,9 +314,9 @@ Returns the [`Bytes`](#Bytes) that were read.
 
 A moved file keeps its links, since its imports say where each name comes
 from. In a README `#usage` stays a heading link; in a block `#` always names a
-declaration. Other links are left alone and never fetched. Links are found
-outside code spans and code blocks, without a full Markdown parser (see
-"Risks").
+declaration, one the module declares or imports. Other links are left alone
+and never fetched. Links are found as CommonMark 0.29 finds them, by a link
+finder rather than a full Markdown parser (see "Landing 5 growth audit").
 
 ### `--json`
 
@@ -531,7 +533,8 @@ changes there; the cost limits still hold.
 | 2 | `blorp doc`, types shown whole, library module text, README guidance | 765 (was 450); landed 764 |
 | 3 | `--check`, `--undocumented`, and settled 11 | 190 (was 150); landed 189 |
 | 4 | `--json` | 205 (was 150); landed 201 |
-| 5 | Folder pages and checked links | set by its spike |
+| 5a | The link finder, and `--check` of links in blocks and READMEs | 1,400 (finder 1,155, Keith, 2026-12-18); landed 1,388 |
+| 5b | Folder pages, and `folders` in the JSON | set before it starts |
 
 Later, when needed: analysis facts in the JSON, checked examples, HTML.
 
@@ -591,7 +594,7 @@ blorp/scripts/self-compile-cost a88134b29 HEAD --rounds 3
 - [x] Landing 3: `blorp doc --check ./standard_library` exits 0; a fixture with
       a block above `implements` exits 1 with its location.
 - [x] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
-- [ ] Landing 5: a fixture README with a link to a renamed function exits 1
+- [x] Landing 5a: a fixture README with a link to a renamed function exits 1
       under `--check`, naming the link's line and column.
 - [ ] Every landing: line ceiling met, cost within the limits above.
 
@@ -806,6 +809,130 @@ Landed on 2026-12-18, built on top of `94e4b254e`.
   every id comes from lexing the module, which a comment now says, as the
   parser's own spelling does. Nits fixed: the README says to check the status,
   the help reads "and --json shows them whole", a long line rewrapped.
+
+## Landing 5 spike
+
+Run on 2026-12-18, as "Finding links" under "Risks" asks: the link finder
+first, at most half a day, against a CommonMark renderer.
+
+- **The finder.** `src/doc/links.brp` (uncommitted to main; on
+  `claude/documentation-plan` only): `markdown_links(text)` returns each
+  link's `[` offset and destination as written. It follows block quotes with
+  lazy lines, list items by their content column, fenced and indented code,
+  ATX headings, setext underlines and thematic breaks, then inline code
+  spans, backslash escapes of punctuation, autolinks, titles, `<...>` and
+  parenthesised destinations, images, and links inside links.
+- **The oracle.** `commonmark` 0.9.1 for Python (a port of the reference
+  parser, already installed in a local virtualenv), comparing each file's
+  destinations in order after its own unescaping and URI normalising. Scripts
+  and cases are in the worktree's `blorp/build/scratch/spike5/`.
+- **The repository:** all 64 `.md` files and 1,006 `---` blocks agree: 323
+  links found, none missed and none extra. The blocks hold no link today, so
+  they test only that nothing else is found.
+- **Hand-written cases** (`tricky/`): titles, nested brackets, images around
+  links, code spans of several lengths, escapes, quotes with lazy lines,
+  nested lists, code in items and quotes, fences of both kinds, headings,
+  autolinks, destinations and titles across lines, tabs, CRLF and tables all
+  agree. A backslash before a space was taken as an escape; fixed. One case
+  differs: a link inside an HTML block, such as `<!-- [a](b) -->` or a `<div>`
+  block, is found, and CommonMark does not render it. Modelling HTML comments
+  and block-level tags would cost about 40 lines; no file here has one.
+- **Size: 736 lines against 400** (548 code, 37 comment, 151 blank). The main
+  loop is 169 lines and the named bytes about 45. Under 400 would mean
+  dropping list or quote tracking, titles or autolinks, and finding links
+  CommonMark does not, or missing some. By the plan's rule the spike stops
+  here for Keith's decision.
+
+## Landing 5 growth audit
+
+Keith accepted the finder at about 780 lines with HTML handled on 2026-12-18,
+from an estimate of 40 lines for HTML comments and block tags. Built and
+formatted, handling HTML as CommonMark does takes 1,155 lines:
+
+- **HTML blocks** of all seven kinds: script, pre and style; comments,
+  processing instructions, declarations and CDATA; 62 block tags; and any
+  whole tag alone on its line, which may not end a paragraph (150 lines).
+- **Raw HTML in a paragraph**: a comment, or a tag whose attributes hold
+  brackets, hides what looks like a link (157 lines, the tag grammar shared
+  with a tag alone on its line).
+- **Two faults the spike's cases missed**, now fixed and needed whatever is
+  chosen: a link across lines of a block quote, whose `>` markers are now
+  blanked out before inline text is read, and an escaped destination, such
+  as `./my\_file.brp`, which is now unescaped so that it can be checked.
+
+All 64 `.md` files and 1,007 blocks still agree with CommonMark (323 links),
+and so do the hand-written cases, which now cover every kind of HTML block,
+raw HTML in a paragraph, and links across quoted lines. With HTML blocks
+switched off, three of those files differ, so the comparison sees them.
+
+| Finder | Lines | Against CommonMark |
+| --- | --- | --- |
+| All of HTML (built) | 1,155 | agrees on every case |
+| HTML blocks, not raw HTML in a paragraph | about 990 | also finds links in inline comments and attributes, and in the lines after a tag alone on its line |
+| No HTML | about 805 | also finds links anywhere inside HTML |
+
+Without HTML the finder finds more links than CommonMark, never fewer, so
+`--check` would also check a link into code inside HTML, such as one in an
+HTML comment. Every choice leaves out link reference definitions (`[a]: url`)
+and the links that use them, which `--check` then does not check, and email
+autolinks, which never point into code. The link checks come to about 200
+lines more. The finder's own tests are written once the choice is made.
+
+Keith chose all of HTML on 2026-12-18. Landing 5 is split so that each half
+reviews on its own: 5a is the finder and the checks, with a ceiling of 1,400
+(the finder's 1,155 and about 245 for the checks), and 5b is folder pages.
+
+## Landing 5a results
+
+Landed on 2026-12-18, built on top of `46b07e411`.
+
+- **What it does.** `src/doc/links.brp` finds each inline link as CommonMark
+  0.29 does, HTML included. Under `--check`, a block's `#name` must name
+  something its module declares, at any visibility, or one of its imports
+  names; a link with a path in a block is reported with help `write #name`.
+  The walk also reads each folder's `README.md` and reports a link into code
+  (no scheme, a path ending `.brp`) that leaves the folder, names a file that
+  cannot be read, or names a declaration the module does not have. Headings,
+  pages and URLs are left alone, and so are reference links.
+- **What it found here.** `blorp doc --check ./blorp` reported five links in
+  `blorp/README.md` to fixtures merged into `all.brp` files on 2026-12-14,
+  and one in `standard_library/README.md` that left its folder; all six are
+  fixed. The rest of the repository's READMEs and blocks pass.
+- **Tests.** `test_links.brp` 5 (HTML, quoted lines, destinations, schemes),
+  `test_doc_command.brp` 16, `test_documentation.brp` 16,
+  `test_dependencies.brp` 15; a CLI case runs a README with a renamed
+  function, a link outside its folder, a missing file, an empty `#`, and
+  links left alone (logs `blorp/build/scratch/suites-*l5.log` in the
+  worktree). Oracle: with HTML blocks, blanking, unescaping and imported
+  names switched off at once, exactly the four matching tests failed
+  (`oracle-l5.log`); with the folder check switched off, only the CLI case
+  failed (`oracle-e2e-l5.log`). `make -C blorp test-e2e-platform` before
+  the review's fixes: 1023 passed, none failed (`e2e-platform-l5.log`);
+  after them, 1022 passed and the TLS race below failed
+  (`e2e-platform-review-l5.log`).
+- **Review** (code reviewer, 2026-12-18): no blocker or major; of 6 minors
+  and 3 nits, these were applied: the README says what is not decoded and
+  that variants are not targets, an empty `#` after a path links to the
+  module, and a scheme is 2 to 32 characters wherever the finder reads one.
+  Left: a README re-parses a module for each link into it (cheap at today's
+  sizes; group the links by module if READMEs grow), `code_link_problems`
+  nests one stage per level, an empty slice stands for one that cannot fail,
+  as in landings 3 and 4, and a symlink inside the folder is followed, since
+  `is_within` is lexical.
+- **Cost** (`blorp/scripts/self-compile-cost 46b07e411 f4015d131 --rounds
+  3`, on the final source, macOS arm64, samples in the worktree's
+  `blorp/build/self-compile-cost/46b07e411-f4015d131/`): fixed-input
+  allocations 19,431,553 and peak heap 267,937,950 bytes, both +0.0000%,
+  instructions +0.10% (median of 3; -0.18% before the review's fixes), C
+  identical (`0608e04c67b36cf5`); own source allocations +1.51%, peak heap
+  -0.73%, instructions +1.93%, for the 1,388 lines it adds.
+- **Lines: 1,388 net against 1,400**: `links.brp` 1,170, `doc_command.brp`
+  +218; tests +180.
+- **A flaky runtime test.** The TLS runtime's "waiters that give up as their
+  judgings answer free each record once" failed in two of four platform e2e
+  runs here (`tls_test.c:762`: the code was neither a timeout nor the
+  answer). This landing changes no runtime code, and that code has not
+  changed since `00d6b24be`.
 
 ## Reviews
 

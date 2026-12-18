@@ -77,8 +77,8 @@ directories that follow, and the total.
 prints the documentation of the library, packages and your own code as Markdown,
 or with `--json` as one JSON document ([Documentation](#documentation)).
 `--check` and `--undocumented` print no page: they report, as diagnostics,
-blocks that describe nothing and what has no documentation, and exit 1 when
-they report something. A usage error, such as a
+blocks that describe nothing, links that point nowhere and what has no
+documentation, and exit 1 when they report something. A usage error, such as a
 name that is not there, is 2; a module of yours that cannot be read is 3, and
 one that does not parse is 1, with its diagnostic. Every NAME is shown, and the
 status is the highest any of them had.
@@ -221,7 +221,7 @@ blorp/build/blorp doc url                               # a library module: its 
 blorp/build/blorp doc url.to_url                        # one declaration
 blorp/build/blorp doc ./src/orders/pricing              # your module; ./src/orders/pricing.brp also works
 blorp/build/blorp doc --private ./src/orders/pricing    # with its private declarations
-blorp/build/blorp doc --check ./src                     # blocks below src/ that describe nothing
+blorp/build/blorp doc --check ./src                     # blocks and links below src/ that point nowhere
 blorp/build/blorp doc --undocumented                    # what in this directory has no documentation
 blorp/build/blorp doc --json url ./src/orders/pricing   # the same facts as JSON, for tools
 ```
@@ -237,6 +237,22 @@ and a path written without `./` is shown with it.
 
 `--check` reports each block that describes nothing, with help that names the
 declaration when only blank lines separate them, the likeliest slip.
+
+`--check` also reads links, as a CommonMark renderer finds them: not in code
+or HTML. A block links with `#` alone to a declaration its module declares or
+imports, as in ``[`Bytes`](#Bytes)``; `--check` reports a `#` that names
+neither, and a link with a path, such as `./pricing.brp#final_price`, with the
+help `write #final_price`. It reads each folder's `README.md` too, the
+folder's page, which links into code with a path from the README to a module
+in its folder or below, and perhaps `#` and a declaration:
+`[pricing](./pricing.brp#final_price)`. `--check` reports such a link that
+leaves the folder, names a file it cannot read, or names a declaration that
+the module does not have. Other links, to headings, pages and URLs, are left
+alone and never fetched, as are reference links (`[text][label]` with a
+`[label]: destination` line), even into code. A link names a function,
+constant, type or trait, not a variant, field or method. Percent escapes such
+as `%2E` and character references such as `&#46;` are not decoded, so write a
+module's path as it is spelled.
 `--undocumented` lists each module and public declaration with no block, a
 work list for a person or an LLM; `--private` adds private declarations. Both
 read whole modules, every module below a folder, and with no NAME the current
@@ -300,8 +316,7 @@ func main() -> Int:
     0
 ```
 
-This is [`effects/hello.brp`](test/test_compile/fixtures/effects/hello.brp). It prints
-`Hello, World!` and exits 0.
+It prints `Hello, World!` and exits 0.
 
 A program has exactly one `main`, in its root file. It is not generic, takes
 no parameters or one `List[String]`, and returns `Int` or `Void`. An `Int`
@@ -412,11 +427,10 @@ func main() -> Int:
     answer()
 ```
 
-This is [`pure/calls.brp`](test/test_compile/fixtures/pure/calls.brp); it exits 1. A
-body is zero or more statements followed by a final expression, which is the
-result; there is no `return`. Declarations may appear in any order, calls pass
-exactly the declared number of arguments, and function names are unique
-within a module.
+It exits 1. A body is zero or more statements followed by a final expression,
+which is the result; there is no `return`. Declarations may appear in any
+order, calls pass exactly the declared number of arguments, and function names
+are unique within a module.
 
 A `pure func` may call only pure functions; a plain `func` may call either.
 Purity is declared and checked, never inferred, and every body is checked,
@@ -448,7 +462,7 @@ func main() -> Int:
     preserve()
 ```
 
-This is [`binding/basic.brp`](test/test_compile/fixtures/binding/basic.brp); it exits 1.
+It exits 1.
 `name = value` declares an immutable binding or reassigns an existing `var`,
 and is rejected for an existing immutable binding. `var name = value`
 declares a mutable one. `name: Type = value` always declares a new binding
@@ -529,7 +543,7 @@ bases 1 and -1 give a nonzero result. There is no `power_checked`. When a
 wrapped result would be wrong, call `int`'s `add_checked`, `subtract_checked`,
 `multiply_checked`, `divide_checked`, `remainder_checked` or `negate_checked`,
 which return `Result[Int, MathError]` (see the
-[checked fixture](test/test_compile/fixtures/arithmetic/checked.brp)). The
+[arithmetic fixtures](test/test_compile/fixtures/arithmetic/all.brp)). The
 prelude selects `MathError` by type name (so `MathError.Overflow` and
 `MathError.DivisionByZero` work without an import, and `"${error}"` formats it);
 bare `Overflow` and `DivisionByZero` require `_base: MathError(DivisionByZero, Overflow)`.
@@ -1167,7 +1181,7 @@ pointer to it. Every other union is stored inline, so `Option[Node]` above is
 an inline union holding a pointer. A record that contains itself, a List
 element and a callable are references, so a union that is recursive only
 through them, as `Form` is through `Call(String, List[Expr])` in the
-[tree fixture](test/test_compile/fixtures/recursive/tree.brp), is inline.
+[recursive fixtures](test/test_compile/fixtures/recursive/all.brp), is inline.
 Releasing a union value of any depth and shape uses bounded C stack, as a
 record's release does.
 

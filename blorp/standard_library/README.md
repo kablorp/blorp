@@ -2759,8 +2759,8 @@ result and returns 0, or 1 when a test failed, or with `run_suite_result`, which
 returns `TestCounts { passed, failed }`. Both require `Console` and print through
 `write_test_line`, which flushes each line, so a test that crashes leaves the results
 before it. `run_suite_with(suite, write_line)` requires no permissions of its own.
-See the
-[text suite](../test/test_common/test_utils/test_text.brp).
+The compiler's text suite, `blorp/test/test_common/test_utils/test_text.brp`, is
+one.
 
 ## Process execution
 

@@ -19,8 +19,11 @@ done.
     on 2026-12-18 in 189 lines, against a ceiling Keith raised from 150 to
     190. Landing 4 (`blorp doc --json`) landed on 2026-12-18 in 201 lines,
     against a ceiling Keith raised from 150 to 205.
-  - **Next:** landing 5, folder pages and checked links, whose ceiling its
-    spike sets.
+    Landing 5 is split. 5a, checked links, landed on 2026-12-18 in 1,388
+    lines against 1,400: a link finder that reads Markdown as CommonMark
+    does, HTML included (Keith's choice), and `--check` of links in blocks
+    and in each folder's README.
+  - **Next:** landing 5b, folder pages.
 
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.

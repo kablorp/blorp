@@ -1,0 +1,1170 @@
+---
+The links in Markdown text, found as CommonMark 0.29 finds them, for `blorp doc
+--check`. It follows the block structure that decides where inline text is
+(block quotes, list items, fenced and indented code, HTML blocks, headings and
+thematic breaks) and the inline rules that decide whether brackets make a link
+(code spans, backslash escapes, autolinks and raw HTML). It leaves out email
+autolinks, link reference definitions and the links that use them, and keeps
+character references in a destination as written.
+---
+import:
+    bool: and, not, or
+    list: repeat
+
+
+-- A link: where its `[` or `<` starts and where the link ends, as byte
+-- offsets, and its destination with backslash escapes resolved.
+record MarkdownLink {
+    start: Int,
+    end: Int,
+    destination: String
+}
+
+
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
+private EXCLAMATION: UInt8 = 33
+private DOUBLE_QUOTE: UInt8 = 34
+private HASH: UInt8 = 35
+private SINGLE_QUOTE: UInt8 = 39
+private OPEN_PAREN: UInt8 = 40
+private CLOSE_PAREN: UInt8 = 41
+private ASTERISK: UInt8 = 42
+private PLUS: UInt8 = 43
+private MINUS: UInt8 = 45
+private PERIOD: UInt8 = 46
+private SLASH: UInt8 = 47
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_ONE: UInt8 = 49
+private DIGIT_NINE: UInt8 = 57
+private COLON: UInt8 = 58
+private LESS_THAN: UInt8 = 60
+private EQUALS: UInt8 = 61
+private GREATER_THAN: UInt8 = 62
+private QUESTION_MARK: UInt8 = 63
+private AT_SIGN: UInt8 = 64
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private OPEN_BRACKET: UInt8 = 91
+private BACKSLASH: UInt8 = 92
+private CLOSE_BRACKET: UInt8 = 93
+private UNDERSCORE: UInt8 = 95
+private BACKTICK: UInt8 = 96
+private LOWER_A: UInt8 = 97
+private LOWER_Z: UInt8 = 122
+private OPEN_BRACE: UInt8 = 123
+private TILDE: UInt8 = 126
+
+-- What an ASCII capital adds to become its small letter.
+private CASE_DISTANCE: UInt8 = 32
+
+-- CommonMark's tab stops, and the indentation that makes a line code.
+private TAB_STOP: Int = 4
+private CODE_INDENT: Int = 4
+private FENCE_MINIMUM: Int = 3
+private BREAK_MINIMUM: Int = 3
+private HEADING_LEVELS: Int = 6
+private ORDERED_DIGITS: Int = 9
+private SHORTEST_SCHEME: Int = 2
+private LONGEST_SCHEME: Int = 32
+
+-- The tags whose HTML block runs to a line holding one of `RAW_TEXT_CLOSERS`.
+private RAW_TEXT_TAGS: List[String] = ["script", "pre", "style"]
+private RAW_TEXT_CLOSERS: List[String] = ["</script>", "</pre>", "</style>"]
+private CDATA_START: String = "<![CDATA["
+
+
+-- The tags whose HTML block runs to a blank line.
+private BLOCK_TAG_NAMES: String =
+    |address article aside base basefont blockquote body caption center col colgroup dd
+    |details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2
+    |h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol
+    |optgroup option p param section source summary table tbody td tfoot th thead title tr
+    |track ul
+
+
+private BLOCK_TAGS: List[String] = BLOCK_TAG_NAMES
+    .replace("\n", " ")
+    .split(" ")
+
+
+private pure func byte_is(text: String, offset: Int, expected: UInt8) -> Bool:
+    text.byte_at(offset) == Some(expected)
+
+
+-- A backslash escapes only the ASCII punctuation after it.
+private pure func escapes(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset + 1):
+        Some(byte):
+            punctuation = or(
+                or(and(byte >= EXCLAMATION, byte <= SLASH), and(byte >= COLON, byte <= AT_SIGN)),
+                or(
+                    and(byte >= OPEN_BRACKET, byte <= BACKTICK),
+                    and(byte >= OPEN_BRACE, byte <= TILDE)
+                )
+            )
+
+            and(text.byte_is(offset, BACKSLASH), punctuation)
+        None:
+            False
+
+
+private pure func space_at(text: String, offset: Int) -> Bool:
+    or(text.byte_is(offset, SPACE), text.byte_is(offset, TAB))
+
+
+-- HTML's whitespace: a space, a tab or a line ending, a vertical tab or a
+-- form feed.
+private pure func html_space_at(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): or(byte == SPACE, and(byte >= TAB, byte <= CARRIAGE_RETURN))
+        None: False
+
+
+private pure func capital_at(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): and(byte >= UPPER_A, byte <= UPPER_Z)
+        None: False
+
+
+private pure func letter_at(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): or(and(byte >= UPPER_A, byte <= UPPER_Z), and(byte >= LOWER_A, byte <= LOWER_Z))
+        None: False
+
+
+private pure func digit_at(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): and(byte >= DIGIT_ZERO, byte <= DIGIT_NINE)
+        None: False
+
+
+private pure func run_end(text: String, start: Int, byte: UInt8) -> Int:
+    var position = start
+
+    while text.byte_is(position, byte):
+        position = position + 1
+
+    position
+
+
+private pure func line_end(text: String, start: Int) -> Int:
+    var position = start
+
+    while and(position < text.byte_length(), not(text.byte_is(position, LINE_FEED))):
+        position = position + 1
+
+    position
+
+
+-- Whether `word`, written in small letters, is at `offset` in either case.
+private pure func word_at(text: String, offset: Int, word: String) -> Bool:
+    var same = True
+
+    for index in 0..word.byte_length():
+        found = text
+            .byte_at(offset + index)
+            .map(pure func(byte: UInt8) -> UInt8:
+                if and(byte >= UPPER_A, byte <= UPPER_Z):
+                    byte + CASE_DISTANCE
+                else:
+                    byte
+            )
+
+        same = and(same, found == word.byte_at(index))
+
+    same
+
+
+-- Past the first `word` from `start` that ends by `end`.
+private pure func position_after(text: String, start: Int, end: Int, word: String) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for position in start..end - word.byte_length() + 1:
+        if text.word_at(position, word):
+            found = Some(position + word.byte_length())
+            break
+
+    found
+
+
+-- A place in a line, and its column, a tab reaching the next tab stop.
+private record Cursor {
+    position: Int,
+    column: Int
+}
+
+
+-- Past the space or tab at `at`.
+private pure func past_space(text: String, at: Cursor) -> Cursor:
+    width = if text.byte_is(at.position, TAB):
+        TAB_STOP - at.column % TAB_STOP
+    else:
+        1
+
+    { position = at.position + 1, column = at.column + width }
+
+
+private pure func indent_end(text: String, origin: Cursor) -> Cursor:
+    var at = origin
+
+    while text.space_at(at.position):
+        at = text.past_space(at)
+
+    at
+
+
+-- The indentation from `origin` up to `column`, or all of it when it ends
+-- first.
+private pure func indent_to(text: String, origin: Cursor, column: Int) -> Cursor:
+    var at = origin
+
+    while and(at.column < column, text.space_at(at.position)):
+        at = text.past_space(at)
+
+    at
+
+
+private pure func only_spaces(text: String, start: Int, end: Int) -> Bool:
+    text.indent_end({ position = start, column = 0 }).position >= end
+
+
+-- Three or more of one of `-`, `*` and `_`, with spaces or tabs between.
+private pure func is_break(text: String, start: Int, end: Int) -> Bool:
+    match text.byte_at(start):
+        Some(byte):
+            var count = 0
+            var others = False
+
+            for position in start..end:
+                if text.byte_is(position, byte):
+                    count = count + 1
+                else if not(text.space_at(position)):
+                    others = True
+
+            and(
+                or(byte == MINUS, or(byte == ASTERISK, byte == UNDERSCORE)),
+                and(count >= BREAK_MINIMUM, not(others))
+            )
+        None:
+            False
+
+
+-- A setext heading's underline: `=` or `-` repeated, then spaces.
+private pure func is_underline(text: String, start: Int, end: Int) -> Bool:
+    match text.byte_at(start):
+        Some(byte):
+            and(or(byte == EQUALS, byte == MINUS), text.only_spaces(text.run_end(start, byte), end))
+        None:
+            False
+
+
+-- After a list marker at `start`: `-`, `+` or `*`, or up to nine digits and
+-- `.` or `)`, then a space, a tab or the end of the line. `interrupts` is
+-- whether it may end a paragraph: not empty, and an ordered list from 1.
+private record Marker {
+    end: Int,
+    interrupts: Bool
+}
+
+
+private pure func list_marker(text: String, start: Int, end: Int) -> Option[Marker]:
+    bullet = or(
+        text.byte_is(start, MINUS),
+        or(text.byte_is(start, PLUS), text.byte_is(start, ASTERISK))
+    )
+
+    var digits = start
+
+    while and(digits - start < ORDERED_DIGITS, text.digit_at(digits)):
+        digits = digits + 1
+
+    ordered = and(
+        digits > start,
+        or(text.byte_is(digits, PERIOD), text.byte_is(digits, CLOSE_PAREN))
+    )
+
+    after = if bullet:
+        start + 1
+    else if ordered:
+        digits + 1
+    else:
+        start
+
+    from_one = or(bullet, and(digits == start + 1, text.byte_is(start, DIGIT_ONE)))
+
+    if and(after > start, or(after == end, text.space_at(after))):
+        Some({ end = after, interrupts = and(from_one, not(text.only_spaces(after, end))) })
+    else:
+        None
+
+
+-- Lines that are not Markdown.
+private union RawText:
+    -- Code in a fence of this byte and at least this length.
+    FencedCode(UInt8, Int)
+    -- HTML up to the line that holds one of these words.
+    HtmlToWord(List[String])
+    -- HTML up to a blank line.
+    HtmlToBlank
+
+
+-- Raw text, and how many containers hold it.
+private record RawBlock {
+    kind: RawText,
+    depth: Int
+}
+
+
+-- Three or more backticks or tildes; after backticks, none in the line.
+private pure func opening_fence(text: String, start: Int, end: Int) -> Option[RawText]:
+    match text.byte_at(start):
+        Some(byte):
+            run = text.run_end(start, byte)
+            var backtick_after = False
+
+            for position in run..end:
+                backtick_after = or(backtick_after, text.byte_is(position, BACKTICK))
+
+            fenced = or(byte == TILDE, and(byte == BACKTICK, not(backtick_after)))
+
+            if and(fenced, run - start >= FENCE_MINIMUM):
+                Some(FencedCode(byte, run - start))
+            else:
+                None
+        None:
+            None
+
+
+-- Whether the line from `rest` ends raw text: a closing fence, or a line
+-- that holds an HTML block's word.
+private pure func ends_raw(
+    text: String,
+    rest: Cursor,
+    end: Int,
+    short: Bool,
+    kind: RawText
+) -> Bool:
+    match kind:
+        FencedCode(byte, length):
+            run = text.run_end(rest.position, byte)
+            and(short, and(run - rest.position >= length, text.only_spaces(run, end)))
+        HtmlToWord(words):
+            text.holds_a_word(rest.position, end, words)
+        HtmlToBlank:
+            False
+
+
+private pure func holds_a_word(text: String, start: Int, end: Int, words: List[String]) -> Bool:
+    words.any(
+        pure func(word: String) -> Bool: text
+            .position_after(start, end, word)
+            .is_some()
+    )
+
+
+-- An HTML block's start, and whether it may end a paragraph.
+private record HtmlStart {
+    kind: RawText,
+    interrupts: Bool
+}
+
+
+-- Whether a tag's name ends at `position`: at a space, the end of the line
+-- or `>`, and with `closed`, at `/>`.
+private pure func tag_name_ends(text: String, position: Int, end: Int, closed: Bool) -> Bool:
+    or(
+        or(position == end, or(text.html_space_at(position), text.byte_is(position, GREATER_THAN))),
+        and(closed, and(text.byte_is(position, SLASH), text.byte_is(position + 1, GREATER_THAN)))
+    )
+
+
+-- Whether one of `tags`, in either case, is at `position`.
+private pure func names_a_tag(
+    text: String,
+    position: Int,
+    end: Int,
+    tags: List[String],
+    closed: Bool
+) -> Bool:
+    tags.any(pure func(tag: String) -> Bool:
+        and(
+            text.word_at(position, tag),
+            text.tag_name_ends(position + tag.byte_length(), end, closed)
+        )
+    )
+
+
+-- The HTML block a line starts at `start`, in CommonMark's order.
+private pure func html_block_start(text: String, start: Int, end: Int) -> Option[HtmlStart]:
+    tag = if text.byte_is(start + 1, SLASH):
+        start + 2
+    else:
+        start + 1
+
+    ended_by: Option[RawText] = if text.names_a_tag(start + 1, end, RAW_TEXT_TAGS, False):
+        Some(HtmlToWord(RAW_TEXT_CLOSERS))
+    else if text.word_at(start, "<!--"):
+        Some(HtmlToWord(["-->"]))
+    else if text.byte_is(start + 1, QUESTION_MARK):
+        Some(HtmlToWord(["?>"]))
+    else if and(text.byte_is(start + 1, EXCLAMATION), text.capital_at(start + 2)):
+        Some(HtmlToWord([">"]))
+    else if text.byte_slice(start, start + CDATA_START.byte_length()) == Some(CDATA_START):
+        Some(HtmlToWord(["]]>"]))
+    else if text.names_a_tag(tag, end, BLOCK_TAGS, True):
+        Some(HtmlToBlank)
+    else:
+        None
+
+    if not(text.byte_is(start, LESS_THAN)):
+        None
+    else:
+        match ended_by:
+            Some(kind):
+                Some({ kind = kind, interrupts = True })
+            None:
+                -- A whole open or closing tag alone on its line.
+                match text.html_end(start, end):
+                    Some(tag_end):
+                        if text.only_spaces(tag_end, end):
+                            Some({ kind = HtmlToBlank, interrupts = False })
+                        else:
+                            None
+                    None:
+                        None
+
+
+-- What a line continues from the lines above it.
+private union Container:
+    Quote
+    -- A list item, and the column its content starts at.
+    Item(Int)
+
+
+-- Past a block quote's `>` and the one space after it.
+private pure func past_quote(text: String, marker: Cursor) -> Cursor:
+    after: Cursor = { position = marker.position + 1, column = marker.column + 1 }
+
+    if text.space_at(after.position):
+        text.indent_to(after, after.column + 1)
+    else:
+        after
+
+
+-- Where an ATX heading's text starts: after one to six `#` and a space, a
+-- tab or the end of the line.
+private pure func heading_text(text: String, start: Int, end: Int) -> Option[Int]:
+    run = text.run_end(start, HASH)
+
+    if and(and(run > start, run - start <= HEADING_LEVELS), or(run == end, text.space_at(run))):
+        Some(run)
+    else:
+        None
+
+
+-- The links of `text`, in written order. The block structure comes first:
+-- where each paragraph and heading's inline text is. Its containers' markers
+-- are then blanked out, so that a link across lines of a block quote is read
+-- as CommonMark reads it, with offsets unchanged.
+pure func markdown_links(text: String) -> List[MarkdownLink]:
+    var inline_ranges: List[(Int, Int)] = []
+    var blanked: List[String] = []
+    var containers: List[Container] = []
+    var raw: Option[RawBlock] = None
+    var paragraph: Option[Int] = None
+    var paragraph_end = 0
+    var line_start = 0
+
+    while line_start <= text.byte_length():
+        end = text.line_end(line_start)
+        var at: Cursor = { position = line_start, column = 0 }
+        var matched = 0
+
+        for container in containers:
+            first = text.indent_end(at)
+
+            continued: Option[Cursor] = match container:
+                Quote:
+                    if and(
+                        first.column - at.column < CODE_INDENT,
+                        text.byte_is(first.position, GREATER_THAN)
+                    ):
+                        Some(text.past_quote(first))
+                    else:
+                        None
+                Item(content):
+                    if first.position == end:
+                        Some(first)
+                    else if first.column >= content:
+                        Some(text.indent_to(at, content))
+                    else:
+                        None
+
+            match continued:
+                Some(cursor):
+                    at = cursor
+                    matched = matched + 1
+                None:
+                    break
+
+        blanked = blanked
+            .append(repeat(" ", at.position - line_start).join(""))
+            .append(
+                text
+                    .byte_slice(at.position, end)
+                    .get_or("")
+            )
+            .append("\n")
+
+        rest = text.indent_end(at)
+        short = rest.column - at.column < CODE_INDENT
+
+        in_raw = match raw:
+            Some(open):
+                blank_ends = match open.kind:
+                    HtmlToBlank: rest.position == end
+                    _: False
+
+                and(matched >= open.depth, not(blank_ends))
+            None:
+                False
+
+        if in_raw:
+            match raw:
+                Some(open):
+                    if text.ends_raw(rest, end, short, open.kind):
+                        raw = None
+                None:
+                    void
+        else if rest.position == end:
+            raw = None
+            inline_ranges = inline_ranges.with_paragraph(paragraph, paragraph_end)
+            paragraph = None
+            containers = containers.take(matched)
+        else:
+            raw = None
+
+            lazy = and(
+                and(paragraph.is_some(), matched < containers.length()),
+                not(text.starts_block(rest, end, short))
+            )
+
+            if lazy:
+                paragraph_end = end
+            else:
+                if matched < containers.length():
+                    inline_ranges = inline_ranges.with_paragraph(paragraph, paragraph_end)
+                    paragraph = None
+                    containers = containers.take(matched)
+
+                var opening = True
+
+                while opening:
+                    first = text.indent_end(at)
+                    near = first.column - at.column < CODE_INDENT
+
+                    marker = if and(near, not(text.is_break(first.position, end))):
+                        text.list_marker(first.position, end)
+                    else:
+                        None
+
+                    if and(near, text.byte_is(first.position, GREATER_THAN)):
+                        inline_ranges = inline_ranges.with_paragraph(paragraph, paragraph_end)
+                        paragraph = None
+                        containers = containers.append(Quote)
+                        at = text.past_quote(first)
+                    else:
+                        match marker:
+                            Some(found):
+                                if or(paragraph.is_none(), found.interrupts):
+                                    inline_ranges = inline_ranges.with_paragraph(
+                                        paragraph,
+                                        paragraph_end
+                                    )
+
+                                    paragraph = None
+
+                                    after: Cursor = {
+                                        position = found.end,
+                                        column = first.column + found.end - first.position
+                                    }
+
+                                    spaces = text.indent_end(after)
+
+                                    if or(
+                                        spaces.position == end,
+                                        spaces.column - after.column > CODE_INDENT
+                                    ):
+                                        containers = containers.append(Item(after.column + 1))
+                                        at = text.indent_to(after, after.column + 1)
+                                    else:
+                                        containers = containers.append(Item(spaces.column))
+                                        at = spaces
+                                else:
+                                    opening = False
+                            None:
+                                opening = False
+
+                leaf = text.indent_end(at)
+                leaf_short = leaf.column - at.column < CODE_INDENT
+
+                started: Option[RawText] = if not(leaf_short):
+                    None
+                else:
+                    match (
+                        text.opening_fence(leaf.position, end),
+                        text.html_block_start(leaf.position, end)
+                    ):
+                        (Some(fence), _):
+                            Some(fence)
+                        (None, Some(html)):
+                            if or(paragraph.is_none(), html.interrupts):
+                                Some(html.kind)
+                            else:
+                                None
+                        (None, None):
+                            None
+
+                heading = if leaf_short:
+                    text.heading_text(leaf.position, end)
+                else:
+                    None
+
+                if and(not(leaf_short), paragraph.is_none()):
+                    void
+                else if or(
+                    started.is_some(),
+                    or(heading.is_some(), and(leaf_short, text.is_break(leaf.position, end)))
+                ):
+                    inline_ranges = inline_ranges.with_paragraph(paragraph, paragraph_end)
+                    paragraph = None
+
+                    -- An HTML block may end on the line that starts it.
+                    raw = match started:
+                        Some(HtmlToWord(words)):
+                            if text.holds_a_word(leaf.position, end, words):
+                                None
+                            else:
+                                Some({ kind = HtmlToWord(words), depth = containers.length() })
+                        Some(kind):
+                            Some({ kind = kind, depth = containers.length() })
+                        None:
+                            None
+
+                    match heading:
+                        Some(heading_start):
+                            inline_ranges = inline_ranges.append((heading_start, end))
+                        None:
+                            void
+                else if and(
+                    and(leaf_short, paragraph.is_some()),
+                    text.is_underline(leaf.position, end)
+                ):
+                    inline_ranges = inline_ranges.with_paragraph(paragraph, paragraph_end)
+                    paragraph = None
+                else if leaf.position < end:
+                    if paragraph.is_none():
+                        paragraph = Some(leaf.position)
+
+                    paragraph_end = end
+
+        line_start = end + 1
+
+    inline_text = blanked.join("")
+    var links: List[MarkdownLink] = []
+
+    for (start, end) in inline_ranges.with_paragraph(paragraph, paragraph_end):
+        links = links.concat(inline_text.inline_links(start, end))
+
+    links
+
+
+-- Whether a lazy line starts a block of its own instead of continuing the
+-- paragraph above.
+private pure func starts_block(text: String, rest: Cursor, end: Int, short: Bool) -> Bool:
+    interrupting = match text.list_marker(rest.position, end):
+        Some(marker): marker.interrupts
+        None: False
+
+    html = match text.html_block_start(rest.position, end):
+        Some(start): start.interrupts
+        None: False
+
+    and(
+        short,
+        or(
+            or(text.byte_is(rest.position, GREATER_THAN), or(interrupting, html)),
+            or(
+                text
+                    .opening_fence(rest.position, end)
+                    .is_some(),
+                or(
+                    text
+                        .heading_text(rest.position, end)
+                        .is_some(),
+                    text.is_break(rest.position, end)
+                )
+            )
+        )
+    )
+
+
+private pure func with_paragraph(
+    inline_ranges: List[(Int, Int)],
+    paragraph: Option[Int],
+    end: Int
+) -> List[(Int, Int)]:
+    match paragraph:
+        Some(start): inline_ranges.append((start, end))
+        None: inline_ranges
+
+
+-- An open bracket that may start a link or an image. A link inside a link
+-- makes the outer brackets inactive.
+private record Opener {
+    start: Int,
+    image: Bool,
+    active: Bool
+}
+
+
+-- The links of the inline text from `start` to `end`.
+private pure func inline_links(text: String, start: Int, end: Int) -> List[MarkdownLink]:
+    var links: List[MarkdownLink] = []
+    var openers: List[Opener] = []
+    var position = start
+
+    while position < end:
+        if text.escapes(position):
+            position = position + 2
+        else if text.byte_is(position, BACKTICK):
+            position = text.code_span_end(position, end)
+        else if text.byte_is(position, LESS_THAN):
+            match (text.autolink_end(position, end), text.html_end(position, end)):
+                (Some(close), _):
+                    destination = text
+                        .byte_slice(position + 1, close)
+                        .get_or("")
+
+                    links = links.append({
+                        start = position,
+                        end = close + 1,
+                        destination = destination
+                    })
+
+                    position = close + 1
+                (None, Some(after_html)):
+                    position = after_html
+                (None, None):
+                    position = position + 1
+        else if and(text.byte_is(position, EXCLAMATION), text.byte_is(position + 1, OPEN_BRACKET)):
+            openers = openers.append({ start = position, image = True, active = True })
+            position = position + 2
+        else if text.byte_is(position, OPEN_BRACKET):
+            openers = openers.append({ start = position, image = False, active = True })
+            position = position + 1
+        else if text.byte_is(position, CLOSE_BRACKET):
+            match openers.last():
+                Some(opener):
+                    openers = openers.take(openers.length() - 1)
+
+                    found = if and(opener.active, text.byte_is(position + 1, OPEN_PAREN)):
+                        text.inline_destination(position + 2, end)
+                    else:
+                        None
+
+                    match found:
+                        Some(destination):
+                            if not(opener.image):
+                                links = links.append({
+                                    start = opener.start,
+                                    end = destination.end,
+                                    destination = destination.text
+                                })
+
+                                openers = openers.map(pure func(earlier: Opener) -> Opener:
+                                    { earlier | active = and(earlier.active, earlier.image) }
+                                )
+
+                            position = destination.end
+                        None:
+                            position = position + 1
+                None:
+                    position = position + 1
+        else:
+            position = position + 1
+
+    links
+
+
+-- Past the code span whose backticks start at `start`, or past those
+-- backticks when no run of the same length closes it.
+private pure func code_span_end(text: String, start: Int, end: Int) -> Int:
+    opening = text.run_end(start, BACKTICK)
+    var position = opening
+    var close = opening
+
+    while position < end:
+        if text.byte_is(position, BACKTICK):
+            run = text.run_end(position, BACKTICK)
+
+            if run - position == opening - start:
+                close = run
+                break
+
+            position = run
+        else:
+            position = position + 1
+
+    close
+
+
+-- The `>` that closes an autolink at `start`: a scheme of 2 to 32 letters,
+-- digits, `+`, `.` and `-`, a colon, then no space, `<` or control.
+private pure func autolink_end(text: String, start: Int, end: Int) -> Option[Int]:
+    var position = start + 1
+
+    while and(position < end, text.scheme_byte(position, position == start + 1)):
+        position = position + 1
+
+    scheme = position - start - 1
+
+    if and(scheme.is_scheme_length(), text.byte_is(position, COLON)):
+        var close: Option[Int] = None
+
+        for offset in position + 1..end:
+            match text.byte_at(offset):
+                Some(byte):
+                    if byte == GREATER_THAN:
+                        close = Some(offset)
+                        break
+                    else if or(byte <= SPACE, byte == LESS_THAN):
+                        break
+                None:
+                    break
+
+        close
+    else:
+        None
+
+
+-- Whether `destination` starts with a URL's scheme: a letter, then letters,
+-- digits, `+`, `.` and `-`, 2 to 32 in all, as an autolink's, then `:`.
+pure func has_scheme(destination: String) -> Bool:
+    var position = 0
+
+    while destination.scheme_byte(position, position == 0):
+        position = position + 1
+
+    and(position.is_scheme_length(), destination.byte_is(position, COLON))
+
+
+private pure func is_scheme_length(length: Int) -> Bool:
+    and(length >= SHORTEST_SCHEME, length <= LONGEST_SCHEME)
+
+
+private pure func scheme_byte(text: String, offset: Int, first: Bool) -> Bool:
+    match text.byte_at(offset):
+        Some(byte):
+            other = or(text.digit_at(offset), or(byte == PLUS, or(byte == PERIOD, byte == MINUS)))
+            or(text.letter_at(offset), and(not(first), other))
+        None:
+            False
+
+
+-- Past raw HTML at `start`, before `end`: an open or closing tag, a comment,
+-- a processing instruction, a declaration or a CDATA section.
+private pure func html_end(text: String, start: Int, end: Int) -> Option[Int]:
+    if text.word_at(start, "<!--"):
+        text.comment_end(start + 4, end)
+    else if text.byte_is(start + 1, QUESTION_MARK):
+        text.position_after(start + 2, end, "?>")
+    else if text.word_at(start, "<![cdata["):
+        text.position_after(start + 9, end, "]]>")
+    else if and(text.byte_is(start + 1, EXCLAMATION), text.letter_at(start + 2)):
+        var name_end = start + 2
+
+        while text.letter_at(name_end):
+            name_end = name_end + 1
+
+        if text.html_space_at(name_end):
+            text.position_after(name_end, end, ">")
+        else:
+            None
+    else if text.byte_is(start + 1, SLASH):
+        name_end = text.tag_name_end(start + 2)
+        close = text.html_spaces_end(name_end, end)
+
+        if and(name_end > start + 2, and(close < end, text.byte_is(close, GREATER_THAN))):
+            Some(close + 1)
+        else:
+            None
+    else:
+        text.open_tag_end(start, end)
+
+
+-- After `<!--`: `-->` at once, or text that starts with neither `>` nor
+-- `->` and holds no `--`, then `-->`.
+private pure func comment_end(text: String, body: Int, end: Int) -> Option[Int]:
+    if text.word_at(body, "-->"):
+        Some(body + 3)
+    else if or(text.byte_is(body, GREATER_THAN), text.word_at(body, "->")):
+        None
+    else:
+        match text.position_after(body, end, "--"):
+            Some(after):
+                if and(after < end, text.byte_is(after, GREATER_THAN)):
+                    Some(after + 1)
+                else:
+                    None
+            None:
+                None
+
+
+private pure func html_spaces_end(text: String, start: Int, end: Int) -> Int:
+    var position = start
+
+    while and(position < end, text.html_space_at(position)):
+        position = position + 1
+
+    position
+
+
+-- Past a tag's name at `start`: a letter, then letters, digits and `-`.
+private pure func tag_name_end(text: String, start: Int) -> Int:
+    var position = start
+
+    if text.letter_at(start):
+        position = start + 1
+
+        while or(
+            text.letter_at(position),
+            or(text.digit_at(position), text.byte_is(position, MINUS))
+        ):
+            position = position + 1
+
+    position
+
+
+-- Past an open tag at `start`: its name, attributes each after whitespace,
+-- then `>` or `/>`.
+private pure func open_tag_end(text: String, start: Int, end: Int) -> Option[Int]:
+    var position = text.tag_name_end(start + 1)
+    var tag_end: Option[Int] = None
+    var reading = position > start + 1
+
+    while reading:
+        spaced = text.html_spaces_end(position, end)
+        reading = False
+
+        if and(spaced < end, text.byte_is(spaced, GREATER_THAN)):
+            tag_end = Some(spaced + 1)
+        else if and(text.byte_is(spaced, SLASH), text.byte_is(spaced + 1, GREATER_THAN)):
+            tag_end = Some(spaced + 2)
+        else if and(spaced > position, text.attribute_name_at(spaced, True)):
+            match text.attribute_end(spaced, end):
+                Some(after):
+                    position = after
+                    reading = True
+                None:
+                    void
+
+    tag_end
+
+
+-- An attribute name starts with a letter, `_` or `:`, then may add digits,
+-- `.` and `-`.
+private pure func attribute_name_at(text: String, offset: Int, first: Bool) -> Bool:
+    others = or(
+        text.digit_at(offset),
+        or(text.byte_is(offset, PERIOD), text.byte_is(offset, MINUS))
+    )
+
+    or(
+        or(
+            text.letter_at(offset),
+            or(text.byte_is(offset, UNDERSCORE), text.byte_is(offset, COLON))
+        ),
+        and(not(first), others)
+    )
+
+
+-- Past an attribute's name at `start` and its value if it has one: after
+-- `=`, quoted in `"` or `'`, or unquoted without spaces, quotes, `=`, `<`,
+-- `>` or backticks.
+private pure func attribute_end(text: String, start: Int, end: Int) -> Option[Int]:
+    var name_end = start + 1
+
+    while text.attribute_name_at(name_end, False):
+        name_end = name_end + 1
+
+    equals = text.html_spaces_end(name_end, end)
+    value = text.html_spaces_end(equals + 1, end)
+
+    if not(text.byte_is(equals, EQUALS)):
+        Some(name_end)
+    else if text.byte_is(value, DOUBLE_QUOTE):
+        text.position_after(value + 1, end, "\"")
+    else if text.byte_is(value, SINGLE_QUOTE):
+        text.position_after(value + 1, end, "'")
+    else:
+        var unquoted = value
+
+        while and(unquoted < end, text.unquoted_at(unquoted)):
+            unquoted = unquoted + 1
+
+        if unquoted > value:
+            Some(unquoted)
+        else:
+            None
+
+
+private pure func unquoted_at(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        Some(byte):
+            quote = or(byte == DOUBLE_QUOTE, or(byte == SINGLE_QUOTE, byte == BACKTICK))
+            angle = or(byte == LESS_THAN, or(byte == GREATER_THAN, byte == EQUALS))
+            and(byte > SPACE, not(or(quote, angle)))
+        None:
+            False
+
+
+-- An inline link's destination, and where its `)` ends.
+private record Destination {
+    text: String,
+    end: Int
+}
+
+
+-- Spaces and tabs, with at most one line ending among them.
+private pure func link_space_end(text: String, start: Int, end: Int) -> Int:
+    first = text.indent_end({ position = start, column = 0 }).position
+
+    if and(first < end, text.byte_is(first, LINE_FEED)):
+        text.indent_end({ position = first + 1, column = 0 }).position
+    else:
+        first
+
+
+-- After `](`: a destination, `<` to `>` or without spaces and with balanced
+-- parentheses, then perhaps a title, then `)`.
+private pure func inline_destination(text: String, start: Int, end: Int) -> Option[Destination]:
+    origin = text.link_space_end(start, end)
+    pointed = text.byte_is(origin, LESS_THAN)
+
+    first = if pointed:
+        origin + 1
+    else:
+        origin
+
+    var position = first
+    var depth = 0
+    var closed = not(pointed)
+
+    while position < end:
+        match text.byte_at(position):
+            Some(byte):
+                if text.escapes(position):
+                    position = position + 1
+                else if pointed:
+                    if byte == GREATER_THAN:
+                        closed = True
+                        break
+                    else if or(byte == LESS_THAN, byte == LINE_FEED):
+                        break
+                else if or(byte <= SPACE, and(byte == CLOSE_PAREN, depth == 0)):
+                    break
+                else if byte == OPEN_PAREN:
+                    depth = depth + 1
+                else if byte == CLOSE_PAREN:
+                    depth = depth - 1
+            None:
+                break
+
+        position = position + 1
+
+    after_destination = if pointed:
+        position + 1
+    else:
+        position
+
+    title = text.link_space_end(after_destination, end)
+
+    after_title = if title > after_destination:
+        text.title_end(title, end)
+    else:
+        title
+
+    close = text.link_space_end(after_title, end)
+
+    if and(and(closed, depth == 0), and(position <= end, text.byte_is(close, CLOSE_PAREN))):
+        Some({ text = text.unescaped(first, position), end = close + 1 })
+    else:
+        None
+
+
+-- The text from `start` to `end` with each backslash escape replaced by the
+-- byte it escapes. Every cut is beside an ASCII byte, so each slice is whole.
+private pure func unescaped(text: String, start: Int, end: Int) -> String:
+    var pieces: List[String] = []
+    var piece = start
+    var position = start
+
+    while position < end:
+        if text.escapes(position):
+            pieces = pieces.append(
+                text
+                    .byte_slice(piece, position)
+                    .get_or("")
+            )
+
+            piece = position + 1
+            position = position + 2
+        else:
+            position = position + 1
+
+    pieces
+        .append(
+            text
+                .byte_slice(piece, end)
+                .get_or("")
+        )
+        .join("")
+
+
+-- Past a link title in `"`, `'` or parentheses at `start`, or `start` when
+-- none is there. A title in parentheses holds no unescaped `(`.
+private pure func title_end(text: String, start: Int, end: Int) -> Int:
+    closing = match text.byte_at(start):
+        Some(byte):
+            if or(byte == DOUBLE_QUOTE, byte == SINGLE_QUOTE):
+                Some(byte)
+            else if byte == OPEN_PAREN:
+                Some(CLOSE_PAREN)
+            else:
+                None
+        None:
+            None
+
+    match closing:
+        Some(wanted):
+            var position = start + 1
+            var found = start
+
+            while position < end:
+                if text.escapes(position):
+                    position = position + 2
+                else if text.byte_is(position, wanted):
+                    found = position + 1
+                    break
+                else if and(wanted == CLOSE_PAREN, text.byte_is(position, OPEN_PAREN)):
+                    break
+                else:
+                    position = position + 1
+
+            found
+        None:
+            start
