@@ -72,6 +72,13 @@ explain, is 4, a fault in `blorp`. With several directories the status is the
 highest. Ctrl-C ends `blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the
 directories that follow, and the total.
 
+`blorp doc [--private] [--library-root DIRECTORY] [--packages-root DIRECTORY] [NAME ...]`
+prints the documentation of the library, packages and your own code as Markdown
+([Documentation](#documentation)). A usage error, such as a name that is not
+there, is 2; a module of yours that cannot be read is 3, and one that does not
+parse is 1, with its diagnostic. Every NAME is shown, and the status is the
+highest any of them had.
+
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
 embedded copy, as the tests and the compiler's own build do; passing `--library-root`
@@ -197,6 +204,40 @@ The layout rules:
   tree, so it never recognizes syntax on its own. The parse tree keeps
   parentheses and declaration starts for it, and comments and blank lines
   come from the source between nodes.
+
+### Documentation
+
+`blorp doc` shows what code says about itself, read from `---` blocks
+([Source layout](#source-layout)). A name is written as an import writes it,
+then optionally `.` and a declaration:
+
+```sh
+blorp/build/blorp doc                                   # each library and package module, with its first paragraph
+blorp/build/blorp doc url                               # a library module: its text, then each public declaration
+blorp/build/blorp doc url.to_url                        # one declaration
+blorp/build/blorp doc ./src/orders/pricing              # your module; ./src/orders/pricing.brp also works
+blorp/build/blorp doc --private ./src/orders/pricing    # with its private declarations
+```
+
+Each module is lexed and parsed on its own, so a program that does not
+type-check still has documentation. A declaration is shown as written: a
+function up to its result type, a constant without its value, and a record,
+union or trait whole, with the `--` comments above its members, which is how
+members are documented. Without `--private`, a union leaves out the variants
+other modules cannot see. A library name that is not there names the modules
+that declare it (`blorp doc parse_int` suggests `blorp doc string.parse_int`),
+and a path written without `./` is shown with it.
+
+Writing documentation:
+
+- Start a module with a block whose first paragraph says, in a sentence, what
+  the module is for; the listing shows that paragraph.
+- Put a block directly above each public declaration, saying what it does,
+  what it returns and the cases a caller must know, not how it works. Notes
+  for maintainers stay in `--` comments.
+- When code is written for someone, an LLM's included, write down what was
+  asked, in a README or a module's text. A description written from the code
+  agrees with the code, so only what was asked shows when both are wrong.
 
 ## The language
 
@@ -3286,7 +3327,9 @@ headers have no declaration, so definition is `null` and references are `[]`.
 `textDocument/hover` shows markdown. On a function, constant, record, union,
 trait or built-in type declared at module level, it shows the declaration as
 written, from its first token after any annotation: a function up to its result
-type, a constant without its value, a type without its members. Then come the
+type, a constant without its value, a record, union or trait whole, with the
+comments among its members. A union hovered from another module leaves out
+the variants that module cannot see. Then come the
 declaration's documentation block, if it has one, and, for a function, its
 purity, inferred required ambient permissions and internal `allow` permissions.
 A method in an `implements` block has no declaration of its own, so its hover

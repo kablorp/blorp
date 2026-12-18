@@ -1,0 +1,595 @@
+---
+`blorp doc`: shows the documentation of the standard library, packages and your
+own code as Markdown. A name is written as an import writes it, and each module
+is lexed and parsed on its own, so code that does not type-check still has
+documentation.
+---
+import:
+    files/entry: entry_kind
+    files/read: ReadError, read_text
+    path: Path, normalize, to_path
+    ../common/analysis/load/load:
+        EMBEDDED_LIBRARY_FILES,
+        EMBEDDED_PACKAGE_FILES,
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages),
+        chosen_sources,
+        embedded_library_text,
+        embedded_package_text
+    ../common/cli/report: report_failure
+    ../common/cli/source_walk: report_unreadable, walk_sources
+    ../common/cli/usage:
+        EXIT_PATH,
+        EXIT_USAGE,
+        SOURCE_EXTENSION,
+        error_message,
+        given_twice,
+        path_argument,
+        single_option_value,
+        source_stem,
+        unknown_option
+    ../common/syntax/documentation: ModuleDocumentation, WrittenDeclaration, module_documentation
+    ../common/syntax/lex: lex
+    ../common/syntax/names: PROGRAM_NAMES
+    ../common/syntax/parse: module_contents, parse_module
+    ../common/syntax/source: ModuleKind(UserModule), ROOT_MODULE_ID, SourceInputs, module_source
+    ../common/syntax/syntax: Diagnostic, LexFailure, singleton_diagnostic
+
+
+record DocRequest {
+    names: List[String],
+    -- Whether private declarations and hidden variants are shown.
+    with_private: Bool,
+    library_root: Option[String],
+    packages_root: Option[String]
+}
+
+
+DOC_HELP: String =
+    |usage: blorp doc [OPTION ...] [NAME ...]
+    |
+    |Shows the documentation of the standard library, packages and your own code.
+    |Each NAME is written as an import would write it, then optionally `.` and a
+    |declaration:
+    |
+    |  url                                 a library module
+    |  url.to_url                          one of its declarations
+    |  ./src/orders/pricing                your module; ./src/orders/pricing.brp also works
+    |  ./src/orders/pricing.final_price    one of your declarations
+    |
+    |With no NAME it lists the modules of the library and packages. It reads each
+    |module on its own, so a program that does not type-check still has
+    |documentation.
+    |
+    |options:
+    |  --private                 include private declarations
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --packages-root DIRECTORY use this first-party packages directory instead of the
+    |                            ones built into blorp
+    |  -h, --help                show this help
+
+
+private pure func read_doc_options(
+    words: List[String],
+    request: DocRequest
+) -> Result[DocRequest, String]:
+    match words:
+        []:
+            Ok(request)
+        ["--private", ...following]:
+            if request.with_private:
+                Err(given_twice("--private"))
+            else:
+                following.read_doc_options({ request | with_private = True })
+        ["--library-root", ...following]:
+            single_option_value("--library-root", "DIRECTORY", request.library_root, following).and_then(
+                pure func(root: String): following
+                    .drop(1)
+                    .read_doc_options({ request | library_root = Some(root) })
+            )
+        ["--packages-root", ...following]:
+            single_option_value("--packages-root", "DIRECTORY", request.packages_root, following).and_then(
+                pure func(root: String): following
+                    .drop(1)
+                    .read_doc_options({ request | packages_root = Some(root) })
+            )
+        [word, ...following]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, "doc"))
+            else:
+                following.read_doc_options({ request | names = request.names.append(word) })
+
+
+pure func parse_doc(words: List[String]) -> Result[DocRequest, String]:
+    words.read_doc_options({
+        names = [],
+        with_private = False,
+        library_root = None,
+        packages_root = None
+    })
+
+
+-- A NAME as written: a module, and perhaps one of its declarations.
+union DocName:
+    -- A library or package module, as an import names it.
+    LibraryName(String, Option[String])
+    -- Your module, by its file's path.
+    OwnModule(String, Option[String])
+
+
+-- How a path of your own starts, as a relative import or an absolute path.
+private OWN_PATH_STARTS: List[String] = [".", "/"]
+
+
+-- Your module's file in `folder`, or a usage error for a path, such as `./`,
+-- that names no file.
+private pure func own_module(
+    written: String,
+    folder: String,
+    stem: String,
+    declaration: Option[String]
+) -> Result[DocName, String]:
+    if stem.is_empty():
+        Err(
+            error_message(
+                "`${written}` names no module",
+                "name a module's file, such as ./src/main.brp"
+            )
+        )
+    else:
+        Ok(OwnModule("${folder}/${stem}.${SOURCE_EXTENSION}", declaration))
+
+
+-- A trailing `.brp` always means a file, never a declaration named `brp`.
+pure func doc_name(written: String) -> Result[DocName, String]:
+    if OWN_PATH_STARTS.any(pure func(start: String) -> Bool: written.starts_with(start)):
+        parts = written.split("/")
+
+        last = parts
+            .last()
+            .get_or("")
+
+        folder = parts
+            .take(parts.length() - 1)
+            .join("/")
+
+        match last.split_once("."):
+            Some((stem, after)):
+                if after == SOURCE_EXTENSION:
+                    own_module(written, folder, stem, None)
+                else:
+                    own_module(written, folder, stem, Some(after))
+            None:
+                own_module(written, folder, last, None)
+    else:
+        match written.split_once("."):
+            Some((module, declaration)): Ok(LibraryName(module, Some(declaration)))
+            None: Ok(LibraryName(written, None))
+
+
+-- A module's name, as `blorp doc` writes it, its text, and what its blocks
+-- describe.
+record DocumentedModule {
+    name: String,
+    text: String,
+    documentation: ModuleDocumentation
+}
+
+
+-- `for_importers` leaves out what other modules cannot see.
+pure func documented(
+    name: String,
+    text: String,
+    for_importers: Bool
+) -> Result[DocumentedModule, Diagnostic]:
+    source = module_source(ROOT_MODULE_ID)
+
+    lexed ?= lex(source, text, PROGRAM_NAMES.names).map_err(
+        pure func(failure: LexFailure) -> Diagnostic: failure.error
+    )
+
+    parsed ?= lexed.parse_module(ROOT_MODULE_ID)
+
+    Ok({
+        name = name,
+        text = text,
+        documentation = lexed.module_documentation(parsed.module_contents(), for_importers)
+    })
+
+
+private pure func declared_name(module: DocumentedModule, row: WrittenDeclaration) -> String:
+    module.text
+        .byte_slice(row.name.span.start, row.name.span.end)
+        .get_or("")
+
+
+-- One declaration: its name, how it is written, and its documentation.
+pure func declaration_section(module: DocumentedModule, row: WrittenDeclaration) -> String:
+    shown = ["## ${module.name}.${module.declared_name(row)}", "```blorp\n${row.declaration}\n```"]
+
+    match row.documentation:
+        Some(text):
+            shown
+                .append(text)
+                .join("\n\n")
+        None:
+            shown.join("\n\n")
+
+
+-- A module's text, then each declaration shown to its readers, in written order.
+pure func module_page(module: DocumentedModule, with_private: Bool) -> String:
+    text: List[String] = match module.documentation.module_text:
+        Some(written): [written]
+        None: []
+
+    sections = module.documentation.declarations
+        .filter(pure func(row: WrittenDeclaration) -> Bool: row.public.or(with_private))
+        .map(pure func(row: WrittenDeclaration) -> String: module.declaration_section(row))
+
+    ["# ${module.name}"]
+        .concat(text)
+        .concat(sections)
+        .join("\n\n")
+
+
+-- Each module with the first paragraph of its text, on one line.
+pure func library_listing(modules: List[DocumentedModule]) -> String:
+    entries = modules.map(pure func(module: DocumentedModule) -> String:
+        match module.documentation.module_text:
+            Some(text):
+                "- `${module.name}`: ${text.split("\n\n").get_or(0, "").split("\n").join(" ")}"
+            None:
+                "- `${module.name}`"
+    )
+
+    ["# The standard library and packages", ""]
+        .concat(entries)
+        .join("\n")
+
+
+-- The name an import writes for a library file at `relative` below the
+-- library root, or None for an internal one, whose name starts with `_`.
+pure func library_import_name(relative: String) -> Option[String]:
+    stem ?= relative.strip_suffix(".${SOURCE_EXTENSION}")
+
+    internal = stem
+        .split("/")
+        .any(pure func(part: String) -> Bool: part.starts_with("_"))
+
+    if internal:
+        None
+    else:
+        Some(stem)
+
+
+-- The name an import writes for a package file: `audio` for
+-- `audio/src/audio.brp` and `audio/x` for `audio/src/x.brp`. Files outside a
+-- package's `src`, such as its examples, are not modules of it.
+pure func package_import_name(relative: String) -> Option[String]:
+    match relative.split("/"):
+        [package, "src", ...rest]:
+            rest
+                .join("/")
+                .library_import_name()
+                .map(pure func(inner: String) -> String:
+                    if inner == package:
+                        package
+                    else:
+                        "${package}/${inner}"
+                )
+        _:
+            None
+
+
+-- A page, or the usage error that says why `module` has none: `declaration`
+-- names one of its declarations, or None for the whole module.
+pure func module_or_declaration_page(
+    module: DocumentedModule,
+    declaration: Option[String],
+    with_private: Bool
+) -> Result[String, String]:
+    match declaration:
+        None:
+            Ok(module.module_page(with_private))
+        Some(wanted):
+            found = module.documentation.declarations.find(
+                pure func(row: WrittenDeclaration) -> Bool:
+                    (module.declared_name(row) == wanted).and(row.public.or(with_private))
+            )
+
+            found
+                .map(pure func(row: WrittenDeclaration) -> String: module.declaration_section(row))
+                .to_result(
+                    error_message(
+                        "`${module.name}` declares no `${wanted}`",
+                        "run blorp doc ${module.name} to list its declarations; --private adds private ones"
+                    )
+                )
+
+
+-- What a usage error about a library name that is not there suggests. A name
+-- that library modules declare is listed with each of them, never shown in
+-- their place; a path in the current directory is shown how to write.
+pure func missing_module_help(
+    declared_in: List[String],
+    module: String,
+    names_a_path_here: Bool
+) -> String:
+    commands = declared_in
+        .map(pure func(name: String) -> String: "blorp doc ${name}.${module}")
+        .join(", ")
+
+    match declared_in:
+        []:
+            if names_a_path_here:
+                "for the file in this directory, write blorp doc ./${module}"
+            else:
+                "run blorp doc to list the library's modules"
+        [only]:
+            "`${only}` declares it: ${commands}"
+        _:
+            modules = declared_in
+                .map(pure func(name: String) -> String: "`${name}`")
+                .join(", ")
+
+            "${modules} declare it: ${commands}"
+
+
+-- A library or package module by the name an import writes.
+private record LibraryModule {
+    name: String,
+    text: String
+}
+
+
+-- The embedded modules users import. The generated module gives each path it
+-- lists a text, so the empty default is never taken.
+private pure func embedded_modules(
+    paths: List[String],
+    text_of: pure (String) -> Option[String],
+    import_name: pure (String) -> Option[String]
+) -> List[LibraryModule]:
+    var modules: List[LibraryModule] = []
+
+    for relative in paths:
+        match import_name(relative):
+            Some(name):
+                modules = modules.append({ name = name, text = text_of(relative).get_or("") })
+            None:
+                void
+
+    modules
+
+
+private pure func is_source(path: Path) -> Bool:
+    path
+        .source_stem()
+        .is_some()
+
+
+private func could_not_read(shown: String, error: ReadError) -> Int:
+    print_error(
+        error_message(
+            "could not read ${shown}: ${error}",
+            "check that the file exists and can be read"
+        )
+    )
+
+    EXIT_PATH
+
+
+-- `result`, or the usage status after printing its error.
+private func or_usage(result: Result[t, String]) -> Result[t, Int]:
+    match result:
+        Ok(value): Ok(value)
+        Err(usage): Err(printed(Err(usage)))
+
+
+-- The modules users import from below the directory `written`, or the status
+-- after saying what could not be read.
+private func directory_modules(
+    written: String,
+    import_name: pure (String) -> Option[String]
+) -> Result[List[LibraryModule], Int]:
+    root ?= written
+        .path_argument()
+        .map(normalize)
+        .or_usage()
+
+    walk ?= walk_sources([root], [], is_source).or_usage()
+
+    var status = walk.report_unreadable()
+    var modules: List[LibraryModule] = []
+
+    for path in walk.files:
+        -- The walk joins each name to `root`, so its path starts with it.
+        relative = path
+            .to_string()
+            .strip_prefix("${root}/")
+            .get_or(path.to_string())
+
+        match (import_name(relative), path.read_text()):
+            (Some(name), Ok(text)):
+                modules = modules.append({ name = name, text = text })
+            (Some(_), Err(error)):
+                status = path
+                    .to_string()
+                    .could_not_read(error)
+            (None, _):
+                void
+
+    if status == 0:
+        Ok(modules)
+    else:
+        Err(status)
+
+
+-- The library's and the packages' modules that users import, from where
+-- --library-root and --packages-root say, or the status after saying what
+-- could not be read.
+private func library_modules(request: DocRequest) -> Result[List[LibraryModule], Int]:
+    (library, packages) = chosen_sources(request.library_root, request.packages_root)
+
+    in_library: Result[List[LibraryModule], Int] = match library:
+        EmbeddedLibrary:
+            Ok(EMBEDDED_LIBRARY_FILES.embedded_modules(embedded_library_text, library_import_name))
+        LibraryDirectory(root):
+            root.directory_modules(library_import_name)
+
+    in_packages: Result[List[LibraryModule], Int] = match packages:
+        EmbeddedPackages:
+            Ok(EMBEDDED_PACKAGE_FILES.embedded_modules(embedded_package_text, package_import_name))
+        PackagesDirectory(root):
+            root.directory_modules(package_import_name)
+        NoPackages:
+            Ok([])
+
+    match (in_library, in_packages):
+        (Ok(from_library), Ok(from_packages)): Ok(from_library.concat(from_packages))
+        (Err(status), _) | (_, Err(status)): Err(status)
+
+
+-- Prints the diagnostic of a module that did not lex or parse.
+private func failed(path: String, text: String, error: Diagnostic) -> Int:
+    sources: SourceInputs = { modules = [{ path = path, contents = text, role = UserModule }] }
+    sources.report_failure(error.singleton_diagnostic())
+
+
+-- Every library module documented, or the status after a failure.
+private func documented_library(
+    library: List[LibraryModule]
+) -> Result[List[DocumentedModule], Int]:
+    var modules: List[DocumentedModule] = []
+    var status = 0
+
+    for entry in library:
+        match documented(entry.name, entry.text, True):
+            Ok(module): modules = modules.append(module)
+            Err(error): status = failed(entry.name, entry.text, error)
+
+    if status == 0:
+        Ok(modules)
+    else:
+        Err(status)
+
+
+private func printed(page: Result[String, String]) -> Int:
+    match page:
+        Ok(text):
+            print(text)
+            0
+        Err(usage):
+            print_error(usage)
+            EXIT_USAGE
+
+
+-- Whether `written`, or its source file, names something in this directory.
+private func is_a_path_here(written: String) -> Bool:
+    var found = False
+
+    for candidate in [written, "${written}.${SOURCE_EXTENSION}"]:
+        match candidate.to_path():
+            Ok(path):
+                match entry_kind(path):
+                    Ok(Some(_)): found = True
+                    _: void
+            Err(_):
+                void
+
+    found
+
+
+-- Prints the page `declaration` names in the module `name`, read from `path`.
+private func show_module(
+    name: String,
+    path: String,
+    text: String,
+    declaration: Option[String],
+    with_private: Bool
+) -> Int:
+    match documented(name, text, with_private.not()):
+        Ok(module): printed(module.module_or_declaration_page(declaration, with_private))
+        Err(error): failed(path, text, error)
+
+
+-- Whether `entry` declares a public `name`. A module that does not parse
+-- declares nothing here: showing it says why.
+private pure func declares(entry: LibraryModule, name: String) -> Bool:
+    match documented(entry.name, entry.text, True):
+        Ok(module):
+            module
+                .module_or_declaration_page(Some(name), False)
+                .is_ok()
+        Err(_):
+            False
+
+
+private func show_library_name(
+    library: List[LibraryModule],
+    written: String,
+    module_name: String,
+    declaration: Option[String],
+    with_private: Bool
+) -> Int:
+    match library.find(pure func(entry: LibraryModule) -> Bool: entry.name == module_name):
+        Some(entry):
+            show_module(entry.name, entry.name, entry.text, declaration, with_private)
+        None:
+            declared_in = library
+                .filter(pure func(entry: LibraryModule) -> Bool: entry.declares(written))
+                .map(pure func(entry: LibraryModule) -> String: entry.name)
+
+            help = missing_module_help(declared_in, written, written.is_a_path_here())
+            printed(Err(error_message("no library module is named `${written}`", help)))
+
+
+private func show_own_module(file: String, declaration: Option[String], with_private: Bool) -> Int:
+    name = file
+        .strip_suffix(".${SOURCE_EXTENSION}")
+        .get_or(file)
+
+    match file.path_argument():
+        Err(usage):
+            printed(Err(usage))
+        Ok(path):
+            match path.read_text():
+                Ok(text): show_module(name, file, text, declaration, with_private)
+                Err(error): file.could_not_read(error)
+
+
+private func show_name(request: DocRequest, library: List[LibraryModule], written: String) -> Int:
+    match doc_name(written):
+        Ok(LibraryName(module, declaration)):
+            library.show_library_name(written, module, declaration, request.with_private)
+        Ok(OwnModule(file, declaration)):
+            show_own_module(file, declaration, request.with_private)
+        Err(usage):
+            printed(Err(usage))
+
+
+-- Each NAME's page, a blank line between pages; with no NAME, the library's
+-- modules. Every NAME is shown whatever happens to the others, and the status
+-- is the most severe any of them had.
+func doc_request(request: DocRequest) -> Int:
+    match request.library_modules():
+        Err(status):
+            status
+        Ok(library):
+            if request.names.is_empty():
+                match library.documented_library():
+                    Ok(modules): printed(Ok(library_listing(modules)))
+                    Err(status): status
+            else:
+                var status = 0
+
+                for (index, written) in request.names.enumerate():
+                    if index > 0:
+                        print("")
+
+                    shown = request.show_name(library, written)
+
+                    if shown > status:
+                        status = shown
+
+                status

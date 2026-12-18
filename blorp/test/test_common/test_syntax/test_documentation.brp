@@ -18,27 +18,29 @@ import:
 private REPORTED_BLOCKS: Int = 20
 
 
-private pure func documented(source: String) -> Option[ModuleDocumentation]:
+private pure func documented(source: String, for_importers: Bool) -> Option[ModuleDocumentation]:
     match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
         Ok(lexed):
             match lexed.parse_module(ROOT_MODULE_ID):
-                Ok(parsed): Some(lexed.module_documentation(parsed.module_contents()))
-                Err(_): None
+                Ok(parsed):
+                    Some(lexed.module_documentation(parsed.module_contents(), for_importers))
+                Err(_):
+                    None
         Err(_):
             None
 
 
 private pure func shown(row: WrittenDeclaration) -> String:
     match row.documentation:
-        Some(text): "[${row.header}] ${text}"
-        None: "[${row.header}]"
+        Some(text): "[${row.declaration}] ${text}"
+        None: "[${row.declaration}]"
 
 
 -- What each block of `source` describes, one line each: the module's text,
--- each declaration's header and documentation, then each block that
+-- each declaration as shown with its documentation, then each block that
 -- describes nothing, by its bytes.
 private pure func describing(source: String) -> String:
-    match source.documented():
+    match source.documented(False):
         Some(documentation):
             module_line: List[String] = match documentation.module_text:
                 Some(text): ["module ${text}"]
@@ -136,7 +138,7 @@ func test_a_block_above_a_test_or_an_implementation_describes_nothing() -> Bool:
         ),
         describes(
             "record Tag {\n    label: String\n}\n\n\n---\nNot this.\n---\nimplements Stringable for Tag:\n    pure func to_string(value: Self) -> String:\n        value.label\n",
-            "[record Tag]\nunattached 35:52"
+            "[record Tag {\n    label: String\n}]\nunattached 35:52"
         )
     )
 
@@ -162,17 +164,87 @@ func test_a_constant_shows_its_name_and_type_without_its_value() -> Bool:
     )
 
 
--- A type shows its header, through its type parameters and supertraits, and
+-- A built-in type shows its name, a record, union or trait all of it, and
 -- declarations come in written order.
-func test_a_type_shows_its_header_without_its_members() -> Bool:
+func test_a_type_is_shown_whole() -> Bool:
     describes(
         "type Int = builtin\n\n\ntype List[t] = builtin\n\n\n---\nA pair.\n---\nrecord Pair[a, b] {\n    first: a,\n    second: b\n}\n\n\nfixed record Point { x: Int }\n\n\nunion Tree[t: Orderable[Int]]:\n    Leaf\n    Node(t)\n\n\ntrait Named: Equatable:\n    pure func name(value: Self) -> String\n",
-        "[type Int]\n[type List[t]]\n[record Pair[a, b]] A pair.\n[fixed record Point]\n[union Tree[t: Orderable[Int]]]\n[trait Named: Equatable]"
+        "[type Int]\n[type List[t]]\n[record Pair[a, b] {\n    first: a,\n    second: b\n}] A pair.\n[fixed record Point { x: Int }]\n[union Tree[t: Orderable[Int]]:\n    Leaf\n    Node(t)]\n[trait Named: Equatable:\n    pure func name(value: Self) -> String]"
     )
 
 
+-- Members keep the comments that document them, and a default method its
+-- body. What follows a type, such as an `implements` block, is not part of it.
+func test_a_whole_type_keeps_the_comments_among_its_members() -> Bool:
+    describes(
+        "record Size {\n    -- In pixels.\n    width: Int\n}\n\n\nimplements Stringable for Size:\n    pure func to_string(value: Self) -> String:\n        \"size\"\n\n\ntrait Sized:\n    pure func size(value: Self) -> Int\n    -- Nothing has no size.\n    pure func is_empty(value: Self) -> Bool:\n        value.size() == 0 -- by definition\n\n\nunion Tone:\n    Low\n    High -- the default\n",
+        "[record Size {\n    -- In pixels.\n    width: Int\n}]\n[trait Sized:\n    pure func size(value: Self) -> Int\n    -- Nothing has no size.\n    pure func is_empty(value: Self) -> Bool:\n        value.size() == 0 -- by definition]\n[union Tone:\n    Low\n    High -- the default]"
+    )
+
+
+-- What other modules see of each declaration of `source`.
+private pure func shown_to_importers(source: String) -> String:
+    match source.documented(True):
+        Some(documentation):
+            documentation.declarations
+                .map(pure func(row: WrittenDeclaration) -> String: row.declaration)
+                .join("\n\n")
+        None:
+            "does not parse"
+
+
+-- Other modules do not see a hidden variant or the comments on its lines,
+-- first, last or between others, and keep those of the variants they see; a
+-- union with none left shows its header.
+func test_importers_do_not_see_hidden_variants() -> Bool:
+    source =
+        |union Shape:
+        |    Circle(Int)
+        |    -- Only this module makes one.
+        |    private Hidden(Int)
+        |    private_create Square(Int)
+        |
+        |
+        |union Mixed:
+        |    private Inner
+        |    Outer -- the one to use
+        |    private Last
+        |
+        |
+        |resource union Handle:
+        |    -- The descriptor.
+        |    private Underlying(Int)
+        |
+        |
+        |union Kept:
+        |    private Gone -- not this
+        |    Shown(Int) -- this
+        |
+
+    expected =
+        |union Shape:
+        |    Circle(Int)
+        |    private_create Square(Int)
+        |
+        |union Mixed:
+        |    Outer -- the one to use
+        |
+        |resource union Handle
+        |
+        |union Kept:
+        |    Shown(Int) -- this
+
+    actual = source.shown_to_importers()
+
+    if actual != expected:
+        allow Console:
+            print_error("expected:\n${expected}\ngot:\n${actual}")
+
+    actual == expected
+
+
 private pure func unattached_blocks(file: SourceFile) -> List[String]:
-    match file.text.documented():
+    match file.text.documented(False):
         Some(documentation):
             documentation.unattached.map(pure func(block: Span) -> String:
                 "${file.path}: byte ${block.start}"
@@ -277,10 +349,12 @@ TESTS: TestSuite = {
             "a constant shows its name and type without its value",
             test_a_constant_shows_its_name_and_type_without_its_value
         ),
+        ("a type is shown whole", test_a_type_is_shown_whole),
         (
-            "a type shows its header without its members",
-            test_a_type_shows_its_header_without_its_members
+            "a whole type keeps the comments among its members",
+            test_a_whole_type_keeps_the_comments_among_its_members
         ),
+        ("importers do not see hidden variants", test_importers_do_not_see_hidden_variants),
         (
             "every block in the library and compiler describes something",
             test_every_block_in_the_library_and_compiler_describes_something

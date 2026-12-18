@@ -10,6 +10,7 @@ import:
     process: Captured, FindProgramError, command, find_program
     test: TestSuite
     ../../src/common/cli/usage: EXIT_INTERNAL, EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
+    ../../src/doc/doc_command: DOC_HELP
     ../../src/lsp/protocol: file_uri
     ../../src/lsp/server: EXIT_ABANDONED
     ../../src/run/run_command: RUN_HELP
@@ -51,6 +52,7 @@ private OVERVIEW: String =
     |  run      compile a program, link it and run it
     |  test     find test files and run their tests
     |  format   put source files in the canonical layout
+    |  doc      show the documentation of the library or your code
     |  lsp      serve the Language Server Protocol to an editor
     |  help     show this overview, or the help of one command
     |
@@ -470,6 +472,132 @@ private func compile_with_packages_root_and_missing_hint(
         Ok(void)
     else:
         Err("expected --packages-root DIRECTORY hint, got stderr: ${missing.stderr}")
+
+
+-- doc
+
+private DOCUMENTED_MODULE: String = "---\nPrices orders.\n---\n\n\n---\nAdds one.\n---\npure func next(n: Int) -> Int:\n    n + 1\n\n\nprivate pure func previous(n: Int) -> Int:\n    n - 1\n"
+
+
+private func doc_shows_your_module_and_one_declaration(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    path = "${work_directory}/cli_doc_pricing.brp"
+
+    module = path
+        .strip_suffix(".brp")
+        .get_or(path)
+
+    _ ?= written(path, DOCUMENTED_MODULE)
+    section = "## ${module}.next\n\n```blorp\npure func next(n: Int) -> Int\n```\n\nAdds one.\n"
+    whole ?= run(compiler, ["doc", path], path, 0)
+    _ ?= expect_output(whole, "# ${module}\n\nPrices orders.\n\n${section}", "")
+    one ?= run(compiler, ["doc", "${module}.next"], path + "_next", 0)
+    expect_output(one, section, "")
+
+
+-- Each name is shown, a blank line between them, whatever happens to the
+-- others, and the status is the most severe.
+private func doc_shows_every_name_and_exits_with_the_worst(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    path = "${work_directory}/cli_doc_names.brp"
+
+    module = path
+        .strip_suffix(".brp")
+        .get_or(path)
+
+    _ ?= written(path, DOCUMENTED_MODULE)
+    names = ["--private", "${module}.previous", "${module}.nope", "${module}.next"]
+    output ?= run(compiler, ["doc"].concat(names), path, EXIT_USAGE)
+
+    expect_output(
+        output,
+        "## ${module}.previous\n\n```blorp\nprivate pure func previous(n: Int) -> Int\n```\n\n\n## ${module}.next\n\n```blorp\npure func next(n: Int) -> Int\n```\n\nAdds one.\n",
+        "blorp: error: `${module}` declares no `nope`\nhelp: run blorp doc ${module} to list its declarations; --private adds private ones\n"
+    )
+
+
+private func doc_shows_a_library_declaration(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_doc_library"
+    embedded ?= run(compiler, ["doc", "url.to_url"], prefix, 0)
+
+    on_disk ?= run(
+        compiler,
+        ["doc", "--library-root", LIBRARY_ROOT, "url.to_url"],
+        prefix + "_root",
+        0
+    )
+
+    start = "## url.to_url\n\n```blorp\npure func to_url("
+
+    if and(embedded.stdout.starts_with(start), on_disk.stdout == embedded.stdout):
+        Ok(void)
+    else:
+        Err("expected the to_url page twice, got [${embedded.stdout}] and [${on_disk.stdout}]")
+
+
+private func doc_names_the_modules_that_declare_a_name(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    library = "${work_directory}/cli_doc_library_root"
+    _ ?= make_directories(library)
+    declaration = "pure func parse_int(text: String) -> Int:\n    0\n"
+    _ ?= written("${library}/numbers.brp", declaration)
+    _ ?= written("${library}/text.brp", declaration)
+    _ ?= written("${library}/_internal.brp", declaration)
+    words = ["doc", "--library-root", library, "parse_int"]
+    output ?= run(compiler, words, "${work_directory}/cli_doc_parse_int", EXIT_USAGE)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: no library module is named `parse_int`\nhelp: `numbers`, `text` declare it: blorp doc numbers.parse_int, blorp doc text.parse_int\n"
+    )
+
+
+-- The test runs in the repository's root, where blorp/src/main.brp is.
+private func doc_suggests_dot_slash_for_a_path_here(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run(compiler, ["doc", "blorp/src/main"], "${work_directory}/cli_doc_path", EXIT_USAGE)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: no library module is named `blorp/src/main`\nhelp: for the file in this directory, write blorp doc ./blorp/src/main\n"
+    )
+
+
+private func doc_names_a_module_it_cannot_read(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    path = "${work_directory}/cli_doc_missing.brp"
+    output ?= run(compiler, ["doc", path], path, EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not read ${path}: no such file\nhelp: check that the file exists and can be read\n"
+    )
+
+
+private func doc_prints_the_parser_diagnostic(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    path = "${work_directory}/cli_doc_unparsable.brp"
+    _ ?= written(path, UNPARSABLE)
+    output ?= run(compiler, ["doc", path], path, EXIT_REJECTED)
+    expect_output(output, "", path + UNPARSABLE_DIAGNOSTIC)
 
 
 -- format on a file
@@ -3412,6 +3540,8 @@ private func help_format_and_the_flag_print_the_command_help(
     _ ?= expect_output(run_help, RUN_HELP + "\n", "")
     test_help ?= run(compiler, ["test", "a.brp", "--help"], prefix + "_test", 0)
     _ ?= expect_output(test_help, TEST_HELP + "\n", "")
+    doc_help ?= run(compiler, ["help", "doc"], prefix + "_doc", 0)
+    _ ?= expect_output(doc_help, DOC_HELP + "\n", "")
     compile_help ?= run(compiler, ["help", "compile"], prefix + "_compile", 0)
     _ ?= expect_output(compile_help, COMPILE_HELP + "\n", "")
     help_help ?= run(compiler, ["help", "help"], prefix + "_help", 0)
@@ -3524,6 +3654,40 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 func(): reported(
                     a_library_root_wins_over_the_embedded_library(compiler, work_directory)
                 )
+            ),
+            (
+                "doc shows your module and one declaration",
+                func(): reported(
+                    doc_shows_your_module_and_one_declaration(compiler, work_directory)
+                )
+            ),
+            (
+                "doc shows every name and exits with the most severe status",
+                func(): reported(
+                    doc_shows_every_name_and_exits_with_the_worst(compiler, work_directory)
+                )
+            ),
+            (
+                "doc shows a library declaration, embedded or from a library root",
+                func(): reported(doc_shows_a_library_declaration(compiler, work_directory))
+            ),
+            (
+                "doc names the modules that declare a name and exits 2",
+                func(): reported(
+                    doc_names_the_modules_that_declare_a_name(compiler, work_directory)
+                )
+            ),
+            (
+                "doc suggests ./ for a path in this directory",
+                func(): reported(doc_suggests_dot_slash_for_a_path_here(compiler, work_directory))
+            ),
+            (
+                "doc names a module it cannot read and exits 3",
+                func(): reported(doc_names_a_module_it_cannot_read(compiler, work_directory))
+            ),
+            (
+                "doc prints the parser's diagnostic and exits 1",
+                func(): reported(doc_prints_the_parser_diagnostic(compiler, work_directory))
             ),
             (
                 "format --check prints path:line: would reformat at the first changed line and exits 1",

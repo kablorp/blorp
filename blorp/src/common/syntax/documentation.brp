@@ -1,7 +1,8 @@
 ---
 What each documentation block describes, found by position in the lexer's and
-the parser's output. Compilation never reads documentation, so only a reader
-that asks runs this: the language server's hover.
+the parser's output, beside each declaration as its module wrote it.
+Compilation never reads documentation, so only a reader that asks runs this:
+the language server's hover and `blorp doc`.
 ---
 import:
     bool: and
@@ -15,20 +16,30 @@ import:
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
         ParsedTypeParameter,
+        ParsedUnion,
         Span,
-        Symbol(Newline, RightBracket),
+        Symbol(Newline, RightBrace, RightBracket, RightParen),
         Token,
         TokenKind(KeywordToken, SymbolToken),
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
+        Visibility(Public),
         WrittenName,
+        effective_visibility,
+        record_type_visibility,
+        trait_method_end,
         type_span
 
 
 -- A named declaration at module level, as its module wrote it.
 record WrittenDeclaration {
     name: WrittenName,
-    -- From its first token after any annotation: a function up to its result
-    -- type, a constant without its value, a type without its members.
-    header: String,
+    -- Whether other modules may name it.
+    public: Bool,
+    -- As written from its first token after any annotation: a function up to
+    -- its result type, a constant without its value, a built-in type by its
+    -- name, and a record, union or trait whole, comments among its members
+    -- included.
+    declaration: String,
     documentation: Option[String]
 }
 
@@ -44,21 +55,27 @@ record ModuleDocumentation {
 
 
 -- A declaration's first byte, which its block sits directly above, and the
--- bytes of its header. The header starts there too, except below an
--- annotation.
+-- pieces of source it shows, in order. The first piece starts there too,
+-- except below an annotation; a union shown to other modules leaves gaps
+-- where its hidden variants are.
 private record DeclarationPlace {
     start: Int,
-    header_start: Int,
-    header_end: Int,
+    shown: List[Span],
+    public: Bool,
     name: WrittenName
 }
 
 
-private pure func placed(first_token: Span, header_end: Int, name: WrittenName) -> DeclarationPlace:
+private pure func placed(
+    first_token: Span,
+    end: Int,
+    name: WrittenName,
+    visibility: Visibility
+) -> DeclarationPlace:
     {
         start = first_token.start,
-        header_start = first_token.start,
-        header_end = header_end,
+        shown = [{ first_token | end = end }],
+        public = visibility == Public,
         name = name
     }
 
@@ -80,10 +97,12 @@ private pure func block_text(source: String, block: Span) -> String:
 -- A declaration's block is the one whose closing fence is on the line above
 -- its first token. The first block of a file, with only comments above it,
 -- describes the module when the line below it is `import:`, a blank line or
--- a comment. Every other block describes nothing.
+-- a comment. Every other block describes nothing. `for_importers` leaves out
+-- the variants other modules cannot see.
 pure func module_documentation(
     lexed: LexedProgram,
-    contents: ParsedModuleContents
+    contents: ParsedModuleContents,
+    for_importers: Bool
 ) -> ModuleDocumentation:
     source = lexed.source_text
     var blocks: Dict[Int, Span] = empty()
@@ -97,14 +116,19 @@ pure func module_documentation(
     var remaining = blocks
     var declarations: List[WrittenDeclaration] = []
 
-    for place in contents.declaration_places(lexed.tokens):
+    for place in contents.declaration_places(lexed.tokens, for_importers):
         remaining = remaining.remove(place.start)
 
         declarations = declarations.append({
             name = place.name,
-            header = source
-                .byte_slice(place.header_start, place.header_end)
-                .get_or(""),
+            public = place.public,
+            declaration = place.shown
+                .map(
+                    pure func(piece: Span) -> String: source
+                        .byte_slice(piece.start, piece.end)
+                        .get_or("")
+                )
+                .join(""),
             documentation = blocks
                 .get(place.start)
                 .map(pure func(block: Span) -> String: source.block_text(block))
@@ -141,7 +165,8 @@ private pure func describes_the_module(tokens: List[Token], block: Span) -> Bool
 
 private pure func declaration_places(
     contents: ParsedModuleContents,
-    tokens: List[Token]
+    tokens: List[Token],
+    for_importers: Bool
 ) -> List[DeclarationPlace]:
     var places: List[DeclarationPlace] = []
 
@@ -149,9 +174,9 @@ private pure func declaration_places(
         (name, header_end) = match entry.kind:
             IntegerBuiltin(name, _) | FloatBuiltin(name, _): (name, name.span.end)
             StringBuiltin(name) | VoidBuiltin(name): (name, name.span.end)
-            ListBuiltin(name, element): (name, tokens.closing_bracket_end(element.span.end))
+            ListBuiltin(name, element): (name, tokens.symbol_end(element.span.end, RightBracket))
 
-        places = places.append(placed(entry.start, header_end, name))
+        places = places.append(placed(entry.start, header_end, name, Public))
 
     for entry in contents.functions:
         match entry:
@@ -159,15 +184,22 @@ private pure func declaration_places(
                 place = placed(
                     function.start,
                     type_span(function.return_type).end,
-                    function.function_name
+                    function.function_name,
+                    function.visibility
                 )
 
-                -- An annotation is on its own line, above what the header shows.
+                -- An annotation is on its own line, above what is shown.
                 shown = match function.tail_annotation:
                     Some(annotation):
                         match tokens.token_from(annotation.end, is_code):
-                            Some(code): { place | header_start = code.span.start }
-                            None: place
+                            Some(code):
+                                { place |
+                                    shown = [
+                                        { code.span | end = type_span(function.return_type).end }
+                                    ]
+                                }
+                            None:
+                                place
                     None:
                         place
 
@@ -180,20 +212,88 @@ private pure func declaration_places(
             Some(supertrait): type_span(supertrait).end
             None: entry.type_name.span.end
 
-        places = places.append(placed(entry.start, header_end, entry.type_name))
+        -- To the end of the last method's line, which may hold a comment.
+        trait_end = match entry.methods.last():
+            Some(method): tokens.line_end(method.trait_method_end())
+            None: header_end
+
+        places = places.append(placed(entry.start, trait_end, entry.type_name, entry.visibility))
 
     for entry in contents.unions:
-        header_end = tokens.type_header_end(entry.type_name, entry.type_parameters)
-        places = places.append(placed(entry.start, header_end, entry.type_name))
+        places = places.append(entry.union_place(tokens, for_importers))
 
     for entry in contents.records:
-        header_end = tokens.type_header_end(entry.type_name, entry.type_parameters)
-        places = places.append(placed(entry.start, header_end, entry.type_name))
+        after = match entry.fields.last():
+            Some(field): type_span(field.type_name).end
+            None: tokens.type_header_end(entry.type_name, entry.type_parameters)
+
+        places = places.append(
+            placed(
+                entry.start,
+                tokens.symbol_end(after, RightBrace),
+                entry.type_name,
+                record_type_visibility(entry.visibility)
+            )
+        )
 
     for entry in contents.constants:
-        places = places.append(placed(entry.start, type_span(entry.type_name).end, entry.name))
+        places = places.append(
+            placed(entry.start, type_span(entry.type_name).end, entry.name, entry.visibility)
+        )
 
     places.sort_by(pure func(place: DeclarationPlace) -> Int: place.start)
+
+
+-- A union whole, to the end of its last variant's line, or, for importers,
+-- without its hidden variants: each is cut with the lines from the end of the
+-- member above it to its own line's end, which hold its comments. A union
+-- with no variant left shows its header.
+private pure func union_place(
+    entry: ParsedUnion,
+    tokens: List[Token],
+    for_importers: Bool
+) -> DeclarationPlace:
+    header_end = tokens.type_header_end(entry.type_name, entry.type_parameters)
+    var cuts: List[Span] = []
+    var above = header_end
+
+    for variant in entry.variants:
+        variant_end = match variant.fields.last():
+            Some(field): tokens.symbol_end(type_span(field).end, RightParen)
+            None: variant.name.span.end
+
+        is_hidden = match effective_visibility(variant, entry.visibility):
+            HiddenVariant(_): for_importers
+            PublicVariant | PrivateCreateVariant(_): False
+
+        if is_hidden:
+            cuts = cuts.append(
+                { entry.start |
+                    start = tokens.line_end(above),
+                    end = tokens.line_end(variant_end)
+                }
+            )
+
+        above = variant_end
+
+    place = placed(entry.start, header_end, entry.type_name, entry.visibility)
+
+    if cuts.length() == entry.variants.length():
+        place
+    else:
+        { place | shown = { entry.start | end = tokens.line_end(above) }.without(cuts) }
+
+
+-- `whole` without `cuts`, which are in order, apart and inside it.
+private pure func without(whole: Span, cuts: List[Span]) -> List[Span]:
+    var pieces: List[Span] = []
+    var start = whole.start
+
+    for cut in cuts:
+        pieces = pieces.append({ whole | start = start, end = cut.start })
+        start = cut.end
+
+    pieces.append({ whole | start = start })
 
 
 -- Where a record's or a union's header ends: after its name, or after the
@@ -210,36 +310,73 @@ private pure func type_header_end(
                 Some(bound): type_span(bound).end
                 None: last.name.span.end
 
-            tokens.closing_bracket_end(after)
+            tokens.symbol_end(after, RightBracket)
         None:
             name.span.end
 
 
--- The first token at or after `offset` that `wanted` accepts. Only generic
--- types and annotated functions search, a few in a module at most, and each
--- search stops at its token: less work than parsing the module took.
+-- The first token at or after `offset` that `wanted` accepts. Tokens are in
+-- source order, so halving finds where to look, and what each caller wants
+-- is a few tokens on.
 private pure func token_from(
     tokens: List[Token],
     offset: Int,
     wanted: pure (TokenKind) -> Bool
 ) -> Option[Token]:
-    tokens.find(
-        pure func(token: Token) -> Bool: and(token.span.start >= offset, wanted(token.kind))
-    )
+    var low = 0
+    var high = tokens.length()
+
+    while low < high:
+        middle = (low + high) / 2
+
+        before = match tokens.get(middle):
+            Some(token): token.span.start < offset
+            None: False
+
+        if before:
+            low = middle + 1
+        else:
+            high = middle
+
+    var found: Option[Token] = None
+
+    for index in low..tokens.length():
+        match tokens.get(index):
+            Some(token):
+                if wanted(token.kind):
+                    found = Some(token)
+                    break
+            None:
+                void
+
+    found
 
 
--- The end of the `]` after `offset`. The parser accepted the type parameters
--- before it, so the bracket is there.
-private pure func closing_bracket_end(tokens: List[Token], offset: Int) -> Int:
-    closing = tokens.token_from(offset, pure func(kind: TokenKind) -> Bool:
+-- The first `symbol` at or after `offset`. The parser accepted the syntax
+-- each caller looks in, so the symbol is there, and the defaults below are
+-- never taken.
+private pure func symbol_from(tokens: List[Token], offset: Int, symbol: Symbol) -> Option[Token]:
+    tokens.token_from(offset, pure func(kind: TokenKind) -> Bool:
         match kind:
-            SymbolToken(RightBracket): True
+            SymbolToken(found): found == symbol
             _: False
     )
 
-    match closing:
-        Some(token): token.span.end
-        None: offset
+
+private pure func symbol_end(tokens: List[Token], offset: Int, symbol: Symbol) -> Int:
+    tokens
+        .symbol_from(offset, symbol)
+        .map(pure func(token: Token) -> Int: token.span.end)
+        .get_or(offset)
+
+
+-- Where the code line holding `offset` ends: at its Newline, which is its LF,
+-- after any comment on the line.
+private pure func line_end(tokens: List[Token], offset: Int) -> Int:
+    tokens
+        .symbol_from(offset, Newline)
+        .map(pure func(token: Token) -> Int: token.span.start)
+        .get_or(offset)
 
 
 private pure func is_code(kind: TokenKind) -> Bool:

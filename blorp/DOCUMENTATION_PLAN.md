@@ -1,8 +1,8 @@
 # Documentation: show, look up and check what Blorp programs say about themselves
 
 Status: proposed on 2026-12-17, against main `a88134b29`. "Settled" holds
-Keith's choices. Landing 1 is built on `claude/documentation-plan`, within its
-corrected ceiling, and not landed (see "Landing 1 results").
+Keith's choices. Landing 1 landed as `ff965b13f` on 2026-12-17 (see "Landing 1
+results"), and landing 2 on 2026-12-17 (see "Landing 2 results").
 
 ## Problem
 
@@ -518,8 +518,8 @@ changes there; the cost limits still hold.
 
 | Landing | Delivers | Ceiling |
 | --- | --- | --- |
-| 1 | Hover shows declarations and their documentation, types by their header | 335 (was 260); built 333 |
-| 2 | `blorp doc`, types shown whole, library module text, README guidance | 450 |
+| 1 | Hover shows declarations and their documentation, types by their header | 335 (was 260); landed 333 |
+| 2 | `blorp doc`, types shown whole, library module text, README guidance | 765 (was 450); landed 764 |
 | 3 | `--check`, `--undocumented`, and settled 11 | 150 |
 | 4 | `--json` | 150 |
 | 5 | Folder pages and checked links | set by its spike |
@@ -574,11 +574,11 @@ blorp/scripts/self-compile-cost a88134b29 HEAD --rounds 3
 - [x] Landing 1: the base and the candidate compiler write identical C for the
       base's `src/main.brp` (the spike's build wrote identical C for the
       current `src/main.brp`).
-- [ ] Landing 2: `blorp doc url.to_url` prints the page under "`blorp doc`" and
+- [x] Landing 2: `blorp doc url.to_url` prints the page under "`blorp doc`" and
       exits 0; `blorp doc parse_int` prints the error and help shown and exits 2;
       `blorp doc src/main` suggests `./src/main`.
-- [ ] Landing 2: `blorp doc` lists all 64 user-facing library modules, each
-      with a description.
+- [x] Landing 2: `blorp doc` lists all 64 user-facing library modules, each
+      with a description (and the `audio` package, 65 in all).
 - [ ] Landing 3: `blorp doc --check ./standard_library` exits 0; a fixture with
       a block above `implements` exits 1 with its location.
 - [ ] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
@@ -595,7 +595,8 @@ names or `#Name` links prove unworkable.
 
 ## Landing 1 results
 
-Built on 2026-12-17 as one commit on `claude/documentation-plan`.
+Built on 2026-12-17 as one commit on `claude/documentation-plan`; landed with
+the plan as `ff965b13f` the same day.
 
 - **Tests.** `test_documentation.brp` 13 of 13, `test_server.brp` 126 of 126
   and `test_layout.brp` 91 of 91 (`blorp/build/scratch/suites-final.log` in
@@ -623,6 +624,63 @@ Built on 2026-12-17 as one commit on `claude/documentation-plan`.
 - **Review** (code-reviewer): no blockers; fixed a stale comment on `start`,
   documented the unreachable defaults, derived `print`'s header in the test
   instead of pinning library signatures, added a trait hover case.
+
+## Landing 2 results
+
+Built and landed on 2026-12-17, on top of `ff965b13f`.
+
+- **What it does.** `blorp doc` as under "`blorp doc`", except that its help
+  leaves out folder names, `--check`, `--undocumented` and `--json` until the
+  landings that add them; folder pages stay in landing 5. Records, unions and
+  traits are shown whole, a union and a trait to the end of their last
+  member's line, so a trailing comment stays. Importers do not see a hidden
+  variant or the comments on its lines. With no NAME the listing holds the
+  library's and the packages' modules. A library name that is not there names
+  the modules that declare it, and a path here is shown with `./`.
+- **Module text.** 62 library headers became `---` blocks whose first
+  paragraph says what the module is for, with maintainers' notes kept as `--`
+  lines below them; `environment.brp`, which had no header, and the `audio`
+  package got one too. A test checks that every module users import has
+  module text.
+- **Tests.** `test_doc_command.brp` 11 of 11, `test_documentation.brp` 15 of
+  15, `test_server.brp` 126 of 126, `test_dependencies.brp` 15 of 15,
+  `test_command_line.brp` 52 of 52 and `test_layout.brp` 91 of 91
+  (`blorp/build/scratch/suites-l2.log` in the worktree); seven `blorp doc`
+  cases in `cli.brp`, run by `make -C blorp test-e2e-platform`. Three audio
+  permission cases pinned line numbers in `audio.brp`, which its new block
+  moved down by three. Oracles: showing hidden variants to importers fails
+  exactly the three tests that check them, one per suite; cutting a hidden
+  variant at its end instead of its line's end fails the unit test; ending a
+  union or a trait at its last member instead of that line's end fails the
+  two tests with trailing comments.
+- **Cost** (`blorp/scripts/self-compile-cost ff965b13f 3120b6481 --rounds 3`,
+  on the final source, macOS arm64, samples in the worktree's
+  `blorp/build/self-compile-cost/ff965b13f-3120b6481/`): fixed-input
+  allocations 19,074,814 and peak heap 259,036,530 bytes, both +0.0000%,
+  instructions +0.07% (median of 3), C identical (`97f1fc525d994a87`); own
+  source allocations +0.70%, peak heap +2.36%, instructions +0.74%, from the
+  larger source and library text. The commit before the review measured
+  instructions -0.06%, so the difference is noise.
+- **Lines: 764 net against 765 (was 450)**: `doc_command.brp` 595,
+  `documentation.brp` +137, `syntax.brp` +16, `main.brp` +15, `load.brp` +7,
+  `server.brp` +5, `format.brp` -11. The 450 was estimated before the code. The code review's
+  growth audit found cuts that keep every behaviour worth about 90 lines;
+  those applied (modules read straight from the embedded copy and from a
+  directory, one path for printing a module, a quiet search for a missing
+  name) saved few once formatted, and the review's two fixes added about 15.
+  Cuts that drop behaviour: `--library-root` and `--packages-root` (about
+  110; the compile command has both, and a CLI test uses the root to check
+  that the embedded text matches the directory), the suggestions for a
+  missing name (about 70), packages (about 25). The reviewer recommends
+  keeping the behaviour and raising the ceiling. On 2026-12-17 Keith kept
+  the behaviour and raised the ceiling from 450 to 765.
+- **Review** (code-reviewer): no blockers. Fixed: a union whose last variant
+  is hidden built an inverted last piece that only an empty default hid, and
+  a trailing comment on the last member of a union or trait was lost; the
+  listing's heading names packages; a missing name's search no longer prints
+  the diagnostics of library modules that do not parse; the CLI tests use a
+  fixture library for the suggestion, and cover several names, `--private`
+  and the status.
 
 ## Reviews
 

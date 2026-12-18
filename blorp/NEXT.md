@@ -9,12 +9,14 @@ done.
 ## Workstreams
 
 - **Documentation:** [`DOCUMENTATION_PLAN.md`](DOCUMENTATION_PLAN.md).
-  - **Status:** proposed on 2026-12-17, with a spike of landing 1; Keith
-    settled seven choices, among them `README.md` as a folder's page and
-    LLM-written descriptions as ordinary documentation.
-  - **Next:** land landing 1 (hover shows each declaration and its
-    documentation), built on `claude/documentation-plan` in 333 lines against
-    a ceiling Keith raised to 335; then landing 2, `blorp doc`.
+  - **Status:** planned on 2026-12-17; Keith settled seven choices, among
+    them `README.md` as a folder's page and LLM-written descriptions as
+    ordinary documentation. Landing 1 (hover shows each declaration and its
+    documentation) landed as `ff965b13f`. Landing 2 (`blorp doc`, types
+    shown whole, library module text) landed on 2026-12-17 in 764 lines,
+    against a ceiling Keith raised from 450 to 765.
+  - **Next:** landing 3, `blorp doc --check` and `--undocumented`, and
+    `--- text` as a lexer error (settled choice 11); ceiling 150.
 
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
