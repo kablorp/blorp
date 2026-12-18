@@ -4,7 +4,8 @@ before checking. In one module a spelling denotes at most one entity per space,
 except that the module's own variants may share one, and `enter` is the only
 place that rule is checked; `held_value` is the one reader of the value space.
 `offer`, and for variants `variant_offer` and `offer_variant`, alone decide
-what a module offers its importers. Modules are built in
+what a module offers its importers, and `may_use_private` whether an importer
+also sees its private declarations. Modules are built in
 dependency order, so each import reads a finished scope. Building stops at the
 first module with a problem: every later module depends on it or would be
 reported after it, and checking reports one problem.
@@ -23,7 +24,7 @@ import:
         ImportOrigin(LibraryImport),
         ImportSelection(NamedSelection, ConstructorSelection, MethodsSelection),
         ModulePath
-    ../../syntax/source: ModuleId, ModuleKind(TestModule)
+    ../../syntax/source: ModuleId, ModuleKind(TestModule), opens_private_of
     ../../syntax/syntax:
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
         ParsedQualified,
@@ -57,7 +58,8 @@ import:
         UnionId,
         UnionRow,
         VariantId,
-        NominalRow(UnionDeclarationRow, RecordDeclarationRow)
+        NominalRow(UnionDeclarationRow, RecordDeclarationRow),
+        is_resource_union
     ./builtins:
         PrimitiveType(
             BuiltinInt,
@@ -112,11 +114,14 @@ implements Hashable for TypeHead:
             RecordHead(id): id.record_number()
 
 
--- `path as alias`: the module it names, and its path as written, which
--- qualified-name diagnostics quote.
+-- `path as alias`: the module it names, its path as written, which
+-- qualified-name diagnostics quote, and whether the module that wrote the alias
+-- may use the target's private declarations (`may_use_private`). The prelude's
+-- aliases name library modules, so they open nothing wherever they are received.
 record AliasedModule {
     target: ModuleId,
-    path: ModulePath
+    path: ModulePath,
+    opens_private: Bool
 }
 
 
@@ -217,11 +222,13 @@ pure func referenced_trait(reference: TraitReference) -> TraitId:
 
 
 -- One variant a module holds under its spelling: declared there, imported, or
--- supplied by the prelude.
+-- supplied by the prelude. A resource union's variant is a handle, which only
+-- its module names, even where private declarations are open.
 private record VariantEntry {
     name: WrittenName,
     variant: VariantId,
-    origin: Origin
+    origin: Origin,
+    handle: Bool
 }
 
 
@@ -287,23 +294,31 @@ union NamespaceProblem:
     SelectionFailure(ModulePath, ImportSelection, SelectionProblem)
     InvalidImplementationTrait(TypeSyntax)
     InvalidTraitInventory(Span)
+    -- An import of a module that has no role, or a variant of a union the
+    -- inventory does not know: the namespace was given an inconsistent program.
+    UnknownModuleRole(Span)
+    InvalidUnionInventory(Span)
 
 
 -- A module's scope as it is built, with its first problem in source order.
--- Its fields are flat so that each update can reuse them in place.
+-- Its fields are flat so that each update can reuse them in place. The
+-- program's inventory says which variants are handles.
 private record BuiltScope {
     names: Dict[Int, Entry],
     variants: Dict[NameId, HeldVariants],
     methods: List[MethodImport],
     implementations: List[ResolvedImplementation],
     resolved: List[ResolvedName],
-    problem: Option[NamespaceProblem]
+    problem: Option[NamespaceProblem],
+    inventory: DeclarationInventory
 }
 
 
--- One scope per module, indexed by module number, for one compilation.
+-- One scope per module, and each module's role, both indexed by module number,
+-- for one compilation. The roles are the loader's, copied once from the parsed
+-- module rows, and read only by `may_use_private`.
 union Namespace:
-    private Underlying(List[ModuleScope])
+    private Underlying(List[ModuleScope], List[ModuleKind])
 
 
 -- Where a function a module names comes from: its own declaration, or the
@@ -507,17 +522,26 @@ private pure func claimed(built: BuiltScope, incoming: Entry) -> BuiltScope:
 
     match incoming.entity:
         Constructor(variant):
-            entry: VariantEntry = {
-                name = incoming.name,
-                variant = variant,
-                origin = incoming.origin
-            }
+            match built.inventory.is_resource_union(variant.variant_owner()):
+                Some(handle):
+                    entry: VariantEntry = {
+                        name = incoming.name,
+                        variant = variant,
+                        origin = incoming.origin,
+                        handle = handle
+                    }
 
-            held: HeldVariants = match built.variants.get(name):
-                Some(earlier): { earlier | later = earlier.later.append(entry) }
-                None: { first = entry, later = [] }
+                    held: HeldVariants = match built.variants.get(name):
+                        Some(earlier): { earlier | later = earlier.later.append(entry) }
+                        None: { first = entry, later = [] }
 
-            { built | variants = built.variants.set(name, held) }
+                    { built | variants = built.variants.set(name, held) }
+                None:
+                    { built |
+                        problem = built.problem.first_problem(
+                            InvalidUnionInventory(incoming.name.span)
+                        )
+                    }
         Method(_) | Function(_) | Constant(_):
             { built | names = built.names.set(space_key(Values, name), incoming) }
         Type(_) | Trait(_):
@@ -604,8 +628,9 @@ private pure func staged_conflict(incoming: Entry, previous: Entry) -> Conflict:
 
 -- A module offers importers only its own public declarations (decided
 -- 2026-10-15: a module never reexports), to selections, qualified names and
--- method imports alike. An alias is never offered.
-private pure func offer(found: Option[Entry]) -> Result[Entity, Unoffered]:
+-- method imports alike, and its private ones too where `opens_private`
+-- (`may_use_private`). An alias is never offered.
+private pure func offer(found: Option[Entry], opens_private: Bool) -> Result[Entity, Unoffered]:
     match found:
         Some(entry):
             match entry.entity:
@@ -613,10 +638,17 @@ private pure func offer(found: Option[Entry]) -> Result[Entity, Unoffered]:
                     Err(UnknownName)
                 Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Trait(_):
                     match entry.origin:
-                        Declared(Public): Ok(entry.entity)
-                        Declared(Private(_)): Err(PrivateName)
-                        Imported: Err(ImportedThere(entry.entity))
-                        Implicit: Err(ProvidedThere(entry.entity))
+                        Declared(Public):
+                            Ok(entry.entity)
+                        Declared(Private(_)):
+                            if opens_private:
+                                Ok(entry.entity)
+                            else:
+                                Err(PrivateName)
+                        Imported:
+                            Err(ImportedThere(entry.entity))
+                        Implicit:
+                            Err(ProvidedThere(entry.entity))
         None:
             Err(UnknownName)
 
@@ -627,23 +659,37 @@ private pure func is_private_declaration(origin: Origin) -> Bool:
         Declared(Public) | Imported | Implicit: False
 
 
--- What one variant offers importers: itself, when it is a public declaration.
-private pure func variant_offer(entry: VariantEntry) -> Result[VariantEntry, Unoffered]:
+-- What one variant offers importers: itself, when it is a public declaration,
+-- or a private one where `opens_private` and it is no handle.
+private pure func variant_offer(
+    entry: VariantEntry,
+    opens_private: Bool
+) -> Result[VariantEntry, Unoffered]:
     match entry.origin:
-        Declared(Public): Ok(entry)
-        Declared(Private(_)): Err(PrivateVariant(entry.variant))
-        Imported: Err(ImportedThere(Constructor(entry.variant)))
-        Implicit: Err(ProvidedThere(Constructor(entry.variant)))
+        Declared(Public):
+            Ok(entry)
+        Declared(Private(_)):
+            if opens_private.and(entry.handle.not()):
+                Ok(entry)
+            else:
+                Err(PrivateVariant(entry.variant))
+        Imported:
+            Err(ImportedThere(Constructor(entry.variant)))
+        Implicit:
+            Err(ProvidedThere(Constructor(entry.variant)))
 
 
 -- What one spelling's variants offer importers: the one public variant the
 -- module declares under it. Several public ones make the spelling ambiguous;
--- with none, the first says why it is not offered, unless several private ones
--- share the spelling.
-private pure func offer_variant(held: HeldVariants) -> Result[VariantEntry, Unoffered]:
+-- with none, the first says why it is not offered, or is offered where private
+-- variants are open, unless several private ones share the spelling.
+private pure func offer_variant(
+    held: HeldVariants,
+    opens_private: Bool
+) -> Result[VariantEntry, Unoffered]:
     match held.later:
         []:
-            held.first.variant_offer()
+            held.first.variant_offer(opens_private)
         _:
             public = [held.first]
                 .concat(held.later)
@@ -657,7 +703,7 @@ private pure func offer_variant(held: HeldVariants) -> Result[VariantEntry, Unof
                 []:
                     match privates:
                         [_, _, ..._]: Err(SeveralPrivateVariants)
-                        _: held.first.variant_offer()
+                        _: held.first.variant_offer(opens_private)
                 [only]:
                     Ok(only)
                 [one, ...rest]:
@@ -665,13 +711,16 @@ private pure func offer_variant(held: HeldVariants) -> Result[VariantEntry, Unof
 
 
 -- What a module offers for what it holds under a value-space name.
-private pure func offer_value(held: Option[HeldValue]) -> Result[Entity, Unoffered]:
+private pure func offer_value(
+    held: Option[HeldValue],
+    opens_private: Bool
+) -> Result[Entity, Unoffered]:
     match held:
         Some(ValueEntry(entry)):
-            offer(Some(entry))
+            offer(Some(entry), opens_private)
         Some(VariantSpelling(spelling)):
             spelling
-                .offer_variant()
+                .offer_variant(opens_private)
                 .map(pure func(offered) -> Entity: Constructor(offered.variant))
         None:
             Err(UnknownName)
@@ -966,7 +1015,9 @@ private pure func build_module(
     row: ParsedModuleRow,
     declared: List[Entry],
     received: List[Entry],
-    methods: List[MethodImport]
+    methods: List[MethodImport],
+    roles: List[ModuleKind],
+    inventory: DeclarationInventory
 ) -> BuiltScope:
     expected = received.length() + declared.length() + row.imports.length()
 
@@ -976,17 +1027,27 @@ private pure func build_module(
         methods = methods,
         implementations = [],
         resolved = [],
-        problem = None
+        problem = None,
+        inventory = inventory
     }
 
     for entry in received:
         built = built.enter(entry)
 
     for request in row.imports:
-        built = built.import_row(scopes.get_or(request.target.module_number(), empty), request)
+        target = scopes.get_or(request.target.module_number(), empty)
+
+        built = match roles.private_access(row.module, request.target):
+            Some(opens_private): built.import_row(target, request, opens_private)
+            None: built.unknown_role(request.span)
 
     for request in row.imports:
-        built = built.select_methods(scopes.get_or(request.target.module_number(), empty), request)
+        target = scopes.get_or(request.target.module_number(), empty)
+
+        -- The loop above recorded the fault of an import whose module has no role.
+        match roles.private_access(row.module, request.target):
+            Some(opens_private): built = built.select_methods(target, request, opens_private)
+            None: void
 
     for entry in declared:
         built = built.enter(entry)
@@ -994,6 +1055,7 @@ private pure func build_module(
     built
 
 
+-- A qualified trait is offered as the alias's module allows.
 private pure func trait_reference(
     names: Dict[Int, Entry],
     scopes: List[ModuleScope],
@@ -1018,7 +1080,7 @@ private pure func trait_reference(
                                     match (
                                         scope.names
                                             .holder(Types, qualified.name.id)
-                                            .offer()
+                                            .offer(aliased.opens_private)
                                     ):
                                         Ok(Trait(id)): Some(QualifiedTrait(qualified, aliased, id))
                                         _: None
@@ -1052,7 +1114,7 @@ pure func resolve_trait(
     written: TypeSyntax
 ) -> Option[TraitReference]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope): scope.names.trait_reference(scopes, written)
                 None: None
@@ -1137,14 +1199,46 @@ private pure func publish_implementations(
 
 -- `testing`, which a test file has in scope as every file has `debug`. No
 -- source declares it, so it stands at the compiler's own place.
-private pure func testing_entry(parsed: ParsedContents, home: ModuleId) -> Entry:
+private pure func testing_entry(
+    parsed: ParsedContents,
+    home: ModuleId,
+    opens_private: Bool
+) -> Entry:
     word = parsed.names.foundation_words().testing_word
 
     {
         name = { id = word, span = COMPILER_SPAN },
-        entity = Alias({ target = home, path = { origin = LibraryImport, parts = [word] } }),
+        entity = Alias({
+            target = home,
+            path = { origin = LibraryImport, parts = [word] },
+            opens_private = opens_private
+        }),
         origin = Implicit
     }
+
+
+-- Whether `asking` may use the private declarations of `declaring`: its own,
+-- and a test file a user module's (D6). None for a module without a role.
+private pure func private_access(
+    roles: List[ModuleKind],
+    asking: ModuleId,
+    declaring: ModuleId
+) -> Option[Bool]:
+    if asking == declaring:
+        Some(True)
+    else:
+        match roles.get(asking.module_number()):
+            Some(asker):
+                match roles.get(declaring.module_number()):
+                    Some(owner): Some(opens_private_of(asker, owner))
+                    None: None
+            None:
+                None
+
+
+-- `built` with the fault of an import whose module has no role.
+private pure func unknown_role(built: BuiltScope, span: Span) -> BuiltScope:
+    { built | problem = built.problem.first_problem(UnknownModuleRole(span)) }
 
 
 -- Host `get` defaults are unreachable: every index is a sealed module number,
@@ -1157,6 +1251,7 @@ pure func build_namespace(program: ParsedProgram) -> Result[Namespace, Namespace
     none: List[MethodImport] = []
     nothing: List[Entry] = []
     empty = EMPTY_SCOPE
+    roles = parsed.modules.map(pure func(row: ParsedModuleRow) -> ModuleKind: row.role)
     var scopes: List[ModuleScope] = repeat(empty, parsed.modules.length())
     var prelude_entries = nothing
     var prelude_methods = none
@@ -1167,13 +1262,22 @@ pure func build_namespace(program: ParsedProgram) -> Result[Namespace, Namespace
         number = row.module.module_number()
         received = parsed.implicit_sources.get_or(number, NoSource)
 
-        received_entries = match (received, row.role, parsed.tests):
+        var received_entries = match received:
+            PreludeSource: prelude_entries
+            MethodsSource | NoSource: nothing
+
+        match (received, row.role, parsed.tests):
             (PreludeSource, TestModule, Some(tests)):
-                prelude_entries.append(parsed.testing_entry(tests.testing))
-            (PreludeSource, _, _):
-                prelude_entries
-            (MethodsSource, _, _) | (NoSource, _, _):
-                nothing
+                match roles.private_access(row.module, tests.testing):
+                    Some(opens_private):
+                        received_entries = received_entries.append(
+                            parsed.testing_entry(tests.testing, opens_private)
+                        )
+                    None:
+                        failure = Some(UnknownModuleRole(COMPILER_SPAN))
+                        break
+            _:
+                void
 
         received_methods = match received:
             PreludeSource: prelude_methods
@@ -1181,7 +1285,17 @@ pure func build_namespace(program: ParsedProgram) -> Result[Namespace, Namespace
             NoSource: none
 
         own = declared.get_or(number, nothing)
-        var built = scopes.build_module(empty, row, own, received_entries, received_methods)
+
+        var built = scopes.build_module(
+            empty,
+            row,
+            own,
+            received_entries,
+            received_methods,
+            roles,
+            parsed.declarations
+        )
+
         built = built.publish_implementations(scopes, row.module, parsed)
         failure = built.problem
 
@@ -1207,7 +1321,7 @@ pure func build_namespace(program: ParsedProgram) -> Result[Namespace, Namespace
 
     match failure:
         Some(problem): Err(problem)
-        None: Ok(Namespace.Underlying(scopes))
+        None: Ok(Namespace.Underlying(scopes, roles))
 
 
 -- Selection: how an import row enters names, its alias first and then each
@@ -1269,14 +1383,17 @@ private pure func more_specific(
                 _: type_reason
 
 
--- A bare name selects the target's public value or public type of that
--- name; both make it ambiguous, and a public constructor is named with its
+-- A bare name selects the target's offered value or offered type of that
+-- name; both make it ambiguous, and an offered constructor is named with its
 -- union.
 private pure func bare_selection(
     target: ModuleScope,
-    name: NameId
+    name: NameId,
+    opens_private: Bool
 ) -> Result[Entity, SelectionProblem]:
-    value: Result[Entity, SelectionProblem] = match (held_value(target.names, target.variants, name).offer_value()):
+    value: Result[Entity, SelectionProblem] = match (held_value(target.names, target.variants, name).offer_value(
+        opens_private
+    )):
         Ok(Constructor(variant)): Err(BareConstructor(variant))
         Ok(selected): Ok(selected)
         Err(reason): Err(NotOffered(reason))
@@ -1284,7 +1401,7 @@ private pure func bare_selection(
     selected_type: Result[Entity, SelectionProblem] = match (
         target.names
             .holder(Types, name)
-            .offer()
+            .offer(opens_private)
     ):
         Ok(selected): Ok(selected)
         Err(reason): Err(NotOffered(reason))
@@ -1330,7 +1447,7 @@ private pure func bind(
             entered
 
 
--- `Union(First, ...)` selects a public union of the target and the listed
+-- `Union(First, ...)` selects an offered union of the target and the listed
 -- constructors, which the target declares with it. Kind comes before privacy:
 -- a private record behind `Secret(Hidden)` is unknown, as a public one is.
 private pure func select_union(
@@ -1339,7 +1456,8 @@ private pure func select_union(
     request: ModuleImport,
     selection: ImportSelection,
     name: WrittenName,
-    listed: List[WrittenName]
+    listed: List[WrittenName],
+    opens_private: Bool
 ) -> BuiltScope:
     found = target.names.holder(Types, name.id)
 
@@ -1347,7 +1465,7 @@ private pure func select_union(
         Some(entry):
             match entry.entity:
                 Type(UnionHead(owner)):
-                    match found.offer():
+                    match found.offer(opens_private):
                         Err(reason):
                             built.fail(request, selection, NotOffered(reason))
                         Ok(union_type):
@@ -1360,11 +1478,11 @@ private pure func select_union(
                                 match held_value(target.names, target.variants, constructor.id):
                                     Some(VariantSpelling(held)):
                                         if held.first.variant.variant_owner() == owner:
-                                            owned = held.first.variant_offer()
+                                            owned = held.first.variant_offer(opens_private)
 
                                         for later in held.later:
                                             if later.variant.variant_owner() == owner:
-                                                owned = later.variant_offer()
+                                                owned = later.variant_offer(opens_private)
                                     Some(ValueEntry(_)) | None:
                                         void
 
@@ -1399,10 +1517,13 @@ private pure func select_union(
 
 
 -- One `path [as alias]: selections` row; its target was built first.
+-- `opens_private` says whether this module may use the target's private
+-- declarations.
 private pure func import_row(
     built: BuiltScope,
     target: ModuleScope,
-    request: ModuleImport
+    request: ModuleImport,
+    opens_private: Bool
 ) -> BuiltScope:
     var next = built
 
@@ -1410,7 +1531,11 @@ private pure func import_row(
         Some(written):
             next = next.enter({
                 name = written,
-                entity = Alias({ target = request.target, path = request.path }),
+                entity = Alias({
+                    target = request.target,
+                    path = request.path,
+                    opens_private = opens_private
+                }),
                 origin = Imported
             })
         None:
@@ -1419,11 +1544,11 @@ private pure func import_row(
     for selection in request.symbols:
         next = match selection:
             NamedSelection(name):
-                match target.bare_selection(name.id):
+                match target.bare_selection(name.id, opens_private):
                     Ok(entity): next.bind(request, name, entity)
                     Err(problem): next.fail(request, selection, problem)
             ConstructorSelection(name, listed):
-                next.select_union(target, request, selection, name, listed)
+                next.select_union(target, request, selection, name, listed, opens_private)
             MethodsSelection(_, _):
                 next
 
@@ -1435,7 +1560,8 @@ private pure func import_row(
 private pure func select_methods(
     built: BuiltScope,
     target: ModuleScope,
-    request: ModuleImport
+    request: ModuleImport,
+    opens_private: Bool
 ) -> BuiltScope:
     var next = built
 
@@ -1444,7 +1570,7 @@ private pure func select_methods(
             MethodsSelection(name, _):
                 offered = target.names
                     .holder(Types, name.id)
-                    .offer()
+                    .offer(opens_private)
 
                 holding: Result[Entity, Unoffered] = match offered:
                     Err(ImportedThere(entity)): Ok(entity)
@@ -1492,7 +1618,7 @@ private pure func value_at(
     name: NameId
 ) -> Option[HeldValue]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope): held_value(scope.names, scope.variants, name)
                 None: None
@@ -1511,7 +1637,7 @@ private pure func held_in(
             value_at(namespace, module, name).map(held_entry)
         Types:
             scopes = match namespace:
-                Namespace.Underlying(scopes): scopes
+                Namespace.Underlying(scopes, _): scopes
 
             match scopes.get(module.module_number()):
                 Some(scope): scope.names.holder(Types, name)
@@ -1598,7 +1724,7 @@ pure func implementation_trait(
     id: ImplId
 ) -> Option[TraitId]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope):
                     var found: Option[TraitId] = None
@@ -1625,13 +1751,15 @@ pure func named_type(namespace: Namespace, module: ModuleId, name: NameId) -> Op
             None
 
 
--- The function, constant or constructor `target` offers as `name`.
+-- The function, constant or constructor `target` offers as `name`, to a module
+-- that may use its private declarations when `opens_private`.
 pure func offered_value(
     namespace: Namespace,
     target: ModuleId,
-    name: NameId
+    name: NameId,
+    opens_private: Bool
 ) -> Result[OfferedValue, Unoffered]:
-    match offer_value(value_at(namespace, target, name)):
+    match offer_value(value_at(namespace, target, name), opens_private):
         Ok(Method(id)): Ok(OfferedMethod(id))
         Ok(Function(id)): Ok(OfferedFunction(id))
         Ok(Constant(id)): Ok(OfferedConstant(id))
@@ -1644,12 +1772,13 @@ pure func offered_value(
 pure func offered_type(
     namespace: Namespace,
     target: ModuleId,
-    name: NameId
+    name: NameId,
+    opens_private: Bool
 ) -> Result[TypeHead, Unoffered]:
     match (
         namespace
             .held_in(target, Types, name)
-            .offer()
+            .offer(opens_private)
     ):
         Ok(Type(head)): Ok(head)
         Ok(_): Err(UnknownName)
@@ -1660,7 +1789,7 @@ pure func offered_type(
 -- has a scope.
 pure func method_imports(namespace: Namespace, module: ModuleId) -> List[MethodImport]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope): scope.methods
                 None: []
@@ -1671,7 +1800,7 @@ pure func resolved_names(namespace: Namespace) -> List[ResolvedName]:
     var names: List[ResolvedName] = []
 
     scopes = match namespace:
-        Namespace.Underlying(scopes): scopes
+        Namespace.Underlying(scopes, _): scopes
 
     for scope in scopes:
         names = names.concat(scope.resolved)
@@ -1684,7 +1813,7 @@ pure func resolved_names(namespace: Namespace) -> List[ResolvedName]:
 -- through the function queries below.
 pure func module_entries(namespace: Namespace, module: ModuleId) -> List[Entry]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope): scope.names.values()
                 None: []
@@ -1713,7 +1842,7 @@ private pure func value_and_type_entries(scope: ModuleScope) -> List[Entry]:
 -- entities, both listed.
 pure func module_names(namespace: Namespace, module: ModuleId) -> List[Entry]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(module.module_number()):
                 Some(scope):
                     var listed = scope.value_and_type_entries()
@@ -1727,20 +1856,27 @@ pure func module_names(namespace: Namespace, module: ModuleId) -> List[Entry]:
                     []
 
 
--- What `target` offers its importers: its declarations by `offer`, and its
--- variants by `offer_variant`, so no private variant and no spelling several
--- public variants share. Each once, in the order they entered.
-pure func offered_entries(namespace: Namespace, target: ModuleId) -> List[Entry]:
+-- What `target` offers an importer: its declarations by `offer`, and its
+-- variants by `offer_variant`, so no spelling several public variants share,
+-- and a private declaration only where `opens_private`. Each once, in the order
+-- they entered.
+pure func offered_entries(
+    namespace: Namespace,
+    target: ModuleId,
+    opens_private: Bool
+) -> List[Entry]:
     match namespace:
-        Namespace.Underlying(scopes):
+        Namespace.Underlying(scopes, _):
             match scopes.get(target.module_number()):
                 Some(scope):
                     var offered = scope
                         .value_and_type_entries()
-                        .filter(pure func(entry: Entry) -> Bool: offer(Some(entry)).is_ok())
+                        .filter(pure func(entry: Entry) -> Bool:
+                            offer(Some(entry), opens_private).is_ok()
+                        )
 
                     for held in scope.variants.values():
-                        match held.offer_variant():
+                        match held.offer_variant(opens_private):
                             Ok(variant): offered = offered.append(variant.listed_entry())
                             Err(_): void
 
@@ -1761,13 +1897,15 @@ pure func declared_function(entry: Entry) -> Option[FunctionId]:
             None
 
 
--- The same declaration when the namespace's one offer rule makes it public.
+-- The same declaration when the namespace's one offer rule makes it public. A
+-- type brings only its public methods, even where private declarations are
+-- open: a private one is imported by name.
 pure func offered_function(entry: Entry) -> Option[FunctionId]:
     match entry.declared_function():
         None:
             None
         Some(id):
-            match offer(Some(entry)):
+            match offer(Some(entry), False):
                 Ok(_): Some(id)
                 Err(_): None
 
@@ -1775,7 +1913,7 @@ pure func offered_function(entry: Entry) -> Option[FunctionId]:
 pure func namespace_problem_span(problem: NamespaceProblem) -> Span:
     match problem:
         InvalidImplementationTrait(written): written.type_span()
-        InvalidTraitInventory(span): span
+        InvalidTraitInventory(span) | UnknownModuleRole(span) | InvalidUnionInventory(span): span
         NameConflict(conflict): conflict.incoming.name.span
         SelectionFailure(_, _, NotAConstructor(constructor)): constructor.span
         SelectionFailure(_, _, PrivateListedVariant(constructor, _)): constructor.span
@@ -1785,13 +1923,26 @@ pure func namespace_problem_span(problem: NamespaceProblem) -> Span:
 pure func offered_trait(
     namespace: Namespace,
     target: ModuleId,
-    name: NameId
+    name: NameId,
+    opens_private: Bool
 ) -> Result[TraitId, Unoffered]:
     match (
         namespace
             .held_in(target, Types, name)
-            .offer()
+            .offer(opens_private)
     ):
         Ok(Trait(id)): Ok(id)
         Ok(_): Err(UnknownName)
         Err(reason): Err(reason)
+
+
+-- Whether module `asking` may use the private declarations of `declaring`: its
+-- own, and a test file a user module's (D6), from the roles the loader gave
+-- them. Every module of the program has one, so None is a compiler fault.
+pure func may_use_private(
+    namespace: Namespace,
+    asking: ModuleId,
+    declaring: ModuleId
+) -> Option[Bool]:
+    match namespace:
+        Namespace.Underlying(_, roles): roles.private_access(asking, declaring)

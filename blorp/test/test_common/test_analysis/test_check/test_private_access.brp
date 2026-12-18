@@ -1,0 +1,691 @@
+---
+What a test file may use of the modules it tests (D6): the `private` and
+`private_create` declarations of a user module, selected or through an alias,
+as that module does. The standard library, a resource union's variant and
+every module that is not a test file stay closed, each with its message.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        LoadFailure,
+        LoadedProgram,
+        PackagesSource(EmbeddedPackages)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs:
+        VirtualFs,
+        empty_fs,
+        load_program_in_fs,
+        load_test_program_in_fs,
+        with_file
+
+
+private ACCEPTED: String = ""
+
+
+-- The module under test. `Shape` and `Tile` share the spelling `Square`, one
+-- public and one private; `Coin` and `Toss` share `Heads`, both private.
+private BILLING: String =
+    |record Order {
+    |    total: Int
+    |}
+    |
+    |
+    |private RATE: Int = 2
+    |
+    |
+    |private record Secret {
+    |    code: Int
+    |}
+    |
+    |
+    |implements Stringable for Secret:
+    |    pure func to_string(value: Self) -> String:
+    |        "secret $\{value.code}"
+    |
+    |
+    |private pure func round_half(order: Order) -> Int:
+    |    (order.total + 1) / 2
+    |
+    |
+    |pure func doubled(order: Order) -> Int:
+    |    order.total * RATE
+    |
+    |
+    |pure func dollars(cents: Int) -> Int:
+    |    cents / 100
+    |
+    |
+    |private pure func cents_left(cents: Int) -> Int:
+    |    cents % 100
+    |
+    |
+    |private trait Priced:
+    |    pure func price(value: Self) -> Int
+    |
+    |
+    |implements Priced for Order:
+    |    pure func price(value: Self) -> Int:
+    |        value.total
+    |
+    |
+    |union Status:
+    |    Open
+    |    private Settled(Int)
+    |
+    |
+    |union Approval:
+    |    Pending
+    |    private_create Granted(Int)
+    |
+    |
+    |private_create record Invoice {
+    |    amount: Int
+    |}
+    |
+    |
+    |resource union Ledger:
+    |    private Handle(Int)
+    |
+    |
+    |func ledger_size(ledger: Ledger) -> Int:
+    |    match ledger:
+    |        Ledger.Handle(size): size
+    |
+    |
+    |union Shape:
+    |    Square(Int)
+    |
+    |
+    |union Tile:
+    |    private Square(Int)
+    |
+    |
+    |union Coin:
+    |    private Heads
+    |
+    |
+    |union Toss:
+    |    private Heads
+    |
+
+
+private func report(loaded: Result[LoadedProgram, LoadFailure]) -> String:
+    match loaded:
+        Err(failure):
+            failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+        Ok(program):
+            match program.program.check():
+                Ok(_): ACCEPTED
+                Err(failure): program.sources.render_diagnostics(failure.render_failure())
+
+
+private func billing_fs(path: String, source: String) -> VirtualFs:
+    empty_fs()
+        .with_file("billing.brp", BILLING)
+        .with_file(path, source)
+
+
+-- What `blorp test` reports about a test file with `source`.
+private func test_report(source: String) -> String:
+    path = "app.test.brp"
+
+    report(
+        billing_fs(path, source).load_test_program_in_fs(
+            path,
+            [],
+            EmbeddedLibrary,
+            EmbeddedPackages
+        )
+    )
+
+
+-- What compiling an ordinary module with `source` reports.
+private func application_report(source: String) -> String:
+    report(
+        billing_fs("app.brp", source).load_program_in_fs(
+            "app.brp",
+            EmbeddedLibrary,
+            EmbeddedPackages
+        )
+    )
+
+
+private func matches(found: String, expected: String) -> Bool:
+    if found != expected:
+        allow Console:
+            print_error("expected:\n${expected}\nfound:\n${found}")
+
+    found == expected
+
+
+-- `source`, then a test that asserts `condition`.
+private pure func with_test(source: String, condition: String) -> String:
+    "${source}\n\npure test \"a\":\n    assert ${condition}\n"
+
+
+private SELECTED: String =
+    |import:
+    |    ./billing: Order, RATE, Secret, round_half
+    |
+    |
+    |pure func checked() -> Bool:
+    |    order: Order = { total = 3 }
+    |    hidden: Secret = { code = 4 }
+    |    round_half(order) + RATE + hidden.code == 8
+    |
+
+
+private ALIASED: String =
+    |import:
+    |    ./billing as billing
+    |
+    |
+    |pure func checked() -> Bool:
+    |    order: billing.Order = { total = 3 }
+    |    hidden: billing.Secret = { code = 4 }
+    |    billing.round_half(order) + billing.RATE + hidden.code == 8
+    |
+
+
+private func test_a_private_function_constant_and_type_open_when_selected() -> Bool:
+    test_report(SELECTED.with_test("checked()")).matches(ACCEPTED)
+
+
+private func test_they_open_through_an_alias() -> Bool:
+    test_report(ALIASED.with_test("checked()")).matches(ACCEPTED)
+
+
+private func test_an_ordinary_module_stays_closed() -> Bool:
+    main = "\n\nfunc main() -> Int:\n    0\n"
+
+    application_report(SELECTED + main)
+        .matches(
+            "app.brp:2:23: error: RATE is private to ./billing\nhelp: remove private or import a public declaration"
+        )
+        .and(
+            application_report(ALIASED + main).matches(
+                "app.brp:7:21: error: Secret is private to ./billing\nhelp: remove private or qualify a public declaration"
+            )
+        )
+
+
+-- A `test func` in an ordinary module is checked under `blorp test`, and its
+-- module is not a test file.
+private func test_a_module_with_a_test_func_stays_closed() -> Bool:
+    helpers: String =
+        |import:
+        |    ./billing as billing
+        |
+        |
+        |pure test func halved(order: billing.Order) -> Int:
+        |    billing.round_half(order)
+        |
+
+    fs = billing_fs("app.test.brp", "import:\n    ./helpers: halved\n".with_test("True")).with_file(
+        "helpers.brp",
+        helpers
+    )
+
+    report(fs.load_test_program_in_fs("app.test.brp", [], EmbeddedLibrary, EmbeddedPackages)).matches(
+        "/work/project/helpers.brp:6:13: error: round_half is private to ./billing\nhelp: remove private or qualify a public declaration"
+    )
+
+
+private STATUS_SELECTED: String =
+    |import:
+    |    ./billing: Status(Open, Settled)
+    |
+    |
+    |pure func paid(status: Status) -> Int:
+    |    match status:
+    |        Open: 0
+    |        Settled(amount): amount
+    |
+
+
+private STATUS_ALIASED: String =
+    |import:
+    |    ./billing as billing
+    |
+    |
+    |pure func paid(status: billing.Status) -> Int:
+    |    match status:
+    |        billing.Open: 0
+    |        billing.Settled(amount): amount
+    |
+
+
+-- Named, matched without `_`, and built, bare and through its union.
+-- A trait's methods are imported by name, as for a public trait; importing
+-- `Order` brings only its public methods.
+private PRICED_SELECTED: String =
+    |import:
+    |    ./billing: Order, Priced, price
+    |
+    |
+    |pure func priced[t: Priced](value: t) -> Int:
+    |    value.price()
+    |
+    |
+    |pure func checked() -> Bool:
+    |    order: Order = { total = 3 }
+    |    priced(order) == 3
+    |
+
+
+private PRICED_ALIASED: String =
+    |import:
+    |    ./billing as billing
+    |
+    |
+    |pure func priced[t: billing.Priced](value: t) -> Int:
+    |    billing.price(value)
+    |
+    |
+    |pure func checked() -> Bool:
+    |    order: billing.Order = { total = 3 }
+    |    priced(order) == 3
+    |
+
+
+private func test_a_private_trait_opens_selected_and_through_an_alias() -> Bool:
+    test_report(PRICED_SELECTED.with_test("checked()"))
+        .matches(ACCEPTED)
+        .and(test_report(PRICED_ALIASED.with_test("checked()")).matches(ACCEPTED))
+
+
+private func test_an_ordinary_module_cannot_name_a_private_trait() -> Bool:
+    main = "\n\nfunc main() -> Int:\n    0\n"
+
+    application_report(PRICED_SELECTED + main)
+        .matches(
+            "app.brp:2:23: error: Priced is private to ./billing\nhelp: remove private or import a public declaration"
+        )
+        .and(
+            application_report(PRICED_ALIASED + main).matches(
+                "app.brp:5:21: error: type parameter bound requires a visible trait\nhelp: import a parameterless trait and name it after ':' or '+'"
+            )
+        )
+
+
+-- Only the trait's module or the receiver's may implement a trait for it, and
+-- a test file is neither.
+private func test_a_test_file_cannot_implement_their_trait_for_their_type() -> Bool:
+    source: String =
+        |import:
+        |    ./billing: Priced, Secret
+        |
+        |
+        |implements Priced for Secret:
+        |    pure func price(value: Self) -> Int:
+        |        value.code
+        |
+
+    test_report(source.with_test("True")).matches(
+        "app.test.brp:5:1: error: implementation belongs to neither the trait nor receiver module\nhelp: declare it beside the trait or receiver type; foundation types may be implemented by their library"
+    )
+
+
+private func test_a_private_variant_opens_in_a_selected_union() -> Bool:
+    test_report(STATUS_SELECTED.with_test("paid(Settled(3)) + paid(Status.Settled(4)) == 7")).matches(
+        ACCEPTED
+    )
+
+
+private func test_a_private_variant_opens_through_an_alias() -> Bool:
+    test_report(STATUS_ALIASED.with_test("paid(billing.Settled(3)) == 3")).matches(ACCEPTED)
+
+
+private func test_an_ordinary_module_cannot_name_a_private_variant() -> Bool:
+    main = "\n\nfunc main() -> Int:\n    0\n"
+
+    application_report(STATUS_SELECTED + main)
+        .matches(
+            "app.brp:2:29: error: Status.Settled is private to module ./billing\nhelp: select Status, and use the functions ./billing exports"
+        )
+        .and(
+            application_report(STATUS_ALIASED + main).matches(
+                "app.brp:8:17: error: billing.Settled is private to module ./billing\nhelp: cover it with _, which matches the variants private to ./billing"
+            )
+        )
+
+
+private APPROVED: String =
+    |import:
+    |    ./billing: Approval(Pending, Granted), Invoice
+    |
+    |
+    |pure func granted(approval: Approval) -> Int:
+    |    match approval:
+    |        Pending: 0
+    |        Granted(amount): amount
+    |
+    |
+    |pure func checked() -> Bool:
+    |    invoice: Invoice = { amount = 3 }
+    |    larger = { invoice | amount = 4 }
+    |    granted(Granted(1)) + granted(Approval.Granted(2)) + larger.amount == 7
+    |
+
+
+private func test_private_create_values_are_built_in_a_test_file() -> Bool:
+    test_report(APPROVED.with_test("checked()")).matches(ACCEPTED)
+
+
+private func test_an_ordinary_module_cannot_build_them() -> Bool:
+    application_report(APPROVED + "\n\nfunc main() -> Int:\n    0\n").matches(
+        "app.brp:12:24: error: Invoice can only be created in module ./billing\nhelp: only ./billing creates Invoice values, and it exports no function that returns one"
+    )
+
+
+private func test_a_private_method_imported_by_name_is_called_as_a_method() -> Bool:
+    source: String =
+        |import:
+        |    ./billing: Order, round_half
+        |
+        |
+        |pure func halved() -> Int:
+        |    order: Order = { total = 3 }
+        |    order.round_half()
+        |
+
+    test_report(source.with_test("halved() == 2")).matches(ACCEPTED)
+
+
+-- Importing the type brings only its public methods.
+private func test_a_private_method_not_imported_by_name_is_named() -> Bool:
+    source: String =
+        |import:
+        |    ./billing: Order
+        |
+        |
+        |pure func halved() -> Int:
+        |    order: Order = { total = 3 }
+        |    order.round_half()
+        |
+
+    test_report(source.with_test("halved() == 2"))
+        .matches(
+            "app.test.brp:7:11: error: round_half is private to ./billing\nhelp: import it by name, as in `./billing: round_half`"
+        )
+        .and(
+            application_report(source + "\n\nfunc main() -> Int:\n    halved()\n").matches(
+                "app.brp:7:11: error: no method round_half for Order is in scope\nhelp: use a value of a declared receiver type, or import a function accepting this type\napp.brp:7:11: note: Order has methods in scope: doubled"
+            )
+        )
+
+
+-- The help extends the test file's own import, alias and all.
+private func test_the_help_names_the_import_through_an_alias() -> Bool:
+    source: String =
+        |import:
+        |    ./billing as billing
+        |
+        |
+        |pure func halved() -> Int:
+        |    order: billing.Order = { total = 3 }
+        |    order.round_half()
+        |
+
+    test_report(source.with_test("halved() == 2")).matches(
+        "app.test.brp:7:11: error: round_half is private to ./billing\nhelp: import it by name, as in `./billing as billing: round_half`"
+    )
+
+
+-- `Int methods` brings the public functions on Int only, as a selected type
+-- brings its public methods.
+private func test_a_methods_import_brings_public_methods_only() -> Bool:
+    test_report(
+        "import:\n    ./billing: Int methods\n".with_test("250.dollars() + 250.cents_left() == 52")
+    )
+        .matches(
+            "app.test.brp:6:32: error: cents_left is private to ./billing\nhelp: import it by name, as in `./billing: cents_left`"
+        )
+        .and(
+            test_report(
+                "import:\n    ./billing: Int methods, cents_left\n".with_test(
+                    "250.dollars() + 250.cents_left() == 52"
+                )
+            ).matches(ACCEPTED)
+        )
+
+
+-- Nothing can import a test file, so its public declarations may show what
+-- they like.
+private func test_a_public_declaration_of_a_test_file_may_mention_a_private_type() -> Bool:
+    source: String =
+        |import:
+        |    ./billing as billing: Secret
+        |
+        |
+        |record Box {
+        |    hidden: Secret
+        |}
+        |
+        |
+        |pure func reveal(hidden: billing.Secret) -> Int:
+        |    hidden.code
+        |
+
+    test_report(source.with_test("reveal({ code = 4 }) == 4")).matches(ACCEPTED)
+
+
+private func test_equality_and_to_string_work_on_a_private_type() -> Bool:
+    source: String =
+        |import:
+        |    ./billing: Secret
+        |
+        |
+        |pure func checked() -> Bool:
+        |    first: Secret = { code = 4 }
+        |    second: Secret = { code = 4 }
+        |    shown = "$\{first}, $\{debug.to_string(first)}"
+        |    (first == second).and(first.to_string() == "secret 4").and(shown == "secret 4, Secret { code = 4 }")
+        |
+
+    test_report(source.with_test("checked()")).matches(ACCEPTED)
+
+
+private func test_the_standard_library_stays_closed() -> Bool:
+    test_report("import:\n    base64: form_from\n".with_test("True")).matches(
+        "app.test.brp:2:13: error: form_from is private to base64\nhelp: remove private or import a public declaration"
+    )
+
+
+private func test_a_package_stays_closed() -> Bool:
+    test_report("import:\n    audio: raw_handle\n".with_test("True")).matches(
+        "app.test.brp:2:12: error: raw_handle is private to audio\nhelp: remove private or import a public declaration"
+    )
+
+
+private func test_the_testing_library_stays_closed() -> Bool:
+    test_report("pure test \"b\":\n    assert testing.passed(Ok(void))\n".with_test("True")).matches(
+        "app.test.brp:2:20: error: passed is private to testing\nhelp: remove private or qualify a public declaration"
+    )
+
+
+-- A module offers what it declares, never what it imports, to a test file too.
+private func test_a_name_a_module_imports_stays_closed() -> Bool:
+    middle = "import:\n    ./billing: Order, doubled\n\n\npure func noop() -> Int:\n    0\n"
+
+    var found: List[String] = []
+
+    for source in [
+        "import:\n    ./mid: Order\n".with_test("True"),
+        "import:\n    ./mid as mid\n".with_test("mid.doubled({ total = 3 }) == 6"),
+        "import:\n    ./mid as mid\n".with_test("mid.round_half({ total = 3 }) == 2")
+    ]:
+        fs = billing_fs("app.test.brp", source).with_file("mid.brp", middle)
+
+        found = found.append(
+            report(
+                fs.load_test_program_in_fs("app.test.brp", [], EmbeddedLibrary, EmbeddedPackages)
+            )
+        )
+
+    found
+        .join("\n---\n")
+        .matches(
+            "app.test.brp:2:12: error: Order is imported by ./mid, not declared there\nhelp: import Order from the module that declares it, or write ./mid: Order methods to use the functions ./mid declares on Order\n/work/project/billing.brp:1:8: note: declared here\n---\napp.test.brp:6:16: error: module ./mid declares no public doubled\nhelp: mid names module ./mid; qualify a public function, constructor or type it declares; imports are not reexported\n---\napp.test.brp:6:16: error: module ./mid declares no public round_half\nhelp: mid names module ./mid; qualify a public function, constructor or type it declares; imports are not reexported"
+        )
+
+
+-- Only its module names it, builds it or matches it.
+private func test_a_resource_union_stays_closed() -> Bool:
+    matched: String =
+        |import:
+        |    ./billing: Ledger
+        |
+        |
+        |func size(ledger: Ledger) -> Int:
+        |    match ledger:
+        |        _: 0
+        |
+
+    test_report("import:\n    ./billing: Ledger(Handle)\n".with_test("True"))
+        .matches(
+            "app.test.brp:2:23: error: Ledger.Handle is private to module ./billing\nhelp: select Ledger, and use the functions ./billing exports"
+        )
+        .and(
+            test_report(
+                "import:\n    ./billing as billing\n".with_test(
+                    "billing.Handle(3) == billing.Handle(3)"
+                )
+            ).matches(
+                "app.test.brp:6:20: error: billing.Handle is private to module ./billing\nhelp: only ./billing creates Ledger values, and it exports no function that returns one"
+            )
+        )
+        .and(
+            test_report(
+                "import:\n    ./billing: Ledger\n".with_test(
+                    "Ledger.Handle(3) == Ledger.Handle(3)"
+                )
+            ).matches(
+                "app.test.brp:6:19: error: Ledger.Handle is private to module ./billing\nhelp: only ./billing creates Ledger values, and it exports no function that returns one"
+            )
+        )
+        .and(
+            test_report(matched.with_test("True")).matches(
+                "app.test.brp:6:11: error: Ledger can be matched only in module ./billing\nhelp: use the functions ./billing exports"
+            )
+        )
+
+
+-- Two private variants of one spelling, in two unions, name no one variant;
+-- each union names its own.
+private func test_a_spelling_several_private_variants_share_names_none() -> Bool:
+    test_report("import:\n    ./billing as billing\n".with_test("billing.Heads == billing.Heads"))
+        .matches(
+            "app.test.brp:6:20: error: billing.Heads is private to module ./billing\nhelp: use the functions ./billing exports"
+        )
+        .and(
+            test_report(
+                "import:\n    ./billing: Coin\n\n\npure func coin() -> Coin:\n    Coin.Heads\n".with_test(
+                    "True"
+                )
+            ).matches(ACCEPTED)
+        )
+
+
+-- The public variant comes first, as in every module.
+private func test_a_bare_spelling_means_the_public_variant() -> Bool:
+    source: String =
+        |import:
+        |    ./billing as billing: Tile
+        |
+        |
+        |pure func checked() -> Bool:
+        |    shape: billing.Shape = billing.Square(3)
+        |    tile: Tile = Tile.Square(4)
+        |    True
+        |
+
+    test_report(source.with_test("checked()"))
+        .matches(ACCEPTED)
+        .and(
+            test_report(
+                "import:\n    ./billing as billing\n\n\npure func tiled() -> billing.Tile:\n    billing.Square(3)\n".with_test(
+                    "True"
+                )
+            ).matches(
+                "app.test.brp:6:5: error: expression does not match the expected type\nhelp: use an expression of type Tile here"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "Private access from test files",
+    tests = [
+        (
+            "a private function, constant and type open when selected",
+            test_a_private_function_constant_and_type_open_when_selected
+        ),
+        ("they open through an alias", test_they_open_through_an_alias),
+        (
+            "a private trait opens selected and through an alias",
+            test_a_private_trait_opens_selected_and_through_an_alias
+        ),
+        (
+            "an ordinary module cannot name a private trait",
+            test_an_ordinary_module_cannot_name_a_private_trait
+        ),
+        (
+            "a test file cannot implement their trait for their type",
+            test_a_test_file_cannot_implement_their_trait_for_their_type
+        ),
+        ("an ordinary module stays closed", test_an_ordinary_module_stays_closed),
+        ("a module with a test func stays closed", test_a_module_with_a_test_func_stays_closed),
+        (
+            "a private variant opens in a selected union",
+            test_a_private_variant_opens_in_a_selected_union
+        ),
+        ("a private variant opens through an alias", test_a_private_variant_opens_through_an_alias),
+        (
+            "an ordinary module cannot name a private variant",
+            test_an_ordinary_module_cannot_name_a_private_variant
+        ),
+        (
+            "private_create values are built in a test file",
+            test_private_create_values_are_built_in_a_test_file
+        ),
+        ("an ordinary module cannot build them", test_an_ordinary_module_cannot_build_them),
+        (
+            "a private method imported by name is called as a method",
+            test_a_private_method_imported_by_name_is_called_as_a_method
+        ),
+        (
+            "a private method not imported by name is named",
+            test_a_private_method_not_imported_by_name_is_named
+        ),
+        (
+            "the help names the import through an alias",
+            test_the_help_names_the_import_through_an_alias
+        ),
+        (
+            "a methods import brings public methods only",
+            test_a_methods_import_brings_public_methods_only
+        ),
+        (
+            "a public declaration of a test file may mention a private type",
+            test_a_public_declaration_of_a_test_file_may_mention_a_private_type
+        ),
+        (
+            "equality and to_string work on a private type",
+            test_equality_and_to_string_work_on_a_private_type
+        ),
+        ("the standard library stays closed", test_the_standard_library_stays_closed),
+        ("a package stays closed", test_a_package_stays_closed),
+        ("the testing library stays closed", test_the_testing_library_stays_closed),
+        ("a name a module imports stays closed", test_a_name_a_module_imports_stays_closed),
+        ("a resource union stays closed", test_a_resource_union_stays_closed),
+        (
+            "a spelling several private variants share names none",
+            test_a_spelling_several_private_variants_share_names_none
+        ),
+        ("a bare spelling means the public variant", test_a_bare_spelling_means_the_public_variant)
+    ]
+}

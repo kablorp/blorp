@@ -55,7 +55,7 @@ import:
         ParsedReceiverHead(ReceiverName, QualifiedReceiverName)
     ../../utils/results: translated_list
     ../../utils/text as text_utils: concat
-    ../assemble: ParsedContents, ParsedProgram
+    ../assemble: ModuleImport, ParsedContents, ParsedProgram
     ../ids:
         FunctionRole(FreeFunctionBody, TraitDefaultBody),
         TraitId,
@@ -88,7 +88,9 @@ import:
             InvalidTraitInventory,
             InvalidImplementationTrait,
             NameConflict,
-            SelectionFailure
+            SelectionFailure,
+            UnknownModuleRole,
+            InvalidUnionInventory
         ),
         Origin(Declared, Imported, Implicit),
         SelectionProblem(
@@ -213,6 +215,8 @@ private pure func invariant_message(invariant: errors.CheckerInvariant) -> Strin
             "invalid admitted receiver scope"
         errors.InvalidDesignatedModule(_):
             "invalid designated module identity"
+        errors.UnknownModuleRole(_):
+            "a module without a role"
         errors.LoopControlOutsideLoop:
             "loop control outside a loop body"
         errors.NestedPropagation:
@@ -680,6 +684,10 @@ private pure func render_namespace_problem(
     match problem:
         InvalidTraitInventory(_):
             internal_error(span, "invalid trait method inventory")
+        UnknownModuleRole(_):
+            internal_error(span, "a module has no role")
+        InvalidUnionInventory(_):
+            internal_error(span, "invalid union inventory")
         InvalidImplementationTrait(_):
             rendered(
                 span,
@@ -1277,9 +1285,9 @@ private pure func module_text(
     span: Span,
     fault: errors.CheckerInvariant
 ) -> Result[String, Diagnostic]:
-    match context.caller_path(span.source.source_module(), declaring):
-        Some(path):
-            path.module_path_spelling(context, span)
+    match context.caller_import(span.source.source_module(), declaring):
+        Some(written):
+            written.path.module_path_spelling(context, span)
         None:
             context.parsed.modules
                 .get(declaring.module_number())
@@ -4127,16 +4135,57 @@ private pure func available_methods_note(
             Ok({ span = span, text = "${receiver} has methods in scope: ${summary}" })
 
 
--- A receiver call that reaches no function for its receiver's type. The help
--- names a provider's methods import when the caller can write one; the note
--- lists the receiver's methods in scope (when no import or keyword help
--- applies) and any functions the name does reach.
+-- A receiver call that reaches no function for its receiver's type. Where no
+-- methods import would bring one in, but the caller may import a private one by
+-- name, as a test file may (D6), it says so.
 private pure func render_missing_method(
     context: RenderContext,
     span: Span,
     missing: errors.MissingMethod
 ) -> Result[Diagnostic, Diagnostic]:
     name ?= missing.name.parsed_spelling(context.parsed.names, span)
+
+    private_home: Option[ModuleImport] = if missing.providers.is_empty():
+        context.first_caller_import(source_module(span.source), missing.private_providers)
+    else:
+        None
+
+    match private_home:
+        Some(written): context.render_private_method(span, written, name)
+        None: context.render_unreached_method(span, missing, name)
+
+
+-- A private method the caller may import, with the caller's own import of its
+-- module, alias and all, extended by the method's name.
+private pure func render_private_method(
+    context: RenderContext,
+    span: Span,
+    written: ModuleImport,
+    name: String
+) -> Result[Diagnostic, Diagnostic]:
+    module ?= written.path.module_path_spelling(context, span)
+
+    as_alias ?= match written.module_alias:
+        Some(written_alias):
+            written_alias.id
+                .parsed_spelling(context.parsed.names, span)
+                .map(pure func(spelled) -> String: " as ${spelled}")
+        None:
+            Ok("")
+
+    help = "import it by name, as in `${module}${as_alias}: ${name}`"
+    Ok(rendered(span, "${name} is private to ${module}", help))
+
+
+-- The help names a provider's methods import when the caller can write one;
+-- the note lists the receiver's methods in scope (when no import or keyword
+-- help applies) and any functions the name does reach.
+private pure func render_unreached_method(
+    context: RenderContext,
+    span: Span,
+    missing: errors.MissingMethod,
+    name: String
+) -> Result[Diagnostic, Diagnostic]:
     receiver ?= missing.receiver.type_spelling(context, span)
     suggested ?= context.methods_import(span, missing)
     message = "no method ${name} for ${receiver} is in scope"
@@ -4194,33 +4243,43 @@ private pure func methods_import(
     missing: errors.MissingMethod
 ) -> Result[Option[String], Diagnostic]:
     head ?= missing.receiver.head_spelling(context, span)
-    caller = source_module(span.source)
-    var path: Option[ModulePath] = None
+    written = context.first_caller_import(source_module(span.source), missing.providers)
 
-    for provider in missing.providers:
-        path = context.caller_path(caller, provider)
-
-        if path.is_some():
-            break
-
-    match (path, head):
+    match (written, head):
         (Some(found), Some(type_name)):
-            found
+            found.path
                 .module_path_spelling(context, span)
                 .map(pure func(module): Some("import ${module}: ${type_name} methods"))
         _:
             Ok(None)
 
 
--- A path to `provider` that is valid in the caller's module: one the caller
--- writes itself, or a library path, which resolves the same from every module.
--- A relative path another module writes is relative to that module.
-private pure func caller_path(
+-- An import valid in the caller's module of the first of `providers` it can name.
+private pure func first_caller_import(
+    context: RenderContext,
+    caller: Option[ModuleId],
+    providers: List[ModuleId]
+) -> Option[ModuleImport]:
+    var written: Option[ModuleImport] = None
+
+    for provider in providers:
+        written = context.caller_import(caller, provider)
+
+        if written.is_some():
+            break
+
+    written
+
+
+-- An import of `provider` whose path is valid in the caller's module: one the
+-- caller writes itself, or one with a library path, which resolves the same from
+-- every module. A relative path another module writes is relative to that module.
+private pure func caller_import(
     context: RenderContext,
     caller: Option[ModuleId],
     provider: ModuleId
-) -> Option[ModulePath]:
-    var found: Option[ModulePath] = None
+) -> Option[ModuleImport]:
+    var found: Option[ModuleImport] = None
 
     for row in context.parsed.modules:
         for written in row.imports:
@@ -4234,7 +4293,7 @@ private pure func caller_path(
                     RelativeImport(_): caller == Some(row.module)
 
                 if valid_here:
-                    found = Some(written.path)
+                    found = Some(written)
 
     found
 

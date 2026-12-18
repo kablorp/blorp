@@ -16,7 +16,8 @@ import:
         Purity,
         Span,
         WrittenName,
-        ReceiverApplication
+        ReceiverApplication,
+        Visibility(Public, Private)
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../ids: ConstantId, TraitMethodId, FunctionId, RecordId, VariantId
@@ -25,7 +26,11 @@ import:
         RuntimeEffect(ImpureEffect, PureEffect),
         RuntimeOperation(ListAppend, ListSet, ListConcat),
         runtime_effect
-    ../namespace/namespace: OfferedValue(OfferedFunction), TypeHead(ListHead), offered_value
+    ../namespace/namespace:
+        OfferedValue(OfferedFunction),
+        TypeHead(ListHead),
+        may_use_private,
+        offered_value
     ./callables:
         CallbackOwner,
         FunctionContract,
@@ -70,7 +75,8 @@ import:
             InvalidFunctionContract,
             MissingCallParameter,
             MissingGenericParameter,
-            InvalidRecordDeclaration
+            InvalidRecordDeclaration,
+            UnknownModuleRole
         ),
         call_error,
         checker_invariant,
@@ -2558,6 +2564,7 @@ pure func missing_method(
     sites ?= candidates.method_sites(context.signatures, callee.span)
     receiver ?= actual.value_type.publish_inference_type(slots, DiagnosticInference, actual.span)
     var providers: List[ModuleId] = []
+    var private_providers: List[ModuleId] = []
     var available: List[NameId] = []
     var failure: Option[CheckError] = None
     head = receiver.type_head()
@@ -2566,12 +2573,14 @@ pure func missing_method(
         for function in context.signatures:
             module = function.declaration.module
 
-            offered = match context.namespace.offered_value(module, callee.id):
+            -- Whether `module` declares this function under the name, public or
+            -- not; a private one is a provider only where it may be imported.
+            declared = match context.namespace.offered_value(module, callee.id, True):
                 Ok(OfferedFunction(id)): id == function.id
                 _: False
 
             if (
-                offered
+                declared
                     .and(function.signature.receiver_head() == head)
                     .and(context.usable_here(function))
                     .and(
@@ -2588,9 +2597,30 @@ pure func missing_method(
                             slots,
                             actual.span
                         ):
-                            Err(invariant): failure = Some(invariant)
-                            Ok(True): providers = providers.append(module)
-                            Ok(False): void
+                            Err(invariant):
+                                failure = Some(invariant)
+                            Ok(True):
+                                match function.declaration.visibility:
+                                    Public:
+                                        providers = providers.append(module)
+                                    Private(_):
+                                        match context.namespace.may_use_private(
+                                            context.module,
+                                            module
+                                        ):
+                                            Some(True):
+                                                private_providers = private_providers.append(module)
+                                            Some(False):
+                                                void
+                                            None:
+                                                failure = Some(
+                                                    checker_invariant(
+                                                        callee.span,
+                                                        UnknownModuleRole(module)
+                                                    )
+                                                )
+                            Ok(False):
+                                void
                     None:
                         void
 
@@ -2645,6 +2675,7 @@ pure func missing_method(
                 receiver = receiver,
                 candidates = sites,
                 providers = providers,
+                private_providers = private_providers,
                 available = available
             })
 

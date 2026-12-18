@@ -1205,7 +1205,9 @@ Other modules build the union with the functions its module exports, and
 cannot name a private variant to build it, match it or import it. Their
 `match` covers the private variants with `_`, as in the [two-file
 example](test/test_compile/fixtures/variants/signup.brp); without one it is
-not exhaustive, and the diagnostic names no private variant.
+not exhaustive, and the diagnostic names no private variant. A [test
+file](#testing-private-declarations) is the exception, for these variants and for
+the `private_create` ones below.
 
 A variant marked `private_create` restricts construction to its declaring module
 while keeping matching open:
@@ -1285,7 +1287,8 @@ call cannot pass a scoped closure. Trait requirements cannot declare scoped
 parameters.
 
 `private` before a declaration keeps it inside its module: it cannot be
-imported or reached through an alias. A public function, field or payload
+imported or reached through an alias, except by a [test
+file](#testing-private-declarations). A public function, field or payload
 cannot mention a private type, even inside a type argument; bodies may. A
 method cannot be private on its own: it is as visible as its implementation
 or trait, so `private` goes before `implements` or `trait`. A private helper
@@ -2998,6 +3001,30 @@ A value that a test computes and drops is an error, on its last line and in a
 function value too, since `total == 3` without `assert` would pass either way. In
 a test file nothing else can be called `testing`. No module can import a test
 file, and `blorp run` and `blorp compile` refuse one.
+
+#### Testing private declarations
+
+A test file may use the `private` declarations of the modules of your program, as
+those modules do: it imports a private function, constant, type or trait by name or
+reaches it through an alias, names, builds and matches private variants, so a
+`match` needs no `_` for them, and builds `private_create` variants and records. Its
+public declarations may mention the private types it imports, since nothing imports
+a test file. The standard library and packages stay closed, as do a `resource
+union`'s variants and the rules for who may implement a trait. Only the test file
+opens them: a `test func` in a module of your program sees what that module sees.
+
+Importing a type brings only its public methods. A private one is imported by name,
+`./prices: Order, round_half`, and then `order.round_half()` works. With an alias, the
+names follow it, as in `./prices as prices: round_half`. Without that import, the error
+shows the line to write:
+
+```
+prices.test.brp:7:11: error: round_half is private to ./prices
+help: import it by name, as in `./prices as prices: round_half`
+```
+
+A private trait's method is imported by name too, as in `./prices: Priced, price`:
+neither the trait nor a bound `[t: Priced]` brings it.
 
 #### Test functions (`test func`)
 

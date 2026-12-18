@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 10 are done. Landing 11 is next.
+([Decisions](#decisions)). Landings 1 to 11 are done. Landing 12 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -700,35 +700,38 @@ From specialization on, a test is an ordinary function. `check_permissions` trea
 each one as it treats `main`, as a place that starts with no permissions, so a
 missing `allow` is reported at the test's own call and not at the runner's.
 
-The predicate for private access, and one of its callers
-(`check/constructors.brp`). A `ModuleId` does not carry its role, so the contexts
-that hold the calling module today hold this record instead:
+The predicate for private access, as landing 11 built it. The namespace keeps
+each module's role, copied once from the loader, so every context that holds the
+namespace can ask; none holds a record of its own:
 
 ```blorp
--- Which private declarations the code being checked may use.
-record PrivateAccess {
-    module: ModuleId,
-    -- Every module's role, by module number.
-    roles: List[ModuleKind]
-}
+-- `source.brp`: every role is listed, so a new role must be placed here.
+pure func opens_private_of(asking: ModuleKind, declaring: ModuleKind) -> Bool:
+    match asking:
+        TestModule:
+            match declaring:
+                UserModule: True
+                FoundationTypesModule | ... | TestModule: False
+        FoundationTypesModule | ... | UserModule:
+            False
 
 
-pure func may_use_private(access: PrivateAccess, declaring: ModuleId) -> Bool:
-    if access.module == declaring:
-        True
-    else:
-        match (access.role_of(access.module), access.role_of(declaring)):
-            (TestModule, UserModule): True
-            _: False
+-- `namespace.brp`: None for a module the namespace does not know, which the
+-- caller reports as a compiler fault, not as a "no".
+pure func may_use_private(
+    namespace: Namespace,
+    asking: ModuleId,
+    declaring: ModuleId
+) -> Option[Bool]
 
 
--- today
-if declared_in == caller:
-    False
+-- `check/constructors.brp`, today
+if home == context.module:
+    Ok(void)
 
 -- after
-if access.may_use_private(declared_in):
-    False
+match context.namespace.may_use_private(context.module, home):
+    Some(True): Ok(void)
 ```
 
 ## Landings
@@ -934,6 +937,42 @@ is written when its turn comes, from the sources of that day.
   or a review asked for, and no simpler form was found, so the figure is corrected
   to 330.
 
+- **Landing 11** (done) opens a user module's `private` and `private_create`
+  declarations to a test file. It differs from revision 9 in where the roles live.
+  The plan put a `PrivateAccess` record in each checking context; every context
+  that asks already holds the namespace, so the namespace keeps each module's role
+  instead, and [Code](#code) now shows that. A qualified name asks once per import:
+  the alias records whether it opens privates (`AliasedModule.opens_private`), which
+  also serves `resolve_trait`, a query that cannot report a fault. A module the
+  namespace does not know is a compiler fault (`UnknownModuleRole`), as is a union
+  that the inventory does not know (`InvalidUnionInventory`). Each variant records,
+  when it enters a scope, whether its union is a resource; the checker asks the
+  inventory once per union (`opens_private_variants`), and `visible_variants` takes
+  the answer. A test file gets `round_half is private to ./billing` for a private
+  method it did not import, with help that repeats its own import line, as in
+  `import it by name, as in ./billing as billing: round_half`; an ordinary module
+  keeps its message. A test file cannot write `./billing: Order methods` for a type
+  of that same module ("not independently visible"), so the case that only public
+  methods come with a type is tested through `./billing: Int methods`.
+  The suite `test_private_access.brp` has 25 programs. On `a8444a8ab`, 10 of the
+  first 16 failed. Opening user modules to each other failed 6 closed cases, and
+  ignoring the resource flag in the namespace or in the checker each failed the
+  resource case.
+  The reviews found no blocker. The soundness review asked for four more closed
+  cases, now tested: a package's private declaration, a name a module imports but
+  does not declare, the methods that come with a type, and `testing.passed`. The
+  ergonomics review asked for the import line in the help and for the README to
+  cover a private trait's methods and the alias form. Its third request, the
+  message for a private trait's method that was not imported, cost 51 lines and
+  was moved to [Later](#later): it shows only when the type was not imported, and
+  there a public trait's method gets the same generic message.
+  Cost (`self-compile-cost a8444a8ab 90d120e92 --rounds 3`, Apple M4, macOS; the
+  landing commit has the same tree): on fixed input, identical C, +1 allocation
+  (the list of roles), the same peak heap and -0.13% instructions (+0.13% in an
+  earlier run, so noise); on own source, +0.21% allocations, +0.17% peak heap and
+  +0.36% instructions. `src/` gained 616 lines and lost 232, so 384 net, under the
+  figure of 400.
+
 **Landing 13 in more detail.**
 
 - 349 files under `test/` hold a `TESTS` suite. They move one directory at a
@@ -1061,6 +1100,21 @@ saved for Blorp's suite, because 64.9 of its 72.1 s are in impure tests. Keith
 approved T5b only together with T5c, which makes many of those pure (D12 of
 `TEST_SPEED_PLAN.md`). It also needs a rule for a crash among tests that run
 together, and a report that pure code can write to.
+
+**A trait's methods through its type or bound.** With a type imported, its
+trait implementations bring their methods; without it, as after `./billing: make`,
+and on a bound `[t: Priced]`, a trait's method must be imported by name, for a
+public trait as for a private one, and the message is the generic "no method
+price for Order is in scope". Landing 11 left a private-only message out for that
+reason. Decide one rule for both.
+
+**Private variants that share a spelling.** In a test file, two private variants
+spelled `Heads` in two unions of one module give `Heads is private to module
+./billing` for a bare selection and "unknown constructor pattern" for
+`billing.Heads` as a pattern, though `Coin.Heads` works. Report them as several
+public variants are reported, naming each union. The older wording also differs:
+"private to ./billing" for a function, "private to module ./billing" for a
+variant.
 
 **Running only the affected tests.** A goal, and an option when it comes (K1).
 Revision 5 planned a manifest of source files, a hash of each test's call

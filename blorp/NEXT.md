@@ -234,8 +234,9 @@ done.
     statements, 6, refusing `?=` in a `test`, and 10, `test func` with `?=` for any
     `Result` or `Option`, and 7, finding the test files of a folder, with `--filter`,
     `--list` and `--exclude`, 8, totals, the test that crashed and the time limit, and 9,
-    keeping each directory's linked program in `.blorp-cache`, are done; landing 11,
-    private access from test files, is next.
+    keeping each directory's linked program in `.blorp-cache`, and 11, private
+    access from test files, are done; landing 12, the language server in test files,
+    is next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses
