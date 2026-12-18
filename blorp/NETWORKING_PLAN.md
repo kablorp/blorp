@@ -2421,7 +2421,7 @@ constants. These landed together before N3:
     `Cancelled` through the cancel their submit carries. A probe showed it
     3 of 3, and each half has its own test, but none covers both;
   - before N5: `MediaType.with_parameter`, a native `copy_range` for
-    `take` and `slice`, which needs a seed rotation, and one IP and ASCII
+    `take` and `slice` (done 2026-12-18: `list.slice`), and one IP and ASCII
     helper set for `url`, `media_type` and `http`;
   - any time: `RuntimeEffect` from one source.
 - **Refuted or not worth changing:**

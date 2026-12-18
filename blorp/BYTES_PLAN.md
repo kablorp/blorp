@@ -548,8 +548,10 @@ From the draft, measured above:
 
 ## Follow-ups
 
-- **A native List slice:** today 38 instructions per byte and up to twice
-  the capacity. It serves every List, and needs a label, so a rotation.
+- **A native List slice:** done, 2026-12-18. `list.slice` copies a range
+  with one `memcpy` and one acquire per counted slot, and `copy_range` is
+  gone. A 170 MB slicing reproduction fell from 6.17 G retired instructions
+  to 48 M at `-O2`, and its resizes from 15,800 to 0.
 - **Writers at an offset,** when a format patches a length after the fact.
 
 ## Process
@@ -695,6 +697,18 @@ primitive, a seed that hosts it, then the library's switch to it.
   failed in the platform e2e suites on the HTTPS judgings count alone (41
   for 43), likely because a pool helper can take two judgings within its
   300 ms idle time; the rerun passed.
+- **The library's switch:** `take`, `drop`, `slice` and `remove` call
+  `list.slice`, and `copy_range` is gone (`list.brp` +8 −39). On a 170 MB
+  slicing reproduction, retired instructions fell from 6.17 G to 48 M at
+  `-O2` and from 31.8 G to 5.73 G at `-O0`, and resizes from 15,800 to 0,
+  with the same 1,102 allocations, all released. `self-compile-cost
+  --rounds 3`, measured with a local seed built from the primitive:
+  fixed-input allocations +0, identical C, instructions −0.004%; own-source
+  allocations −0.20%, instructions −0.17%.
+- **Left:** at `-O0`, the per-element loops of layouts whose elements own
+  nothing, ≈ 5.7 G of the 5.73 G; one range helper for pattern spreads; a
+  `should_fail` test of a wrong `list.slice` signature; and an in-place
+  `drop` for a unique source.
 
 ## Decisions
 
