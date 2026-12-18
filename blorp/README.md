@@ -73,11 +73,12 @@ explain, is 4, a fault in `blorp`. With several directories the status is the
 highest. Ctrl-C ends `blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the
 directories that follow, and the total.
 
-`blorp doc [--private] [--check] [--undocumented] [--library-root DIRECTORY] [--packages-root DIRECTORY] [NAME ...]`
-prints the documentation of the library, packages and your own code as Markdown
-([Documentation](#documentation)). `--check` and `--undocumented` print no page:
-they report, as diagnostics, blocks that describe nothing and what has no
-documentation, and exit 1 when they report something. A usage error, such as a
+`blorp doc [--private] [--check] [--undocumented] [--json] [--library-root DIRECTORY] [--packages-root DIRECTORY] [NAME ...]`
+prints the documentation of the library, packages and your own code as Markdown,
+or with `--json` as one JSON document ([Documentation](#documentation)).
+`--check` and `--undocumented` print no page: they report, as diagnostics,
+blocks that describe nothing and what has no documentation, and exit 1 when
+they report something. A usage error, such as a
 name that is not there, is 2; a module of yours that cannot be read is 3, and
 one that does not parse is 1, with its diagnostic. Every NAME is shown, and the
 status is the highest any of them had.
@@ -222,6 +223,7 @@ blorp/build/blorp doc ./src/orders/pricing              # your module; ./src/ord
 blorp/build/blorp doc --private ./src/orders/pricing    # with its private declarations
 blorp/build/blorp doc --check ./src                     # blocks below src/ that describe nothing
 blorp/build/blorp doc --undocumented                    # what in this directory has no documentation
+blorp/build/blorp doc --json url ./src/orders/pricing   # the same facts as JSON, for tools
 ```
 
 Each module is lexed and parsed on its own, so a program that does not
@@ -239,6 +241,42 @@ declaration when only blank lines separate them, the likeliest slip.
 work list for a person or an LLM; `--private` adds private declarations. Both
 read whole modules, every module below a folder, and with no NAME the current
 directory, as `blorp format` does.
+
+`--json` prints one document holding each NAME's module, or with no NAME every
+library and package module. A declaration NAME gives its module with only that
+declaration, so two declarations of one module give it twice. `--private` adds
+private declarations, and `--json` cannot go with `--check` or `--undocumented`.
+A NAME that fails is reported on stderr and the document holds the others, so
+a tool checks the status too:
+
+```json
+{
+  "version": 1,
+  "modules": [
+    {
+      "name": "./src/orders/pricing",
+      "documentation": "Prices orders. Every amount is in cents.",
+      "imports": ["./discounts"],
+      "declarations": [
+        {
+          "name": "final_price",
+          "kind": "function",
+          "public": true,
+          "line": 11,
+          "declaration": "pure func final_price(price: Int, discount: Discount) -> Int",
+          "documentation": "The price after `discount`, never below zero."
+        }
+      ]
+    }
+  ]
+}
+```
+
+It is printed on one line. A module's name is written as `blorp doc` reads
+it, and its imports as they are written. `kind` is `type`, `function`,
+`trait`, `union`, `record` or `constant`; `line` counts from 1, at the
+declaration's name; `documentation` is `null` where there is none. `version`
+rises when a key changes meaning or goes, not when one is added.
 
 Writing documentation:
 

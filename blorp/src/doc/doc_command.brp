@@ -8,6 +8,8 @@ import:
     bool: and, not
     files/entry: entry_kind
     files/read: ReadError, read_text
+    json: Json(Null, Boolean, Number, Text, Array, Object), integer, render
+    list: repeat
     path: Path, normalize, to_path
     ../common/analysis/load/load:
         EMBEDDED_LIBRARY_FILES,
@@ -29,10 +31,19 @@ import:
         single_option_value,
         source_stem,
         unknown_option
-    ../common/syntax/documentation: ModuleDocumentation, WrittenDeclaration, module_documentation
+    ../common/syntax/documentation:
+        ModuleDocumentation,
+        WrittenDeclaration,
+        kind_name,
+        module_documentation
     ../common/syntax/lex: lex
-    ../common/syntax/names: PROGRAM_NAMES
-    ../common/syntax/parse: module_contents, parse_module
+    ../common/syntax/names: PROGRAM_NAMES, name_spelling
+    ../common/syntax/parse:
+        ImportOrigin(RelativeImport, LibraryImport),
+        ParsedImport,
+        ParsedModuleContents,
+        module_contents,
+        parse_module
     ../common/syntax/positions: line_index, line_of
     ../common/syntax/source: ModuleKind(UserModule), ROOT_MODULE_ID, SourceInputs, module_source
     ../common/syntax/syntax:
@@ -52,6 +63,8 @@ record DocRequest {
     -- What --check and --undocumented report instead of pages.
     check: Bool,
     undocumented: Bool,
+    -- Whether the documentation is printed as JSON instead of Markdown.
+    as_json: Bool,
     library_root: Option[String],
     packages_root: Option[String]
 }
@@ -70,15 +83,16 @@ DOC_HELP: String =
     |  ./src/orders/pricing.final_price    one of your declarations
     |  ./src/orders                        your folder, for --check and --undocumented
     |
-    |With no NAME it lists the modules of the library and packages; --check and
-    |--undocumented read the current directory, as blorp format does. It reads
-    |each module on its own, so a program that does not type-check still has
-    |documentation.
+    |With no NAME it lists the modules of the library and packages, and --json
+    |shows them whole; --check and --undocumented read the current directory, as
+    |blorp format does. It reads each module on its own, so a program that does not
+    |type-check still has documentation.
     |
     |options:
     |  --private                 include private declarations
     |  --check                   show nothing; report documentation that is wrong
     |  --undocumented            show nothing; list what has no documentation
+    |  --json                    show the documentation as JSON
     |  --library-root DIRECTORY  use this standard library directory instead of the one
     |                            built into blorp
     |  --packages-root DIRECTORY use this first-party packages directory instead of the
@@ -108,6 +122,11 @@ private pure func read_doc_options(
                 Err(given_twice("--undocumented"))
             else:
                 following.read_doc_options({ request | undocumented = True })
+        ["--json", ...following]:
+            if request.as_json:
+                Err(given_twice("--json"))
+            else:
+                following.read_doc_options({ request | as_json = True })
         ["--library-root", ...following]:
             single_option_value("--library-root", "DIRECTORY", request.library_root, following).and_then(
                 pure func(root: String): following
@@ -128,14 +147,25 @@ private pure func read_doc_options(
 
 
 pure func parse_doc(words: List[String]) -> Result[DocRequest, String]:
-    words.read_doc_options({
+    request ?= words.read_doc_options({
         names = [],
         with_private = False,
         check = False,
         undocumented = False,
+        as_json = False,
         library_root = None,
         packages_root = None
     })
+
+    if and(request.as_json, request.checks()):
+        Err(
+            error_message(
+                "--json shows documentation, and --check and --undocumented show none",
+                "run blorp doc --json on its own"
+            )
+        )
+    else:
+        Ok(request)
 
 
 -- A NAME as written: a module, and perhaps one of its declarations.
@@ -200,13 +230,28 @@ pure func doc_name(written: String) -> Result[DocName, String]:
             None: Ok(LibraryName(written, None))
 
 
--- A module's name, as `blorp doc` writes it, its text, and what its blocks
--- describe.
+-- A module's name, as `blorp doc` writes it, its text, its imports, and what
+-- its blocks describe.
 record DocumentedModule {
     name: String,
     text: String,
+    -- As each import writes its module.
+    imports: List[String],
     documentation: ModuleDocumentation
 }
+
+
+-- An import's module as written: `x/y`, `./x` or `../x`. Every part's id came
+-- from lexing the module, so the empty default is never taken.
+private pure func import_spelling(contents: ParsedModuleContents, request: ParsedImport) -> String:
+    path = request.path.parts
+        .map(pure func(id) -> String: name_spelling(contents.names, id).get_or(""))
+        .join("/")
+
+    match request.path.origin:
+        LibraryImport: path
+        RelativeImport(0): "./${path}"
+        RelativeImport(parents): "${repeat("../", parents).join("")}${path}"
 
 
 -- `for_importers` leaves out what other modules cannot see.
@@ -222,11 +267,15 @@ pure func documented(
     )
 
     parsed ?= lexed.parse_module(ROOT_MODULE_ID)
+    contents = parsed.module_contents()
 
     Ok({
         name = name,
         text = text,
-        documentation = lexed.module_documentation(parsed.module_contents(), for_importers)
+        imports = contents.imports.map(
+            pure func(request) -> String: contents.import_spelling(request)
+        ),
+        documentation = lexed.module_documentation(contents, for_importers)
     })
 
 
@@ -249,15 +298,11 @@ pure func declaration_section(module: DocumentedModule, row: WrittenDeclaration)
             shown.join("\n\n")
 
 
--- A module's text, then each declaration shown to its readers, in written order.
-pure func module_page(module: DocumentedModule, with_private: Bool) -> String:
+-- A module's text, then its declarations' `sections`, in written order.
+private pure func module_page(module: DocumentedModule, sections: List[String]) -> String:
     text: List[String] = match module.documentation.module_text:
         Some(written): [written]
         None: []
-
-    sections = module.documentation.declarations
-        .filter(pure func(row: WrittenDeclaration) -> Bool: row.public.or(with_private))
-        .map(pure func(row: WrittenDeclaration) -> String: module.declaration_section(row))
 
     ["# ${module.name}"]
         .concat(text)
@@ -314,6 +359,34 @@ pure func package_import_name(relative: String) -> Option[String]:
             None
 
 
+-- The declarations shown to readers, or the one among them `declaration`
+-- names, or the usage error that says `module` declares no such.
+private pure func shown_declarations(
+    module: DocumentedModule,
+    declaration: Option[String],
+    with_private: Bool
+) -> Result[List[WrittenDeclaration], String]:
+    shown = module.documentation.declarations.filter(
+        pure func(row: WrittenDeclaration) -> Bool: row.public.or(with_private)
+    )
+
+    match declaration:
+        None:
+            Ok(shown)
+        Some(wanted):
+            shown
+                .find(
+                    pure func(row: WrittenDeclaration) -> Bool: module.spelled(row.name) == wanted
+                )
+                .map(pure func(row: WrittenDeclaration) -> List[WrittenDeclaration]: [row])
+                .to_result(
+                    error_message(
+                        "`${module.name}` declares no `${wanted}`",
+                        "run blorp doc ${module.name} to list its declarations; --private adds private ones"
+                    )
+                )
+
+
 -- A page, or the usage error that says why `module` has none: `declaration`
 -- names one of its declarations, or None for the whole module.
 pure func module_or_declaration_page(
@@ -321,23 +394,59 @@ pure func module_or_declaration_page(
     declaration: Option[String],
     with_private: Bool
 ) -> Result[String, String]:
-    match declaration:
-        None:
-            Ok(module.module_page(with_private))
-        Some(wanted):
-            found = module.documentation.declarations.find(
-                pure func(row: WrittenDeclaration) -> Bool:
-                    (module.spelled(row.name) == wanted).and(row.public.or(with_private))
-            )
+    rows ?= module.shown_declarations(declaration, with_private)
+    sections = rows.map(pure func(row) -> String: module.declaration_section(row))
 
-            found
-                .map(pure func(row: WrittenDeclaration) -> String: module.declaration_section(row))
-                .to_result(
-                    error_message(
-                        "`${module.name}` declares no `${wanted}`",
-                        "run blorp doc ${module.name} to list its declarations; --private adds private ones"
-                    )
-                )
+    match declaration:
+        None: Ok(module.module_page(sections))
+        Some(_): Ok(sections.join("\n\n"))
+
+
+-- Raised when a key of --json changes meaning or goes; a new key keeps it.
+private JSON_VERSION: Int = 1
+
+
+private pure func text_or_null(text: Option[String]) -> Json:
+    match text:
+        Some(written): Text(written)
+        None: Null
+
+
+-- `module` as --json shows it, or the usage error that says why it cannot:
+-- `declaration` names one of its declarations, or None for all of them.
+pure func module_json(
+    module: DocumentedModule,
+    declaration: Option[String],
+    with_private: Bool
+) -> Result[Json, String]:
+    rows ?= module.shown_declarations(declaration, with_private)
+    lines = module.text.line_index()
+
+    declarations = rows.map(pure func(row: WrittenDeclaration) -> Json:
+        fields = {
+            "name" => Text(module.spelled(row.name)),
+            "kind" => Text(row.kind.kind_name()),
+            "public" => Boolean(row.public),
+            "line" => Number(integer(line_of(lines, row.name.span.start) + 1)),
+            "declaration" => Text(row.declaration),
+            "documentation" => row.documentation.text_or_null()
+        }
+
+        Object(fields)
+    )
+
+    fields = {
+        "name" => Text(module.name),
+        "documentation" => module.documentation.module_text.text_or_null(),
+        "imports" => Array(module.imports.map(pure func(path: String) -> Json: Text(path))),
+        "declarations" => Array(declarations)
+    }
+
+    Ok(Object(fields))
+
+
+pure func documentation_json(modules: List[Json]) -> String:
+    render(Object({ "version" => Number(integer(JSON_VERSION)), "modules" => Array(modules) }))
 
 
 -- What --check reports in a module: each block that describes nothing.
@@ -594,30 +703,45 @@ private func check_module(request: DocRequest, path: String, text: String) -> In
                     reported(path, text, { first = first, remaining = remaining })
 
 
--- Prints the page `declaration` names in the module `name`, read from `path`,
--- or what --check and --undocumented find in the whole module.
-private func show_module(
-    request: DocRequest,
+-- What a NAME names: a module by its name, the path it is read from and its
+-- text, and perhaps one of its declarations.
+private record NamedModule {
     name: String,
     path: String,
     text: String,
     declaration: Option[String]
-) -> Int:
-    match (request.checks(), declaration):
-        (False, _):
-            match documented(name, text, request.with_private.not()):
+}
+
+
+-- `named` documented for its readers, or the status after saying why it does
+-- not lex or parse.
+private func documented_for(
+    request: DocRequest,
+    named: NamedModule
+) -> Result[DocumentedModule, Int]:
+    match documented(named.name, named.text, request.with_private.not()):
+        Ok(module): Ok(module)
+        Err(error): Err(reported(named.path, named.text, error.singleton_diagnostic()))
+
+
+-- Prints the page of what `named` names, or what --check and --undocumented
+-- find in its whole module.
+private func show_module(request: DocRequest, named: NamedModule) -> Int:
+    match (request.checks(), named.declaration):
+        (False, declaration):
+            match request.documented_for(named):
                 Ok(module):
                     printed(module.module_or_declaration_page(declaration, request.with_private))
-                Err(error):
-                    reported(path, text, error.singleton_diagnostic())
+                Err(status):
+                    status
         (True, None):
-            request.check_module(path, text)
+            request.check_module(named.path, named.text)
         (True, Some(wanted)):
             printed(
                 Err(
                     error_message(
-                        "`${name}.${wanted}` names a declaration, but --check and --undocumented read whole modules",
-                        "name its module instead: ${name}"
+                        "`${named.name}.${wanted}` names a declaration, but --check and --undocumented read whole modules",
+                        "name its module instead: ${named.name}"
                     )
                 )
             )
@@ -629,43 +753,51 @@ private pure func declares(entry: LibraryModule, name: String) -> Bool:
     match documented(entry.name, entry.text, True):
         Ok(module):
             module
-                .module_or_declaration_page(Some(name), False)
+                .shown_declarations(Some(name), False)
                 .is_ok()
         Err(_):
             False
 
 
-private func show_library_name(
-    request: DocRequest,
+-- The module `written` names, or the status after saying why it names none.
+private func named_module(
     library: List[LibraryModule],
-    written: String,
-    module_name: String,
-    declaration: Option[String]
-) -> Int:
-    match library.find(pure func(entry: LibraryModule) -> Bool: entry.name == module_name):
-        Some(entry):
-            request.show_module(entry.name, entry.name, entry.text, declaration)
-        None:
-            declared_in = library
-                .filter(pure func(entry: LibraryModule) -> Bool: entry.declares(written))
-                .map(pure func(entry: LibraryModule) -> String: entry.name)
+    written: String
+) -> Result[NamedModule, Int]:
+    match doc_name(written):
+        Ok(LibraryName(module_name, declaration)):
+            match library.find(pure func(entry: LibraryModule) -> Bool: entry.name == module_name):
+                Some(entry):
+                    Ok({
+                        name = entry.name,
+                        path = entry.name,
+                        text = entry.text,
+                        declaration = declaration
+                    })
+                None:
+                    declared_in = library
+                        .filter(pure func(entry: LibraryModule) -> Bool: entry.declares(written))
+                        .map(pure func(entry: LibraryModule) -> String: entry.name)
 
-            help = missing_module_help(declared_in, written, written.is_a_path_here())
-            printed(Err(error_message("no library module is named `${written}`", help)))
+                    help = missing_module_help(declared_in, written, written.is_a_path_here())
+                    usage = error_message("no library module is named `${written}`", help)
+                    Err(printed(Err(usage)))
+        Ok(OwnModule(file, declaration)):
+            name = file
+                .strip_suffix(".${SOURCE_EXTENSION}")
+                .get_or(file)
 
-
-private func show_own_module(request: DocRequest, file: String, declaration: Option[String]) -> Int:
-    name = file
-        .strip_suffix(".${SOURCE_EXTENSION}")
-        .get_or(file)
-
-    match file.path_argument():
+            match file.path_argument():
+                Err(usage):
+                    Err(printed(Err(usage)))
+                Ok(path):
+                    match path.read_text():
+                        Ok(text):
+                            Ok({ name = name, path = file, text = text, declaration = declaration })
+                        Err(error):
+                            Err(file.could_not_read(error))
         Err(usage):
-            printed(Err(usage))
-        Ok(path):
-            match path.read_text():
-                Ok(text): request.show_module(name, file, text, declaration)
-                Err(error): file.could_not_read(error)
+            Err(printed(Err(usage)))
 
 
 -- Checks your file at `written`, or each one below your folder there, or
@@ -697,13 +829,44 @@ private func show_name(request: DocRequest, library: List[LibraryModule], writte
         match request.check_below(written):
             Ok(status) | Err(status): status
     else:
-        match doc_name(written):
-            Ok(LibraryName(module, declaration)):
-                request.show_library_name(library, written, module, declaration)
-            Ok(OwnModule(file, declaration)):
-                request.show_own_module(file, declaration)
-            Err(usage):
-                printed(Err(usage))
+        match library.named_module(written):
+            Ok(named): request.show_module(named)
+            Err(status): status
+
+
+-- The JSON of the module `written` names, or the status after saying why
+-- there is none.
+private func named_json(
+    request: DocRequest,
+    library: List[LibraryModule],
+    written: String
+) -> Result[Json, Int]:
+    named ?= library.named_module(written)
+    module ?= request.documented_for(named)
+
+    module
+        .module_json(named.declaration, request.with_private)
+        .or_usage()
+
+
+-- One JSON document of each NAME's module, or with no NAME of every library
+-- and package module. Every NAME is read whatever happens to the others.
+private func print_json(request: DocRequest, library: List[LibraryModule]) -> Int:
+    written_names = if request.names.is_empty():
+        library.map(pure func(entry: LibraryModule) -> String: entry.name)
+    else:
+        request.names
+
+    var modules: List[Json] = []
+    var status = 0
+
+    for written in written_names:
+        match request.named_json(library, written):
+            Ok(module): modules = modules.append(module)
+            Err(failed): status = status.max(failed)
+
+    print(documentation_json(modules))
+    status
 
 
 -- Each NAME's page, a blank line between pages; with no NAME, the library's
@@ -715,7 +878,9 @@ func doc_request(request: DocRequest) -> Int:
         Err(status):
             status
         Ok(library):
-            if and(request.names.is_empty(), not(request.checks())):
+            if request.as_json:
+                request.print_json(library)
+            else if and(request.names.is_empty(), not(request.checks())):
                 match library.documented_library():
                     Ok(modules): printed(Ok(library_listing(modules)))
                     Err(status): status

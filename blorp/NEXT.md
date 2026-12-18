@@ -17,8 +17,10 @@ done.
     against a ceiling Keith raised from 450 to 765. Landing 3 (`blorp doc
     --check` and `--undocumented`, and `--- text` as a lexer error) landed
     on 2026-12-18 in 189 lines, against a ceiling Keith raised from 150 to
-    190.
-  - **Next:** landing 4, `blorp doc --json`.
+    190. Landing 4 (`blorp doc --json`) landed on 2026-12-18 in 201 lines,
+    against a ceiling Keith raised from 150 to 205.
+  - **Next:** landing 5, folder pages and checked links, whose ceiling its
+    spike sets.
 
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.

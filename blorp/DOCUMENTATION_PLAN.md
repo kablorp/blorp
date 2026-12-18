@@ -3,7 +3,8 @@
 Status: proposed on 2026-12-17, against main `a88134b29`. "Settled" holds
 Keith's choices. Landing 1 landed as `ff965b13f` on 2026-12-17 (see "Landing 1
 results"), and landing 2 as `4e760dc76` the same day (see "Landing 2
-results"). Landing 3 landed on 2026-12-18 (see "Landing 3 results").
+results"). Landings 3 and 4 landed on 2026-12-18 (see "Landing 3 results"
+and "Landing 4 results").
 
 ## Problem
 
@@ -317,7 +318,12 @@ outside code spans and code blocks, without a full Markdown parser (see
 
 ### `--json`
 
-The same facts as the text, from parsing alone:
+The same facts as the text, and each module's imports, from parsing alone, in
+one document on one line. With no NAME it holds every library and package
+module whole; a declaration NAME keeps its module with that declaration only.
+`--check` or `--undocumented` beside it is a usage error. `folders` comes with
+folder names in landing 5. A module has no `path`: your module's name is its
+path without `.brp`, and a library module has no file of yours.
 
 ```json
 {
@@ -326,7 +332,6 @@ The same facts as the text, from parsing alone:
   "modules": [
     {
       "name": "./src/orders/pricing",
-      "path": "src/orders/pricing.brp",
       "documentation": "Prices orders. Every amount is in cents.",
       "imports": ["./discounts"],
       "declarations": [
@@ -525,7 +530,7 @@ changes there; the cost limits still hold.
 | 1 | Hover shows declarations and their documentation, types by their header | 335 (was 260); landed 333 |
 | 2 | `blorp doc`, types shown whole, library module text, README guidance | 765 (was 450); landed 764 |
 | 3 | `--check`, `--undocumented`, and settled 11 | 190 (was 150); landed 189 |
-| 4 | `--json` | 150 |
+| 4 | `--json` | 205 (was 150); landed 201 |
 | 5 | Folder pages and checked links | set by its spike |
 
 Later, when needed: analysis facts in the JSON, checked examples, HTML.
@@ -585,7 +590,7 @@ blorp/scripts/self-compile-cost a88134b29 HEAD --rounds 3
       with a description (and the `audio` package, 65 in all).
 - [x] Landing 3: `blorp doc --check ./standard_library` exits 0; a fixture with
       a block above `implements` exits 1 with its location.
-- [ ] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
+- [x] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
 - [ ] Landing 5: a fixture README with a link to a renamed function exits 1
       under `--check`, naming the link's line and column.
 - [ ] Every landing: line ceiling met, cost within the limits above.
@@ -745,6 +750,62 @@ Landed on 2026-12-18, built on top of `faba1ad5c`.
   line-ending one, and this record. Nits: a comment on `for_importers` in
   `check_module` added; check and undocumented findings print grouped, not in
   source order; the module's finding shares 1:1 with a declaration on line 1.
+
+## Landing 4 results
+
+Landed on 2026-12-18, built on top of `94e4b254e`.
+
+- **What it does.** `blorp doc --json` prints one document on one line: a
+  `version`, then each NAME's module with its name, text, imports as written
+  and declarations, each with its name, kind, visibility, line, written form
+  and documentation, `null` where there is none. With no NAME it holds every
+  library and package module whole. A declaration NAME gives its module with
+  that declaration only, so two declarations of one module give it twice; a
+  NAME that fails is reported on stderr and the document holds the others.
+  `--json` beside `--check` or `--undocumented` is a usage error.
+- **Left for later:** `folders` comes with folder names in landing 5. A module
+  has no `path`: your module's name is its path without `.brp`, and a library
+  module has no file of yours.
+- **Structure.** `documentation.brp` records each declaration's kind as a
+  `DeclarationKind`, named by `kind_name`. In `doc_command.brp` a NAME is
+  resolved once, by `named_module`, for the page, the checks and the JSON,
+  replacing `show_library_name` and `show_own_module`; `shown_declarations`
+  picks what the page, the JSON and the missing-name search show.
+- **The library.** `blorp doc --json --library-root blorp/standard_library`
+  holds 64 modules and 734 declarations, 252 KB of valid JSON.
+- **Tests.** `test_doc_command.brp` 15 of 15 (two exact-JSON tests: the page's
+  facts, and each kind and import form), `test_documentation.brp` 16,
+  `test_server.brp` 126, `test_command_line.brp` 52, `test_dependencies.brp`
+  15 (`blorp/build/scratch/suites-l4*.log` in the worktree); a CLI case runs
+  a declaration, the whole library, a failing NAME beside two declarations of
+  `url`, and `--json --check`. `make -C blorp test-e2e-platform` on the final
+  code: 1022 passed, none failed (`e2e-platform-l4.log`).
+  Oracle: dropping `./` from imports, naming a trait `union` and accepting
+  `--json --check` at once failed exactly the two JSON tests and the options
+  test (`oracle-l4.log`).
+- **Cost** (`blorp/scripts/self-compile-cost 94e4b254e d6db42106 --rounds 3`,
+  on the final source, macOS arm64, samples in the worktree's
+  `blorp/build/self-compile-cost/94e4b254e-d6db42106/`): fixed-input
+  allocations 19,399,672 and peak heap 267,566,516 bytes, both +0.0000%,
+  instructions -0.17% (median of 3), C identical (`6d9cf2047cdc76cc`); own
+  source allocations +0.16%, peak heap +0.14%, instructions +0.22%.
+- **Lines: 201 net against 205 (was 150)**: `doc_command.brp` +165, `documentation.brp`
+  +36; tests +209. The 150 was estimated before the code. The first build was
+  229; the kind's name moved beside the kind, the page and a declaration
+  share their sections, and long errors are bound first, bringing it to 200,
+  and the review's comment added 1. The review's audit found about 15 lines
+  more that keep every behaviour, mostly comments and helpers the style asks
+  for, so about 185. Cuts that drop behaviour: `imports` (about 25, with the
+  import spelling), the usage error for `--json --check` (about 11, after
+  which `--json` would win silently). On 2026-12-18 Keith kept the behaviour
+  and raised the ceiling from 150 to 205.
+- **Review** (code-reviewer): no blockers, three should-fixes. Fixed: two
+  declarations of one module give it twice, now documented and tested with a
+  failing NAME beside them; a declaration NAME's sections join as a page's
+  do. Answered: the import spelling's empty default is never taken, since
+  every id comes from lexing the module, which a comment now says, as the
+  parser's own spelling does. Nits fixed: the README says to check the status,
+  the help reads "and --json shows them whole", a long line rewrapped.
 
 ## Reviews
 
