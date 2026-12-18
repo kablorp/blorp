@@ -1,18 +1,29 @@
 import:
     test: TestSuite
-    ../../../../src/common/analysis/check/check: CheckedProgram, check
+    ../../../../src/common/analysis/check/check: CheckedProgram, analyze, check
+    ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        load_program
+        SourceLoadFailure(LoadingFailed),
+        load_program,
+        load_program_with_sources
     ../../../../src/common/syntax/source:
         SourceInputs,
         module_number,
         module_source,
         ROOT_MODULE_ID,
         source_module
-    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticNote(NoteLines), NoteLine, Span
+    ../../../../src/common/syntax/syntax:
+        COMPILER_SPAN,
+        Diagnostic,
+        DiagnosticNote(NoteLines),
+        Diagnostics,
+        NoteLine,
+        Span,
+        diagnostic
     ../../../support/input: setup_diagnostic
+    ../../../support/marked_rejection: rejects_marked
     ../../../support/module_input: parse_modules
 
 
@@ -51,6 +62,107 @@ pure func test_immutable_scoped_closure_forwards_synchronously() -> Bool:
         |
 
     checked_source(source).is_ok()
+
+
+private LIBRARY_ROOT: String = "build/resource-scopes/root.brp"
+
+
+-- A program that imports the real library, whose `serve` keeps its handler.
+private func diagnose_against_library(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources(
+        LIBRARY_ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        NoPackages,
+        [{ path = LIBRARY_ROOT, contents = source }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "test sources failed to load",
+                    "list each source once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze(loaded.program)
+                .map(pure func(_): void)
+                .map_err(render_failure)
+
+
+-- A library callee keeps an unscoped parameter's argument, so the user cannot fix it by
+-- changing the callee: the message names what the closure holds, and the help says
+-- to open it inside or pass plain values.
+func test_library_callee_names_the_captured_resource() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, upstream: Connection) -> Void:
+            |    listener.serve(4, [[func(connection: Connection) -> Void: upstream.finish_sending()]])
+            |
+
+        rejects_marked(
+            marked,
+            "this handler captures upstream, a resource, but serve may keep the handler past this call or run it on another fiber",
+            "open what the handler needs inside it, or pass it plain values",
+            diagnose_against_library
+        )
+
+
+func test_library_callee_names_the_captured_scoped_callable() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, notify: scoped () -> Void) -> Void:
+            |    listener.serve(4, [[func(connection: Connection) -> Void: notify()]])
+            |
+
+        rejects_marked(
+            marked,
+            "this handler captures notify, a scoped callable, but serve may keep the handler past this call or run it on another fiber",
+            "open what the handler needs inside it, or pass it plain values",
+            diagnose_against_library
+        )
+
+
+func test_library_callee_names_a_stored_scoped_closure() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, upstream: Connection) -> Void:
+            |    handler = func(connection: Connection) -> Void: upstream.finish_sending()
+            |    listener.serve(4, [[handler]])
+            |
+
+        rejects_marked(
+            marked,
+            "the argument is scoped, but serve may keep the handler past this call or run it on another fiber",
+            "pass a handler that captures only plain values",
+            diagnose_against_library
+        )
+
+
+func test_library_callee_names_a_forwarded_scoped_parameter() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, notify: scoped (Connection) -> Void) -> Void:
+            |    listener.serve(4, [[notify]])
+            |
+
+        rejects_marked(
+            marked,
+            "notify is scoped, but serve may keep the handler past this call or run it on another fiber",
+            "pass a handler that captures only plain values",
+            diagnose_against_library
+        )
 
 
 private pure func rejects_at(
@@ -2139,6 +2251,22 @@ pure func test_inherited_default_from_another_module() -> Bool:
 TESTS: TestSuite = {
     description = "Synchronous resource loans",
     tests = [
+        (
+            "a library callee that keeps its handler names the captured resource",
+            test_library_callee_names_the_captured_resource
+        ),
+        (
+            "a library callee that may keep a stored closure names the argument",
+            test_library_callee_names_a_stored_scoped_closure
+        ),
+        (
+            "a library callee that may keep a forwarded scoped parameter names it",
+            test_library_callee_names_a_forwarded_scoped_parameter
+        ),
+        (
+            "a library callee that keeps its handler names the captured scoped callable",
+            test_library_callee_names_the_captured_scoped_callable
+        ),
         (
             "a scoped promise belongs to its own parameter",
             test_scoped_promise_belongs_to_its_own_parameter

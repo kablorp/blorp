@@ -10,6 +10,9 @@
  *                                             helper that cannot start
  *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ *   system_job_test cancelled_connect_and_receive
+ *                                             checks that a cancelled task's receive and connect each end Cancelled
+ *                                             through the cancel that its submit carries to its helper
  *   system_job_test withdrawn_judging         checks that a judging of a server a cancel withdraws fails with Cancelled
  *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
@@ -624,6 +627,25 @@ static void withdrawn_connect(void *argument) {
     assert(blorp_tcp_close(listener, &error));
     blorp_string_release(loopback);
 }
+/* In a task already cancelled, each submit carries the cancel, so its helper starts signalled, and no cancel comes
+ * from elsewhere: a receive whose look finds nothing reports Cancelled, and a connect's wait sees the cancel before
+ * the connection, which the cancel's priority in the socket wait decides even when both are ready. */
+static void cancelled_connect_and_receive(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    assert(self != NULL && self->cancelled);
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, cancelled_connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
+    const int peer = tcp_accept(listener);
+    probe_bytes reply = NULL;
+    assert(!blorp_tcp_receive_call(connection, SECOND, &reply, &error) && error == BLORP_TCP_RECEIVE_CANCELLED);
+    assert(atomic_load(&helpers_started) == 1);
+    assert(!blorp_tcp_connect_call(loopback, port, SECOND, &cancelled_connection, &error) && error == BLORP_TCP_CANCELLED);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_string_release(loopback);
+}
 /* The peer sends nothing, so the look after the withdrawn wait finds nothing either. */
 static void withdrawn_receive(void *argument) {
     (void)argument;
@@ -1052,6 +1074,16 @@ static int on_a_fiber(void (*body)(void *argument)) {
     blorp_scope_wait(&scope);
     return blorp_memory_finish(0);
 }
+/* As on_a_fiber, in a scope cancelled before the task starts, so the task starts cancelled. */
+static int on_a_cancelled_fiber(void (*body)(void *argument)) {
+    struct blorp_task task;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_cancel(&scope);
+    blorp_scope_start(&scope, &task, body, NULL);
+    blorp_scope_wait(&scope);
+    return blorp_memory_finish(0);
+}
 
 int main(int argc, char **argv) {
     blorp_memory_start();
@@ -1060,6 +1092,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
     if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
     if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
+    if (argc == 2 && strcmp(argv[1], "cancelled_connect_and_receive") == 0)
+        return on_a_cancelled_fiber(cancelled_connect_and_receive);
     if (argc == 2 && strcmp(argv[1], "withdrawn_judging") == 0) return on_a_fiber(withdrawn_judging);
     if (argc == 2 && strcmp(argv[1], "withdrawn_read_text") == 0) return on_a_fiber(withdrawn_read_text);
     if (argc == 2 && strcmp(argv[1], "withdrawn_read_bytes") == 0) return on_a_fiber(withdrawn_read_bytes);

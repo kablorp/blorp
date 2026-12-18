@@ -90,7 +90,7 @@ import:
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         COMPILER_SPAN,
-        SystemOperation(ClockElapsed, DnsLookup, TerminationWait, TlsJudge),
+        SystemOperation(ClockElapsed, DnsLookup, TcpConnectionCeiling, TerminationWait, TlsJudge),
         AudioDirectOperation(AudioPushFrames),
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio)
     ../../utils/results: translated_list
@@ -163,6 +163,7 @@ import:
         AUDIO_RING_RUNTIME,
         audio_push_frames_runtime
     ../runtime/blocking: BLOCKING_RUNTIME
+    ../runtime/connection_ceiling: connection_ceiling_runtime
     ../runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
     ../runtime/float:
         FLOAT_BITS_RUNTIME,
@@ -5043,12 +5044,20 @@ private fixed record RuntimeRequirements {
     range_splitter: Bool,
     simulates: Bool,
     accepts_connections: Bool,
+    connection_ceiling: Bool,
     audio_output: Bool,
     audio_push_frames: Bool
 }
 
 
 private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRequirements:
+    -- serve's native, whose C only a program that calls serve emits.
+    accepts_connections = inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
+        match job:
+            AcceptEachJob(_): True
+            BlockFiberJob(_) | FiberMapJob(_) | FiberEachJob(_): False
+    )
+
     var requirements: RuntimeRequirements = {
         string_types = False,
         float_types = False,
@@ -5113,12 +5122,10 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         simulates = inventory.simulate_jobs
             .is_empty()
             .not(),
-        -- serve's native, whose C only a program that calls serve emits.
-        accepts_connections = inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
-            match job:
-                AcceptEachJob(_): True
-                BlockFiberJob(_) | FiberMapJob(_) | FiberEachJob(_): False
-        ),
+        accepts_connections = accepts_connections,
+        -- serve admits by the connection ceiling, as tcp.connection_ceiling
+        -- reports it.
+        connection_ceiling = accepts_connections,
         audio_output = False,
         audio_push_frames = False
     }
@@ -5216,6 +5223,14 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                     string_types = True,
                     own_threads = True,
                     secure_sessions = True
+                }
+            -- The ceiling counts descriptors after the raise that a program with
+            -- fibers makes as it starts (blorp_blocking_start), as serve's does.
+            SystemCall(TcpConnectionCeiling, _):
+                requirements = { requirements |
+                    string_types = True,
+                    fibers = True,
+                    connection_ceiling = True
                 }
             -- Shared system helpers name String storage even when the selected
             -- operation has only Int or byte-list parameters and results.
@@ -6599,13 +6614,13 @@ pure func emit_program(
             .list_c_type()
     }
 
-    system = inventory
-        .system_calls()
-        .map(
-            pure func(operation: SystemOperation) -> SystemRuntime: operation.system_runtime(
-                native_lists
-            )
+    system_operations = inventory.system_calls()
+
+    system = system_operations.map(
+        pure func(operation: SystemOperation) -> SystemRuntime: operation.system_runtime(
+            native_lists
         )
+    )
 
     -- Every system operation's fragment, the thread pool, and print and
     -- print_error, which lock their stream with flockfile, need POSIX.1-2008,
@@ -6818,9 +6833,20 @@ pure func emit_program(
             mock_body_runtime(requirements.fibers, requirements.thread_pool)
         )
 
+    -- The connection ceiling sets aside a share for the capped helpers whose
+    -- fragments the same system calls select, and starts the pure pool first.
+    if requirements.connection_ceiling:
+        fragments = fragments.append(
+            connection_ceiling_runtime({
+                lookups = system_operations.contains(DnsLookup),
+                certificate_checks = system_operations.contains(TlsJudge),
+                pure_pool = requirements.thread_pool
+            })
+        )
+
     -- tcp.accept_each starts fibers and waits for its listener through the
-    -- scheduler, and frees its finished handlers through
-    -- SCHEDULER_RELEASE_RUNTIME, so both follow it.
+    -- scheduler, admits by the ceiling, and frees its finished handlers through
+    -- SCHEDULER_RELEASE_RUNTIME, so all three follow it.
     if requirements.accepts_connections:
         fragments = fragments
             .append(SCHEDULER_RELEASE_RUNTIME)
@@ -6855,8 +6881,7 @@ pure func emit_program(
                     .native_jobs_runtime(native_lists)
             )
             .append(
-                inventory
-                    .system_calls()
+                system_operations
                     .map(
                         pure func(operation: SystemOperation) -> String: operation.scheduler_call_runtime(
                             native_lists

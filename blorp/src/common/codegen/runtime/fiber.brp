@@ -109,7 +109,7 @@ FIBER_RUNTIME: String =
         |#include <sanitizer/tsan_interface.h>
         |#endif
         |/* `step` failed with `code`; `help`, when there is one, says what to do. */
-        |static void blorp_fiber_fail(const char *step,int code,const char *help){
+        |static _Noreturn void blorp_fiber_fail(const char *step,int code,const char *help){
         |fprintf(stderr,"error: cannot start a fiber: %s failed: %s\n",step,strerror(code));
         |if(help!=NULL)fprintf(stderr,"help: %s\n",help);
         |abort();
@@ -412,29 +412,36 @@ FIBER_RUNTIME: String =
         |static char *blorp_fiber_mapping(struct blorp_fiber *fiber){
         |return (char *)fiber+BLORP_FIBER_RECORD_BYTES-blorp_fiber_mapping_bytes;
         |}
+        |/* Why a fiber's stack could not be made: the call that failed, its errno, and what to do instead, or NULL. */
+        |struct blorp_fiber_failure {const char *step;int code;const char *help;};
         |/* One mapping, read and write and committed only where touched; its lowest BLORP_THREAD_GUARD_BYTES then become the
-        |   guard. That splits it in two, the fewest a guard page allows (CONCURRENCY_PLAN.md, "Fiber limits"). */
-        |static struct blorp_fiber *blorp_fiber_map(void){
+        |   guard. That splits it in two, the fewest a guard page allows (CONCURRENCY_PLAN.md, "Fiber limits"). NULL, with
+        |   nothing left mapped and why in `failure`, when it cannot be mapped or guarded. */
+        |static struct blorp_fiber *blorp_fiber_map(struct blorp_fiber_failure *failure){
         |int flags=MAP_PRIVATE|MAP_ANON;
         |#ifdef MAP_NORESERVE
         |flags|=MAP_NORESERVE;
         |#endif
         |char *const mapping=mmap(NULL,blorp_fiber_mapping_bytes,PROT_READ|PROT_WRITE,flags,-1,0);
-        |if(mapping==MAP_FAILED)blorp_fiber_fail("mmap",errno,NULL);
+        |if(mapping==MAP_FAILED){
+        |*failure=(struct blorp_fiber_failure){"mmap",errno,NULL};
+        |return NULL;
+        |}
         |#ifdef MADV_NOHUGEPAGE
         |/* Under Linux's transparent huge pages set to always, a first touch commits a whole 2 MiB page wherever one fits: one
         |   fiber in 32 got one for its top page, 656 MB at 10,000 parked fibers. Advice only, so a refusal changes nothing. */
         |(void)madvise(mapping,blorp_fiber_mapping_bytes,MADV_NOHUGEPAGE);
         |#endif
         |if(mprotect(mapping,BLORP_THREAD_GUARD_BYTES,PROT_NONE)!=0){
-        |const int code=errno;
-        |const char *help=NULL;
+        |*failure=(struct blorp_fiber_failure){"mprotect",errno,NULL};
         |#if defined(__linux__)
         |/* The guard splits the mapping in two, and at Linux's limit on a process's mappings, vm.max_map_count, the split
         |   fails with ENOMEM: about 32,700 live fibers at its default (CONCURRENCY_PLAN.md, "Landing 4b results"). */
-        |if(code==ENOMEM)help="each live fiber holds two memory mappings, which Linux limits with vm.max_map_count; its default, 65530, allows about 32,700 live fibers. Raise it with sysctl, or keep fewer fibers live at once";
+        |if(failure->code==ENOMEM)failure->help="each live fiber holds two memory mappings, which Linux limits with vm.max_map_count; its default, 65530, allows about 32,700 live fibers. Raise it with sysctl, or keep fewer fibers live at once";
         |#endif
-        |blorp_fiber_fail("mprotect",code,help);
+        |/* The guard failed, so the mapping is still one piece, and unmapping it splits nothing. */
+        |if(munmap(mapping,blorp_fiber_mapping_bytes)!=0)blorp_fiber_fail("munmap",errno,NULL);
+        |return NULL;
         |}
         |return (struct blorp_fiber *)(mapping+blorp_fiber_mapping_bytes-BLORP_FIBER_RECORD_BYTES);
         |}
@@ -497,16 +504,18 @@ FIBER_RUNTIME: String =
         |blorp_fiber_transfer(&fiber->context,fiber->context.resumer,BLORP_FIBER_FINISHED);
         |blorp_fiber_broken("a finished fiber was resumed");
         |}
-        |/* A fiber that runs entry(argument) on a stack of its own the first time it is switched to. It never fails: a stack
-        |   that cannot be mapped stops the program, as running out of memory does. */
-        |struct blorp_fiber *blorp_fiber_create(void (*entry)(void *argument),void *argument){
+        |/* A fiber that runs entry(argument) on a stack of its own the first time it is switched to: a cached stack, or a new
+        |   one. NULL, with why in `failure` and nothing left mapped, when a new one cannot be mapped or guarded. Only serve's
+        |   handlers start this way, since serve can close a connection it has no fiber for (NETWORKING_PLAN.md, section 6). */
+        |struct blorp_fiber *blorp_fiber_try_create(void (*entry)(void *argument),void *argument,struct blorp_fiber_failure *failure){
         |pthread_once(&blorp_fiber_once,blorp_fiber_start_runtime);
         |struct blorp_fiber *fiber=NULL;
         |blorp_kernel_lock(&blorp_fiber_cache_lock);
         |if(blorp_fiber_cache_count>0)fiber=blorp_fiber_cache[--blorp_fiber_cache_count];
         |blorp_kernel_unlock(&blorp_fiber_cache_lock);
         |const int reused=fiber!=NULL;
-        |if(!reused)fiber=blorp_fiber_map();
+        |if(!reused)fiber=blorp_fiber_map(failure);
+        |if(fiber==NULL)return NULL;
         |memset(&fiber->context,0,sizeof fiber->context);
         |fiber->context.state=BLORP_FIBER_NEW;
         |fiber->entry=entry;
@@ -542,6 +551,14 @@ FIBER_RUNTIME: String =
         |#ifdef BLORP_FIBER_TSAN
         |fiber->context.tsan_fiber=__tsan_create_fiber(0);
         |#endif
+        |return fiber;
+        |}
+        |/* As blorp_fiber_try_create, for every other fiber. It never fails: a stack that cannot be mapped stops the program,
+        |   as running out of memory does. */
+        |struct blorp_fiber *blorp_fiber_create(void (*entry)(void *argument),void *argument){
+        |struct blorp_fiber_failure failure;
+        |struct blorp_fiber *const fiber=blorp_fiber_try_create(entry,argument,&failure);
+        |if(fiber==NULL)blorp_fiber_fail(failure.step,failure.code,failure.help);
         |return fiber;
         |}
         |/* Returns a fiber's stack to the cache, or unmaps it when the cache is full. Only for a fiber that is new or whose

@@ -1,6 +1,6 @@
 ---
-Lent-resource `first:` branch rules (FIBERS_PLAN.md, 5k): exact path-based
-designation (`terminal.read_input` and `keys.read_events`), single-call and
+Lent-resource `first:` branch rules (FIBERS_PLAN.md, 5k; NETWORKING_PLAN.md, N3b): exact
+path-based designation (`terminal.read_input`, `keys.read_events` and `tcp.serve`), single-call and
 loop limits, pure surrounding evaluation, non-call use, precedence, scoped
 wrappers, trait defaults, lookalike modules, and unchanged `concurrent:` /
 `concurrently` refusals.
@@ -87,20 +87,43 @@ private func rejects_case(marked: String, message: String, help: String) -> Bool
     rejects_marked(marked, message, help, diagnose)
 
 
-private func rejects_with_header(cases: List[(String, String, String)]) -> Bool:
+private func rejects_with(header: String, cases: List[(String, String, String)]) -> Bool:
     var ok: Bool = True
 
     for entry in cases:
         match entry:
             (body, message, help):
-                if rejects_case(HEADER + body, message, help).not():
+                if rejects_case(header + body, message, help).not():
                     ok = False
 
     ok
 
 
+private func rejects_with_header(cases: List[(String, String, String)]) -> Bool:
+    rejects_with(HEADER, cases)
+
+
+private TCP_HEADER: String =
+    |import:
+    |    bytes: to_bytes
+    |    first: First(Finished, Timeout)
+    |    network/http: OK, Response
+    |    network/http_server: DEFAULT_SERVER_SETTINGS, Request, http_handler
+    |    network/tcp as net: Connection, Listener, local_port, receive, send, serve
+    |    termination: wait_for_termination
+    |    time: milliseconds, seconds
+    |
+    |func echo(connection: Connection) -> Void:
+    |    void
+    |
+    |func answer(request: Request) -> Response:
+    |    { status = OK, fields = [], body = request.body }
+    |
+    |
+
+
 private pure func resource_call_help(name: String) -> String:
-    "only terminal.read_input and keys.read_events can be cancelled without losing input or leaving an effect; call one of them directly in first:, or use ${name} before or after first:"
+    "only terminal.read_input, keys.read_events and tcp.serve can stop when another branch wins without losing input; call one of them directly in first:, or use ${name} before or after first:"
 
 
 private LOOP_MESSAGE: String = "a call on a lent resource cannot run inside a loop in a first: branch"
@@ -262,6 +285,191 @@ func test_admitted_lent_resource_races() -> Bool:
             )
             .and(root_terminal_ok)
             .and(root_keys_ok)
+
+
+func test_admitted_serve_races() -> Bool:
+    allow Console, FileRead, Environment:
+        admitted_body: String =
+            |func method_call(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.serve(4, echo)
+            |
+            |func direct_call(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        serve(listener, 4, echo)
+            |
+            |func module_call(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        net.serve(listener, 4, echo)
+            |
+            |func http_call(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.serve(4, http_handler(DEFAULT_SERVER_SETTINGS, answer))
+            |
+            |func one_listener_twice(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.serve(4, echo)
+            |        listener.serve(4, echo)
+            |
+            |func two_listeners(first_listener: Listener, second_listener: Listener) -> First[Void]:
+            |    first:
+            |        wait_for_termination()
+            |        first_listener.serve(4, echo)
+            |        second_listener.serve(4, echo)
+            |
+
+        admits("admitted serve", TCP_HEADER + admitted_body)
+
+
+func test_serve_races_refused_beside_other_work() -> Bool:
+    allow Console, FileRead, Environment:
+        local_port_body: String =
+            |func race(listener: Listener) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.[[local_port]]()
+            |
+
+        receive_body: String =
+            |func race(connection: Connection) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        match connection.[[receive]](seconds(1)):
+            |            Ok(_): 1
+            |            Err(_): 0
+            |
+
+        send_body: String =
+            |func race(connection: Connection) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        match connection.[[send]]("a".to_bytes(), seconds(1)):
+            |            Ok(_): 1
+            |            Err(_): 0
+            |
+
+        serve_then_local_port: String =
+            |func race(listener: Listener) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            listener.serve(4, echo)
+            |            listener.[[local_port]]()
+            |        else:
+            |            0
+            |
+
+        serve_twice: String =
+            |func race(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            listener.serve(4, echo)
+            |            listener.[[serve]](4, echo)
+            |        else:
+            |            void
+            |
+
+        serve_in_loop: String =
+            |func race(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while True:
+            |                listener.[[serve]](4, echo)
+            |                break
+            |            void
+            |        else:
+            |            void
+            |
+
+        impure_handler_maker: String =
+            |func make_handler() -> (Connection) -> Void:
+            |    echo
+            |func race(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.serve(4, [[make_handler]]())
+            |
+
+        handler_captures_listener: String =
+            |func race(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.serve(4, func(connection: Connection) -> Void: [[listener]].local_port())
+            |
+
+        rejects_with(TCP_HEADER, [
+            (
+                local_port_body,
+                "`local_port` on resource listener cannot run in a first: branch",
+                resource_call_help("listener")
+            ),
+            (
+                receive_body,
+                "`receive` on resource connection cannot run in a first: branch",
+                resource_call_help("connection")
+            ),
+            (
+                send_body,
+                "`send` on resource connection cannot run in a first: branch",
+                resource_call_help("connection")
+            ),
+            (
+                serve_then_local_port,
+                "`local_port` on resource listener cannot run in a first: branch",
+                resource_call_help("listener")
+            ),
+            (serve_twice, SECOND_MESSAGE, SECOND_HELP),
+            (serve_in_loop, LOOP_MESSAGE, LOOP_HELP),
+            (
+                impure_handler_maker,
+                "`make_handler` is impure, so it cannot run alongside a lent-resource call in first:",
+                IMPURE_NAMED_HELP
+            ),
+            (
+                handler_captures_listener,
+                "listener is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            )
+        ])
+
+
+-- A program's own network/tcp.brp is no designated module, whatever it declares.
+func test_own_tcp_module_is_not_designated() -> Bool:
+    allow Console, FileRead, Environment:
+        fake_tcp: SourceFile = {
+            path = "build/first-resources/network/tcp.brp",
+            contents =
+                |resource union Listener:
+                |    private Held(Int)
+                |func serve(listener: Listener, limit: Int) -> Void:
+                |    void
+                |
+        }
+
+        fake_tcp_root: String =
+            |import:
+            |    first: First(Finished, Timeout)
+            |    time: milliseconds
+            |    ./network/tcp: Listener, serve
+            |func race(listener: Listener) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        listener.[[serve]](4)
+            |
+
+        rejects_marked(
+            fake_tcp_root,
+            "`serve` on resource listener cannot run in a first: branch",
+            resource_call_help("listener"),
+            func(source: String): diagnose_files(source, [fake_tcp])
+        )
 
 
 func test_non_designated_resource_calls_refused() -> Bool:
@@ -939,8 +1147,8 @@ func test_lookalikes_inherited_default_and_concurrent_unchanged() -> Bool:
             .and(
                 rejects_case(
                     concurrently_source,
-                    "scoped callables require a scoped parameter",
-                    "declare the receiving callback parameter scoped and call the function directly"
+                    "this transform captures terminal, a resource, but map may keep the transform past this call or run it on another fiber",
+                    "open what the transform needs inside it, or pass it plain values"
                 )
             )
 
@@ -949,6 +1157,9 @@ TESTS: TestSuite = {
     description = "Lent-resource first: branch rules",
     tests = [
         ("admitted lent-resource races", test_admitted_lent_resource_races),
+        ("admitted serve races", test_admitted_serve_races),
+        ("serve races refused beside other work", test_serve_races_refused_beside_other_work),
+        ("a program's own network/tcp is not designated", test_own_tcp_module_is_not_designated),
         ("non-designated resource calls refused", test_non_designated_resource_calls_refused),
         ("resource calls in loops and second calls refused", test_loops_and_second_calls_refused),
         (

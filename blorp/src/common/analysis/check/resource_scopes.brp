@@ -8,7 +8,7 @@ resource.
 import:
     list: repeat
     ../../syntax/names: NameId
-    ../../syntax/syntax: Span, Purity(Pure, Impure)
+    ../../syntax/syntax: ParsedBinder(NamedBinder, DiscardBinder), Span, Purity(Pure, Impure)
     ../ids: DeclarationInventory, FunctionId, TraitMethodId, function_number, variant_owner
     ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, UnionHead, RecordHead)
     ./declarations: Substitution, TypeRef methods
@@ -606,18 +606,21 @@ private pure func admit_choice(
                 .admit_receiver(method.method_receiver(), span)
                 .map(pure func(_): False)
         model.LambdaCallable(id, environment):
-            admission.admit_closure(id, environment, span, facts)
+            admission
+                .admit_closure(id, environment, span, facts)
+                .map(pure func(held) -> Bool: held.is_some())
 
 
+-- The first capture that is a resource or a scoped callable, if the closure has one.
 private pure func admit_closure(
     admission: Admission,
     id: model.LambdaId,
     environment: List[model.CheckedExpr],
     span: Span,
     facts: Facts
-) -> Result[Bool, CheckError]:
+) -> Result[Option[errors.CapturedBinding], CheckError]:
     var captures: List[Bool] = []
-    var scoped_capture: Bool = False
+    var first_held: Option[(Int, errors.CapturedKind)] = None
     -- The first resource captured, and its position among the captures.
     var captured_resource: Option[(model.AggregateId, Int)] = None
     var failure: Option[CheckError] = None
@@ -643,8 +646,16 @@ private pure func admit_closure(
                             _:
                                 void
 
+                        kind: Option[errors.CapturedKind] = match (held, captured):
+                            (Some(_), _): Some(errors.CapturedResource)
+                            (None, True): Some(errors.CapturedScopedCallable)
+                            (None, False): None
+
+                        match (first_held, kind):
+                            (None, Some(found)): first_held = Some((captures.length(), found))
+                            _: void
+
                         captures = captures.append(captured)
-                        scoped_capture = scoped_capture.or(captured)
 
     _: Void ?= match failure:
         Some(error): Err(error)
@@ -669,7 +680,20 @@ private pure func admit_closure(
             Ok(void)
 
     _: Void ?= admission.admit_lambda(lambda, captures)
-    Ok(scoped_capture.or(captured_resource.is_some()))
+
+    match first_held:
+        None:
+            Ok(None)
+        Some((position, kind)):
+            lambda.captures
+                .get(position)
+                .or_checker_invariant(span, errors.InvalidInferenceWorklist)
+                .map(
+                    pure func(capture) -> Option[errors.CapturedBinding]: Some({
+                        name = capture.name,
+                        kind = kind
+                    })
+                )
 
 
 private pure func checked_lambda_row(
@@ -790,8 +814,8 @@ private pure func admit_task(
     facts: Facts
 ) -> Result[Void, CheckError]:
     match admission.admit_closure(task.lambda, task.captures, task.span, facts):
-        Ok(True): Err(scoped_error(task.span, errors.ScopedArgument))
-        Ok(False): Ok(void)
+        Ok(Some(_)): Err(scoped_error(task.span, errors.ScopedArgument))
+        Ok(None): Ok(void)
         Err(error): Err(error)
 
 
@@ -1195,16 +1219,81 @@ private pure func admit_operand(
                 model.MethodCallable(_) | model.NamedCallable(_, _) | model.VariantCallable(_, _) | model.ForwardedCallable(_) | model.LambdaCallable(_, _):
                     span
 
-            match admission.admit_choice(choice, span, facts):
-                Ok(True):
-                    match admission.promised(parameter, span):
-                        Ok(True): Ok(void)
-                        Ok(False): Err(scoped_error(culprit, errors.ScopedArgument))
-                        Err(error): Err(error)
-                Ok(False):
-                    Ok(void)
+            held: Result[Option[errors.KeptHolding], CheckError] = match choice:
+                model.LambdaCallable(id, environment):
+                    admission
+                        .admit_closure(id, environment, span, facts)
+                        .map(
+                            pure func(captured) -> Option[errors.KeptHolding]: captured.map(
+                                errors.HoldsCapture
+                            )
+                        )
+                _:
+                    admission
+                        .admit_choice(choice, span, facts)
+                        .map(
+                            pure func(holds_scoped) -> Option[errors.KeptHolding]: admission.scoped_argument_holding(
+                                choice,
+                                holds_scoped
+                            )
+                        )
+
+            match held:
                 Err(error):
                     Err(error)
+                Ok(None):
+                    Ok(void)
+                Ok(Some(holding)):
+                    match admission.promised(parameter, span):
+                        Ok(True):
+                            Ok(void)
+                        Ok(False):
+                            Err(
+                                scoped_error(
+                                    culprit,
+                                    errors.KeptArgument({
+                                        parameter = parameter,
+                                        holding = holding
+                                    })
+                                )
+                            )
+                        Err(error):
+                            Err(error)
+
+
+private pure func forwarded_name(
+    admission: Admission,
+    parameter: model.CallableParameterId
+) -> Option[NameId]:
+    function ?= admission.functions.get(
+        parameter
+            .callable_owner()
+            .function_number()
+    )
+
+    written ?= function.declaration.parameters.get(parameter.callable_position())
+
+    match written.binder:
+        NamedBinder(name): Some(name.id)
+        DiscardBinder(_): None
+
+
+-- A scoped argument that is no closure literal. A forwarded parameter has a written
+-- name; a stored callable's capture is not known here, since a binding's facts are only
+-- whether it is scoped.
+private pure func scoped_argument_holding(
+    admission: Admission,
+    choice: model.CallableChoice,
+    holds_scoped: Bool
+) -> Option[errors.KeptHolding]:
+    forwarded: Option[NameId] = match choice:
+        model.ForwardedCallable(parameter): admission.forwarded_name(parameter)
+        _: None
+
+    match (holds_scoped, forwarded):
+        (False, _): None
+        (True, Some(name)): Some(errors.HoldsNamedScopedArgument(name))
+        (True, None): Some(errors.HoldsScopedArgument)
 
 
 private pure func admit_expression(

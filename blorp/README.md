@@ -1754,9 +1754,9 @@ inherit the enclosing permission scope. A `first:` stands only as a binding's
 value or a body's last expression; bind its result and match it to handle
 `Timeout`.
 
-A `first:` branch may capture a lent `Terminal` for at most one direct call to
-`terminal.read_input` or `keys.read_events`, outside any loop, with pure
-surrounding evaluation:
+A `first:` branch may capture a lent `Terminal` or `Listener` for at most one direct
+call to `terminal.read_input`, `keys.read_events` or `tcp.serve`, outside any loop,
+with pure surrounding evaluation:
 
 ```blorp
 func next_key(terminal: Terminal) -> First[TerminalInput]:
@@ -1770,6 +1770,17 @@ Both functions share console admission and restore pending bytes, `Resized`, and
 `timeout(...)` or another branch does not lose input or corrupt a caller's
 `KeyDecoder`. All other resource uses in `first:`, and all resource captures in
 `concurrent:` and `concurrently`, remain refused.
+
+`serve` is how a program serves on a listener it was lent, such as the free port
+`with_listener_on_any_port` opens. Read `listener.local_port()` before `first:`,
+then race `listener.serve(...)` against a deadline or a client, and the serve ends
+when another branch wins. A `serve` branch may use `http_handler(...)` as its
+handler, since it is pure, and two branches may serve one listener. `serve` runs
+the handler on other fibers, so a handler that captures a resource or a scoped
+callable is refused, naming what it captured: open what the handler needs inside
+it, or pass it plain values. A stored closure or a scoped parameter passed as the
+handler is refused as scoped, since the checker does not know what a stored
+closure captured.
 
 The block cancels losing branches and waits for all of them to finish before
 returning. Cancellation is cooperative: `sleep` wakes, and a longer-running

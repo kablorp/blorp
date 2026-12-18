@@ -976,8 +976,9 @@ block. `First[t]` is `Finished(t)` when a branch wins, or `Timeout` when the
 deadline wins or the enclosing task is cancelled. The block cancels and joins
 its losing branches before returning; a deadline chooses the result, and
 does not promise that cleanup is finished at that instant. A branch may capture
-a lent `Terminal` for at most one direct call to `terminal.read_input` or
-`keys.read_events`, outside any loop, with pure surrounding evaluation. The main
+a lent `Terminal` or `Listener` for at most one direct call to
+`terminal.read_input`, `keys.read_events` or `tcp.serve`, outside any loop, with
+pure surrounding evaluation. The main
 [language reference](../README.md#waiting-for-the-first-result) owns the
 block's syntax, capture rules and permissions.
 
@@ -1423,6 +1424,25 @@ handler on it in a fiber of its own, at most `limit` handlers at once, and close
 the connection when the handler returns. A connection beyond the limit waits in
 the listener's queue until a handler ends.
 
+However large `limit` is, every `serve` in the process together runs at most
+`connection_ceiling()` handlers at once, and they take turns for places under it,
+first come, first served. At the ceiling, each `serve` that waits for a place holds
+the one connection it has accepted, and the rest wait in the listener's queue; a
+`serve` cancelled while it waits closes that connection unserved. The ceiling is
+what the process's limits on threads, descriptors and, on Linux, memory mappings
+allow, less 128 connections' worth kept for everything else, and at least 1:
+about 8,000 on macOS, and on Linux whatever the system's settings allow. It is
+taken once, at the first `serve` or the first call to `connection_ceiling()`.
+
+Keep handlers light. The 128 connections' worth covers a handler's own modest
+work, such as a file read, and a handler's own outgoing connections come out of
+it too: past it, a connect or a fetch fails softly with `OutOfResources`. A
+handler that starts fibers of its own, or blocking work other than `tcp`'s, can
+still exhaust the process. Memory is the program's to bound: each connection
+reserves 16 MiB of address space, which is committed only as it is touched,
+and what a handler keeps is its own, as [HTTP servers](#http-servers) shows for
+a request.
+
 ```blorp
 import:
     network/ip_address: LOOPBACK_IPV4
@@ -1468,6 +1488,7 @@ that runs out of descriptors or memory is retried after a pause that starts at
 | `with_listener_on_any_port(address, body, on_error)` | the same on a free port the system chooses, which `local_port` reads: the shape for a test |
 | `serve_at(address, port, limit, handler)` | listens on `port` and serves it with `handler`; an `Err` is a `ListenError` |
 | `serve(listener, limit, handler)` | serves a lent `Listener`, as on a port the system chose; a `limit` below 1 is 1 |
+| `connection_ceiling()` | the most handlers every `serve` in the process runs at once, which never changes once taken |
 | `receive(connection, timeout)` | waits at most `timeout` for bytes, and returns up to 64 KiB of them |
 | `send(connection, data, timeout)` | sends every byte of `data` within `timeout`, one deadline for the whole send; a send is never cancelled |
 | `finish_sending(connection)` | tells the peer no more bytes will come (a TCP FIN); receiving goes on |

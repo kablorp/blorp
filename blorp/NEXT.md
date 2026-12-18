@@ -559,10 +559,11 @@ done.
   - **N5b done:** every final response carries the wall clock's `date`, through
     `network/_clock.brp`, which certificate checking shares. The README says the
     server is not yet for untrusted clients (the plan's N5b record).
-  - **Next:** N3b: `connection_ceiling` and the ceiling, the fallible fiber
-    create, the capture diagnostic, `serve`'s designation, and the free-port
-    tests. Nothing it needs is unlanded. Then a review that attacks the
-    server, before it is called fit for untrusted clients.
+  - **N3b done:** `serve` races in `first:` on a lent listener, under a
+    process-wide `connection_ceiling()`, and a handler fiber that cannot be
+    made closes its connection instead of aborting (the plan's N3b record).
+  - **Next:** a review that attacks the server, before it is called fit for
+    untrusted clients.
 
 - **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It

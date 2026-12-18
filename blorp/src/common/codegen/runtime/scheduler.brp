@@ -36,11 +36,13 @@ SCHEDULER_RUNTIME: String =
         |/* What a task waits on, recorded before it parks. A console read's wait for admission and a terminal run's are kinds of
         |   their own, set by the entry emit chose from the operation's ConsoleUse (system.brp): a cancel ends both, while a
         |   cancelled read_line/read_exact that won admission still runs (decision 6) and a cancelled launch or read_input
-        |   (BLORP_TASK_WAIT_INPUT_JOB) passes admission on without running. */
+        |   (BLORP_TASK_WAIT_INPUT_JOB) passes admission on without running. A wait for a place is one in a queue that the
+        |   waiter's own fragment keeps, as serve's acceptors queue at the connection ceiling (TCP_ACCEPT_RUNTIME): a cancel
+        |   ends it, and the waiter leaves its queue as it resumes. */
         |enum blorp_task_wait {
         |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_INPUT_JOB,
         |    BLORP_TASK_WAIT_INPUT_FINISH,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER,
-        |    BLORP_TASK_WAIT_POOL
+        |    BLORP_TASK_WAIT_POOL,BLORP_TASK_WAIT_PLACE
         |};
         |/* A place on a scheduler's clock. It is in its scheduler's heap from its arming until the carrier fires it, or a cancel
         |   takes it out, before the wait it ends returns. */
@@ -70,7 +72,7 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_task *sibling;    /* the task its scope started before it */
         |    struct blorp_scope *innermost; /* the newest scope it opened whose wait has not returned, the rest through `outer` */
         |    enum blorp_task_wait wait;     /* its wait's kind, set before it parks; cleared as a wait that holds `job` ends */
-        |    uint64_t generation;           /* while it waits for admission or on its timer: that wait's, which its ender claims */
+        |    uint64_t generation;           /* while it waits for admission, a place or its timer: that wait's, which its ender claims */
         |    /* Its job from its submit until the wait for the job returns, while `wait` is BLORP_TASK_WAIT_JOB or
         |       BLORP_TASK_WAIT_INPUT_JOB, so the cancel walk cancels a job only once it is submitted. */
         |    struct blorp_blocking_job *job;
@@ -145,6 +147,7 @@ SCHEDULER_RUNTIME: String =
         |    size_t live;                    /* its tasks started and not yet finished */
         |    struct blorp_task *carrier;     /* the task whose fiber runs its loop, which called simulate; NULL on a thread's own context */
         |    struct blorp_task *deferred_holder; /* its console holder that gave way while this scheduler is suspended under simulate */
+        |    int64_t places;                 /* places under the connection ceiling that its tasks hold (TCP_ACCEPT_RUNTIME) */
         |    enum blorp_clock clock;
         |    int64_t now;                    /* the virtual clock: nanoseconds since simulate began */
         |    uint64_t random;                /* splitmix64's state, which draws its batches' orders */
@@ -380,13 +383,14 @@ SCHEDULER_RUNTIME: String =
         |*scope=(struct blorp_scope){.parent=parent,.scheduler=parent->scope->scheduler};
         |blorp_scope_push(parent,scope);
         |}
-        |/* On the scope's opener: starts entry(argument) as a fiber of `scope`, which runs once the opener waits or parks. In a
-        |   cancelled scope the task starts cancelled, and still runs: a cancel is a question it asks. */
-        |void blorp_scope_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument){
+        |/* On the scope's opener: makes `task`, whose fiber runs blorp_task_enter(task), a start of `scope`, which runs once the
+        |   opener waits or parks. In a cancelled scope the task starts cancelled, and still runs: a cancel is a question it
+        |   asks. */
+        |static void blorp_scope_add(struct blorp_scope *scope,struct blorp_task *task,struct blorp_fiber *fiber,void (*entry)(void *argument),void *argument){
         |#ifdef BLORP_MOCK_RUNTIME
         |const struct blorp_mock_frame *const inherited_mocks=blorp_mock_head();
         |#endif
-        |*task=(struct blorp_task){.turn={.kind=BLORP_TURN_TASK},.fiber=blorp_fiber_create(blorp_task_enter,task),.scope=scope,.entry=entry,
+        |*task=(struct blorp_task){.turn={.kind=BLORP_TURN_TASK},.fiber=fiber,.scope=scope,.entry=entry,
         |.argument=argument,.sibling=scope->last,
         |#ifdef BLORP_MOCK_RUNTIME
         |.mocks=inherited_mocks,
@@ -397,6 +401,19 @@ SCHEDULER_RUNTIME: String =
         |scope->scheduler->live++;
         |atomic_fetch_add_explicit(&blorp_fibers_live,1,memory_order_relaxed);
         |blorp_turn_queue_push(&scope->scheduler->ready,&task->turn);
+        |}
+        |/* On the scope's opener: starts entry(argument) as a fiber of `scope`. */
+        |void blorp_scope_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument){
+        |blorp_scope_add(scope,task,blorp_fiber_create(blorp_task_enter,task),entry,argument);
+        |}
+        |/* As blorp_scope_start, for serve's handlers: 0 when no fiber can be made for the task, which then is no start of
+        |   `scope`, and its children and its scheduler's live tasks are as they were (NETWORKING_PLAN.md, section 6). */
+        |int blorp_scope_try_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument){
+        |struct blorp_fiber_failure failure;
+        |struct blorp_fiber *const fiber=blorp_fiber_try_create(blorp_task_enter,task,&failure);
+        |if(fiber==NULL)return 0;
+        |blorp_scope_add(scope,task,fiber,entry,argument);
+        |return 1;
         |}
         |/* On the carrier, after the fiber's last switch. The records of the scopes the task opened died with its frame, so one
         |   it did not wait for would leave its children running on them. Its stack goes back to the cache before the task is
@@ -477,7 +494,8 @@ SCHEDULER_RUNTIME: String =
         |}
         |/* Ends the wait of `task`, which a cancel reached, where a cancel ends it, and queues it in the batch, as a wake. A
         |   sleep's timer leaves the heap, so the sleep returns early. A console read's or launch's wait for admission leaves
-        |   the queue, so its job never runs: it never held admission, so nothing passes on. For a job wait, blorp_blocking_cancel
+        |   the queue, so its job never runs: it never held admission, so nothing passes on. A wait for a place ends, and its
+        |   waiter leaves its queue itself. For a job wait, blorp_blocking_cancel
         |   withdraws a queued or handed cancellable or file-read job (ending its wait here and passing admission on if it held it)
         |   or signals a running one so its helper ends the wait; bounded, unbounded and pool waits run to their end. A join is
         |   never claimed (Spike K's design change 5): the walk cancels the task's scopes, and the join ends when they finish. */
@@ -503,6 +521,9 @@ SCHEDULER_RUNTIME: String =
         |if(blorp_blocking_cancel(task->job)!=BLORP_CANCEL_WITHDRAWN)return;
         |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))blorp_scheduler_broken("a withdrawn job's wait was ended by another party");
         |if(task==blorp_admission.holder)blorp_admission_pass(scheduler);
+        |break;
+        |case BLORP_TASK_WAIT_PLACE:
+        |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))return;
         |break;
         |case BLORP_TASK_WAIT_POOL:
         |case BLORP_TASK_WAIT_INPUT_FINISH:

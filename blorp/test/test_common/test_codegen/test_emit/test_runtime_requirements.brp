@@ -5,6 +5,9 @@ import:
         INTEGER_ARITHMETIC_RUNTIME,
         INTEGER_BITS_RUNTIME
     ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/codegen/runtime/connection_ceiling:
+        OtherThreads,
+        connection_ceiling_runtime
     ../../../../src/common/codegen/runtime/float:
         FLOAT_PARSE_RUNTIME,
         FLOAT_RUNTIME,
@@ -28,7 +31,7 @@ import:
     ../../../support/compilation: compile_modules
     ../../../support/fs_native_inputs: library_program
     ../../../support/module_input: test_base
-    ../../../support/text_search: has_text, occurrences
+    ../../../support/text_search: find_text, has_text, occurrences
 
 
 -- One C fragment per helper family the emitter selects, taken from the
@@ -628,6 +631,131 @@ pure func test_a_judging_names_its_frameworks_and_selects_its_thread() -> Bool:
             False
 
 
+private SERVE_DECLARATION: String =
+    |func ignore(descriptor: Int) -> Void:
+    |    void
+    |func native_accept_each(listener: Int, limit: Int, each: (Int) -> Void) -> Void:
+    |    builtin("tcp.accept_each", scheduler)
+    |
+
+
+private CEILING_DECLARATION: String =
+    |func native_connection_ceiling() -> Result[Int, Int]:
+    |    builtin("tcp.connection_ceiling", Network)
+    |
+
+
+-- Whether `output` emits the connection ceiling for `others` once, before
+-- serve's native when the program serves.
+private pure func emits_ceiling(output: String, others: OtherThreads) -> Bool:
+    ceiling = connection_ceiling_runtime(others)
+
+    match (output.find_text(ceiling, 0), output.find_text(TCP_ACCEPT_RUNTIME, 0)):
+        (Some(at), Some(accept_at)): (output.occurrences(ceiling) == 1).and(at < accept_at)
+        (Some(_), None): output.occurrences(ceiling) == 1
+        _: False
+
+
+-- A program that serves takes its ceiling before serve's native, and sets aside
+-- a share for exactly the capped helpers it can start: none, a lookup's, both
+-- kinds', and with a pure pool it starts the pool first.
+pure func test_a_serving_program_sets_aside_its_capped_helpers_share() -> Bool:
+    serves = "func main() -> Int:\n    native_accept_each(3, 1, ignore)\n    0\n"
+
+    serves_and_looks = (
+        "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n"
+        + "    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    serves_looks_and_judges = (
+        "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n"
+        + "    judged = judge(\"localhost\", [], 0, [], [], 0)\n"
+        + "    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    serves_beside_pool = (
+        "pure func keep(value: Int) -> Int:\n    value\n"
+        + "func main() -> Int:\n    concurrent:\n        a = keep(1)\n        b = keep(2)\n"
+        + "    native_accept_each(3, 1, ignore)\n    a\n"
+    )
+
+    match (
+        compile_library(SERVE_DECLARATION + serves),
+        compile_library(LOOKUP_DECLARATION + SERVE_DECLARATION + serves_and_looks),
+        compile_library(
+            LOOKUP_DECLARATION + JUDGE_DECLARATION + SERVE_DECLARATION + serves_looks_and_judges
+        ),
+        compile_library(SERVE_DECLARATION + serves_beside_pool)
+    ):
+        (Ok(alone), Ok(looking), Ok(judging), Ok(pooled)):
+            alone
+                .emits_ceiling({ lookups = False, certificate_checks = False, pure_pool = False })
+                .and(alone.has_text("blorp_ceiling_share_of(0,0)"))
+                .and(
+                    looking.emits_ceiling({
+                        lookups = True,
+                        certificate_checks = False,
+                        pure_pool = False
+                    })
+                )
+                .and(looking.has_text("blorp_ceiling_share_of(1,0)"))
+                .and(
+                    judging.emits_ceiling({
+                        lookups = True,
+                        certificate_checks = True,
+                        pure_pool = False
+                    })
+                )
+                .and(judging.has_text("blorp_ceiling_share_of(1,1)"))
+                .and(
+                    pooled.emits_ceiling({
+                        lookups = False,
+                        certificate_checks = False,
+                        pure_pool = True
+                    })
+                )
+                .and(
+                    pooled.has_text(
+                        "pthread_once(&blorp_join_once,blorp_join_start);\nblorp_connection_ceiling_taken="
+                    )
+                )
+        _:
+            False
+
+
+-- connection_ceiling() alone takes the ceiling, and starts as a program with
+-- fibers does, so its descriptors are counted after the raise. A program that
+-- neither serves nor asks, such as one that looks a name up, emits no ceiling.
+pure func test_asking_for_the_ceiling_emits_it_and_a_lookup_alone_does_not() -> Bool:
+    asks = (
+        CEILING_DECLARATION
+        + "func main() -> Int:\n    ceiling = native_connection_ceiling()\n    0\n"
+    )
+
+    looks = (
+        LOOKUP_DECLARATION
+        + "func main() -> Int:\n    found = resolve(\"localhost\", 1)\n    0\n"
+    )
+
+    match (compile_library(asks), compile_library(looks)):
+        (Ok(asking), Ok(looking)):
+            asking
+                .emits_ceiling({ lookups = False, certificate_checks = False, pure_pool = False })
+                .and(
+                    asking.has_text(
+                        "uint8_t blorp_tcp_connection_ceiling(int64_t *ceiling,int64_t *error)"
+                    )
+                )
+                .and(asking.has_text("blorp_blocking_start();"))
+                .and(
+                    looking
+                        .has_text("blorp_connection_ceiling")
+                        .not()
+                )
+        _:
+            False
+
+
 -- `announce` prints, so a fiber that runs it calls a blocking native.
 private ANNOUNCE_DECLARATION: String =
     |func print(value: String) -> Void:
@@ -789,6 +917,14 @@ TESTS: TestSuite = {
         (
             "an accept job whose callback borrows nothing has no struct and passes NULL",
             test_an_accept_job_that_borrows_nothing_passes_null
+        ),
+        (
+            "a serving program takes the ceiling before serve's native, with a share for exactly the capped helpers it can start and its pure pool started first",
+            test_a_serving_program_sets_aside_its_capped_helpers_share
+        ),
+        (
+            "asking for the connection ceiling emits it with fibers, and a program that only looks a name up emits none",
+            test_asking_for_the_ceiling_emits_it_and_a_lookup_alone_does_not
         ),
         (
             "addition selects only the addition helper",

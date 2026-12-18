@@ -65,6 +65,7 @@ import:
         ConstantId,
         DeclarationInventory,
         FunctionId,
+        FunctionRow,
         RecordId,
         UnionId,
         impl_number
@@ -118,6 +119,8 @@ import:
         BodyOwner(InitializerBody),
         CallIdentity(DeclaredTarget),
         FieldId,
+        callable_owner,
+        callable_position,
         TypeParameterId,
         type_children
     ./name_uses: entity_referent, referent_declaration
@@ -3799,7 +3802,7 @@ private pure func render_concurrency_error(
                 Err(fault):
                     fault
                 Ok(spelled):
-                    help = "only terminal.read_input and keys.read_events can be cancelled without losing input or leaving an effect; call one of them directly in first:, or use ${spelled} before or after first:"
+                    help = "only terminal.read_input, keys.read_events and tcp.serve can stop when another branch wins without losing input; call one of them directly in first:, or use ${spelled} before or after first:"
 
                     match callee:
                         Some(named):
@@ -5559,11 +5562,130 @@ private pure func misuse_message(use: errors.ResourceUse, spelled: String) -> St
             "generic parameters and containers cannot mention the resource type ${spelled}"
 
 
-private pure func scoped_message(use: errors.ScopedUse) -> String:
+private pure func scoped_rendering(
+    use: errors.ScopedUse,
+    context: RenderContext,
+    span: Span
+) -> Result[ScopedRendering, Diagnostic]:
     match use:
-        errors.ScopedResult: "scoped callables cannot be returned"
-        errors.ScopedStorage: "scoped callables cannot be stored here"
-        errors.ScopedArgument: "scoped callables require a scoped parameter"
+        errors.ScopedResult:
+            Ok({
+                message = "scoped callables cannot be returned",
+                help = "invoke the callable during this call, or return a closure that captures only ordinary values"
+            })
+        errors.ScopedStorage:
+            Ok({
+                message = "scoped callables cannot be stored here",
+                help = "keep the callable in an immutable local binding and invoke or forward it synchronously"
+            })
+        errors.ScopedArgument:
+            Ok({ message = PLAIN_SCOPED_ARGUMENT_MESSAGE, help = PLAIN_SCOPED_ARGUMENT_HELP })
+        errors.KeptArgument(kept):
+            kept.kept_argument(context, span)
+
+
+private PLAIN_SCOPED_ARGUMENT_MESSAGE: String = "scoped callables require a scoped parameter"
+
+
+private PLAIN_SCOPED_ARGUMENT_HELP: String = "declare the receiving callback parameter scoped and call the function directly"
+
+
+private record ScopedRendering {
+    message: String,
+    help: String
+}
+
+
+-- A closure that captures a resource or a scoped callable went to an unscoped
+-- parameter. The user can declare a program's own function's parameter scoped, so
+-- that keeps the plain advice; a library's callee keeps the argument, and the
+-- user can only change what the closure holds.
+private pure func kept_argument(
+    kept: errors.KeptCapture,
+    context: RenderContext,
+    span: Span
+) -> Result[ScopedRendering, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(
+            kept.parameter
+                .callable_owner()
+                .function_number()
+        )
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    module ?= context.parsed.modules
+        .get(row.declaration.module.module_number())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    if module.role.is_readonly_module():
+        row.kept_by_library(kept, context, span)
+    else:
+        Ok({ message = PLAIN_SCOPED_ARGUMENT_MESSAGE, help = PLAIN_SCOPED_ARGUMENT_HELP })
+
+
+private pure func kept_by_library(
+    row: FunctionRow,
+    kept: errors.KeptCapture,
+    context: RenderContext,
+    span: Span
+) -> Result[ScopedRendering, Diagnostic]:
+    written ?= row.declaration.parameters
+        .get(kept.parameter.callable_position())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    parameter ?= match written.binder:
+        NamedBinder(name): name.id.parsed_spelling(context.parsed.names, span)
+        DiscardBinder(_): Ok("callable")
+
+    callee ?= row.declaration.function_name.id.parsed_spelling(context.parsed.names, span)
+    keeps = "${callee} may keep the ${parameter} past this call or run it on another fiber"
+
+    match kept.holding:
+        errors.HoldsCapture(binding):
+            binding.capture_rendering(parameter, keeps, context, span)
+        errors.HoldsNamedScopedArgument(name):
+            name
+                .parsed_spelling(context.parsed.names, span)
+                .map(
+                    pure func(argument) -> ScopedRendering: scoped_argument(
+                        argument,
+                        keeps,
+                        parameter
+                    )
+                )
+        errors.HoldsScopedArgument:
+            Ok(scoped_argument("the argument", keeps, parameter))
+
+
+private pure func capture_rendering(
+    binding: errors.CapturedBinding,
+    parameter: String,
+    keeps: String,
+    context: RenderContext,
+    span: Span
+) -> Result[ScopedRendering, Diagnostic]:
+    captured ?= binding.name.parsed_spelling(context.parsed.names, span)
+
+    what = match binding.kind:
+        errors.CapturedResource: "a resource"
+        errors.CapturedScopedCallable: "a scoped callable"
+
+    Ok({
+        message = "this ${parameter} captures ${captured}, ${what}, but ${keeps}",
+        help = "open what the ${parameter} needs inside it, or pass it plain values"
+    })
+
+
+private pure func scoped_argument(
+    argument: String,
+    keeps: String,
+    parameter: String
+) -> ScopedRendering:
+    {
+        message = "${argument} is scoped, but ${keeps}",
+        help = "pass a ${parameter} that captures only plain values"
+    }
 
 
 -- The resource `id` is the rejected type, or the type that holds it.
@@ -5682,9 +5804,13 @@ private pure func inherited_default(
     spelled ?= check.NominalType(inherited.resource_type, []).type_spelling(context, span)
     method ?= inherited.method.method_spelling(context, span)
 
-    misuse = match inherited.misuse:
-        errors.LentResource(use): use.misuse_message(spelled)
-        errors.LentScoped(use): use.scoped_message()
+    misuse: String ?= match inherited.misuse:
+        errors.LentResource(use):
+            Ok(use.misuse_message(spelled))
+        errors.LentScoped(use):
+            use
+                .scoped_rendering(context, span)
+                .map(pure func(rendering) -> String: rendering.message)
 
     fix = match inherited.misuse:
         errors.LentResource(errors.ResourceTaskCapture):
@@ -5736,15 +5862,9 @@ private pure func render_resource_error(
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
         errors.MisusedScoped(use):
-            help = match use:
-                errors.ScopedResult:
-                    "invoke the callable during this call, or return a closure that captures only ordinary values"
-                errors.ScopedStorage:
-                    "keep the callable in an immutable local binding and invoke or forward it synchronously"
-                errors.ScopedArgument:
-                    "declare the receiving callback parameter scoped and call the function directly"
-
-            rendered(span, use.scoped_message(), help)
+            match use.scoped_rendering(context, span):
+                Ok(rendering): rendered(span, rendering.message, rendering.help)
+                Err(fault): fault
         errors.ScopedNonCallable:
             rendered(
                 span,

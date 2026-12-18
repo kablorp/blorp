@@ -13,8 +13,9 @@ only, and were rebuilt on 5g's callback path ("N3, early", now N3a). N5's
 HTTP server followed, all but the response's `date` ("N5's results"), and
 then N4's `wait_for_termination` ("N4's results"). Revision 6 brings the
 rest up to date with what has landed since, and N5b added the response's
-`date` with it ("N5b's results"). Next: N3b, the rest of N3; then a review
-that attacks the server ("Landings", "Order").
+`date` with it ("N5b's results"). N3b finished N3: `serve` races in
+`first:` on a lent listener, under a process-wide ceiling ("N3b's
+results"). Next: a review that attacks the server ("Landings", "Order").
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -586,6 +587,19 @@ decision 12). Check reads `handler`'s permissions at the call, as 5g's
      connection to this server.
    - Connections wait meanwhile in the kernel's backlog, which is the
      back-pressure.
+   - **Accept, then a place** (N3b). A `serve` takes its place under the
+     ceiling after its accept, so at the ceiling each waiting `serve`
+     holds the one connection it accepted, and the rest wait in the
+     backlog. Waiting before the accept would hold a place, or a turn for
+     one, with nothing to serve. A cancel while it waits closes that
+     connection unserved (§4's addendum, 3).
+   - **A nested scheduler** (N3b). Each scheduler counts the places its
+     tasks hold. While a handler runs `simulate`, nothing can free a place
+     that the suspended scheduler holds. So at the ceiling, an acceptor
+     whose own scheduler holds no place closes the connection it accepted
+     and backs off as for ENOMEM, instead of waiting for a place that
+     cannot come. Each backoff follows an accept, so they are bounded by
+     the connections that arrive.
 3. **Accept.** It accepts on its own fiber: the listener is nonblocking,
    and only an empty listener waits, through a cancellable job that polls
    for it (N3a). On a descriptor, it starts a fiber that runs
@@ -637,9 +651,16 @@ That help tells the user to change `serve`, which they cannot. N3 makes
 the message name what was captured. When the parameter is a library
 function's, it says why that cannot work, with no suggestion to rescope:
 
-> `this handler captures upstream, a resource, but serve keeps the
-> handler past this call` / `open what the handler needs inside it, or
-> pass it plain values`
+> `this handler captures upstream, a resource, but serve may keep the
+> handler past this call or run it on another fiber` / `open what the
+> handler needs inside it, or pass it plain values`
+
+N3b corrected "keeps the handler past this call" to this. Neither `serve`
+nor `concurrently`'s `map` keeps its callable past the call, but an
+unscoped parameter's type allows both. A stored closure or a forwarded
+scoped parameter has no capture to name, so it reads `<argument> is
+scoped, but …`, with the help `pass a handler that captures only plain
+values`. A program's own function keeps the rescoping help.
 
 **Why `serve` returns `Void`.** A lent listening socket has no fatal
 error, and transient ones are retried.
@@ -730,7 +751,9 @@ program serves in a branch:
   switch between, so it accepts nothing after the cancel (§3, step 5).
   Connections still in the backlog stay there for the listener's next
   user. Each connection accepted before the cancel has its handler, or is
-  closed unserved because its fiber could not be made (§3, step 3). A
+  closed unserved: because its fiber could not be made (§3, step 3), or
+  because the cancel came while it waited for a place under the ceiling
+  (§3, step 2). A
   running handler ends as a cancelled task: an HTTP handler answers the
   request it has read with `connection: close` (§7).
 - **No window after the call returns.** `serve` returns only when
@@ -924,10 +947,10 @@ holds of it:
     cgroup and each of its ancestors. The process's cgroup is named in
     `/proc/self/cgroup`. A systemd service's `TasksMax` is on its own
     cgroup, not on the root;
-  - on both, less the pure pool's threads when it has not started yet.
-    It starts on the first `join`, with one thread a core or
-    `BLORP_THREADS`, at most 64, the joining thread among them. So its
-    size is known before it exists;
+  - on both, the pure pool's threads count as in use. A program that has
+    one starts it before reading the ceiling (N3b), so its size is read
+    rather than repeated, and no `join` races the reading. An invalid
+    `BLORP_THREADS` therefore stops the program at the first `serve`;
 - **descriptors,** three per connection (the socket and a helper's cancel
   pipe): `RLIMIT_NOFILE`, after the runtime's raise, less the descriptors
   open;
@@ -939,7 +962,8 @@ The ceiling is the least term less `BLORP_CONNECTION_RESERVE`, and at
 least 1. The reserve is 128 connections' worth: 128 threads, 384
 descriptors and, on Linux, 512 mappings. A limit the runtime cannot read
 leaves its term out, as an unlimited one does, and N2's soft fail backs
-it.
+it. A count of what is in use that it cannot read counts as none (N3b),
+so its term stays a bound.
 
 **Why each term subtracts what is in use.** A limit counts what the
 process already holds. macOS's ramp failed at 8,191 connections against a
@@ -1729,7 +1753,7 @@ typing rules.
 | N1 | `network/ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
 | N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,750) |
 | N3a | `serve` and `serve_at`, early: the `tcp.accept_each` native on 5g's `FiberEach` path; the peer natives; admission by `limit` only; accept's errors and the drain ("N3, early") | N2, 5g | +587 (actual) | +1,156 (actual) |
-| N3b | the rest of N3, as "N3, early" lists it as owed: `connection_ceiling` and the ceiling, with the capped helpers in the reserve (§6); the fallible fiber create and scope start; the capture diagnostic; `serve`'s designation and a pure `http_handler` (§4's addendum); the free-port tests | N3a; 5k's rule, landed | +450 (+700) | +1,150 (+1,700) |
+| N3b | the rest of N3, as "N3, early" lists it as owed: `connection_ceiling` and the ceiling, with the capped helpers in the reserve (§6); the fallible fiber create and scope start; the capture diagnostic; `serve`'s designation and a pure `http_handler` (§4's addendum); the free-port tests | N3a; 5k's rule, landed | +450 (+850); +845 (actual) | +1,150 (+1,700); +1,443 (actual) |
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
 | N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
 | N5b | the response's `date`, through `network/_clock.brp` (§7) | N5 | +20 (+40); +10 (actual) | +40 (+80); +39 (actual) |
@@ -1761,7 +1785,8 @@ so passing a ceiling stops the landing for a growth audit.
   N3b does not need was part of that, so the ceiling allows about half.
 - **Docs** (the READMEs, `grammar.ebnf` and this plan) are not counted.
 - **Cost:** N2 to N4's, below. Programs that do not call `serve` emit the
-  C they emit today.
+  C they emit today, but for the exception Keith accepted ("Cost
+  ceilings").
 
 **Ceilings.** The line ceilings come from uncompiled sketches. Under
 AGENTS.md, passing one stops the landing for a growth audit.
@@ -1780,6 +1805,10 @@ AGENTS.md, passing one stops the landing for a growth audit.
 - **N4's test ceiling** (Keith, 2026-12-14): +380 to +690, for the C
   signal driver, since no harness run can signal a running program, the pty
   cases and the fixture without a terminal scope ("N4's results").
+- **N3b's production ceiling** (Keith, 2026-12-18, "Accept both"): +700
+  to +850, when N3b measured +845. The growth audit found the capture
+  diagnostic's forms and the Linux readers, cgroups included ("N3b's
+  results").
 
 N3's estimate is set from 5g's: +470 production lines for `concurrently`,
 whose native goes through the same phases.
@@ -1788,11 +1817,9 @@ whose native goes through the same phases.
 - **N1** can land at any time, beside landing 5.
 - **N2** needs SN1, and nothing that has not landed: `Cancellable` bodies
   exist, though nothing cancels them before 5f.
-- **N3a** needs N2 and 5g. **N3b** needs nothing that has not landed:
-  5k's rule is on `main` (`5f21337a4`), and N3b adds `serve` to it (§4).
-  Keith chose NW8 (a), so it has no exclusion and no (b) message.
+- **N3a** needs N2 and 5g. **N3b** is done ("N3b's results").
 - **N5b** is done ("N5b's results").
-- **Before untrusted clients,** once N3b and N5b have landed, a review
+- **Before untrusted clients,** now that N3b and N5b are done, a review
   attacks `http_server` through `serve`, as HTTP client landing 4's review
   attacked the client. Its brief carries what that review found: work that
   reads again what has arrived at every arrival (trailer fields, interim
@@ -1826,6 +1853,11 @@ importers:
     of C, with no change in behaviour. One start protocol is
     simpler and safer than a network-only copy of the pool's start code.
     Programs without fiber blocks still emit identical C.
+  - **A second, Keith's (2026-12-18, N3b):** fiber create and scope start
+    share one fallible core, which only `serve` calls fallibly. So fiber
+    programs that do not serve gain 78 lines of C, with no change in
+    behaviour, rather than carry a copy for `serve`. Programs without
+    fiber blocks still emit identical C.
 - **Importers.** A hello world that imports `network/tcp` pays at most
   36,000 more compile allocations. One that imports `network/http_server`
   pays at most 45,000 (`http` alone is +31,744, `WEB_FOUNDATIONS_PLAN.md`).
@@ -1842,6 +1874,92 @@ importers:
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**N3b's results** (2026-12-18): the rest of N3, on `4e760dc76`. Two
+workers built it at once, one the checking and one the runtime, and it
+landed as one commit.
+- **`serve` in `first:`.** Load designates `network/tcp` by its library
+  path (`designate_homes`), and check's `race_safe_resource_functions`
+  adds its `serve`. The refusal's help names `tcp.serve`, and
+  `http_handler` is a `pure func`.
+- **The capture diagnostic** names what was captured, for a read-only
+  callee: a library's or a package's. The error carries the parameter and
+  what the argument held (`KeptArgument`). The closure admission that
+  refuses the argument reports the capture it found, so nothing is walked
+  twice. The wording changed (§3).
+- **The ceiling** (`runtime/connection_ceiling.brp`):
+  - The terms are read once, at the first `serve` or
+    `connection_ceiling()`. Each reading is a C function that the direct-C
+    suite can replace.
+  - It is 8,063 on the coordinator's Mac and 65,403 in Docker on Linux.
+  - The capped helpers' shares come from emit, from the same system
+    operations that select their fragments (`OtherThreads`,
+    `blorp_ceiling_share_of`).
+  - Descriptors are counted from `/dev/fd` on macOS, which a probe showed
+    to list every descriptor: 5,003 of 5,003 with 5,000 open. On Linux they
+    come from `/proc/self/fd`.
+  - cgroup v1's `pids` is not read.
+- **Admission across serves:** one count and one FIFO on the carrier, with
+  accept before a place and per-scheduler places (§3, step 2). The
+  implementer found the nested case: without it, a `serve` inside
+  `simulate` inside a handler stopped the program with "every fiber
+  waits".
+- **The fallible fiber create and scope start:** `blorp_fiber_try_create`
+  and `blorp_scope_try_start`, which only `serve` uses.
+- **`connection_ceiling()`** needs `Network`, and the permissions audit
+  counts 62.
+- **Tests:**
+  - **Direct C** (`tcp_accept_test.c`) covers:
+    - each term, the reserve, the floor and the shares;
+    - unreadable readings, and Linux's files;
+    - the FIFO, and a cancel while queued;
+    - a place passed on and a cancel in one instant, in both orders;
+    - a handler fiber that cannot be made;
+    - a serve under a suspended scheduler's places.
+
+    Each was checked to fail when its code is removed.
+  - **The owed test**, in `system_job_test.c`: a cancelled task's connect
+    and receive end `Cancelled` through their submit's cancel.
+  - **The e2e `race_serve`:**
+    - echo and HTTP servers on a free port;
+    - two serves on one listener;
+    - `connection_ceiling()` is at least 1;
+    - no descriptor left open, bounded by the pool's helpers: a round
+      holds at most 6, so it measures 13 rounds.
+- **Lines,** against `4e760dc76`:
+  - production +845, against an estimate of +450 and a ceiling of +700;
+  - tests +1,443, against +1,150 and +1,700.
+
+  Where the production lines went:
+  - **The capture diagnostic,** about +210 against +45. The error carries
+    the parameter and what was held, a program's own function keeps the
+    old help, and stored and forwarded callables have their own form
+    (review).
+  - **The ceiling's readers,** about +330 against +220. Linux's cgroup
+    walk alone is about 150.
+
+  Keith raised the production ceiling to +850 ("Ceilings").
+- **Cost** (`self-compile-cost`, 3 rounds, from `4e760dc76`):
+  - on the fixed input, allocations +0.0000% and instructions −0.1145%,
+    with the compiler's C identical;
+  - on its own source, which grew, allocations +0.2742% and instructions
+    +0.3571%;
+  - the e2e server fixture compiles with 221,757 allocations, where it
+    took 221,608 (`SERVER_CEILING` 253,796). `race_serve`'s ceiling is
+    904,952, its measurement plus 15%.
+- **Emitted C:**
+  - programs without fibers: identical;
+  - fiber programs that do not serve: +78 lines, the fallible core of
+    fiber create and scope start, and the scheduler's `places`;
+  - serving programs: +484.
+
+  Keith accepted the 78 lines as a second exception ("Cost ceilings").
+- **One review** (Opus): 0 blockers, 6 should-fixes and 6 nits. All were
+  taken but one, which is recorded instead: the acceptor still accepts
+  before it takes a place (§3, step 2).
+- **A rough edge:** `tcp_accept_suite` cannot run alone. It is a whole
+  suite of `test-e2e-platform`, and `test-target-components` says it has
+  no tests.
 
 **N5b's results** (2026-12-17): the response's `date`, on `ff965b13f`.
 - **The clock:** `network/_clock.brp`'s `now` is the reading `_tls.brp`
@@ -2288,6 +2406,8 @@ inventory, `AcceptEachJob`, whose pieces call the callback through the same
     with `serve`'s designation and a pure `http_handler` (§4's addendum);
   - a test that a cancelled task's connect and receive end `Cancelled`
     through their submit's cancel ("Before N3").
+
+  N3b brought all of it ("N3b's results").
 - **Lines,** against `76464a6e0`: production +587 (the compiler +188, the
   runtime's C +310, the library +89), tests +1,156, and the READMEs +43.
   The first build's own path is gone: `accepted_handler`, the three-value

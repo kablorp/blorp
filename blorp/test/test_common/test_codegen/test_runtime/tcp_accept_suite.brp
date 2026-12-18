@@ -1,16 +1,21 @@
--- serve's native, tcp.accept_each (NETWORKING_PLAN.md, section 3), driven by
+-- serve's native, tcp.accept_each (NETWORKING_PLAN.md, section 3), and the
+-- connection ceiling it admits by (section 6), driven by
 -- fixtures/tcp_accept_test.c on loopback. The probe includes every fragment a
--- program that calls serve emits before the native, with the peer natives that
--- serve's lend calls, as tcp_accept_base_runtime.c, and the native's own as
--- tcp_accept_runtime.c, with accept renamed so a case can inject its errors. Each case runs under
--- ASan and UBSan with memory diagnostics, where it must print one balanced
--- strict report, and again at -O2, where it prints nothing. A fault must stop
--- the program with its message.
+-- program that calls serve emits before the ceiling, with the peer natives that
+-- serve's lend calls, as tcp_accept_base_runtime.c, with mmap, mprotect and
+-- munmap renamed so a case can fail a handler's fiber; the ceiling's as
+-- tcp_accept_ceiling_runtime.c, with getrlimit renamed so a case can fix it;
+-- and the native's own as tcp_accept_runtime.c, with accept renamed so a case
+-- can inject its errors. Each case runs under ASan and UBSan with memory
+-- diagnostics, where it must print one balanced strict report, and again at
+-- -O2, where it prints nothing. A fault must stop the program with its message.
 import:
     process: Exit(Exited, Signaled)
     test: TestSuite
+    ../../../../src/common/codegen/links: HostSystem(Linux), host_system
     ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
     ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/connection_ceiling: connection_ceiling_runtime
     ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
     ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
@@ -61,6 +66,14 @@ private PROBE: RuntimeProbe = {
                 SCHEDULER_RUNTIME,
                 SCHEDULER_RELEASE_RUNTIME
             ].join("\n")
+        ),
+        (
+            "tcp_accept_ceiling_runtime.c",
+            connection_ceiling_runtime({
+                lookups = False,
+                certificate_checks = False,
+                pure_pool = False
+            })
         ),
         ("tcp_accept_runtime.c", TCP_ACCEPT_RUNTIME)
     ]
@@ -190,6 +203,56 @@ private CASES: List[(String, String)] = [
     (
         "a handler reads its peer's address, as inet_ntop writes it, and port from its descriptor, over IPv4 and IPv6",
         "peer_addresses"
+    ),
+    (
+        "each term of the connection ceiling is what is left of its limit over what a connection holds, the least binds, and a limit or count that cannot be read is left out",
+        "ceiling_terms"
+    ),
+    (
+        "the ceiling is the least term less 128 connections' worth, and at least 1",
+        "ceiling_reserve_and_floor"
+    ),
+    (
+        "lookups set aside 256 threads, 512 descriptors and on Linux 512 mappings, certificate checks on macOS 256 threads and 512 descriptors, before each limit is divided",
+        "ceiling_share"
+    ),
+    (
+        "the ceiling's readers read this machine's limits and counts, and the ceiling is taken once",
+        "ceiling_readings"
+    ),
+    (
+        "two serves under a ceiling of 2 take places first come, first served, and never run more than 2 handlers",
+        "ceiling_fifo"
+    ),
+    (
+        "a cancel ends a serve's wait for a place, closing the connection it held, and the next place goes to the serve still serving",
+        "ceiling_cancel_while_queued"
+    ),
+    (
+        "a handler whose fiber cannot be mapped or guarded closes its connection, gives up its place and backs off, while serve goes on",
+        "unmade_handler_fiber"
+    ),
+    (
+        "a serve in a handler's simulate, while the suspended serve holds every place, sheds each connection that comes with a backoff and waits on its empty listener",
+        "serve_under_suspended_places"
+    ),
+    (
+        "a cancel that finds a place already passed to its serve gives the place on to the next serve and closes the connection unserved",
+        "cancel_after_place_passed"
+    ),
+    (
+        "a handler's end passes its place over a serve whose wait a cancel ended while it is still queued, to the next serve",
+        "place_skips_cancelled_waiter"
+    )
+]
+
+
+-- Linux reads its limits from kernel files, so only there do the readers'
+-- fixed files run.
+private LINUX_CASES: List[(String, String)] = [
+    (
+        "on Linux, the ceiling reads counts, limits, status, loadavg, lines, entries and the least pids left up a cgroup v2 hierarchy, from fixed files",
+        "ceiling_linux_files"
     )
 ]
 
@@ -202,9 +265,14 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                 tests = [("the tcp.accept_each probes build", func(): reported(Err(error)))]
             }
         Ok(probes):
+            cases = if host_system() == Linux:
+                CASES.concat(LINUX_CASES)
+            else:
+                CASES
+
             {
                 description = "serve's native, tcp.accept_each",
-                tests = CASES
+                tests = cases
                     .map(
                         pure func(case: (String, String)): (
                             case[0],

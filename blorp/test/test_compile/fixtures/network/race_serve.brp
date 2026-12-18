@@ -1,0 +1,250 @@
+-- The e2e program for racing `serve` in `first:` on a lent listener, which is how a
+-- program gets a free port (NETWORKING_PLAN.md, N3b). Each case lends a listener on a
+-- port the system chooses, reads its port before `first:`, and races a timeout, a
+-- `serve` on the listener and clients of its own. The clients finish, so the race
+-- ends and its serve is cancelled; the program prints what each client got, that the
+-- connection ceiling the first serve took is at least 1, and whether the descriptors
+-- held before are held after.
+import:
+    bytes: Bytes, from_list, to_bytes, to_list, to_text
+    console/output: print
+    files/list: list_directory
+    first: First(Finished, Timeout)
+    list: List methods
+    network/http: OK, Response
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, http_handler
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Listener,
+        ListenError,
+        Received(Chunk, EndOfInput),
+        connection_ceiling,
+        finish_sending,
+        local_port,
+        receive,
+        send,
+        serve,
+        with_connection,
+        with_listener_on_any_port
+    path: to_path
+    string: split_once
+    time: Duration, seconds
+
+
+-- How long any one step may wait, and how long a race may last before it has failed.
+private PATIENCE: Duration = seconds(5)
+private RACE_LIMIT: Duration = seconds(20)
+
+private HTTP_REQUEST: String = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+
+private LINE_END: String = "\r\n"
+
+-- The handlers that serve at once on a listener.
+private HANDLERS: Int = 4
+
+-- The blocking pool's helpers each hold a cancel pipe, two descriptors, while idle, and
+-- retire only after BLORP_HELPER_IDLE_MILLISECONDS, so the pool's high-water mark, and
+-- the descriptors it holds, depend on timing. The most one round holds at once is
+-- the two-serves round's concurrent waits: 2 accepts, 2 clients (each is in a connect
+-- or a receive, one at a time) and 2 handlers (each in a receive or a send).
+private HELPERS_PER_ROUND: Int = 6
+
+-- The pool can add at most two descriptors per helper to what is held.
+private POOL_DESCRIPTORS: Int = HELPERS_PER_ROUND * 2
+
+-- A leak of even one descriptor per round grows by at least this many descriptors over
+-- the measured rounds, and the pool by at most POOL_DESCRIPTORS, so this is above it.
+-- The bound covers the pool growing, not shrinking: if the rounds ran past
+-- BLORP_HELPER_IDLE_MILLISECONDS (10 s), a helper that retired could hide a leak, but
+-- never make the check fail falsely.
+private MEASURED_ROUNDS: Int = POOL_DESCRIPTORS + 1
+
+
+-- The descriptors this process holds, from /dev/fd. The listing's own
+-- descriptor is among them each time.
+func open_descriptors() -> Int:
+    match "/dev/fd".to_path():
+        Ok(path):
+            match list_directory(path):
+                Ok(entries): entries.length()
+                Err(_): -1
+        Err(_):
+            -1
+
+
+-- Sends back each chunk it receives, until the client finishes sending.
+func echo(connection: Connection) -> Void:
+    match connection.receive(PATIENCE):
+        Ok(Chunk(data)):
+            sent = connection.send(data, PATIENCE)
+            connection.echo()
+        _:
+            void
+
+
+func answer(request: Request) -> Response:
+    { status = OK, fields = [], body = request.body }
+
+
+pure func connect_text(error: ConnectError) -> String:
+    "${error}"
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+-- Everything the server sends until it closes, after `so_far`.
+func read_to_end(connection: Connection, so_far: List[UInt8]) -> Result[Bytes, String]:
+    match connection.receive(PATIENCE):
+        Ok(Chunk(data)): connection.read_to_end(so_far.concat(data.to_list()))
+        Ok(EndOfInput): Ok(from_list(so_far))
+        Ok(_): Err("nothing arrived in time")
+        Err(error): Err("receive: ${error}")
+
+
+-- Sends `request`, and finishes sending when the server needs to see its end, then
+-- reads what the server answers.
+func exchange(
+    connection: Connection,
+    request: String,
+    finishes_sending: Bool
+) -> Result[Bytes, String]:
+    sent = connection.send(request.to_bytes(), PATIENCE)
+
+    if finishes_sending:
+        connection.finish_sending()
+
+    connection.read_to_end([])
+
+
+-- What the server sent back for `request`, as text, or why there is none.
+func ask(port: Int, request: String, finishes_sending: Bool) -> String:
+    outcome = with_connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        func(connection: Connection) -> Result[Bytes, String]: connection.exchange(
+            request,
+            finishes_sending
+        ),
+        connect_text
+    )
+
+    match outcome:
+        Ok(reply):
+            reply
+                .to_text()
+                .get_or("not text")
+        Err(text):
+            "failed: ${text}"
+
+
+-- The status line of an HTTP response.
+pure func status_line(response: String) -> String:
+    match response.split_once(LINE_END):
+        Some((line, _)): line
+        None: response
+
+
+-- Prints a line when `reporting`; the rounds that count descriptors stay quiet.
+func say(reporting: Bool, line: String) -> Void:
+    if reporting:
+        print(line)
+
+
+-- Reports a race that ran out of time; a finished one has already printed.
+func conclude(outcome: First[Void], reporting: Bool) -> Void:
+    match outcome:
+        Finished(_): void
+        Timeout: say(reporting, "timed out")
+
+
+func echo_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve(HANDLERS, echo)
+        say(reporting, "echo: ${ask(port, "hello", True)}")
+
+    Ok(conclude(outcome, reporting))
+
+
+func http_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve(HANDLERS, http_handler(DEFAULT_SERVER_SETTINGS, answer))
+        say(reporting, "http: ${ask(port, HTTP_REQUEST, False).status_line()}")
+
+    Ok(conclude(outcome, reporting))
+
+
+-- Two serves on one listener (NW8 (a)): each of two concurrent clients is answered
+-- once, with its own line, whichever serve accepted it.
+func two_serves_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve(HANDLERS, echo)
+        listener.serve(HANDLERS, echo)
+        say(reporting, "two serves: ${two_clients(port)}")
+
+    Ok(conclude(outcome, reporting))
+
+
+func two_clients(port: Int) -> String:
+    concurrent:
+        left = ask(port, "left", True)
+        right = ask(port, "right", True)
+
+    "${left} and ${right}"
+
+
+func run_case(
+    name: String,
+    reporting: Bool,
+    body: scoped (Listener, Bool) -> Result[Void, String]
+) -> Void:
+    result = with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[Void, String]: body(listener, reporting),
+        listen_text
+    )
+
+    match result:
+        Ok(_): void
+        Err(text): say(True, "${name}: failed: ${text}")
+
+
+func run_round(reporting: Bool) -> Void:
+    run_case("echo", reporting, echo_case)
+    run_case("http", reporting, http_case)
+    run_case("two serves", reporting, two_serves_case)
+
+
+func main() -> Int:
+    allow Network, Console, Clock, FileRead:
+        -- The first round prints, and opens what a program holds once it has served.
+        run_round(True)
+        print("ceiling at least 1: ${connection_ceiling() >= 1}")
+        before = open_descriptors()
+
+        for _ in 0..MEASURED_ROUNDS:
+            run_round(False)
+
+        grown = open_descriptors() - before
+
+        held = if grown < MEASURED_ROUNDS:
+            "none left open"
+        else:
+            "${grown} left open"
+
+        print("descriptors: ${held}")
+
+    0

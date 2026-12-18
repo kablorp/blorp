@@ -1,11 +1,12 @@
 /* Native probe of TCP_ACCEPT_RUNTIME, serve's native (NETWORKING_PLAN.md, section 3), built with the unmodified
  * production fragments in the order a program that calls serve emits them: admission at the limit, each class of
  * accept's errors, cancellation where the acceptor waits for the listener, for admission and before it starts, a
- * connection reset before its accept, and the peer a handler reads from its descriptor. The suite writes
- * tcp_accept_base_runtime.c, every fragment before the native with the peer natives, and tcp_accept_runtime.c. A
- * case's handler stands in for the job's trampoline and serve's lend, and its clients are plain sockets. Each case is
- * the only argument. A case that passes returns the strict leak check's status and prints only its report; a fault
- * stops the program. */
+ * connection reset before its accept, and the peer a handler reads from its descriptor. Then the connection ceiling
+ * (section 6): its formula from fixed readings, the capped helpers' share, its readers, admission under it across two
+ * serves, a handler whose fiber cannot be made, and a serve in a handler's simulate. The suite writes tcp_accept_base_runtime.c, every fragment before
+ * the ceiling with the peer natives, tcp_accept_ceiling_runtime.c, and tcp_accept_runtime.c. A case's handler stands
+ * in for the job's trampoline and serve's lend, and its clients are plain sockets. Each case is the only argument. A
+ * case that passes returns the strict leak check's status and prints only its report; a fault stops the program. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -24,21 +25,73 @@
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+/* mmap and mprotect, as a fiber's create calls them: while `maps_to_fail` or `guards_to_fail` counts down, each fails
+ * with ENOMEM, as Linux's guard does at vm.max_map_count. The accept below arms them for one handler's fiber. munmap
+ * counts the mappings given back. */
+static int maps_to_fail, guards_to_fail, unmapped;
+static void *probe_mmap(void *address, size_t length, int protection, int flags, int descriptor, off_t offset) {
+    if (maps_to_fail > 0) {
+        maps_to_fail--;
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return mmap(address, length, protection, flags, descriptor, offset);
+}
+static int probe_mprotect(void *address, size_t length, int protection) {
+    if (guards_to_fail > 0) {
+        guards_to_fail--;
+        errno = ENOMEM;
+        return -1;
+    }
+    return mprotect(address, length, protection);
+}
+static int probe_munmap(void *address, size_t length) {
+    unmapped++;
+    return munmap(address, length);
+}
+#define mmap probe_mmap
+#define mprotect probe_mprotect
+#define munmap probe_munmap
 #include "tcp_accept_base_runtime.c"
+#undef mmap
+#undef mprotect
+#undef munmap
+
+/* getrlimit, as the ceiling reads RLIMIT_NOFILE: `descriptors_most`, once set, in place of the soft limit, so that a
+ * case can fix the ceiling. */
+static rlim_t descriptors_most;
+static int probe_getrlimit(int resource, struct rlimit *limit) {
+    if (resource != RLIMIT_NOFILE || descriptors_most == 0) return getrlimit(resource, limit);
+    limit->rlim_cur = limit->rlim_max = descriptors_most;
+    return 0;
+}
+#define getrlimit probe_getrlimit
+#include "tcp_accept_ceiling_runtime.c"
+#undef getrlimit
 
 /* accept, as the native calls it. Each call takes the next of `injected`: an errno it fails with, or 0 for the real
  * accept. Once they are spent, each call fails with `then`, or with 0 calls the real accept. Each call notes when it
- * came on the virtual clock, or -1 on the real scheduler. */
+ * came on the virtual clock, or -1 on the real scheduler. A real accept arms its call's `fiber_failures` for the
+ * handler's fiber, which is the next one made, and one that finds the backlog empty counts in `empty_accepts`, which
+ * a thread of a case reads. */
 enum { MOST_CALLS = 64 };
+enum fiber_failure { NO_FAILURE, MAP_FAILURE, GUARD_FAILURE };
 static int injected[MOST_CALLS];
+static enum fiber_failure fiber_failures[MOST_CALLS];
 static int injected_count, then;
 static int accept_calls;
+static atomic_int empty_accepts;
 static int64_t accept_times[MOST_CALLS];
 static int probe_accept(int listener, struct sockaddr *address, socklen_t *length) {
     const int call = accept_calls++;
@@ -50,7 +103,13 @@ static int probe_accept(int listener, struct sockaddr *address, socklen_t *lengt
         errno = failure;
         return -1;
     }
-    return accept(listener, address, length);
+    const int accepted = accept(listener, address, length);
+    if (accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) atomic_fetch_add(&empty_accepts, 1);
+    if (accepted >= 0 && call < MOST_CALLS) {
+        maps_to_fail = fiber_failures[call] == MAP_FAILURE;
+        guards_to_fail = fiber_failures[call] == GUARD_FAILURE;
+    }
+    return accepted;
 }
 #define accept probe_accept
 #include "tcp_accept_runtime.c"
@@ -109,17 +168,19 @@ static int still_pending(int listener) {
 
 /* ---- the handler ---------------------------------------------------------------------------------------------- */
 
-/* What a case's handlers saw, in the order they began: each one's peer and the first byte it read, the most live at
+/* What a serve's handlers saw, in the order they began: each one's peer and the first byte it read, the most live at
  * once, and when each began on the virtual clock. Its handlers run on one carrier, so it takes no lock. */
 enum { MOST_SERVED = 16 };
 struct served {
-    int64_t sleep; /* how long each handler sleeps before it closes its connection, or 0 */
+    int64_t sleeps[MOST_SERVED]; /* how long the handler that begins in each place sleeps before it closes, or 0 */
     int count, live, most_live, cancelled;
     int64_t began[MOST_SERVED];
     int64_t ports[MOST_SERVED];
     char addresses[MOST_SERVED][INET6_ADDRSTRLEN];
     char first_bytes[MOST_SERVED]; /* 0 when there was none to read */
 };
+/* Handlers live in every serve of a case, and the most at once. */
+static int live_across, most_live_across;
 /* The stand-in for the job's trampoline and serve's lend: it reads the peer from the descriptor through the peer
  * natives, closes a connection whose peer has gone unserved, and closes the rest once served. */
 static void handle(void *job, int64_t descriptor) {
@@ -136,15 +197,17 @@ static void handle(void *job, int64_t descriptor) {
     const int index = served->count++;
     assert(self != NULL && index < MOST_SERVED && address->length < INET6_ADDRSTRLEN);
     if (++served->live > served->most_live) served->most_live = served->live;
+    if (++live_across > most_live_across) most_live_across = live_across;
     if (!blorp_task_virtual_time(self, &served->began[index])) served->began[index] = -1;
     served->ports[index] = port;
     memcpy(served->addresses[index], address->bytes, (size_t)address->length + 1);
     blorp_string_release(address);
     char byte = 0;
     if (recv((int)descriptor, &byte, 1, 0) == 1) served->first_bytes[index] = byte;
-    if (served->sleep > 0) blorp_task_sleep(self, served->sleep);
+    if (served->sleeps[index] > 0) blorp_task_sleep(self, served->sleeps[index]);
     served->cancelled += blorp_task_cancelled();
     served->live--;
+    live_across--;
     assert(close((int)descriptor) == 0);
 }
 
@@ -161,17 +224,49 @@ static void branch_entry(void *argument) {
     self->work(self);
     self->won = blorp_race_claim(&self->task);
 }
-/* One serve: its listener and limit, what its handlers saw, and whether it returned. A case has one. */
-static struct {
+/* One serve: its listener and limit, what its handlers saw, and whether it returned. A case has one, or two with
+ * `other`. */
+struct serving {
     int listener;
     int64_t limit;
     struct served served;
     int returned;
-} serving;
+};
+static struct serving serving, other;
 static void serve(struct branch *self) {
     (void)self;
     blorp_tcp_accept_each(serving.listener, serving.limit, handle, &serving.served);
     serving.returned = 1;
+}
+/* The second serve begins `other_delay` after the first, so the first queues for a place first. With
+ * `other_cancel_at`, it races a branch of its own that wins at that time on the clock, after counting in
+ * `queued_at_cancel` the acceptors queued for a place, and the win cancels the second serve alone. */
+static int64_t other_delay, other_cancel_at;
+static int queued_at_cancel;
+static void serve_other_now(struct branch *self) {
+    (void)self;
+    blorp_tcp_accept_each(other.listener, other.limit, handle, &other.served);
+    other.returned = 1;
+}
+static void cancel_other(struct branch *self) {
+    blorp_task_sleep(&self->task, other_cancel_at - other_delay);
+    for (const struct blorp_task *queued = blorp_tcp_places.waiting.head; queued != NULL; queued = queued->next)
+        queued_at_cancel++;
+}
+/* With a cancel, the branch outlives its serve until the claim cancels it, so that its return does not decide
+ * race_two_serves. */
+static void serve_other(struct branch *self) {
+    blorp_task_sleep(&self->task, other_delay);
+    if (other_cancel_at == 0) {
+        serve_other_now(self);
+        return;
+    }
+    struct branch inner[2] = {{.work = serve_other_now}, {.work = cancel_other}};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &inner[index].task, branch_entry, &inner[index]);
+    assert(blorp_race_wait(&race) == 1 && other.returned);
+    while (!blorp_task_cancelled()) blorp_task_sleep(&self->task, SECOND);
 }
 /* Claims once `ready` holds: asked at each turn, or with `poll` every so often, on the scheduler's clock. */
 static int (*ready)(void);
@@ -179,12 +274,13 @@ static int64_t poll_every;
 static void claim_when_ready(struct branch *self) {
     while (!ready()) blorp_task_sleep(&self->task, poll_every);
 }
-/* serve against claim_when_ready, with no deadline. The claim's win cancels serve, which must return. Under simulate,
- * `ended` is when the race's wait returned. */
+/* serve, or a case's `serve_work`, against claim_when_ready, with no deadline. The claim's win cancels serve, which
+ * must return. Under simulate, `ended` is when the race's wait returned. */
 static int64_t ended;
+static void (*serve_work)(struct branch *self) = serve;
 static void race_serve(void *argument) {
     (void)argument;
-    struct branch branches[2] = {{.work = serve}, {.work = claim_when_ready}};
+    struct branch branches[2] = {{.work = serve_work}, {.work = claim_when_ready}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);
@@ -192,9 +288,20 @@ static void race_serve(void *argument) {
     struct blorp_task *const self = blorp_task_current();
     if (self == NULL || !blorp_task_virtual_time(self, &ended)) ended = -1;
 }
+/* Both serves against claim_when_ready, which wins: on the claim's win, the race cancels both, which must return. */
+static void race_two_serves(void *argument) {
+    (void)argument;
+    struct branch branches[3] = {{.work = serve}, {.work = serve_other}, {.work = claim_when_ready}};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    for (int index = 0; index < 3; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);
+    assert(blorp_race_wait(&race) == 2 && branches[2].won && serving.returned && other.returned);
+}
+/* No fiber or wait is left, and every place under the ceiling is free, with no acceptor queued for one. */
 static int all_idle(void) {
     return blorp_task_current() == NULL && atomic_load(&blorp_fibers_live) == 0 && blorp_scheduler.live == 0 &&
-           blorp_scheduler.jobs == 0 && blorp_scheduler.timers.count == 0;
+           blorp_scheduler.jobs == 0 && blorp_scheduler.timers.count == 0 && blorp_scheduler.places == 0 &&
+           blorp_tcp_places.live == 0 && blorp_tcp_places.waiting.head == NULL && blorp_tcp_places.waiting.tail == NULL;
 }
 static int served_all(void) { return serving.served.count == 6 && serving.served.live == 0; }
 static int served_one(void) { return serving.served.count == 1; }
@@ -211,7 +318,7 @@ static int admission(void) {
     socklen_t length;
     serving.listener = listening(AF_INET, &address, &length);
     serving.limit = 2;
-    serving.served.sleep = SECOND;
+    for (int index = 0; index < 6; index++) serving.served.sleeps[index] = SECOND;
     int clients[6];
     for (int index = 0; index < 6; index++) clients[index] = connected(&address, length);
     for (int index = 0; index < 6; index++) injected[index] = 0;
@@ -318,7 +425,7 @@ static int cancel_while_admitting(void) {
     socklen_t length;
     serving.listener = listening(AF_INET, &address, &length);
     serving.limit = 1;
-    serving.served.sleep = LONG_SLEEP * SECOND;
+    serving.served.sleeps[0] = LONG_SLEEP * SECOND;
     const int clients[2] = {connected(&address, length), connected(&address, length)};
     ready = served_one;
     poll_every = 100 * MILLISECOND;
@@ -409,6 +516,444 @@ static int peer_addresses(void) {
     return blorp_memory_finish(0);
 }
 
+/* ---- the connection ceiling ---------------------------------------------------------------------------------- */
+
+/* Readings with every limit left out, which a case fills in. */
+static struct blorp_ceiling_readings unread(void) {
+    return (struct blorp_ceiling_readings){
+        .process_threads = BLORP_CEILING_UNCOUNTED,
+        .process_threads_most = BLORP_CEILING_NO_LIMIT,
+        .user_threads_most = BLORP_CEILING_NO_LIMIT,
+        .system_threads = BLORP_CEILING_UNCOUNTED,
+        .system_threads_most = BLORP_CEILING_NO_LIMIT,
+        .group_threads_left = BLORP_CEILING_NO_LIMIT,
+        .descriptors = BLORP_CEILING_UNCOUNTED,
+        .descriptors_most = BLORP_CEILING_NO_LIMIT,
+        .mappings = BLORP_CEILING_UNCOUNTED,
+        .mappings_most = BLORP_CEILING_NO_LIMIT,
+    };
+}
+static const struct blorp_ceiling_share NO_SHARE = {0, 0, 0};
+/* The ceiling `readings` give, with nothing set aside. */
+static int64_t ceiling_of(struct blorp_ceiling_readings readings) { return blorp_connection_ceiling_of(readings, NO_SHARE); }
+
+/* Each term from fixed readings, as each system reads them: what is left of a limit, over what one connection holds
+ * of it, less the reserve of 128. macOS reads its threads term from kern.num_taskthreads; Linux reads three, and the
+ * least binds. A count that could not be read counts as none in use, so its term is still a bound; a limit that could
+ * not be read leaves its term out, as an unlimited limit does, and with every term out there is no ceiling. */
+static int ceiling_terms(void) {
+    struct blorp_ceiling_readings macos = unread();
+    macos.process_threads = 10;
+    macos.process_threads_most = 1000;
+    macos.descriptors = 100;
+    macos.descriptors_most = 10000;
+    assert(ceiling_of(macos) == 990 - 128);
+    macos.descriptors_most = 1000;
+    assert(ceiling_of(macos) == 900 / 3 - 128);
+
+    struct blorp_ceiling_readings linux = unread();
+    linux.process_threads = 10;
+    linux.user_threads_most = 1010;
+    linux.system_threads = 4800;
+    linux.system_threads_most = 6000;
+    linux.group_threads_left = 2000;
+    assert(ceiling_of(linux) == 1000 - 128);
+    linux.user_threads_most = BLORP_CEILING_NO_LIMIT;
+    assert(ceiling_of(linux) == 1200 - 128);
+    linux.system_threads_most = BLORP_CEILING_NO_LIMIT;
+    assert(ceiling_of(linux) == 2000 - 128);
+    linux.mappings = 200;
+    linux.mappings_most = 4200;
+    assert(ceiling_of(linux) == 4000 / 4 - 128);
+    linux.descriptors = 50;
+    linux.descriptors_most = 2450;
+    assert(ceiling_of(linux) == 2400 / 3 - 128);
+
+    struct blorp_ceiling_readings unreadable = linux;
+    unreadable.descriptors = BLORP_CEILING_UNCOUNTED;
+    unreadable.mappings = BLORP_CEILING_UNCOUNTED;
+    assert(ceiling_of(unreadable) == 2450 / 3 - 128);
+    unreadable.descriptors_most = BLORP_CEILING_NO_LIMIT;
+    assert(ceiling_of(unreadable) == 4200 / 4 - 128);
+    unreadable.mappings_most = BLORP_CEILING_NO_LIMIT;
+    assert(ceiling_of(unreadable) == 2000 - 128);
+    unreadable.group_threads_left = BLORP_CEILING_NO_LIMIT;
+    assert(ceiling_of(unreadable) == BLORP_CEILING_NO_LIMIT && ceiling_of(unread()) == BLORP_CEILING_NO_LIMIT);
+    return blorp_memory_finish(0);
+}
+
+/* The reserve is 128 connections' worth, and the ceiling is at least 1: with as much left as 130 connections hold
+ * it is 2, at 129 or 128 or none it is 1, and so it is when more is in use than the limit allows. */
+static int ceiling_reserve_and_floor(void) {
+    struct blorp_ceiling_readings readings = unread();
+    readings.descriptors = 10;
+    const int64_t worth[] = {130, 129, 128, 0};
+    const int64_t ceilings[] = {2, 1, 1, 1};
+    for (int index = 0; index < 4; index++) {
+        readings.descriptors_most = 10 + worth[index] * BLORP_CONNECTION_DESCRIPTORS;
+        assert(ceiling_of(readings) == ceilings[index]);
+    }
+    readings.descriptors_most = 5;
+    assert(ceiling_of(readings) == 1);
+    return blorp_memory_finish(0);
+}
+
+/* What each kind of capped helper sets aside: a lookup's 256 threads, each with a pipe and on Linux a stack and its
+ * guard; and on macOS a certificate check's 256 threads, each with a pipe, which Linux never starts. The share comes
+ * off each limit before it is divided: here 10 connections are left once a lookup's share is set aside. */
+static int ceiling_share(void) {
+    const struct blorp_ceiling_share none = blorp_ceiling_share_of(0, 0);
+    const struct blorp_ceiling_share lookups = blorp_ceiling_share_of(1, 0);
+    const struct blorp_ceiling_share checks = blorp_ceiling_share_of(0, 1);
+    const struct blorp_ceiling_share both = blorp_ceiling_share_of(1, 1);
+    assert(none.threads == 0 && none.descriptors == 0 && none.mappings == 0);
+#if defined(__APPLE__)
+    assert(lookups.threads == 256 && lookups.descriptors == 512 && lookups.mappings == 0);
+    assert(checks.threads == 256 && checks.descriptors == 512 && checks.mappings == 0);
+    assert(both.threads == 512 && both.descriptors == 1024 && both.mappings == 0);
+#else
+    assert(lookups.threads == 256 && lookups.descriptors == 512 && lookups.mappings == 512);
+    assert(checks.threads == 0 && checks.descriptors == 0 && checks.mappings == 0);
+    assert(both.threads == 256 && both.descriptors == 512 && both.mappings == 512);
+#endif
+    struct blorp_ceiling_readings readings = unread();
+    readings.process_threads = 1;
+    readings.process_threads_most = 1 + 138 + lookups.threads;
+    assert(blorp_connection_ceiling_of(readings, lookups) == 10 && ceiling_of(readings) == 10 + 256);
+    readings = unread();
+    readings.descriptors = 7;
+    readings.descriptors_most = 7 + 138 * BLORP_CONNECTION_DESCRIPTORS + lookups.descriptors;
+    assert(blorp_connection_ceiling_of(readings, lookups) == 10);
+    readings = unread();
+    readings.mappings = 100;
+    readings.mappings_most = 100 + 138 * BLORP_CONNECTION_MAPPINGS + lookups.mappings;
+    assert(blorp_connection_ceiling_of(readings, lookups) == 10);
+    return blorp_memory_finish(0);
+}
+
+/* The readers, on this machine: each count it can read is in use now, each limit is above it, and the ceiling taken
+ * from them, at least 1, is the same at every call. */
+static int ceiling_readings(void) {
+    const struct blorp_ceiling_readings readings = blorp_ceiling_read();
+    assert(readings.process_threads >= 1 && readings.descriptors >= 1);
+    assert(readings.descriptors_most != BLORP_CEILING_NO_LIMIT && readings.descriptors_most > readings.descriptors);
+#if defined(__APPLE__)
+    assert(readings.process_threads_most > readings.process_threads);
+#else
+    assert(readings.system_threads >= readings.process_threads && readings.mappings >= 1);
+    assert(readings.mappings_most > readings.mappings);
+#endif
+    const int64_t ceiling = blorp_connection_ceiling();
+    assert(ceiling >= 1 && blorp_connection_ceiling() == ceiling);
+    return blorp_memory_finish(0);
+}
+
+#if defined(__linux__)
+/* A file of `text` at `path`. */
+static void write_text(const char *path, const char *text) {
+    FILE *const file = fopen(path, "w");
+    assert(file != NULL && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+static void in_directory(char *path, size_t size, const char *directory, const char *name) {
+    assert(snprintf(path, size, "%s/%s", directory, name) < (int)size);
+}
+/* The Linux readers, from fixed files in a directory of the case's own: a count, a limit and cgroup's "max"; the
+ * threads in /proc/self/status's and /proc/loadavg's shapes; lines and entries; and the least pids.max less
+ * pids.current from a process's cgroup up to the root of a fixed hierarchy, which a cgroup v1 line leaves out. */
+static int ceiling_linux_files(void) {
+    char root[] = "/tmp/blorp_ceiling_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+    char path[512], group[512], subgroup[512];
+    assert(blorp_ceiling_parse_count("  12\n") == 12 && blorp_ceiling_parse_count("12") == 12);
+    assert(blorp_ceiling_parse_count("max\n") == BLORP_CEILING_UNCOUNTED && blorp_ceiling_parse_count("12x") == BLORP_CEILING_UNCOUNTED);
+    assert(blorp_ceiling_parse_count("9223372036854775807") == BLORP_CEILING_UNCOUNTED);
+    assert(blorp_ceiling_status_threads("Name:\tprobe\nThreads:\t7\nSigQ:\t0/1\n") == 7);
+    assert(blorp_ceiling_status_threads("Name:\tprobe\n") == BLORP_CEILING_UNCOUNTED);
+    assert(blorp_ceiling_system_threads("0.10 0.20 0.30 2/345 6789\n") == 345);
+    in_directory(path, sizeof path, root, "count");
+    write_text(path, "4096\n");
+    assert(blorp_ceiling_read_count(path) == 4096 && blorp_ceiling_read_limit(path) == 4096);
+    write_text(path, "max\n");
+    assert(blorp_ceiling_read_limit(path) == BLORP_CEILING_NO_LIMIT);
+    write_text(path, "one\ntwo\nthree\n");
+    assert(blorp_ceiling_count_lines(path) == 3 && blorp_ceiling_count_entries(root) == 1);
+    assert(unlink(path) == 0);
+    assert(blorp_ceiling_read_count(path) == BLORP_CEILING_UNCOUNTED && blorp_ceiling_read_limit(path) == BLORP_CEILING_NO_LIMIT);
+    assert(blorp_ceiling_count_lines(path) == BLORP_CEILING_UNCOUNTED && blorp_ceiling_count_entries(path) == BLORP_CEILING_UNCOUNTED);
+    /* root: no limit; root/a: 100 less 90; root/a/b: 1000 less 1. */
+    in_directory(group, sizeof group, root, "a");
+    in_directory(subgroup, sizeof subgroup, group, "b");
+    assert(mkdir(group, 0700) == 0 && mkdir(subgroup, 0700) == 0);
+    const char *const files[][3] = {{root, "max\n", "50\n"}, {group, "100\n", "90\n"}, {subgroup, "1000\n", "1\n"}};
+    for (int index = 0; index < 3; index++) {
+        in_directory(path, sizeof path, files[index][0], "pids.max");
+        write_text(path, files[index][1]);
+        in_directory(path, sizeof path, files[index][0], "pids.current");
+        write_text(path, files[index][2]);
+    }
+    assert(blorp_ceiling_group_threads_left("12:pids:/a\n0::/a/b\n", root) == 10);
+    assert(blorp_ceiling_group_threads_left("0::/a/b/\n", root) == 10);
+    assert(blorp_ceiling_group_threads_left("0::/\n", root) == BLORP_CEILING_NO_LIMIT);
+    assert(blorp_ceiling_group_threads_left("4:pids:/a/b\n", root) == BLORP_CEILING_NO_LIMIT);
+    in_directory(path, sizeof path, root, "pids.max");
+    write_text(path, "60\n");
+    assert(blorp_ceiling_group_threads_left("0::/\n", root) == 10 && blorp_ceiling_group_threads_left("0::/gone\n", root) == 10);
+    for (int index = 2; index >= 0; index--) {
+        in_directory(path, sizeof path, files[index][0], "pids.max");
+        assert(unlink(path) == 0);
+        in_directory(path, sizeof path, files[index][0], "pids.current");
+        assert(unlink(path) == 0);
+        assert(rmdir(files[index][0]) == 0);
+    }
+    return blorp_memory_finish(0);
+}
+#endif
+
+/* Takes the ceiling as `ceiling`: the descriptors left are then just what that many connections and the reserve
+ * hold, and on any machine the suite runs on every other term is larger. Nothing opens a descriptor between the
+ * reading here and the ceiling's own. */
+static void take_ceiling(int64_t ceiling) {
+    const struct blorp_ceiling_readings readings = blorp_ceiling_read();
+    descriptors_most = (rlim_t)(readings.descriptors + (ceiling + BLORP_CONNECTION_RESERVE) * BLORP_CONNECTION_DESCRIPTORS);
+    assert(blorp_connection_ceiling() == ceiling);
+}
+/* Whether the client's connection was closed unserved: its read finds the end at once. */
+static int closed_unserved(int client) {
+    char byte;
+    return recv(client, &byte, 1, 0) == 0;
+}
+static int served_fifo(void) {
+    return serving.served.count == 3 && other.served.count == 1 && live_across == 0;
+}
+static int served_after_cancel(void) { return serving.served.count == 2 && serving.served.live == 0 && other.returned; }
+static int served_after_failures(void) { return serving.served.count == 1 && serving.served.live == 0; }
+
+/* Two serves under a ceiling of 2 take turns for places, first come, first served, and never run more than 2
+ * handlers between them. The first serve's two handlers, which sleep 1 s and 2 s, take both places at 0; it queues
+ * with its third connection, and the second serve, which begins at 0.1 s, queues behind it. The first handler's end
+ * at 1 s passes its place to the first serve, whose third handler holds it until 3 s, and the second's at 2 s passes
+ * its place to the second serve. Under simulate. */
+static int ceiling_fifo(void) {
+    alarm(ALARM_SECONDS);
+    union blorp_tcp_address address, other_address;
+    socklen_t length, other_length;
+    serving.listener = listening(AF_INET, &address, &length);
+    other.listener = listening(AF_INET, &other_address, &other_length);
+    serving.limit = other.limit = 4;
+    serving.served.sleeps[0] = SECOND;
+    serving.served.sleeps[1] = 2 * SECOND;
+    serving.served.sleeps[2] = 2 * SECOND;
+    int clients[4];
+    for (int index = 0; index < 3; index++) clients[index] = connected(&address, length);
+    clients[3] = connected(&other_address, other_length);
+    injected_count = 4;
+    then = EMFILE;
+    other_delay = 100 * MILLISECOND;
+    ready = served_fifo;
+    poll_every = 100 * MILLISECOND;
+    take_ceiling(2);
+    blorp_simulate(0, race_two_serves, NULL);
+    assert(most_live_across == 2);
+    assert(serving.served.began[0] == 0 && serving.served.began[1] == 0 && serving.served.began[2] == SECOND);
+    assert(other.served.began[0] == 2 * SECOND && other.served.ports[0] == local_port(clients[3]));
+    for (int index = 0; index < 4; index++) assert(close(clients[index]) == 0);
+    assert(close(serving.listener) == 0 && close(other.listener) == 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A cancel ends a serve's wait in the queue for a place, and the queue goes on without it. Under a ceiling of 1, the
+ * first serve's handler holds the place until 2 s; the second serve, which begins at 0.1 s, queues with the
+ * connection it accepted until its own race cancels it at 0.5 s, when it closes that connection unserved
+ * and returns. The first handler's end then frees the place, which the first serve's next connection takes at 2 s.
+ * Under simulate. */
+static int ceiling_cancel_while_queued(void) {
+    alarm(ALARM_SECONDS);
+    union blorp_tcp_address address, other_address;
+    socklen_t length, other_length;
+    serving.listener = listening(AF_INET, &address, &length);
+    other.listener = listening(AF_INET, &other_address, &other_length);
+    serving.limit = 1;
+    other.limit = 1;
+    serving.served.sleeps[0] = 2 * SECOND;
+    const int clients[2] = {connected(&address, length), connected(&address, length)};
+    const int queued = connected(&other_address, other_length);
+    injected_count = 3;
+    then = EMFILE;
+    other_delay = 100 * MILLISECOND;
+    other_cancel_at = 500 * MILLISECOND;
+    ready = served_after_cancel;
+    poll_every = 100 * MILLISECOND;
+    take_ceiling(1);
+    blorp_simulate(0, race_two_serves, NULL);
+    assert(other.served.count == 0 && closed_unserved(queued));
+    assert(serving.served.began[0] == 0 && serving.served.began[1] == 2 * SECOND && most_live_across == 1);
+    assert(close(clients[0]) == 0 && close(clients[1]) == 0 && close(queued) == 0);
+    assert(close(serving.listener) == 0 && close(other.listener) == 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A handler's end and a cancel of the serve waiting for its place come in one instant on the simulated clock, in the
+ * order that `seed` draws. Under a ceiling of 1, the first serve's first handler holds the place until 1 s; the second
+ * serve, from 0.1 s, queues with a connection it accepted, and the first serve, its next accept put off by injected
+ * errors until 0.155 s, queues behind it. At 1 s the first handler ends, and the second serve's race cancels it. When
+ * the end comes first (`queued` 1 when the cancel comes), its place passes to the second serve, whose wait the cancel
+ * then finds ended: the serve gives the place on to the first serve, and closes its connection unserved. When the
+ * cancel comes first (`queued` 2), it ends the second serve's wait, and the handler's end passes the place over that
+ * waiter, still in the queue, to the first serve. Either way the first serve's second connection is served at 1 s.
+ * Each seed below draws one order, which the case checks, so a change to the draws fails rather than covering one
+ * order twice. */
+enum { CANCEL_AFTER_PASS_SEED = 1, CANCEL_BEFORE_PASS_SEED = 0 };
+static int place_meets_cancel(int64_t seed, int queued) {
+    alarm(ALARM_SECONDS);
+    union blorp_tcp_address address, other_address;
+    socklen_t length, other_length;
+    serving.listener = listening(AF_INET, &address, &length);
+    other.listener = listening(AF_INET, &other_address, &other_length);
+    serving.limit = 2;
+    other.limit = 1;
+    serving.served.sleeps[0] = SECOND;
+    const int clients[2] = {connected(&address, length), connected(&address, length)};
+    const int cancelled = connected(&other_address, other_length);
+    /* The first serve's accepts back off from just after the first until 0.155 s, by 5, 10, 20, 40 and 80 ms; the
+     * second serve's first accept, at 0.1 s, comes between. */
+    for (int call = 1; call <= 5; call++) injected[call] = EMFILE;
+    injected_count = 8;
+    then = EMFILE;
+    other_delay = 100 * MILLISECOND;
+    other_cancel_at = SECOND;
+    ready = served_after_cancel;
+    poll_every = 100 * MILLISECOND;
+    take_ceiling(1);
+    blorp_simulate(seed, race_two_serves, NULL);
+    assert(accept_times[6] == 100 * MILLISECOND && accept_times[7] == 155 * MILLISECOND);
+    assert(queued_at_cancel == queued && other.served.count == 0 && closed_unserved(cancelled));
+    assert(serving.served.began[0] == 0 && serving.served.began[1] == SECOND && most_live_across == 1);
+    assert(close(clients[0]) == 0 && close(clients[1]) == 0 && close(cancelled) == 0);
+    assert(close(serving.listener) == 0 && close(other.listener) == 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A handler whose fiber cannot be made, because its stack's mmap fails and then its guard's mprotect, closes its
+ * connection unserved, gives up its place, and backs off as for ENOMEM, 5 ms and then 10 ms, while serve goes on:
+ * under a ceiling of 1, the third connection is served at once after the second backoff. The guard's failure gives
+ * its mapping back, and the failed starts leave the scope's children and the scheduler's live tasks as they were, or
+ * serve could not return and nothing would be idle at the end. Under simulate. */
+static int unmade_handler_fiber(void) {
+    alarm(ALARM_SECONDS);
+    union blorp_tcp_address address;
+    socklen_t length;
+    serving.listener = listening(AF_INET, &address, &length);
+    serving.limit = 2;
+    int clients[3];
+    for (int index = 0; index < 3; index++) clients[index] = connected(&address, length);
+    injected_count = 3;
+    then = EMFILE;
+    fiber_failures[0] = MAP_FAILURE;
+    fiber_failures[1] = GUARD_FAILURE;
+    ready = served_after_failures;
+    poll_every = MILLISECOND;
+    take_ceiling(1);
+    unmapped = 0;
+    blorp_simulate(0, race_serve, NULL);
+    assert(accept_times[1] - accept_times[0] == 5 * MILLISECOND && accept_times[2] - accept_times[1] == 10 * MILLISECOND);
+    assert(serving.served.ports[0] == local_port(clients[2]) && serving.served.began[0] == 15 * MILLISECOND);
+    assert(closed_unserved(clients[0]) && closed_unserved(clients[1]) && unmapped == 1);
+    for (int index = 0; index < 3; index++) assert(close(clients[index]) == 0);
+    assert(close(serving.listener) == 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* ---- a serve under simulate in a handler, while the suspended serve holds every place --------------------------- */
+
+/* The inner serve, in a simulate that the outer serve's handler runs, races a claim that wins once its acceptor has
+ * made `inner_calls_to_claim` accept calls in all, polled every millisecond of its clock. */
+static int inner_listener, inner_returned, inner_calls_to_claim;
+static struct served inner_served;
+static void serve_inner(struct branch *self) {
+    (void)self;
+    blorp_tcp_accept_each(inner_listener, 1, handle, &inner_served);
+    inner_returned = 1;
+}
+static void claim_after_calls(struct branch *self) {
+    while (accept_calls < inner_calls_to_claim) blorp_task_sleep(&self->task, MILLISECOND);
+}
+static void race_inner(void *argument) {
+    (void)argument;
+    struct branch branches[2] = {{.work = serve_inner}, {.work = claim_after_calls}};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);
+    assert(blorp_race_wait(&race) == 1 && inner_returned);
+}
+static void simulate_inner(void *job, int64_t descriptor) {
+    struct served *const served = job;
+    served->count++;
+    blorp_simulate(0, race_inner, NULL);
+    assert(close((int)descriptor) == 0);
+}
+static void serve_outer(struct branch *self) {
+    (void)self;
+    blorp_tcp_accept_each(serving.listener, 1, simulate_inner, &serving.served);
+    serving.returned = 1;
+}
+static int served_inner_simulation(void) { return serving.served.count == 1 && inner_returned; }
+/* A client that connects to the inner listener once its acceptor has found the backlog empty, and 50 ms of real time
+ * later, after noting the empty accepts by then. */
+struct late_client {
+    union blorp_tcp_address address;
+    socklen_t length;
+    int empty_accepts_seen;
+    int client;
+};
+static void *connect_once_waiting(void *argument) {
+    struct late_client *const late = argument;
+    const struct timespec pause = {0, 1000000}, waiting = {0, 50000000};
+    while (atomic_load(&empty_accepts) == 0) assert(nanosleep(&pause, NULL) == 0);
+    assert(nanosleep(&waiting, NULL) == 0);
+    late->empty_accepts_seen = atomic_load(&empty_accepts);
+    late->client = connected(&late->address, late->length);
+    return NULL;
+}
+
+/* A serve in a simulate that a handler runs, while the suspended scheduler holds every place, has no place to wait
+ * for: under a ceiling of 1, the outer handler's, which nothing frees until the simulate returns. So the inner serve
+ * closes each connection unserved and backs off, as for a fiber it cannot make, and goes on. Its backoffs take no
+ * time on the simulated clock, yet it backs off once per connection and otherwise waits on its empty listener: in 50
+ * ms of real time after its backlog runs out it accepts nothing more, and the next connection, which a thread makes
+ * then, is accepted and shed in turn. Accepts after the inner serve's fail with EMFILE, so the outer clock moves on to
+ * its claim. */
+static int serve_under_suspended_places(void) {
+    alarm(ALARM_SECONDS);
+    union blorp_tcp_address address;
+    socklen_t length;
+    serving.listener = listening(AF_INET, &address, &length);
+    serving.limit = 1;
+    struct late_client late = {.client = -1};
+    inner_listener = listening(AF_INET, &late.address, &late.length);
+    const int outer_client = connected(&address, length);
+    const int inner_clients[2] = {connected(&late.address, late.length), connected(&late.address, late.length)};
+    /* The outer connection, the two inner ones, the empty backlog, and the late one. */
+    injected_count = 5;
+    then = EMFILE;
+    inner_calls_to_claim = 5;
+    ready = served_inner_simulation;
+    poll_every = 10 * MILLISECOND;
+    take_ceiling(1);
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, connect_once_waiting, &late) == 0);
+    serve_work = serve_outer;
+    blorp_simulate(0, race_serve, NULL);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(late.empty_accepts_seen == 1 && atomic_load(&empty_accepts) == 1 && inner_served.count == 0);
+    assert(accept_times[1] == 0 && accept_times[2] == 5 * MILLISECOND && accept_times[3] == 15 * MILLISECOND &&
+           accept_times[4] == 15 * MILLISECOND);
+    assert(closed_unserved(inner_clients[0]) && closed_unserved(inner_clients[1]) && closed_unserved(late.client));
+    assert(close(outer_client) == 0 && close(inner_clients[0]) == 0 && close(inner_clients[1]) == 0 &&
+           close(late.client) == 0);
+    assert(close(serving.listener) == 0 && close(inner_listener) == 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     /* As a program that calls serve starts its pool, before any job. */
@@ -425,5 +970,18 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "fault_ebadf") == 0) return accept_fault(EBADF);
     if (strcmp(mode, "fault_einval") == 0) return accept_fault(EINVAL);
     if (strcmp(mode, "fault_enotsock") == 0) return accept_fault(ENOTSOCK);
+    if (strcmp(mode, "ceiling_terms") == 0) return ceiling_terms();
+    if (strcmp(mode, "ceiling_reserve_and_floor") == 0) return ceiling_reserve_and_floor();
+    if (strcmp(mode, "ceiling_share") == 0) return ceiling_share();
+    if (strcmp(mode, "ceiling_readings") == 0) return ceiling_readings();
+    if (strcmp(mode, "ceiling_fifo") == 0) return ceiling_fifo();
+    if (strcmp(mode, "ceiling_cancel_while_queued") == 0) return ceiling_cancel_while_queued();
+    if (strcmp(mode, "unmade_handler_fiber") == 0) return unmade_handler_fiber();
+    if (strcmp(mode, "cancel_after_place_passed") == 0) return place_meets_cancel(CANCEL_AFTER_PASS_SEED, 1);
+    if (strcmp(mode, "place_skips_cancelled_waiter") == 0) return place_meets_cancel(CANCEL_BEFORE_PASS_SEED, 2);
+    if (strcmp(mode, "serve_under_suspended_places") == 0) return serve_under_suspended_places();
+#if defined(__linux__)
+    if (strcmp(mode, "ceiling_linux_files") == 0) return ceiling_linux_files();
+#endif
     return 2;
 }

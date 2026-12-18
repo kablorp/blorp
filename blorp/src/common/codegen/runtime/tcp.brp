@@ -428,6 +428,19 @@ TCP_PEER_PORT_RUNTIME: String =
         |
 
 
+-- tcp.connection_ceiling, which never fails: the ceiling that
+-- connection_ceiling.brp's fragment, which comes before it, takes at its first
+-- call.
+TCP_CONNECTION_CEILING_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_connection_ceiling(int64_t *ceiling,int64_t *error){
+        |(void)error;
+        |*ceiling=blorp_connection_ceiling();
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
 -- tcp.accept_each, serve's native (NETWORKING_PLAN.md, section 3), for after
 -- the scheduler, whose scopes, tasks and waits it uses, and the tcp helpers.
 -- It starts an acceptor task in a scope of the caller's, an outermost one off
@@ -442,14 +455,17 @@ TCP_PEER_PORT_RUNTIME: String =
 --
 -- The acceptor frees each finished handler's record while it serves, which a
 -- scope's records otherwise outlive, through SCHEDULER_RELEASE_RUNTIME, which
--- comes before it.
+-- comes before it, as the connection ceiling's fragment does
+-- (connection_ceiling.brp). A handler's fiber is made with the fallible
+-- start, so a connection that cannot have one is closed, and serve backs off.
 --
 -- Its cancellation is 5e1's cancel walk, which reaches the acceptor and,
--- through its scope, every handler. The walk ends the listener's wait and a
--- backoff's sleep. It leaves the acceptor's wait for admission, as it leaves
--- a join, since only a handler's end, which the walk hastens, ends that wait.
--- The acceptor asks whether it is cancelled before each accept, with no
--- switch between, so no connection is accepted after its cancel.
+-- through its scope, every handler. The walk ends the listener's wait, a
+-- backoff's sleep and a wait for a place under the ceiling. It leaves the
+-- acceptor's wait for admission to its own serve, as it leaves a join, since
+-- only a handler's end, which the walk hastens, ends that wait. The acceptor
+-- asks whether it is cancelled before each accept, with no switch between,
+-- so no connection is accepted after its cancel.
 TCP_ACCEPT_RUNTIME: String =
     |
     |/* What an accept leaves the acceptor to do: start a handler, wait for the listener, try again after a yield, or
@@ -544,6 +560,84 @@ TCP_ACCEPT_RUNTIME: String =
     |    void (*handle)(void *job,int64_t descriptor);
     |    void *job;                     /* what the handler borrows, which the trampoline `handle` lends it */
     |};
+    |/* Every serve's admission (section 6): the connections that serves admitted and whose handlers have not returned,
+    |   which never exceed the connection ceiling, and the acceptors that wait for a place, first come first served. A
+    |   client's own connections are not counted. Only the carrier touches it, so it takes no lock, as console admission
+    |   takes none. Each scheduler counts the places its own tasks hold: while simulate runs a scheduler's loop, the
+    |   schedulers it suspends can free none of theirs. Acceptors queue only while every place is held, and a place is
+    |   freed only once the queue is empty, so a scheduler that simulate starts while acceptors queue holds no place,
+    |   and every waiter in the queue is the running scheduler's. */
+    |static struct {
+    |    int64_t live;                    /* handlers started in every serve whose work has not returned */
+    |    struct blorp_task_queue waiting; /* acceptors waiting for a place, the first to arrive first, and any that a
+    |                                        cancel ended and that have not yet left */
+    |} blorp_tcp_places;
+    |/* A place wait's outcome when a handler's end passes its place on; a cancel's is BLORP_BLOCKING_CANCELLED. */
+    |enum {BLORP_TCP_PLACED=1};
+    |/* Whether an acceptor has a place: or a cancel came first; or there is none it can wait for, since the schedulers
+    |   that simulate suspends hold every place. */
+    |enum blorp_tcp_place {BLORP_TCP_PLACE_TAKEN,BLORP_TCP_PLACE_CANCELLED,BLORP_TCP_PLACE_NONE};
+    |/* Takes `waiter` out of the queue of acceptors waiting for a place, if it is still there: a handler's end that found
+    |   its wait ended by a cancel took it out already. */
+    |static void blorp_tcp_place_leave(struct blorp_task *waiter){
+    |struct blorp_task *before=NULL;
+    |struct blorp_task *queued=blorp_tcp_places.waiting.head;
+    |for(;queued!=NULL&&queued!=waiter;queued=queued->next)before=queued;
+    |if(queued==NULL)return;
+    |if(before==NULL)blorp_tcp_places.waiting.head=waiter->next;
+    |else before->next=waiter->next;
+    |if(blorp_tcp_places.waiting.tail==waiter)blorp_tcp_places.waiting.tail=before;
+    |}
+    |/* Gives up a place that a task of `running` held: it passes to the first waiting acceptor whose wait no cancel has
+    |   ended, which this queues as a wake, or else it is free. A waiter still in the queue has not run since it parked,
+    |   so its record is live. */
+    |static void blorp_tcp_place_free(struct blorp_scheduler *running){
+    |struct blorp_task *waiter;
+    |while((waiter=blorp_tcp_places.waiting.head)!=NULL){
+    |if(waiter->scope->scheduler!=running)blorp_scheduler_broken("an acceptor of a suspended scheduler waited for a place");
+    |blorp_tcp_places.waiting.head=waiter->next;
+    |if(blorp_tcp_places.waiting.head==NULL)blorp_tcp_places.waiting.tail=NULL;
+    |const enum blorp_wait_claim claim=blorp_wait_end(waiter->fiber,waiter->generation,BLORP_TCP_PLACED);
+    |if(claim==BLORP_WAIT_WOKEN)blorp_scheduler_broken("an acceptor waiting for a place was armed and not parked");
+    |if(claim==BLORP_WAIT_QUEUE){
+    |blorp_turn_array_push(&running->batch,&waiter->turn);
+    |return;
+    |}
+    |}
+    |blorp_tcp_places.live--;
+    |running->places--;
+    |}
+    |/* Takes a place for the connection that the acceptor `self` accepted: at once while fewer than the ceiling are live,
+    |   and otherwise once a handler's end passes its place on, first come first served. It parks only while its own
+    |   scheduler holds a place, at least one, so a task of the scheduler that it waits on holds it and the carrier never
+    |   finds every fiber waiting (section 3, rule 2). When the schedulers that simulate suspends hold every place, none
+    |   can come until this scheduler's loop ends, so there is none, and serve backs off as for a fiber it cannot make. */
+    |static enum blorp_tcp_place blorp_tcp_place_take(struct blorp_task *self){
+    |struct blorp_scheduler *const running=self->scope->scheduler;
+    |if(blorp_tcp_places.live<blorp_connection_ceiling()){
+    |blorp_tcp_places.live++;
+    |running->places++;
+    |return BLORP_TCP_PLACE_TAKEN;
+    |}
+    |if(running->places==0)return BLORP_TCP_PLACE_NONE;
+    |const uint64_t generation=blorp_wait_arm(self->fiber);
+    |self->wait=BLORP_TASK_WAIT_PLACE;
+    |self->generation=generation;
+    |blorp_task_queue_push(&blorp_tcp_places.waiting,self);
+    |blorp_fiber_park(self->fiber);
+    |const int placed=blorp_wait_outcome(self->fiber,generation)==BLORP_TCP_PLACED;
+    |self->wait=BLORP_TASK_NOT_WAITING;
+    |if(!placed){
+    |blorp_tcp_place_leave(self);
+    |return BLORP_TCP_PLACE_CANCELLED;
+    |}
+    |/* A cancel that came after the place was passed on found the wait ended: the place goes on to the next. */
+    |if(self->cancelled){
+    |blorp_tcp_place_free(running);
+    |return BLORP_TCP_PLACE_CANCELLED;
+    |}
+    |return BLORP_TCP_PLACE_TAKEN;
+    |}
     |/* One connection's handler: a task of the acceptor's scope, made with calloc, outside the Blorp allocator as the
     |   scheduler's arrays are, and freed by the acceptor once its carrier has finished it. */
     |struct blorp_tcp_accepted {
@@ -552,14 +646,16 @@ TCP_ACCEPT_RUNTIME: String =
     |    int64_t descriptor;            /* the handler's, which closes it */
     |};
     |_Static_assert(offsetof(struct blorp_tcp_accepted,task)==0,"an accepted connection's record starts with its task");
-    |/* A handler's work, on its fiber: the trampoline runs the Blorp handler, which closes the connection. Its end admits
-    |   another connection, and wakes the acceptor if it is parked for that. */
+    |/* A handler's work, on its fiber: the trampoline runs the Blorp handler, which closes the connection. Its end gives
+    |   up its place under the ceiling, admits another connection to its serve, and wakes the acceptor if it is parked for
+    |   that. */
     |static void blorp_tcp_accepted_run(void *argument){
     |struct blorp_tcp_accepted *const accepted=argument;
     |struct blorp_tcp_serving *const serving=accepted->serving;
     |serving->handle(serving->job,accepted->descriptor);
     |serving->live--;
     |serving->ended++;
+    |blorp_tcp_place_free(serving->acceptor.scope->scheduler);
     |if(!serving->admitting)return;
     |serving->admitting=0;
     |if(blorp_wait_end(serving->acceptor.fiber,serving->admission,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("serve's acceptor was not parked for admission");
@@ -595,23 +691,38 @@ TCP_ACCEPT_RUNTIME: String =
     |if(back_off>BLORP_TCP_BACK_OFF_MOST/2)return BLORP_TCP_BACK_OFF_MOST;
     |return 2*back_off;
     |}
-    |/* Starts a handler in `handlers` for the connection a taken accept returned. AGAIN once it is started; BACK_OFF when
-    |   the record cannot be allocated, which closes the connection. */
+    |/* Starts a handler in `handlers` for the connection a taken accept returned, once it has a place under the ceiling.
+    |   AGAIN once it is started, or when a cancel came first, which closes the connection. BACK_OFF when there is no
+    |   place to wait for, or its record or its fiber cannot be made, which closes the connection and gives up any place
+    |   (section 3, step 3). The place is taken after the accept, so a serve that waits for one holds the connection it
+    |   accepted, for two reasons. A serve that waited for a place before accepting would hold the place, or its turn for
+    |   one, with nothing to serve. And a serve with no place to wait for sheds the connection in hand, so that, as an
+    |   empty listener is waited on, its backoffs under simulate's clock, where a backoff takes no time, are bounded by
+    |   the connections that come. */
     |static enum blorp_tcp_accept_next blorp_tcp_accepted_start(struct blorp_tcp_serving *serving,struct blorp_scope *handlers,int descriptor){
-    |struct blorp_tcp_accepted *const accepted=calloc(1,sizeof *accepted);
-    |if(accepted==NULL){
+    |const enum blorp_tcp_place place=blorp_tcp_place_take(&serving->acceptor);
+    |if(place!=BLORP_TCP_PLACE_TAKEN){
     |(void)close(descriptor);
-    |return BLORP_TCP_ACCEPT_BACK_OFF;
+    |return place==BLORP_TCP_PLACE_CANCELLED?BLORP_TCP_ACCEPT_AGAIN:BLORP_TCP_ACCEPT_BACK_OFF;
     |}
+    |struct blorp_tcp_accepted *const accepted=calloc(1,sizeof *accepted);
+    |if(accepted!=NULL){
     |accepted->serving=serving;
     |accepted->descriptor=descriptor;
-    |blorp_scope_start(handlers,&accepted->task,blorp_tcp_accepted_run,accepted);
+    |if(blorp_scope_try_start(handlers,&accepted->task,blorp_tcp_accepted_run,accepted)){
     |serving->live++;
     |return BLORP_TCP_ACCEPT_AGAIN;
     |}
+    |free(accepted);
+    |}
+    |(void)close(descriptor);
+    |blorp_tcp_place_free(serving->acceptor.scope->scheduler);
+    |return BLORP_TCP_ACCEPT_BACK_OFF;
+    |}
     |/* The acceptor, on its fiber: until it is cancelled, accepts on the listener and starts a handler for each connection,
-    |   at most `limit` live at once, yielding after each so the handler runs to its first wait, then waits for every
-    |   handler to end. In a cancelled task it accepts nothing (rule 1). */
+    |   at most `limit` live at once, and with every serve's at most the ceiling, yielding after each so the handler runs
+    |   to its first wait, then waits for every handler to end. In a cancelled task it accepts nothing (rule 1). While it
+    |   waits for a place it holds the one connection it accepted, and the rest wait in the listener's backlog. */
     |static void blorp_tcp_acceptor_run(void *argument){
     |struct blorp_tcp_serving *const serving=argument;
     |struct blorp_task *const self=&serving->acceptor;
@@ -647,6 +758,8 @@ TCP_ACCEPT_RUNTIME: String =
     |/* tcp.accept_each's C, which emit's job for the handler calls with its trampoline and what the handler borrows, NULL
     |   when it borrows nothing, and which returns once its acceptor and every handler have ended. */
     |void blorp_tcp_accept_each(int64_t listener,int64_t limit,void (*handle)(void *job,int64_t descriptor),void *job){
+    |/* The ceiling is taken at the first serve, before it accepts anything. */
+    |(void)blorp_connection_ceiling();
     |struct blorp_tcp_serving serving={.listener=(int)listener,.limit=limit<1?1:limit,.handle=handle,.job=job};
     |struct blorp_scope scope;
     |blorp_scope_open(&scope);
