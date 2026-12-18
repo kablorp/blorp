@@ -6,6 +6,7 @@ import:
     _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some)
     _bytes32: Bytes32, bytes32
     _chacha20_poly1305: open, seal, tag_of_blocks
+    _p256 as p256
     _record_nonce: Iv, Nonce, nonce, to_iv
     _x25519: share, shared_secret
     binary: uint32_le_at
@@ -647,6 +648,135 @@ private pure func test_an_aes_key_is_its_first_16_bytes() -> Bool:
     (sealed_under(key) == sealed_under(past)).and(sealed_under(key) != sealed_under(last))
 
 
+-- RFC 8448, section 5: P-256's private keys of its client and server, their shares, and
+-- the secret that both work out. The shares are those of tls_recordings.brp's hellos.
+private P256_CLIENT: String = "ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39"
+private P256_SERVER: String = "8c510601f9765bfb8ed693449a48989859b5cfa879cb9f5443c41c5ff10634ed"
+private P256_SHARED: String = "c142ce13ca11b5c2233652e63ad3d97844f1621fbfb9de69d547dc8fedeabeb4"
+
+
+private P256_CLIENT_SHARE: String = [
+    "04a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f01",
+    "51812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780"
+].join("")
+
+
+private P256_SERVER_X: String = "583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b"
+private P256_SERVER_Y: String = "4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d"
+private P256_SERVER_SHARE: String = "04" + P256_SERVER_X + P256_SERVER_Y
+
+
+private pure func p256_share_of(secret: String) -> Option[Bytes]:
+    p256.share(p256.to_scalar(key_of(secret)))
+
+
+private pure func p256_secret_of(secret: String, theirs: String) -> Option[Bytes32]:
+    p256.shared_secret(p256.to_scalar(key_of(secret)), unhex(theirs))
+
+
+private pure func test_rfc_8448_p256_shares() -> Bool:
+    (p256_share_of(P256_CLIENT) == Some(unhex(P256_CLIENT_SHARE))).and(
+        p256_share_of(P256_SERVER) == Some(unhex(P256_SERVER_SHARE))
+    )
+
+
+private pure func test_rfc_8448_p256_secret_from_both_sides() -> Bool:
+    shared = Some(key_of(P256_SHARED))
+
+    (p256_secret_of(P256_CLIENT, P256_SERVER_SHARE) == shared).and(
+        p256_secret_of(P256_SERVER, P256_CLIENT_SHARE) == shared
+    )
+
+
+-- 0 and 1 as 32 bytes, in hex.
+private NUMBER_ZERO: String = repeat("00", 32).join("")
+private NUMBER_ONE: String = repeat("00", 31).join("") + "01"
+
+
+-- The base point (SP 800-186, section 3.2.1.3).
+private P256_BASE_X: String = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+private P256_BASE_Y: String = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+
+
+-- n, the number of points that the base point makes, and the numbers beside it.
+private P256_N_LESS_1: String = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"
+private P256_N: String = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+private P256_N_AND_1: String = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"
+
+
+-- 1 gives the base point, and n - 1 its negation, whose y is p - y; n + 1 is 1 again.
+-- Times the server's point, each gives the x of that point.
+private pure func test_p256_scalars_beside_the_order() -> Bool:
+    base = Some(unhex("04" + P256_BASE_X + P256_BASE_Y))
+    negated_y = "b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a"
+    server_x = Some(key_of(P256_SERVER_X))
+
+    (p256_share_of(NUMBER_ONE) == base)
+        .and(p256_share_of(P256_N_LESS_1) == Some(unhex("04" + P256_BASE_X + negated_y)))
+        .and(p256_share_of(P256_N_AND_1) == base)
+        .and(
+            [NUMBER_ONE, P256_N_LESS_1, P256_N_AND_1].all(pure func(secret: String) -> Bool:
+                p256_secret_of(secret, P256_SERVER_SHARE) == server_x
+            )
+        )
+
+
+-- The multiples of n below 2^256 give the point at infinity, which neither sends.
+private pure func test_p256_scalars_0_and_n_give_nothing() -> Bool:
+    [NUMBER_ZERO, P256_N].all(pure func(secret: String) -> Bool:
+        (p256_share_of(secret) == None).and(p256_secret_of(secret, P256_SERVER_SHARE) == None)
+    )
+
+
+-- p, and points of the curve whose x is 0 and whose y is 1, which the refused shares
+-- below write with that coordinate plus p.
+private P256_P: String = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+private P256_P_AND_1: String = "ffffffff00000001000000000000000000000001000000000000000000000000"
+private Y_WHERE_X_IS_0: String = "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"
+private X_WHERE_Y_IS_1: String = "09e78d4ef60d05f750f6636209092bc43cbdd6b47e11a9de20a9feb2a50bb96c"
+
+
+-- Written as they are, both are taken. The shared secrets are OpenSSL's. Times 1 and
+-- n - 1, the point whose x is 0 gives a secret of zeros: only z tells the point at infinity.
+private pure func test_p256_points_with_small_coordinates() -> Bool:
+    x_is_0 = "dec701b3c314d16767f48522b27eba4ad3c36111376383d83a0fb2efb698cac8"
+    y_is_1 = "cb3e3bee4ceb9a7af5a4f57b3fa84ebcdf31c6f06d37f3fab9d1c3dda75ba1da"
+    zero_x = "04" + NUMBER_ZERO + Y_WHERE_X_IS_0
+
+    (p256_secret_of(P256_CLIENT, zero_x) == Some(key_of(x_is_0)))
+        .and(
+            p256_secret_of(P256_CLIENT, "04" + X_WHERE_Y_IS_1 + NUMBER_ONE) == Some(key_of(y_is_1))
+        )
+        .and(p256_secret_of(NUMBER_ONE, zero_x) == Some(key_of(NUMBER_ZERO)))
+        .and(p256_secret_of(P256_N_LESS_1, zero_x) == Some(key_of(NUMBER_ZERO)))
+
+
+-- What RFC 8446, section 4.2.8.2, refuses: any share but 4 and then x and y, each below
+-- p, of a point on the curve.
+private pure func test_unusable_p256_shares_are_refused() -> Bool:
+    server = P256_SERVER_SHARE
+
+    [
+        -- 64 and 66 bytes, and none
+        server.slice(0, 128),
+        server + "00",
+        "",
+        -- a first byte of 0, 2 or 3, and the server's point compressed
+        "00" + P256_SERVER_X + P256_SERVER_Y,
+        "02" + P256_SERVER_X + P256_SERVER_Y,
+        "03" + P256_SERVER_X + P256_SERVER_Y,
+        "03" + P256_SERVER_X,
+        -- x = p, which is 0 again; y = p; and y = p + 1, which is 1 again
+        "04" + P256_P + Y_WHERE_X_IS_0,
+        "04" + P256_SERVER_X + P256_P,
+        "04" + X_WHERE_Y_IS_1 + P256_P_AND_1,
+        -- y off by one, the point (0, 0), and 65 zero bytes
+        "04" + P256_SERVER_X + P256_SERVER_Y.slice(0, 62) + "7e",
+        "04" + NUMBER_ZERO + NUMBER_ZERO,
+        "00" + NUMBER_ZERO + NUMBER_ZERO
+    ].all(pure func(theirs: String) -> Bool: p256_secret_of(P256_CLIENT, theirs) == None)
+
+
 CASES: TestSuite = {
     description = "Ciphers",
     tests = [
@@ -670,6 +800,12 @@ CASES: TestSuite = {
         ("AES-GCM refuses changes and cuts", test_aes_gcm_refuses_changes_and_cuts),
         ("an AES key is its first 16 bytes", test_an_aes_key_is_its_first_16_bytes),
         ("the nonce past 32 bits", test_the_nonce_past_32_bits),
-        ("both ciphers take numbers past 32 bits", test_both_ciphers_take_numbers_past_32_bits)
+        ("both ciphers take numbers past 32 bits", test_both_ciphers_take_numbers_past_32_bits),
+        ("RFC 8448's P-256 shares", test_rfc_8448_p256_shares),
+        ("RFC 8448's P-256 secret, from both sides", test_rfc_8448_p256_secret_from_both_sides),
+        ("P-256's scalars 1, n - 1 and n + 1", test_p256_scalars_beside_the_order),
+        ("P-256's scalars 0 and n give nothing", test_p256_scalars_0_and_n_give_nothing),
+        ("P-256's points with x 0 and y 1", test_p256_points_with_small_coordinates),
+        ("unusable P-256 shares are refused", test_unusable_p256_shares_are_refused)
     ]
 }

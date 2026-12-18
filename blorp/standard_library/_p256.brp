@@ -1,0 +1,719 @@
+-- Key exchange over P-256 (secp256r1, SP 800-186, section 3.2.1.3), as RFC 8446,
+-- section 4.2.8.2, sends it: two sides swap a share and get the same secret. Internal to
+-- TLS, and not API.
+--
+-- No branch, index or division depends on the secret, so that the time taken tells
+-- nothing of it. _elliptic.brp checks signatures over the same curve in variable time, on
+-- public numbers, so only its constants are shared. The field's operations are public for
+-- test_compile/ciphers.brp, which traces them on numbers that secrets seldom reach.
+import:
+    _base: Int, UInt8, String, List, Bool, Option(None, Some)
+    _bytes32: BYTES, Bytes32, bytes32
+    _elliptic: P256_B, P256_BASE_X, P256_BASE_Y
+    _sha_blocks: same_bytes
+    bytes: Bytes, from_list
+    hex: String methods
+    int64: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+private LOW_28: Int = 0xFFF_FFFF
+private LOW_32: Int = 0xFFFF_FFFF
+
+
+-- A number modulo p = 2^256 - 2^224 + 2^192 + 2^96 - 1, in ten limbs of 28 bits: l0 to
+-- l8 below 2^28 and l9 below 2^5, so that the number is below 2^257 but not always
+-- below p. Every function here gives one, and only this module makes one. A number a is
+-- kept in Montgomery's form, as a 2^280 modulo p, outside `to_field` and `bytes_of`.
+private_create fixed record Field {
+    l0: Int,
+    l1: Int,
+    l2: Int,
+    l3: Int,
+    l4: Int,
+    l5: Int,
+    l6: Int,
+    l7: Int,
+    l8: Int,
+    l9: Int
+}
+
+
+private ZERO: Field = {
+    l0 = 0,
+    l1 = 0,
+    l2 = 0,
+    l3 = 0,
+    l4 = 0,
+    l5 = 0,
+    l6 = 0,
+    l7 = 0,
+    l8 = 0,
+    l9 = 0
+}
+
+
+-- 2^256 - p, which is 2^224 - 2^192 - 2^96 + 1: what 2^256 is modulo p.
+private EXCESS: Field = { ZERO |
+    l0 = 1,
+    l3 = 0xFFF_F000,
+    l4 = LOW_28,
+    l5 = LOW_28,
+    l6 = 0xEFF_FFFF,
+    l7 = LOW_28
+}
+
+
+-- Limbs from 0 to 2^62 whose number is below 2^257, each carried into the next.
+private pure func settled(
+    t0: Int,
+    t1: Int,
+    t2: Int,
+    t3: Int,
+    t4: Int,
+    t5: Int,
+    t6: Int,
+    t7: Int,
+    t8: Int,
+    t9: Int
+) -> Field:
+    c0 = t0
+    c1 = t1 + c0.shift_right(28)
+    c2 = t2 + c1.shift_right(28)
+    c3 = t3 + c2.shift_right(28)
+    c4 = t4 + c3.shift_right(28)
+    c5 = t5 + c4.shift_right(28)
+    c6 = t6 + c5.shift_right(28)
+    c7 = t7 + c6.shift_right(28)
+    c8 = t8 + c7.shift_right(28)
+
+    {
+        l0 = c0.bit_and(LOW_28),
+        l1 = c1.bit_and(LOW_28),
+        l2 = c2.bit_and(LOW_28),
+        l3 = c3.bit_and(LOW_28),
+        l4 = c4.bit_and(LOW_28),
+        l5 = c5.bit_and(LOW_28),
+        l6 = c6.bit_and(LOW_28),
+        l7 = c7.bit_and(LOW_28),
+        l8 = c8.bit_and(LOW_28),
+        l9 = t9 + c8.shift_right(28)
+    }
+
+
+-- Limbs from 0 to 2^30 whose number is below 2^260. What is past 2^256, below 16 times
+-- it, comes back in as that many times EXCESS, which leaves the number below 2^257.
+private pure func carried(
+    t0: Int,
+    t1: Int,
+    t2: Int,
+    t3: Int,
+    t4: Int,
+    t5: Int,
+    t6: Int,
+    t7: Int,
+    t8: Int,
+    t9: Int
+) -> Field:
+    c0 = t0
+    c1 = t1 + c0.shift_right(28)
+    c2 = t2 + c1.shift_right(28)
+    c3 = t3 + c2.shift_right(28)
+    c4 = t4 + c3.shift_right(28)
+    c5 = t5 + c4.shift_right(28)
+    c6 = t6 + c5.shift_right(28)
+    c7 = t7 + c6.shift_right(28)
+    c8 = t8 + c7.shift_right(28)
+    c9 = t9 + c8.shift_right(28)
+    over = c9.shift_right(4)
+
+    settled(
+        c0.bit_and(LOW_28) + over * EXCESS.l0,
+        c1.bit_and(LOW_28),
+        c2.bit_and(LOW_28),
+        c3.bit_and(LOW_28) + over * EXCESS.l3,
+        c4.bit_and(LOW_28) + over * EXCESS.l4,
+        c5.bit_and(LOW_28) + over * EXCESS.l5,
+        c6.bit_and(LOW_28) + over * EXCESS.l6,
+        c7.bit_and(LOW_28) + over * EXCESS.l7,
+        c8.bit_and(LOW_28),
+        c9.bit_and(0xF)
+    )
+
+
+pure func plus(f: Field, g: Field) -> Field:
+    carried(
+        f.l0 + g.l0,
+        f.l1 + g.l1,
+        f.l2 + g.l2,
+        f.l3 + g.l3,
+        f.l4 + g.l4,
+        f.l5 + g.l5,
+        f.l6 + g.l6,
+        f.l7 + g.l7,
+        f.l8 + g.l8,
+        f.l9 + g.l9
+    )
+
+
+-- f - g, with 8p added so that no limb goes below zero: 8p written in limbs of at least
+-- 2^28 - 1, and 126 in l9, which are each at least what g's can be.
+pure func minus(f: Field, g: Field) -> Field:
+    carried(
+        f.l0 + 0x1FFF_FFF8 - g.l0,
+        f.l1 + 0x1FFF_FFFE - g.l1,
+        f.l2 + 0x1FFF_FFFE - g.l2,
+        f.l3 + 0x1000_7FFE - g.l3,
+        f.l4 + 0xFFF_FFFF - g.l4,
+        f.l5 + 0xFFF_FFFF - g.l5,
+        f.l6 + 0x17FF_FFFF - g.l6,
+        f.l7 + 0xFFF_FFFF - g.l7,
+        f.l8 + 0x1FFF_FFF7 - g.l8,
+        f.l9 + 0x7E - g.l9
+    )
+
+
+-- f times g divided by 2^280, modulo p (Montgomery, 1985): below 2^234 + p. A column of
+-- products is below 2^59.2.
+pure func times(f: Field, g: Field) -> Field:
+    c0 = f.l0 * g.l0
+    c1 = f.l0 * g.l1 + f.l1 * g.l0
+    c2 = f.l0 * g.l2 + f.l1 * g.l1 + f.l2 * g.l0
+    c3 = f.l0 * g.l3 + f.l1 * g.l2 + f.l2 * g.l1 + f.l3 * g.l0
+    c4 = f.l0 * g.l4 + f.l1 * g.l3 + f.l2 * g.l2 + f.l3 * g.l1 + f.l4 * g.l0
+    c5 = f.l0 * g.l5 + f.l1 * g.l4 + f.l2 * g.l3 + f.l3 * g.l2 + f.l4 * g.l1 + f.l5 * g.l0
+
+    c6 = (
+        f.l0 * g.l6
+        + f.l1 * g.l5
+        + f.l2 * g.l4
+        + f.l3 * g.l3
+        + f.l4 * g.l2
+        + f.l5 * g.l1
+        + f.l6 * g.l0
+    )
+
+    c7 = (
+        f.l0 * g.l7
+        + f.l1 * g.l6
+        + f.l2 * g.l5
+        + f.l3 * g.l4
+        + f.l4 * g.l3
+        + f.l5 * g.l2
+        + f.l6 * g.l1
+        + f.l7 * g.l0
+    )
+
+    c8 = (
+        f.l0 * g.l8
+        + f.l1 * g.l7
+        + f.l2 * g.l6
+        + f.l3 * g.l5
+        + f.l4 * g.l4
+        + f.l5 * g.l3
+        + f.l6 * g.l2
+        + f.l7 * g.l1
+        + f.l8 * g.l0
+    )
+
+    c9 = (
+        f.l0 * g.l9
+        + f.l1 * g.l8
+        + f.l2 * g.l7
+        + f.l3 * g.l6
+        + f.l4 * g.l5
+        + f.l5 * g.l4
+        + f.l6 * g.l3
+        + f.l7 * g.l2
+        + f.l8 * g.l1
+        + f.l9 * g.l0
+    )
+
+    c10 = (
+        f.l1 * g.l9
+        + f.l2 * g.l8
+        + f.l3 * g.l7
+        + f.l4 * g.l6
+        + f.l5 * g.l5
+        + f.l6 * g.l4
+        + f.l7 * g.l3
+        + f.l8 * g.l2
+        + f.l9 * g.l1
+    )
+
+    c11 = (
+        f.l2 * g.l9
+        + f.l3 * g.l8
+        + f.l4 * g.l7
+        + f.l5 * g.l6
+        + f.l6 * g.l5
+        + f.l7 * g.l4
+        + f.l8 * g.l3
+        + f.l9 * g.l2
+    )
+
+    c12 = (
+        f.l3 * g.l9
+        + f.l4 * g.l8
+        + f.l5 * g.l7
+        + f.l6 * g.l6
+        + f.l7 * g.l5
+        + f.l8 * g.l4
+        + f.l9 * g.l3
+    )
+
+    c13 = f.l4 * g.l9 + f.l5 * g.l8 + f.l6 * g.l7 + f.l7 * g.l6 + f.l8 * g.l5 + f.l9 * g.l4
+    c14 = f.l5 * g.l9 + f.l6 * g.l8 + f.l7 * g.l7 + f.l8 * g.l6 + f.l9 * g.l5
+    c15 = f.l6 * g.l9 + f.l7 * g.l8 + f.l8 * g.l7 + f.l9 * g.l6
+    c16 = f.l7 * g.l9 + f.l8 * g.l8 + f.l9 * g.l7
+    c17 = f.l8 * g.l9 + f.l9 * g.l8
+    c18 = f.l9 * g.l9
+
+    -- A limb at a time from the bottom, m p is added, where m is that limb below 2^28,
+    -- so that the limb becomes 0: p is -1 modulo 2^96. The rest of m p is m 2^96,
+    -- m 2^192 and m (2^32 - 1) 2^224, which land 3, 6 and 8 limbs up, shifted by 12,
+    -- 24 and 0 bits. Each sum stays below 2^61.
+    s0 = c0
+    m0 = s0.bit_and(LOW_28)
+    s1 = c1 + s0.shift_right(28)
+    m1 = s1.bit_and(LOW_28)
+    s2 = c2 + s1.shift_right(28)
+    m2 = s2.bit_and(LOW_28)
+    s3 = c3 + m0.shift_left(12) + s2.shift_right(28)
+    m3 = s3.bit_and(LOW_28)
+    s4 = c4 + m1.shift_left(12) + s3.shift_right(28)
+    m4 = s4.bit_and(LOW_28)
+    s5 = c5 + m2.shift_left(12) + s4.shift_right(28)
+    m5 = s5.bit_and(LOW_28)
+    s6 = c6 + m3.shift_left(12) + m0.shift_left(24) + s5.shift_right(28)
+    m6 = s6.bit_and(LOW_28)
+    s7 = c7 + m4.shift_left(12) + m1.shift_left(24) + s6.shift_right(28)
+    m7 = s7.bit_and(LOW_28)
+    s8 = c8 + m5.shift_left(12) + m2.shift_left(24) + m0 * LOW_32 + s7.shift_right(28)
+    m8 = s8.bit_and(LOW_28)
+    s9 = c9 + m6.shift_left(12) + m3.shift_left(24) + m1 * LOW_32 + s8.shift_right(28)
+    m9 = s9.bit_and(LOW_28)
+
+    settled(
+        c10 + m7.shift_left(12) + m4.shift_left(24) + m2 * LOW_32 + s9.shift_right(28),
+        c11 + m8.shift_left(12) + m5.shift_left(24) + m3 * LOW_32,
+        c12 + m9.shift_left(12) + m6.shift_left(24) + m4 * LOW_32,
+        c13 + m7.shift_left(24) + m5 * LOW_32,
+        c14 + m8.shift_left(24) + m6 * LOW_32,
+        c15 + m9.shift_left(24) + m7 * LOW_32,
+        c16 + m8 * LOW_32,
+        c17 + m9 * LOW_32,
+        c18,
+        0
+    )
+
+
+-- `f` where `mask` is all zeros and `g` where it is all ones, with no branch.
+private pure func chosen(f: Field, g: Field, mask: Int) -> Field:
+    {
+        l0 = f.l0.bit_xor(mask.bit_and(f.l0.bit_xor(g.l0))),
+        l1 = f.l1.bit_xor(mask.bit_and(f.l1.bit_xor(g.l1))),
+        l2 = f.l2.bit_xor(mask.bit_and(f.l2.bit_xor(g.l2))),
+        l3 = f.l3.bit_xor(mask.bit_and(f.l3.bit_xor(g.l3))),
+        l4 = f.l4.bit_xor(mask.bit_and(f.l4.bit_xor(g.l4))),
+        l5 = f.l5.bit_xor(mask.bit_and(f.l5.bit_xor(g.l5))),
+        l6 = f.l6.bit_xor(mask.bit_and(f.l6.bit_xor(g.l6))),
+        l7 = f.l7.bit_xor(mask.bit_and(f.l7.bit_xor(g.l7))),
+        l8 = f.l8.bit_xor(mask.bit_and(f.l8.bit_xor(g.l8))),
+        l9 = f.l9.bit_xor(mask.bit_and(f.l9.bit_xor(g.l9)))
+    }
+
+
+private pure func squared(f: Field, count: Int) -> Field:
+    var result = f
+
+    for _ in 0..count:
+        result = times(result, result)
+
+    result
+
+
+-- f to the power p - 2, which is 1 / f, and 0 where f is 0. p - 2 is 32 ones, 31 zeros
+-- and a one, 96 zeros, 94 ones, a zero and a one; x30 is f to the power 2^30 - 1.
+pure func inverse(f: Field) -> Field:
+    x2 = times(squared(f, 1), f)
+    x3 = times(squared(x2, 1), f)
+    x6 = times(squared(x3, 3), x3)
+    x12 = times(squared(x6, 6), x6)
+    x15 = times(squared(x12, 3), x3)
+    x30 = times(squared(x15, 15), x15)
+    x32 = times(squared(x30, 2), x2)
+    high = times(squared(x32, 32), f)
+    middle = times(squared(times(squared(high, 128), x32), 32), x32)
+    times(squared(times(squared(middle, 30), x30), 2), f)
+
+
+-- `count` bits of the big-endian number `data`, from bit `start`.
+private pure func bits_at(data: Bytes32, start: Int, count: Int) -> Int:
+    first = start / 8
+    var value = 0
+
+    for index in 0..5:
+        value = value.bit_or(
+            data
+                .to_bytes()
+                .get_or(BYTES - 1 - first - index, 0)
+                .to_int()
+                .shift_left(index * 8)
+        )
+
+    value
+        .shift_right(start % 8)
+        .bit_and(1.shift_left(count) - 1)
+
+
+-- The 32-byte big-endian number `data`, which may be p or more, in Montgomery's form.
+pure func to_field(data: Bytes32) -> Field:
+    plain: Field = {
+        l0 = bits_at(data, 0, 28),
+        l1 = bits_at(data, 28, 28),
+        l2 = bits_at(data, 56, 28),
+        l3 = bits_at(data, 84, 28),
+        l4 = bits_at(data, 112, 28),
+        l5 = bits_at(data, 140, 28),
+        l6 = bits_at(data, 168, 28),
+        l7 = bits_at(data, 196, 28),
+        l8 = bits_at(data, 224, 28),
+        l9 = bits_at(data, 252, 28)
+    }
+
+    times(plain, R_SQUARED)
+
+
+-- 2^exponent modulo p: 1, doubled that many times.
+private pure func power_of_two(exponent: Int) -> Field:
+    var result = PLAIN_ONE
+
+    for _ in 0..exponent:
+        result = plus(result, result)
+
+    result
+
+
+-- What a number is multiplied by, with `times`, to bring it into Montgomery's form.
+private R_SQUARED: Field = power_of_two(560)
+
+
+-- 1, which `times` brings a number out of Montgomery's form with.
+private PLAIN_ONE: Field = { ZERO | l0 = 1 }
+
+
+-- 1 in Montgomery's form.
+private ONE: Field = power_of_two(280)
+
+
+-- One of the curve's numbers, from hex. A mistake in one gives 0, which every vector shows.
+private pure func montgomery(digits: String) -> Field:
+    digits
+        .from_hex()
+        .to_option()
+        .and_then(bytes32)
+        .map(to_field)
+        .get_or(ZERO)
+
+
+-- The 32 big-endian bytes of `f`, out of Montgomery's form and below p.
+pure func bytes_of(f: Field) -> Bytes:
+    -- At most p, since f is below 2^257, and p only where f is 0 modulo p.
+    h = times(f, PLAIN_ONE)
+
+    -- h + 2^280 - p, which passes 2^280 only where h is p, and is then h - p.
+    d0 = h.l0 + EXCESS.l0
+    d1 = h.l1 + d0.shift_right(28)
+    d2 = h.l2 + d1.shift_right(28)
+    d3 = h.l3 + EXCESS.l3 + d2.shift_right(28)
+    d4 = h.l4 + EXCESS.l4 + d3.shift_right(28)
+    d5 = h.l5 + EXCESS.l5 + d4.shift_right(28)
+    d6 = h.l6 + EXCESS.l6 + d5.shift_right(28)
+    d7 = h.l7 + EXCESS.l7 + d6.shift_right(28)
+    d8 = h.l8 + d7.shift_right(28)
+    d9 = h.l9 + 0xFFF_FFF0 + d8.shift_right(28)
+
+    reduced = chosen(
+        h,
+        {
+            l0 = d0.bit_and(LOW_28),
+            l1 = d1.bit_and(LOW_28),
+            l2 = d2.bit_and(LOW_28),
+            l3 = d3.bit_and(LOW_28),
+            l4 = d4.bit_and(LOW_28),
+            l5 = d5.bit_and(LOW_28),
+            l6 = d6.bit_and(LOW_28),
+            l7 = d7.bit_and(LOW_28),
+            l8 = d8.bit_and(LOW_28),
+            l9 = d9.bit_and(LOW_28)
+        },
+        0 - d9.shift_right(28)
+    )
+
+    limbs = [
+        reduced.l0,
+        reduced.l1,
+        reduced.l2,
+        reduced.l3,
+        reduced.l4,
+        reduced.l5,
+        reduced.l6,
+        reduced.l7,
+        reduced.l8,
+        reduced.l9
+    ]
+
+    var result: List[UInt8] = []
+
+    for index in 0..BYTES:
+        start = (BYTES - 1 - index) * 8
+        at = start / 28
+
+        byte = limbs
+            .get_or(at, 0)
+            .shift_right(start % 28)
+            .bit_or(
+                limbs
+                    .get_or(at + 1, 0)
+                    .shift_left(28 - start % 28)
+            )
+
+        result = result.append(byte.wrapped_to_uint8())
+
+    from_list(result)
+
+
+-- A point (x / z, y / z) of y^2 = x^3 - 3x + b, its coordinates in Montgomery's form. z
+-- is 0 only at the point at infinity.
+private fixed record Point {
+    x: Field,
+    y: Field,
+    z: Field
+}
+
+
+private B: Field = montgomery(P256_B)
+private BASE: Point = { x = montgomery(P256_BASE_X), y = montgomery(P256_BASE_Y), z = ONE }
+
+
+private INFINITY: Point = { x = ZERO, y = ONE, z = ZERO }
+
+
+-- p + q by the complete formula for a = -3 of Renes, Costello and Batina (2016),
+-- algorithm 4, step by step: right for every pair, the point at infinity and a point
+-- with itself included.
+private pure func added(p: Point, q: Point) -> Point:
+    var t0 = times(p.x, q.x)
+    var t1 = times(p.y, q.y)
+    var t2 = times(p.z, q.z)
+    var t3 = plus(p.x, p.y)
+    var t4 = plus(q.x, q.y)
+    t3 = times(t3, t4)
+    t4 = plus(t0, t1)
+    t3 = minus(t3, t4)
+    t4 = plus(p.y, p.z)
+    var x3 = plus(q.y, q.z)
+    t4 = times(t4, x3)
+    x3 = plus(t1, t2)
+    t4 = minus(t4, x3)
+    x3 = plus(p.x, p.z)
+    var y3 = plus(q.x, q.z)
+    x3 = times(x3, y3)
+    y3 = plus(t0, t2)
+    y3 = minus(x3, y3)
+    var z3 = times(B, t2)
+    x3 = minus(y3, z3)
+    z3 = plus(x3, x3)
+    x3 = plus(x3, z3)
+    z3 = minus(t1, x3)
+    x3 = plus(t1, x3)
+    y3 = times(B, y3)
+    t1 = plus(t2, t2)
+    t2 = plus(t1, t2)
+    y3 = minus(y3, t2)
+    y3 = minus(y3, t0)
+    t1 = plus(y3, y3)
+    y3 = plus(t1, y3)
+    t1 = plus(t0, t0)
+    t0 = plus(t1, t0)
+    t0 = minus(t0, t2)
+    t1 = times(t4, y3)
+    t2 = times(t0, y3)
+    y3 = times(x3, z3)
+    y3 = plus(y3, t2)
+    x3 = times(t3, x3)
+    x3 = minus(x3, t1)
+    z3 = times(t4, z3)
+    t1 = times(t3, t0)
+    z3 = plus(z3, t1)
+    { x = x3, y = y3, z = z3 }
+
+
+-- p + p by the same paper's algorithm 6, step by step.
+private pure func doubled(p: Point) -> Point:
+    var t0 = times(p.x, p.x)
+    var t1 = times(p.y, p.y)
+    var t2 = times(p.z, p.z)
+    var t3 = times(p.x, p.y)
+    t3 = plus(t3, t3)
+    var z3 = times(p.x, p.z)
+    z3 = plus(z3, z3)
+    var y3 = times(B, t2)
+    y3 = minus(y3, z3)
+    var x3 = plus(y3, y3)
+    y3 = plus(x3, y3)
+    x3 = minus(t1, y3)
+    y3 = plus(t1, y3)
+    y3 = times(x3, y3)
+    x3 = times(x3, t3)
+    t3 = plus(t2, t2)
+    t2 = plus(t2, t3)
+    z3 = times(B, z3)
+    z3 = minus(z3, t2)
+    z3 = minus(z3, t0)
+    t3 = plus(z3, z3)
+    z3 = plus(z3, t3)
+    t3 = plus(t0, t0)
+    t0 = plus(t3, t0)
+    t0 = minus(t0, t2)
+    t0 = times(t0, z3)
+    y3 = plus(y3, t0)
+    t0 = times(p.y, p.z)
+    t0 = plus(t0, t0)
+    z3 = times(t0, z3)
+    x3 = minus(x3, z3)
+    z3 = times(t0, t1)
+    z3 = plus(z3, z3)
+    z3 = plus(z3, z3)
+    { x = x3, y = y3, z = z3 }
+
+
+-- The entry of `table` at `index`, found by reading all 16 and keeping one with masks,
+-- so that no address depends on `index`.
+private pure func entry(table: List[Point], index: Int) -> Point:
+    var found = INFINITY
+
+    for at in 0..16:
+        -- All ones where `at` is `index`: only a difference of 0 goes below 0 less one.
+        mask = 0 - (at.bit_xor(index) - 1).shift_right(63)
+        candidate = table.get_or(at, INFINITY)
+
+        found = {
+            x = chosen(found.x, candidate.x, mask),
+            y = chosen(found.y, candidate.y, mask),
+            z = chosen(found.z, candidate.z, mask)
+        }
+
+    found
+
+
+-- Any number below 2^256, 32 bytes big-endian: a secret. Key exchange needs no scalar
+-- below n, the number of points that BASE makes, since the formulas and the windows
+-- take any; a multiple of n gives the point at infinity, which the callers refuse.
+union Scalar:
+    private Underlying(Bytes32)
+
+
+pure func to_scalar(secret: Bytes32) -> Scalar:
+    Underlying(secret)
+
+
+-- `secret` times `point`, four bits at a time from the top: four doublings and the
+-- addition of a multiple from 0 to 15 of `point`, whatever the bits.
+private pure func multiplied(secret: Scalar, point: Point) -> Point:
+    digits = match secret:
+        Underlying(data): data.to_bytes()
+
+    var table = [INFINITY, point]
+
+    for index in 2..16:
+        next = if index % 2 == 0:
+            doubled(table.get_or(index / 2, INFINITY))
+        else:
+            added(table.get_or(index - 1, INFINITY), point)
+
+        table = table.append(next)
+
+    var result = INFINITY
+
+    for window in 0..64:
+        result = doubled(doubled(doubled(doubled(result))))
+
+        digit = digits
+            .get_or(window / 2, 0)
+            .to_int()
+            .shift_right(4 - window % 2 * 4)
+            .bit_and(0xF)
+
+        result = added(result, entry(table, digit))
+
+    result
+
+
+private UNCOMPRESSED: UInt8 = 4
+
+
+private ALL_ZEROS: Bytes = from_list(repeat(0, BYTES))
+
+
+-- Whether `f` is 0, read without a branch; only the answer may be branched on. Public for
+-- the constant-time check, which tries it on numbers that start with zero bytes.
+pure func is_zero(f: Field) -> Bool:
+    bytes_of(f).same_bytes(ALL_ZEROS)
+
+
+-- The share to send: 4, then x and y, 32 bytes each (SEC 1, section 2.3.3, uncompressed).
+-- None where `secret` is 0 or n, whose product is the point at infinity.
+pure func share(secret: Scalar) -> Option[Bytes]:
+    product = multiplied(secret, BASE)
+
+    if product.z.is_zero():
+        None
+    else:
+        z = inverse(product.z)
+
+        Some(
+            (
+                from_list([UNCOMPRESSED])
+                + bytes_of(times(product.x, z))
+                + bytes_of(times(product.y, z))
+            )
+        )
+
+
+-- Their share as a point, None unless it is 65 bytes, 4 and then x and y below p, and on
+-- the curve. A share is public, so this may branch on it.
+private pure func point_of(data: Bytes) -> Option[Point]:
+    x_digits = data.slice(1, 1 + BYTES)
+    y_digits = data.slice(1 + BYTES, data.length())
+    -- Each is 32 bytes only where `data` is 65.
+    x ?= bytes32(x_digits).map(to_field)
+    y ?= bytes32(y_digits).map(to_field)
+    -- x^3 - 3x + b.
+    right = plus(minus(times(times(x, x), x), plus(plus(x, x), x)), B)
+
+    -- A number below p comes out of the field as it went in.
+    if (
+        (data.get_or(0, 0) == UNCOMPRESSED)
+            .and(bytes_of(x) == x_digits)
+            .and(bytes_of(y) == y_digits)
+            .and(bytes_of(times(y, y)) == bytes_of(right))
+    ):
+        Some({ x = x, y = y, z = ONE })
+    else:
+        None
+
+
+-- The x coordinate of `secret` times their point, or None when their share is not a
+-- point of the curve (RFC 8446, section 4.2.8.2) or the product is the point at
+-- infinity: every point of the curve but that one has order n, so `secret` is 0 or n.
+pure func shared_secret(secret: Scalar, theirs: Bytes) -> Option[Bytes32]:
+    point ?= point_of(theirs)
+    product = multiplied(secret, point)
+
+    if product.z.is_zero():
+        None
+    else:
+        bytes32(bytes_of(times(product.x, inverse(product.z))))

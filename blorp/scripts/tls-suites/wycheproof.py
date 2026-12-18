@@ -1,4 +1,4 @@
-"""wycheproof.py PROGRAM VECTORS -- gives PROGRAM every vector of the five files in the folder
+"""wycheproof.py PROGRAM VECTORS -- gives PROGRAM every vector of the six files in the folder
 VECTORS and judges its answers. Run with python3 -I, since the vectors are downloaded."""
 import collections, json, pathlib, subprocess, sys
 
@@ -9,7 +9,8 @@ NONCE_BYTES, TAG_BITS = 12, 256
 AES_GCM_SIZES = [("key", 16, "an AES key of another size"),
                  ("iv", NONCE_BYTES, "an AES-GCM nonce of another size"),
                  ("tag", 16, "an AES-GCM tag of another size")]
-lines, judges, skipped = [], {}, collections.Counter()
+SCALAR_BYTES = 32
+lines, judges, skipped, acceptable = [], {}, collections.Counter(), collections.Counter()
 
 
 def tests(name):
@@ -60,6 +61,30 @@ for _, test, _ in tests("x25519"):
     zeros = set(test["shared"]) == {"0"}
     ask("x25519", test, exactly("none" if zeros else f"some:{test['shared']}"), test["private"], test["public"])
 
+for _, test, good in tests("ecdh_secp256r1_ecpoint"):
+    # What TLS 1.3 cannot send: a compressed point (RFC 8446, section 4.2.8.2), and an empty
+    # share, which a key_share cannot hold (section 4.2.8).
+    if len(test["public"]) == 2 * (1 + SCALAR_BYTES) and test["public"][:2] in ("02", "03"):
+        skipped["a compressed P-256 point"] += 1
+        continue
+    if not test["public"]:
+        skipped["an empty P-256 share"] += 1
+        continue
+    # Wycheproof writes a private key as DER writes a number: a 0 before a top bit of 1, and
+    # no leading zeros. TLS's is 32 bytes.
+    private = test["private"].rjust(2 * SCALAR_BYTES, "0")
+    assert len(private) == 2 * SCALAR_BYTES or (len(private) == 2 * SCALAR_BYTES + 2 and private[:2] == "00"), test["tcId"]
+    private = private[-2 * SCALAR_BYTES:]
+    # The pinned file's one acceptable vector is a compressed point, skipped above; this
+    # judges any that another version of the file adds.
+    if test["result"] == "acceptable":
+        def counted(given, test=test):
+            acceptable[" ".join(test["flags"]) + (": refused" if given == ["none"] else ": accepted")] += 1
+            return given == ["none"] or given == [f"some:{test['shared']}"]
+        ask("ecdh_p256", test, counted, private, test["public"])
+    else:
+        ask("ecdh_p256", test, exactly(f"some:{test['shared']}" if good else "none"), private, test["public"])
+
 for _, test, good in tests("hkdf_sha256"):
     ask("hkdf", test, exactly(test["okm"] if good else "refused"), test["salt"], test["ikm"], test["info"], count=test["size"])
 
@@ -81,6 +106,8 @@ for line in run.stdout.splitlines():
         wrong.append(line[:200])
 
 print(f"passed {sum(passed.values())} of {len(lines)}: {dict(passed)}; not applicable: {dict(skipped)}")
+if acceptable:
+    print(f"acceptable, by their flags: {dict(acceptable)}")
 for line in wrong[:20]:
     print("wrong:", line)
 if judges or run.returncode or run.stderr:

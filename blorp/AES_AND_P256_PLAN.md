@@ -2,8 +2,8 @@
 
 Status: approved by Keith on 2026-12-18, S1 to S3 as recommended, after one soundness
 review ("Review"). This is [`TLS_PLAN.md`](TLS_PLAN.md)'s stage 3, which that plan left for
-a brief and review of its own. Landing 1, AES-128-GCM, landed on 2026-12-18; landing 2,
-P-256, is next.
+a brief and review of its own. Landing 1, AES-128-GCM, and landing 2, P-256 key exchange,
+landed on 2026-12-18; landing 3, the protocol, is next.
 
 ## Problem
 
@@ -400,6 +400,48 @@ the size of a landing.
    - **The vectors' compile:** 469,313 allocations, from 342,128 on main. Its ceiling,
      `VECTORS_CEILING`, goes from 389,458 to 539,710, the cost and the 15% its comment
      allows: a routine correction by the coordinator, since the program now compiles AES.
+2. **P-256 key exchange,** 2026-12-18. 722 production lines: `_p256.brp` is 719,
+   `_elliptic.brp` 2 more, since it names P-256's five numbers for both modules, and the
+   library's README 1. The ceiling goes from +720 to +722, a routine correction by the
+   coordinator for the two lines of comment that the review asked for. Spike P's 757 lost the function for the check alone and its copies
+   of the curve's numbers; a coordinate is now below p when it comes out of the field as
+   it went in, so no copy of p is left.
+   - **For the check,** `Field` is `private_create`, and `to_field`, `bytes_of`, `plus`,
+     `minus`, `times`, `inverse` and `is_zero` are public. `to_field` takes a `Bytes32` into
+     Montgomery's form and `bytes_of` brings a number out below p, so the conversion
+     needs no function of its own. No module imports `_p256` yet, so no name clashes.
+   - **Constant time:** sharing and agreeing on P-256 go one way for 64 secrets at `-O0`
+     and `-O2` with Apple Clang, as does every earlier computation, and so does reducing
+     the field's edges: two operands, each 0, 1, p - 1, p, p + 1, 2^256 - 1, p's top
+     words over zeros or the run's own secret, chosen with masks; and `is_zero` on 256^k,
+     which has 31 - k zero bytes before its 1. A branch on a scalar bit and a table entry
+     read by the window's value each go 64 ways, the final subtraction of p made into a
+     branch 8 ways on the edges, and z compared with 0 by Bytes' `==` 32, at both levels.
+   - **Breakages:** of 58, 52 fail a named test, and the four plants above pass every
+     vector but go more than one way. The fourth, z compared with 0 by Bytes' `==`, went
+     one way until the review had the edges try `is_zero` on numbers with leading zero
+     bytes, since z's first byte is almost never 0. Of the other 2: a table entry kept by a
+     branch, not a mask, goes 64 ways at `-O0`, but Clang makes it a select at `-O2`; and a
+     limb read from 4 bytes, not 5, changes nothing, since every limb starts at bit 0 or 4
+     of a byte. The point at infinity told by x, not
+     z, passed every vector until the point whose x is 0 was multiplied by 1 and n - 1.
+     The refused shares include x = p and y = p + 1 for points of the curve whose x is 0
+     and whose y is 1, so a dropped check of either coordinate fails a test.
+   - **Wycheproof:** all 346 vectors of `ecdh_secp256r1_ecpoint_test.json` that apply
+     pass: the 330 valid ones give the shared secret, and the 16 invalid ones, points off
+     the curve, give none. 8 compressed points, the file's one acceptable vector among
+     them, and one empty share do not apply.
+   - **OpenSSL:** Spike P's comparison, rerun on the final code with its 1,000 key pairs,
+     agrees on 1,036 of 1,036 lines at `-O0` and `-O2`; so do the named tests' points
+     with small coordinates.
+   - **The vectors' compile:** 739,144 allocations, from 469,247 on main. Its ceiling,
+     `VECTORS_CEILING`, goes from 539,710 to 850,016, the cost and 15%. Importing
+     `_elliptic.brp` for the numbers costs 30,449 of them and changes no C but constants'
+     numbers; the client loads `_elliptic.brp` anyway, to check certificates, so a module
+     of their own would save it nothing. Working out R^2 and 1 in Montgomery's form by 840
+     doublings while compiling costs 82,076, which literal limbs would save: a follow-up.
+   - **GCC on amd64:** `scripts/ci --host mac-studio --job linux-amd64-gcc` passed; the
+     constant-time check goes one way there at `-O0` and `-O2`.
 
 ## Release strategy
 
@@ -430,6 +472,14 @@ Taken: `to_aes_key` takes the 32 bytes that TLS expands, as `to_iv` does, so lan
 no None to handle, and no test helper can recurse forever; record numbers with bit 63
 set; and these records. Not taken: the nonce's three words as a fixed record, since
 ChaCha20 keeps them in a list too.
+
+**Landing 2, 2026-12-18** (Opus, as a security review): no blocker, 2 should-fixes and 5
+nits. It modelled the field's limbs line by line, checked the complete formulas against
+the paper step by step, and read the compiled masks under Clang and GCC on arm64 and
+amd64. Taken: the check now tries the test for 0 on numbers with leading zero bytes,
+which caught a comparison with an early end that random secrets did not; the commit's
+numbers; two of `_elliptic.brp`'s names private again; and two comments. Left as a
+follow-up: R^2 and 1 as literal limbs.
 
 ## Handback
 

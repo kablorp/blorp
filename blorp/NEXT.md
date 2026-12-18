@@ -601,7 +601,8 @@ done.
   - **Next:** stage 3, AES-128-GCM and P-256, proposed in
     [`AES_AND_P256_PLAN.md`](AES_AND_P256_PLAN.md) (2026-12-18): Microsoft's sites accept
     nothing else. Keith approved it on 2026-12-18, S1 to S3 as recommended; landing 1,
-    AES-128-GCM, landed on 2026-12-18, and landing 2, P-256, is next. Left from landing 4:
+    AES-128-GCM, and landing 2, P-256 key exchange, landed on 2026-12-18, and landing 3,
+    the protocol, is next. Left from landing 4:
     `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library

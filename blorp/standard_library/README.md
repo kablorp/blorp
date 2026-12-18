@@ -27,6 +27,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_chacha20_poly1305` | RFC 8439 ChaCha20-Poly1305: `seal` and `open` | internal, pure | none |
 | `_aes_gcm` | FIPS 197 AES-128 in NIST SP 800-38D's GCM: `seal` and `open`, bitsliced so that no table is read by a secret | internal, pure | none |
 | `_x25519` | RFC 7748 X25519: `share` and `shared_secret` | internal, pure | none |
+| `_p256` | P-256 key exchange as TLS 1.3 sends it: `share` and `shared_secret`, with complete formulas and masked windows, so that no branch or address follows a secret | internal, pure | none |
 | `bool`, `float32`, `float64`, `int32`, `int64`, `uint8` | number, bit and Boolean operations; `int64` and `float64` hold `Int` and `Float`, which are 64-bit, named for their width beside `int32` and `float32` | pure | none |
 | `bytes`, `string` | byte sequences and text | pure | none |
 | `binary` | fixed-width integers in `Bytes`, in either byte order | pure | none |
