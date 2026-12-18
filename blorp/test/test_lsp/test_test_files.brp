@@ -1,7 +1,8 @@
 ---
 The language server on an open test file: it analyses, its tests are in no list
-of names or hover, and completion works inside one. And on an open module with a
-`test func`, which only test code is offered.
+of names or hover, and completion works inside one, offering `assert` where one may
+end the test. And on an open module with a `test func`, which only test code is
+offered.
 ---
 import:
     test: TestSuite
@@ -70,6 +71,28 @@ private IMPORT_STOCK: String =
     |
 
 
+-- What a test file and an application import as `prices`: private entries, which
+-- only a test file is offered after the alias, and private methods.
+private PRICES: String = "/work/prices.brp"
+
+
+private PRICES_TEXT: String =
+    |record Order {
+    |    total: Int
+    |}
+    |
+    |private pure func round_half(order: Order) -> Int:
+    |    (order.total + 1) / 2
+    |
+    |union Status:
+    |    Open
+    |    private Settled(Int)
+    |
+    |private pure func doubled(order: Order) -> Int:
+    |    order.total * 2
+    |
+
+
 private HELPER_HOLE: String = "<in a helper>"
 
 private SEND_HOLE: String = "<in send>"
@@ -104,7 +127,11 @@ private func opened(
         path,
         EmbeddedLibrary,
         EmbeddedPackages,
-        [{ path = path, contents = text }, { path = STOCK, contents = STOCK_TEXT }],
+        [
+            { path = path, contents = text },
+            { path = STOCK, contents = STOCK_TEXT },
+            { path = PRICES, contents = PRICES_TEXT }
+        ],
         hole
     )
 
@@ -350,6 +377,166 @@ private func test_completion_from_the_last_analysis_offers_no_test_func() -> Boo
         )
 
 
+-- Whether the test file `marked` is offered `assert` at its cursor.
+private func offers_assert(marked: String) -> Bool:
+    marked
+        .labels(None)
+        .contains("assert")
+
+
+-- TEXT without its cursor, and then `added`.
+private pure func after_the_test(added: String) -> String:
+    TEXT.replace_first("    ${CURSOR}\n", "") + added
+
+
+-- `assert` is offered where one written at the cursor would end the test: in the
+-- test at any depth of its statements, in an `allow` block, and in a `test func`
+-- that returns a failure.
+private func test_completion_offers_assert_where_one_ends_the_test() -> Bool:
+    places = [
+        CURSOR,
+        "if two == 2:\n        ${CURSOR}",
+        "for item in [1]:\n        ${CURSOR}",
+        "allow Console:\n        ${CURSOR}"
+    ]
+
+    var offered = True
+
+    for place in places:
+        offered = offered.and(
+            TEXT
+                .replace_first(CURSOR, place)
+                .offers_assert()
+        )
+
+    checking: String = after_the_test(
+        "\n\ntest func checked(n: Int) -> Result[Void, testing.TestFailure]:\n    ${CURSOR}\n    Ok(void)\n"
+    )
+
+    offered.and(checking.offers_assert())
+
+
+-- Nor where it could not end one: in an ordinary function, in a `test func` that
+-- returns no failure, in a function value inside a test, in a block whose value
+-- something takes, or after `=`, where no statement starts. Each probe reaches its
+-- cursor, as the local it offers shows.
+private func test_completion_offers_no_assert_where_none_ends_the_test() -> Bool:
+    places: List[(String, String)] = [
+        (after_the_test("").replace_first("    n * 2\n", "    ${CURSOR}\n    n * 2\n"), "n"),
+        (after_the_test("\n\ntest func sample(k: Int) -> Int:\n    ${CURSOR}\n    k\n"), "k"),
+        (
+            TEXT.replace_first(
+                CURSOR,
+                "check = func(n: Int) -> Bool:\n        ${CURSOR}\n        n == 2\n    assert check(two)"
+            ),
+            "n"
+        ),
+        (
+            TEXT.replace_first(
+                CURSOR,
+                "taken = if two == 2:\n        ${CURSOR}\n        1\n    else:\n        2"
+            ),
+            "two"
+        ),
+        (TEXT.replace_first(CURSOR, "other = ${CURSOR}"), "two")
+    ]
+
+    var refused = True
+
+    for (marked, local) in places:
+        found = marked.labels(None)
+
+        refused = refused
+            .and(found.contains(local))
+            .and(
+                found
+                    .contains("assert")
+                    .not()
+            )
+
+    refused
+
+
+-- `test` starts a test in a test file and a `test func` in any module, so it is
+-- offered where a declaration starts, as `func` is.
+private func test_completion_offers_test_where_a_declaration_starts() -> Bool:
+    in_test_file = TEXT
+        .replace_first("    ${CURSOR}\n", "")
+        .replace_first("test \"doubles\"", "${CURSOR}\n\n\ntest \"doubles\"")
+        .labels(None)
+
+    in_module = MODULE.labels_at(
+        MODULE_TEXT
+            .without_holes()
+            .replace_first("func send", "${CURSOR}\n\nfunc send"),
+        None
+    )
+
+    ["func", "test"]
+        .all(pure func(word: String): in_test_file.contains(word))
+        .and(["func", "test"].all(pure func(word: String): in_module.contains(word)))
+
+
+private IMPORT_PRICES: String =
+    |import:
+    |    ./prices as prices: Order, round_half
+    |
+    |
+
+
+private APPLICATION: String = "/work/app.brp"
+
+
+private APPLICATION_TEXT: String =
+    |import:
+    |    ./prices as prices: Order
+    |
+    |
+    |func main() -> Int:
+    |    order: Order = { total = 3 }
+    |    order.total
+    |
+
+
+-- Landing 11's rule, reached through completion's queries: after the alias a test
+-- file is offered the module's private entries and an application is not; after a
+-- value, a test file is offered a private method it imports by name, and not one
+-- that only came with the type.
+private func test_completion_offers_private_entries_only_to_a_test_file() -> Bool:
+    test_file = (
+        IMPORT_PRICES
+        + after_the_test("    order: Order = { total = 3 }\n    assert order.round_half() == 2\n")
+    )
+
+    cached = ROOT.analysis_at(test_file)
+    asserted = "assert order.round_half() == 2"
+
+    in_test = ROOT.labels_at(test_file.replace_first(asserted, "assert prices.${CURSOR}"), cached)
+    members = ROOT.labels_at(test_file.replace_first(asserted, "assert order.${CURSOR}"), cached)
+
+    in_application = APPLICATION.labels_at(
+        APPLICATION_TEXT.replace_first("    order.total", "    prices.${CURSOR}"),
+        APPLICATION.analysis_at(APPLICATION_TEXT)
+    )
+
+    private_entries = ["round_half", "doubled", "Settled"]
+
+    private_entries
+        .all(pure func(name: String): in_test.contains(name))
+        .and(in_application.contains("Order"))
+        .and(
+            private_entries
+                .any(pure func(name: String): in_application.contains(name))
+                .not()
+        )
+        .and(members.contains("round_half"))
+        .and(
+            members
+                .contains("doubled")
+                .not()
+        )
+
+
 TESTS: TestSuite = {
     description = "The language server on a test file",
     tests = [
@@ -387,6 +574,22 @@ TESTS: TestSuite = {
         (
             "completion from the last analysis offers no `test func`",
             test_completion_from_the_last_analysis_offers_no_test_func
+        ),
+        (
+            "completion offers `assert` where one ends the test",
+            test_completion_offers_assert_where_one_ends_the_test
+        ),
+        (
+            "completion offers no `assert` where none ends the test",
+            test_completion_offers_no_assert_where_none_ends_the_test
+        ),
+        (
+            "completion offers `test` where a declaration starts",
+            test_completion_offers_test_where_a_declaration_starts
+        ),
+        (
+            "completion offers private entries only to a test file",
+            test_completion_offers_private_entries_only_to_a_test_file
         )
     ]
 }

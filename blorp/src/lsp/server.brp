@@ -12,11 +12,22 @@ import:
     ../common/analysis/check/check:
         Analysis,
         FunctionHover(ImpureFunctionHover, PureFunctionHover, UnreachedImpureHover),
+        OutlineEntry,
+        OutlineKind(
+            OutlinedFunction,
+            OutlinedTestFunction,
+            OutlinedTest,
+            OutlinedRecord,
+            OutlinedUnion,
+            OutlinedTrait,
+            OutlinedConstant
+        ),
         analyze,
         declaration_span,
         declarations,
         function_hover,
-        name_uses
+        name_uses,
+        outline_entries
     ../common/analysis/check/name_uses:
         NameUse,
         Referent(
@@ -65,7 +76,13 @@ import:
         module_source,
         ROOT_MODULE_ID,
         source_module
-    ../common/syntax/syntax: Diagnostic, Diagnostics, Span, COMPILER_SPAN, internal_error
+    ../common/syntax/syntax:
+        Diagnostic,
+        Diagnostics,
+        Purity(Pure, Impure),
+        Span,
+        COMPILER_SPAN,
+        internal_error
     ./completion:
         Completion,
         CompletionPlan(Answered, Probing),
@@ -253,6 +270,8 @@ union DocumentQuery:
     ReferencesQuery(ReferencesAt)
     -- Inferred permissions and summary at the position.
     HoverQuery(Position)
+    -- The root's declarations and tests, as an outline lists them.
+    OutlineQuery
 
 
 fixed record ReferencesAt {
@@ -491,6 +510,8 @@ pure func receive(server: Server, message: Json) -> Step:
                                     .requested_position()
                                     .map(pure func(at: Position) -> DocumentQuery: HoverQuery(at))
                             )
+                        "textDocument/documentSymbol":
+                            session.document_requested(id, call.params, Some(OutlineQuery))
                         "initialize":
                             lifecycle.replying([
                                 error_response(
@@ -640,7 +661,8 @@ private pure func content_response(id: RequestId, params: Option[Json]) -> Json:
 
 
 -- What the server serves: the encoding chosen, the whole text on every
--- change, every token of a document at once, definitions and references.
+-- change, every token of a document at once, definitions, references,
+-- completion, hover and an outline.
 private pure func initialize_result(encoding: PositionEncoding, serves_library: Bool) -> Json:
     base: Dict[String, Json] = {
         "positionEncoding" => Text(encoding.encoding_name()),
@@ -651,7 +673,8 @@ private pure func initialize_result(encoding: PositionEncoding, serves_library: 
         "definitionProvider" => Boolean(True),
         "referencesProvider" => Boolean(True),
         "completionProvider" => Object({ "triggerCharacters" => Array([Text(MEMBER_TRIGGER)]) }),
-        "hoverProvider" => Boolean(True)
+        "hoverProvider" => Boolean(True),
+        "documentSymbolProvider" => Boolean(True)
     }
 
     capabilities = if serves_library:
@@ -856,8 +879,8 @@ private pure func requested_position(params: Option[Json]) -> Option[Position]:
 -- `latest` still holds. While the root fails to analyse, the last analysis that
 -- checked answers if there is one, its spans mapped through a line diff to the
 -- text the editor shows; otherwise only the lexer's tokens are sent, a
--- definition is `null` and references are `[]`. `null` for a document that is
--- not open.
+-- definition is `null`, and references and the outline are `[]`. `null` for a
+-- document that is not open.
 private pure func answer(
     session: Session,
     path: Path,
@@ -993,6 +1016,54 @@ private pure func served(
                             Null
                 None:
                     Null
+        OutlineQuery:
+            var symbols: List[Json] = []
+
+            -- A declaration on a line the editor's text has changed is left out.
+            for entry in analysis.outline_entries(ROOT_MODULE_ID):
+                shown: Option[Span] = match root.map:
+                    Some(map): map.current_span(entry.span)
+                    None: Some(entry.span)
+
+                match shown:
+                    Some(span):
+                        symbols = symbols.append(
+                            entry.symbol_json(root.index.range_json(span, session.encoding))
+                        )
+                    None:
+                        void
+
+            Array(symbols)
+
+
+-- `entry` as LSP 3.17's DocumentSymbol, whose `range` and `selectionRange` are both
+-- `range`, its name's: no declaration's extent is recorded. A test and a `test
+-- func` are told by the words that declare them.
+private pure func symbol_json(entry: OutlineEntry, range: Json) -> Json:
+    -- LSP 3.17's SymbolKind.
+    kind: Int = match entry.kind:
+        OutlinedFunction | OutlinedTestFunction | OutlinedTest(_): 12
+        OutlinedRecord: 23
+        OutlinedUnion: 10
+        OutlinedTrait: 11
+        OutlinedConstant: 14
+
+    detail: Option[String] = match entry.kind:
+        OutlinedTestFunction: Some("test func")
+        OutlinedTest(Pure): Some("pure test")
+        OutlinedTest(Impure): Some("test")
+        OutlinedFunction | OutlinedRecord | OutlinedUnion | OutlinedTrait | OutlinedConstant: None
+
+    symbol: Dict[String, Json] = {
+        "name" => Text(entry.name),
+        "kind" => Number(integer(kind)),
+        "range" => range,
+        "selectionRange" => range
+    }
+
+    match detail:
+        Some(words): Object(symbol.set("detail", Text(words)))
+        None: Object(symbol)
 
 
 -- The `textDocument/completion` result for the editor's `text`: a complete
@@ -1097,7 +1168,7 @@ pure func probed(server: Server, asked: ProbeRequest, outcome: ProbeOutcome) -> 
 
 
 -- The answer to `query` about a text with no analysis: the lexer's tokens, no
--- definition and no references.
+-- definition, no references and no outline.
 private pure func unanalysed_answer(
     text: String,
     query: DocumentQuery,
@@ -1108,6 +1179,7 @@ private pure func unanalysed_answer(
         DefinitionQuery(_): Null
         ReferencesQuery(_): Array([])
         HoverQuery(_): Null
+        OutlineQuery: Array([])
 
 
 private pure func format_permission_list(names: List[String]) -> String:

@@ -19,7 +19,8 @@ import:
         variant_names
     ../common/analysis/check/completion_facts:
         CompletionFacts(NameFacts, MemberFacts, MockTargetFacts),
-        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope)
+        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope),
+        NamesAtHole
     ../common/analysis/check/render: render_failure
     ../common/analysis/ids: FunctionId
     ../common/analysis/load/load: LoadedProgram, SourceLoadFailure(LoadingFailed)
@@ -238,12 +239,11 @@ private pure func kind_number(kind: CompletionKind) -> Int:
 -- The keywords of ordinary application forms, as a writer spells them.
 -- `type` declares only foundation builtins; the native-body marker `builtin`
 -- and words reserved for unsupported forms are not offered. `word_kind` is
--- the one spelling map: a test checks that each lexes as a keyword. `fixed`,
--- `methods`, `tail_recursive` and `private_create` are names the parser
--- recognises by seeded id, not keywords, and are not offered.
+-- the one spelling map: a test checks that each lexes as a keyword.
 private OFFERED_KEYWORDS: List[String] = [
     "allow",
     "as",
+    "assert",
     "break",
     "continue",
     "disallow",
@@ -267,6 +267,15 @@ private OFFERED_KEYWORDS: List[String] = [
     "void",
     "while"
 ]
+
+
+-- `test` is a name to the lexer, which the parser knows by its seeded id where a
+-- test or a `test func` starts. It is offered as `record`, `trait` and the other
+-- words that start a declaration are: wherever names are, since the list does not
+-- yet tell a declaration's place from a body's. The parser's other such names,
+-- `fixed`, `methods`, `tail_recursive` and `private_create`, are not offered.
+-- `LSP_PLAN.md` records both follow-ups.
+private OFFERED_CONTEXTUAL_WORDS: List[String] = ["test"]
 
 
 -- What answers a completion at `offset` of `text`, the root as the editor
@@ -404,19 +413,22 @@ private pure func permission_items(site: PermissionAt) -> List[Offered]:
     items
 
 
-private pure func keyword_allowed_in_scope(
-    word: String,
-    scope: Option[CompletionPermissionScope],
-    may_mock: Bool
-) -> Bool:
-    match (word, scope):
-        ("allow", Some(UnscopedCompletionScope(_))): True
-        ("allow", Some(_)): False
-        ("disallow", Some(AllowCompletionScope(active))): active != EMPTY_PERMISSIONS
-        ("disallow", Some(_)): False
-        ("mock", Some(UnscopedCompletionScope(_) | AllowCompletionScope(_))): may_mock
-        ("mock", _): False
-        _: True
+-- Whether `word` is offered at a hole where a probe found `facts`. Without them,
+-- neither `mock` nor `assert` is.
+private pure func keyword_allowed_at(word: String, facts: Option[NamesAtHole]) -> Bool:
+    match facts:
+        Some(found):
+            match (word, found.permission_scope):
+                ("allow", UnscopedCompletionScope(_)): True
+                ("allow", _): False
+                ("disallow", AllowCompletionScope(active)): active != EMPTY_PERMISSIONS
+                ("disallow", _): False
+                ("mock", UnscopedCompletionScope(_) | AllowCompletionScope(_)): found.may_mock
+                ("mock", _): False
+                ("assert", _): found.may_assert
+                _: True
+        None:
+            (word != "mock").and(word != "assert")
 
 
 -- The completion at a probed site from what the probe found and from
@@ -471,29 +483,23 @@ pure func probed_completion(
                 _:
                     -- A probe at its hole has the module's names as the text has them;
                     -- else they come from the last analysis that checked.
-                    named: (List[Offered], List[Offered], Option[CompletionPermissionScope], Bool) = match facts:
+                    named: (List[Offered], List[Offered], Option[NamesAtHole]) = match facts:
                         Some(NameFacts(found)):
                             (
                                 found.locals.named_items(spellings, VariableItem, LocalRank, False),
                                 found.namespace
                                     .module_names(ROOT_MODULE_ID)
                                     .scope_items(found.unusable, spellings),
-                                Some(found.permission_scope),
-                                found.may_mock
+                                Some(found)
                             )
                         _:
-                            ([], analysis.checked_module_items(), None, False)
+                            ([], analysis.checked_module_items(), None)
 
-                    (locals, module_items, scope, may_mock) = named
+                    (locals, module_items, at_hole) = named
 
                     keywords = OFFERED_KEYWORDS
-                        .filter(
-                            pure func(word: String) -> Bool: keyword_allowed_in_scope(
-                                word,
-                                scope,
-                                may_mock
-                            )
-                        )
+                        .concat(OFFERED_CONTEXTUAL_WORDS)
+                        .filter(pure func(word: String) -> Bool: word.keyword_allowed_at(at_hole))
                         .map(
                             pure func(word: String) -> Offered: {
                                 label = word,

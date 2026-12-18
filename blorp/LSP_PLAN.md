@@ -1278,6 +1278,16 @@ answering them from a probe would need a second path through that rule.
 - More errors per phase, and `TMPDIR`.
 - More facts as features need them: declaration extents, attached
   documentation, binding scopes, a reverse import graph, a position index.
+  Extents would give the outline (test-runner landing 12) its children, the
+  methods of a trait or an implementation, variants and fields, and let an
+  editor's breadcrumbs follow the cursor.
+- The words that start a declaration (`record`, `union`, `trait`, `import`,
+  `implements` and `test`) offered only where a declaration can start. Today
+  completion offers them wherever it offers names, because the completion site
+  does not tell a declaration's place from a body's.
+- `fixed`, `private_create` and `@tail_recursive` coloured from their parsed
+  spans, as `test` is since test-runner landing 12, and the first two offered.
+  They are uncoloured in every file today.
 - One line-start table for `positions` and `common/cli/report.brp`.
 - Completion that offers no local a closure's capture rules reject, through
   resource scopes' own rule. Review round 2 measured it at 89 compiler lines

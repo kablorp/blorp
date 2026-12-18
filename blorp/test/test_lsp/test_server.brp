@@ -197,9 +197,9 @@ private pure func initialized_reply(encoding: String) -> String:
     encoding.initialized_reply_with("")
 
 
--- The reply with `extra` capabilities after the references provider.
+-- The reply with `extra` capabilities after the document symbol provider.
 private pure func initialized_reply_with(encoding: String, extra: String) -> String:
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true${extra}}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true${extra}}}}"
 
 
 private pure func error_reply(id: String, code: Int, message: String) -> String:
@@ -2912,7 +2912,8 @@ private EMPTY_LIST: String = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"isInco
 
 
 -- The locals first, then every name the module can write, with its kind and
--- rank, and the keywords, each replacing the `pri` before the cursor.
+-- rank, and the keywords, each replacing the `pri` before the cursor. `main` is
+-- no test, so `assert` is not among them.
 func test_a_name_site_sends_the_locals_every_name_and_keyword_replacing_the_prefix() -> Bool:
     loading(func(server: Server) -> Bool:
         sent = server
@@ -2931,14 +2932,18 @@ func test_a_name_site_sends_the_locals_every_name_and_keyword_replacing_the_pref
             item("Sized", 8, 1, 4, 7),
             item("one", 3, 2, 4, 7),
             item("helpers", 9, 2, 4, 7),
-            item("match", 14, 4, 4, 7)
+            item("match", 14, 4, 4, 7),
+            item("test", 14, 4, 4, 7)
         ]
 
         and(
-            sent.starts_with(
-                "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"isIncomplete\":false,\"items\":["
+            and(
+                sent.starts_with(
+                    "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"isIncomplete\":false,\"items\":["
+                ),
+                wanted.all(pure func(one_item: String) -> Bool: sent.has_text(one_item))
             ),
-            wanted.all(pure func(one_item: String) -> Bool: sent.has_text(one_item))
+            not(sent.has_text("\"label\":\"assert\""))
         )
     )
 
@@ -3561,6 +3566,195 @@ func test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_f
     )
 
 
+-- outline: the open root's declarations, from its last analysis that checked
+
+private pure func outline_request(id: Int, uri: String) -> String:
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}"
+
+
+-- The reply to an outline request for the open document at `uri`.
+private pure func outline_of(server: Server, uri: String) -> String:
+    server
+        .receive(json(outline_request(8, uri))).replies
+        .map(render)
+        .join("")
+
+
+-- One DocumentSymbol as it is sent: `name` is on `line` from `start` to `end`,
+-- which is both of its ranges.
+private pure func symbol(
+    name: String,
+    kind: Int,
+    detail: Option[String],
+    line: Int,
+    start: Int,
+    end: Int
+) -> String:
+    range = "{\"start\":{\"line\":${line},\"character\":${start}},\"end\":{\"line\":${line},\"character\":${end}}}"
+
+    shown_detail = match detail:
+        Some(text): ",\"detail\":\"${text}\""
+        None: ""
+
+    "{\"name\":\"${name}\",\"kind\":${kind},\"range\":${range},\"selectionRange\":${range}${shown_detail}}"
+
+
+-- LSP 3.17's SymbolKind of each declaration.
+private FUNCTION_SYMBOL: Int = 12
+
+private STRUCT_SYMBOL: Int = 23
+
+private ENUM_SYMBOL: Int = 10
+
+private INTERFACE_SYMBOL: Int = 11
+
+private CONSTANT_SYMBOL: Int = 14
+
+
+private TEST_FILE: String = "/work/orders.test.brp"
+
+private TEST_FILE_URI: String = "file:///work/orders.test.brp"
+
+
+-- Every kind of declaration a test file may hold. Neither the trait's methods nor
+-- the implementation's are listed.
+private OUTLINED_TEST_FILE: String =
+    |SIZE: Int = 3
+    |
+    |
+    |record Order {
+    |    total: Int
+    |}
+    |
+    |
+    |union Status:
+    |    Open
+    |    Settled(Int)
+    |
+    |
+    |trait Priced:
+    |    pure func price(value: Self) -> Int
+    |    pure func label(value: Self) -> String:
+    |        "priced"
+    |
+    |
+    |implements Priced for Order:
+    |    pure func price(value: Self) -> Int:
+    |        value.total
+    |
+    |
+    |pure test func sample() -> Order:
+    |    { total = SIZE }
+    |
+    |
+    |test "prices an order":
+    |    assert sample().price() == 3
+    |
+    |
+    |private pure func doubled(n: Int) -> Int:
+    |    n * 2
+    |
+    |
+    |pure test "doubles":
+    |    assert doubled(2) == 4
+    |
+
+
+-- The outline of OUTLINED_TEST_FILE with each line `moved` down.
+private pure func test_file_symbols(moved: Int) -> List[String]:
+    [
+        symbol("SIZE", CONSTANT_SYMBOL, None, moved, 0, 4),
+        symbol("Order", STRUCT_SYMBOL, None, moved + 3, 7, 12),
+        symbol("Status", ENUM_SYMBOL, None, moved + 8, 6, 12),
+        symbol("Priced", INTERFACE_SYMBOL, None, moved + 13, 6, 12),
+        symbol("sample", FUNCTION_SYMBOL, Some("test func"), moved + 24, 15, 21),
+        symbol("prices an order", FUNCTION_SYMBOL, Some("test"), moved + 28, 5, 22),
+        symbol("doubled", FUNCTION_SYMBOL, None, moved + 32, 18, 25),
+        symbol("doubles", FUNCTION_SYMBOL, Some("pure test"), moved + 36, 10, 19)
+    ]
+
+
+-- `server` with the root at `root` open as `text` at `uri`, and analysed.
+private func outlining(server: Server, uri: String, root: String, text: String) -> Server:
+    server
+        .after([INITIALIZE, did_open(uri, text.escaped())]).server
+        .analysed_at(root, analysis_at(root, text)).server
+
+
+-- A test is listed by its description, which is its selection.
+func test_a_test_files_outline_lists_its_declarations_and_tests_in_order() -> Bool:
+    loading(func(server: Server) -> Bool:
+        outline = server
+            .outlining(TEST_FILE_URI, TEST_FILE, OUTLINED_TEST_FILE)
+            .outline_of(TEST_FILE_URI)
+
+        outline == result_reply(8, "[${test_file_symbols(0).join(",")}]")
+    )
+
+
+func test_a_modules_outline_tells_a_test_func() -> Bool:
+    loading(func(server: Server) -> Bool:
+        module: String =
+            |func main() -> Int:
+            |    0
+            |
+            |
+            |test func sample() -> Int:
+            |    1
+            |
+
+        expected = [
+            symbol("main", FUNCTION_SYMBOL, None, 0, 5, 9),
+            symbol("sample", FUNCTION_SYMBOL, Some("test func"), 4, 10, 16)
+        ]
+
+        (
+            server
+                .outlining(ROOT_URI, ROOT, module)
+                .outline_of(ROOT_URI)
+            == result_reply(8, "[${expected.join(",")}]")
+        )
+    )
+
+
+-- A line inserted above everything moves each declaration down, and the edited
+-- line of `doubled` drops it.
+func test_a_failed_roots_outline_moves_through_the_line_map() -> Bool:
+    loading(func(server: Server) -> Bool:
+        edited = (
+            "BROKEN: Int = 1.5\n"
+            + OUTLINED_TEST_FILE.replace_first("(n: Int) -> Int:", "(n: Int) -> Missing:")
+        )
+
+        requested = server
+            .outlining(TEST_FILE_URI, TEST_FILE, OUTLINED_TEST_FILE)
+            .after([did_change(TEST_FILE_URI, edited.escaped())]).server
+            .receive(json(tokens_request(6, TEST_FILE_URI)))
+
+        broken = requested.server.analysed_as_asked(requested, analysis_at(TEST_FILE, edited)).server
+
+        expected = test_file_symbols(1).filter(
+            pure func(sent: String) -> Bool: sent
+                .has_text("doubled")
+                .not()
+        )
+
+        broken.outline_of(TEST_FILE_URI) == result_reply(8, "[${expected.join(",")}]")
+    )
+
+
+func test_a_root_that_never_checked_has_an_empty_outline() -> Bool:
+    loading(func(server: Server) -> Bool:
+        (
+            server
+                .after([INITIALIZE, did_open(ROOT_URI, BROKEN_TEXT)]).server
+                .analysed_root(analysis_of(BROKEN_TEXT)).server
+                .outline_of(ROOT_URI)
+            == result_reply(8, "[]")
+        )
+    )
+
+
 pure func test_the_content_request_routes_package_uris() -> Bool:
     serving(pure func(server: Server) -> Bool:
         ready = server.after([INITIALIZE_FETCHING]).server
@@ -4112,6 +4306,19 @@ TESTS: TestSuite = {
         (
             "readonly diagnostic prefix counts 1-based Unicode scalars",
             test_readonly_diagnostic_prefix_counts_unicode_scalars
+        ),
+        (
+            "a test file's outline lists its declarations and tests in order",
+            test_a_test_files_outline_lists_its_declarations_and_tests_in_order
+        ),
+        ("a module's outline tells a `test func`", test_a_modules_outline_tells_a_test_func),
+        (
+            "a failed root's outline moves through the line map",
+            test_a_failed_roots_outline_moves_through_the_line_map
+        ),
+        (
+            "a root that never checked has an empty outline",
+            test_a_root_that_never_checked_has_an_empty_outline
         )
     ]
 }

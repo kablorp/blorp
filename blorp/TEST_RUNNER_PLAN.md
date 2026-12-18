@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 11 are done. Landing 12 is next.
+([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -972,6 +972,40 @@ is written when its turn comes, from the sources of that day.
   earlier run, so noise); on own source, +0.21% allocations, +0.17% peak heap and
   +0.36% instructions. `src/` gained 616 lines and lost 232, so 384 net, under the
   figure of 400.
+- **Landing 12** (done) brought three things the language server lacked in a
+  test file. The word `test` had no colour: the parser now records its span
+  (`ParsedFunction.test_keyword: Option[Span]` replaces `for_tests: Bool`), and
+  the tokens colour it as they colour `first`. Completion offered neither
+  `assert` nor `test`. A probe's hole is now checked as an `assert` written there
+  would be, so `may_assert` comes from the checker's own rule, and `assert` is
+  offered only where one would be accepted. `test` is offered with the other
+  words that start a declaration. There was no outline for any file.
+  `textDocument/documentSymbol` now answers a flat list of the root's functions,
+  types, constants and tests, a test named by its description and paired with
+  assembly's `FileTest`, never by the shape of its made-up name. It is answered
+  from the last analysis that checked, through the line map.
+  Two calls were the coordinator's. The outline is for every file, since the
+  server had none, and it lists nothing inside a declaration until extents are
+  recorded. `fixed`, `private_create` and `@tail_recursive` stay uncoloured and
+  unoffered in every file, and the declaration words are offered in bodies too;
+  both are `LSP_PLAN.md` follow-ups.
+  On `08df46169`, 13 of the new and changed cases failed. The soundness review
+  compared 67 probe positions with the base compiler and found no lost local,
+  and at 41 statement starts found `assert` offered exactly where a written one
+  is accepted. Dropping the span from the tokens, offering `assert` everywhere,
+  listing no tests, or skipping the line map each failed only its own tests.
+  The reviews found no blocker. Their fixes: a README sentence split, the
+  outline's test lookup moved into a helper, and `x = ¦` pinned as a place with
+  no `assert`.
+  Cost (`self-compile-cost 08df46169 49b99d4bf --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, the same allocations, +0.052% peak heap and -0.23%
+  instructions; on own source, +0.21% allocations, +0.20% peak heap and +0.20%
+  instructions. The peak heap is 32 bytes more for each of 4,363 parsed
+  functions, the inline `Option[Span]`. The coordinator raised this landing's
+  fixed-input peak-heap ceiling from +0.05% to +0.06% as a routine correction
+  (2026-12-18): the C and allocations are unchanged, and boxing the span to move
+  the figure would bend the design to the layout. `src/` gained 312 lines and
+  lost 69, so 243 net, under the figure of 300.
 
 **Landing 13 in more detail.**
 

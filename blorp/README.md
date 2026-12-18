@@ -3424,8 +3424,9 @@ checked, as described below; a program that never checked has no
 definitions (`null`) and no references (`[]`). A standard library or
 first-party package file the editor opens, after a definition led there, is not
 the root of a program: it gets the lexer's tokens and no diagnostics, no
-definitions, no references and no hover. Built-in permission names in `allow` and `disallow`
-headers have no declaration, so definition is `null` and references are `[]`.
+definitions, no references, no hover and an empty outline. Built-in permission
+names in `allow` and `disallow` headers have no declaration, so definition is
+`null` and references are `[]`.
 
 `textDocument/hover` shows markdown. On a function, constant, record, union,
 trait or built-in type declared at module level, it shows the declaration as
@@ -3440,6 +3441,17 @@ names it instead (`pure func show`). Unreached impure library imports report
 that their permissions are inferred when called rather than claiming none are
 required. Built-in permission names (`Console`, `FileRead`, and so on) show
 what they are. On other names or whitespace, hover answers `null`.
+
+`textDocument/documentSymbol` answers the open file's outline: a flat list, in
+source order, of its functions, records, unions, traits and constants, private
+ones included, and of its tests, each named by its description. A `test func`
+has the detail `test func`, and a test `test` or `pure test`. Choosing an entry
+selects its name, or a test's description. No declaration's extent is recorded,
+so nothing inside a declaration is listed: no method of a trait or an
+implementation, variant or field. While the file's program fails to
+check, the outline comes from its last analysis that checked, as definitions
+do, and leaves out the declarations on changed lines; a file whose program
+never checked has an empty outline.
 
 `initialize` announces `textDocument/completion` with `.` as its trigger
 character. The answer is one complete list that the editor filters as the word
@@ -3464,6 +3476,18 @@ grows, and each item replaces the word before the cursor. It holds:
 The keyword list includes `allow` and `disallow` (filtered to valid scopes when
 a probe succeeds) and omits the foundation-only `type` declaration and the
 native-body marker `builtin`.
+
+`assert` is offered only where a probe finds that one written at the cursor
+would be accepted. That is at the start of a statement in a test, at any depth
+and in its `allow`, `disallow` and `mock` blocks, and the same in a `test func`
+that returns `Result[_, TestFailure]`. It is not offered in a function value,
+in a block whose value something takes, as in `x = if ready:`, or where no
+statement starts, as after `x =`. The other keywords are offered there as
+before.
+
+`test`, which starts a test or a `test func`, is offered with the other words
+that start a declaration, such as `record` and `trait`. Like them, it is
+offered wherever names are, not only where a declaration can start.
 
 A completion does not wait for the program to be analysed. The locals, a
 value's members and the module's names come from a probe: the open file's
@@ -3518,9 +3542,10 @@ lines is sent once per line. A file whose program never checked gets only the le
 that does not lex gets those before its first error. The names in an import path (its `..` and `/` are
 operators), a module alias where it is declared, the words `fixed`,
 `methods` and `concurrent`, and a trait requirement's parameters are not
-coloured. The contextual `first` block head and its `timeout` clause are
-coloured as keywords from their parsed spans; ordinary bindings with those
-names keep their resolved name's colour.
+coloured. The contextual `first` block head and its `timeout` clause, and the
+`test` that starts a test or a `test func`, are coloured as keywords from their
+parsed spans; ordinary bindings with those names keep their resolved name's
+colour.
 
 While a file's program fails to load or check, the server keeps answering from
 the last analysis of that program that checked, so editing a file does not

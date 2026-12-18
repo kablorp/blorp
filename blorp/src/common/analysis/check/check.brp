@@ -7,7 +7,13 @@ the first error.
 ---
 import:
     bool: and, or, not
-    ../../syntax/names: NameTable, is_synthesized_name, name_id, name_spelling
+    ../../syntax/names:
+        NameTable,
+        is_synthesized_name,
+        name_id,
+        name_number,
+        name_spelling,
+        name_spellings
     ../../syntax/source:
         ModuleId,
         ModuleKind(LibraryModule, TestModule),
@@ -32,12 +38,16 @@ import:
         COMPILER_SPAN,
         entry_function,
         internal_error,
+        is_for_tests,
         or_internal_error
     ../assemble:
         CompilationMode(TestSuiteBuild),
+        FileTest,
         ParsedBuiltinDeclaration,
         ParsedContents,
         ParsedProgram,
+        ProgramTests,
+        TestSource,
         parsed_contents
     ../ids:
         ConstantId,
@@ -53,6 +63,7 @@ import:
         inventory_constants,
         inventory_functions,
         inventory_records,
+        inventory_traits,
         inventory_unions,
         record_number,
         union_number,
@@ -354,6 +365,8 @@ private record AnalysisContents {
     -- editor offers.
     namespace: Namespace,
     root_is_test_file: Bool,
+    -- Assembly's record of the program's tests, shared, which an outline lists.
+    tests: Option[ProgramTests],
     -- The program's one spelling table, shared. It spells the namespace's
     -- names, and lexes an editor's text to the same ids.
     names: NameTable,
@@ -871,6 +884,7 @@ private pure func analyze_program(
             builtin_types = parsed.builtin_types,
             namespace = namespace,
             root_is_test_file = parsed.root_is_test_file(),
+            tests = parsed.tests,
             names = parsed.names,
             permissions = permission_summaries,
             mocked_targets = erased.mocked_targets
@@ -977,7 +991,7 @@ pure func unusable_without_probe(analysis: Analysis) -> List[FunctionId]:
             else:
                 contents.declarations
                     .inventory_functions()
-                    .filter(pure func(row): row.declaration.for_tests)
+                    .filter(pure func(row): row.declaration.is_for_tests())
                     .map(pure func(row) -> FunctionId: row.id)
 
 
@@ -1026,6 +1040,111 @@ pure func declarations(analysis: Analysis) -> List[Referent]:
                 contents.lambdas,
                 contents.constants
             )
+
+
+-- What an outline lists a declaration as.
+fixed union OutlineKind:
+    OutlinedFunction
+    OutlinedTestFunction
+    -- A test, with the purity written before its `test`.
+    OutlinedTest(Purity)
+    OutlinedRecord
+    OutlinedUnion
+    OutlinedTrait
+    OutlinedConstant
+
+
+-- A declaration in an editor's outline: the name it shows, which for a test is its
+-- description, and that name's span.
+record OutlineEntry {
+    name: String,
+    kind: OutlineKind,
+    span: Span
+}
+
+
+-- The tests `module` declares, in order: assembly's, which a test file alone has.
+private pure func module_tests(tests: Option[ProgramTests], module: ModuleId) -> List[FileTest]:
+    match tests:
+        Some(program):
+            match program.sources.find(
+                pure func(source: TestSource) -> Bool: source.module == module
+            ):
+                Some(source): source.tests
+                None: []
+        None:
+            []
+
+
+-- The declarations of `module` that an editor's outline lists, in source order:
+-- its functions, tests, records, unions, traits and constants, private ones too.
+-- Nothing inside a declaration is listed: no method of a trait or an
+-- implementation, no variant and no field, since no declaration's extent is
+-- recorded to hold them. A test is one of assembly's tests, listed by its
+-- description.
+pure func outline_entries(analysis: Analysis, module: ModuleId) -> List[OutlineEntry]:
+    match analysis:
+        Analysis.Underlying(contents):
+            inventory = contents.declarations
+            tests = contents.tests.module_tests(module)
+
+            var entries: List[OutlineEntry] = []
+            var named: List[(WrittenName, OutlineKind)] = []
+
+            for row in inventory.inventory_functions():
+                function = row.declaration
+
+                match (function.module == module, row.role):
+                    (True, FreeFunctionBody):
+                        written = function.function_name
+
+                        match tests.find(
+                            pure func(test: FileTest) -> Bool: test.function == written
+                        ):
+                            Some(test):
+                                entries = entries.append({
+                                    name = test.description,
+                                    kind = OutlinedTest(function.purity),
+                                    span = written.span
+                                })
+                            None:
+                                kind: OutlineKind = if function.is_for_tests():
+                                    OutlinedTestFunction
+                                else:
+                                    OutlinedFunction
+
+                                named = named.append((written, kind))
+                    _:
+                        void
+
+            for row in inventory.inventory_records():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.type_name, OutlinedRecord))
+
+            for row in inventory.inventory_unions():
+                if row.module == module:
+                    named = named.append((row.type_name, OutlinedUnion))
+
+            for row in inventory.inventory_traits():
+                if row.module == module:
+                    named = named.append((row.type_name, OutlinedTrait))
+
+            for row in inventory.inventory_constants():
+                if row.declaration.module == module:
+                    named = named.append((row.declaration.name, OutlinedConstant))
+
+            -- Read once: each read copies the table. The table issued every id it
+            -- holds, so each name spells.
+            spellings = contents.names.name_spellings()
+
+            for (name, kind) in named:
+                match spellings.get(name.id.name_number()):
+                    Some(spelled):
+                        entries = entries.append({ name = spelled, kind = kind, span = name.span })
+                    None:
+                        void
+
+            entries.sort_by(pure func(entry: OutlineEntry) -> Int: entry.span.start)
 
 
 -- The retained source declarations an editor traverses; no checked facts are
@@ -1114,7 +1233,7 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
                     contents.names
                         .name_spelling(row.declaration.function_name.id)
                         .and_then(pure func(name: String) -> Option[FunctionHover]:
-                            declared: String = if row.declaration.for_tests:
+                            declared: String = if row.declaration.is_for_tests():
                                 "test func ${name}"
                             else:
                                 "func ${name}"
