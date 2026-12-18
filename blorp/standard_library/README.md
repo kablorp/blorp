@@ -1779,8 +1779,7 @@ Anything else strict RFC 9112 refuses is refused.
 `Limits` sets how far the reader goes: `method_bytes` (501), `target_bytes` (414),
 `header_section_bytes` (431; it counts the empty line before the request line, and
 each trailer section), `header_fields` (431: the fields in one header, trailer or
-interim section, 100 by default, which a client's responses must keep to as well; 0
-allows none), `body_bytes` (413; 0 allows no content) and
+interim section, 100 by default; 0 allows none), `body_bytes` (413; 0 allows no content) and
 `chunk_line_bytes` (400: a chunk's size digits and extensions together, up to the
 CR; 1,024 by default). `DEFAULT_LIMITS` allows a request line of 8,000 bytes, a 16
 KiB header section of 100 fields and 1 MiB of content; change one limit with
@@ -2188,8 +2187,8 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   than `max_body_bytes` is `ResponseTooLarge`; a hostile server cannot make the client
   hold more. The client never asks for compression.
 - **Headers** may take 64 KiB, with the status line and any interim responses, and the
-  fields after a chunked body 16 KiB. More is `InvalidResponse`. Neither limit can be
-  changed.
+  fields after a chunked body 16 KiB, with at most 100 fields in a section. More is
+  `ResponseHeadersTooLarge`. These limits cannot be changed.
 - **`https` is TLS 1.3, written in Blorp. No one outside the project has audited it.**
   Until someone has, do not use it for passwords, payments or anything else whose
   exposure would cost you. Plain `http` does not use it.

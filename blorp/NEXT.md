@@ -587,10 +587,10 @@ done.
     stage 1 of [`TLS_PLAN.md`](TLS_PLAN.md), TLS 1.3 in Blorp, with macOS as the judge
     of certificates; and stage 2, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md), with
     Blorp as the judge on Linux.
+    Landing 6 (2026-12-18): a head or trailers past the client's limits is
+    `ResponseHeadersTooLarge`, not an `InvalidResponse` that asked for a larger limit.
   - **Next:** stage 3, AES and P-256, which needs a plan of its own. Left from landing 4:
-    `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second;
-    and the refusal of a reply whose head passes the client's 64 KiB, which tells the
-    program to raise `header_section_bytes`, a limit the client does not offer.
+    `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

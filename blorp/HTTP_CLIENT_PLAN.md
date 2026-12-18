@@ -576,6 +576,7 @@ never holds a bad one. Its `None` does not say which pair was bad.
 | 3 | No copy of a carried `var` that nothing reads after the loop (HC5). Done 2026-12-14; landing 4's loop must leave by `break` to gain from it (`NETWORKING_PLAN.md`, "N5's results") | its own brief |
 | 4 | `network/_reading` and `network/http_client`, and the README | +600, raised to +650 for what the review found (memory kept past the limit, a cut-off reply read as whole); built +648, counting the 102 lines `http_server` gave up |
 | 5 | HTTPS on macOS, through Secure Transport. Dropped | [`TLS_PLAN.md`](TLS_PLAN.md) replaces it |
+| 6 | `ResponseHeadersTooLarge` (2026-12-18): a head or trailers past the client's limits, which `InvalidResponse` called invalid HTTP/1.1 with advice to raise a limit the client does not offer. `NETWORKING_PLAN.md`'s N5c had given the client a count of 100 fields a section, Python's `http.client`'s too | +10 (+20); built +9, tests +16. One review: the name, first `ResponseFieldsTooLarge`, and the message now say what a program can and cannot do |
 
 After `blorp format`, the spike measured +326 for landing 1 without the split
 or HC6, 195 for `dns.brp`, and 585 for landing 4's two modules, before
