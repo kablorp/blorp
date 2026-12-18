@@ -17,7 +17,15 @@ import:
         declarations,
         function_hover,
         name_uses
-    ../common/analysis/check/name_uses: NameUse, Referent(FunctionReferent, PermissionReferent)
+    ../common/analysis/check/name_uses:
+        NameUse,
+        Referent(
+            ConstantReferent,
+            FunctionReferent,
+            PermissionReferent,
+            TraitReferent,
+            TypeReferent
+        )
     ../common/analysis/check/permissions: FunctionPermissionSummary
     ../common/analysis/check/render: render_failure
     ../common/analysis/load/load:
@@ -33,6 +41,10 @@ import:
         embedded_package_text,
         library_relative_path,
         package_relative_path
+    ../common/syntax/documentation: WrittenDeclaration, module_documentation
+    ../common/syntax/lex: lex
+    ../common/syntax/names: PROGRAM_NAMES
+    ../common/syntax/parse: module_contents, parse_module
     ../common/syntax/permissions: permission_name, permission_set_names
     ../common/syntax/positions:
         LineIndex,
@@ -953,7 +965,7 @@ private pure func served(
         HoverQuery(at):
             match named_at(at):
                 Some(name):
-                    match analysis.hover_markdown(name.referent):
+                    match analysis.hover_markdown(sources, name.referent):
                         Some(markdown):
                             shown: Option[Span] = match root.map:
                                 Some(map): map.current_span(name.span)
@@ -1104,37 +1116,109 @@ private pure func format_permission_list(names: List[String]) -> String:
         .join(", ")
 
 
-private pure func hover_markdown(analysis: Analysis, referent: Referent) -> Option[String]:
-    match referent:
-        FunctionReferent(id):
-            analysis
-                .function_hover(id)
-                .map(pure func(info: FunctionHover) -> String:
-                    match info:
-                        PureFunctionHover(declared):
-                            "`pure ${declared}`\n\nPure — requires no permissions."
-                        UnreachedImpureHover(declared):
-                            "`${declared}`\n\nImpure function (permissions inferred when called)."
-                        ImpureFunctionHover(declared, summary):
-                            direct_names = summary.direct.permission_set_names()
-                            allow_names = summary.internal_allows.permission_set_names()
+-- A declaration as its module wrote it, its documentation, then what analysis
+-- knows about it.
+private pure func hover_markdown(
+    analysis: Analysis,
+    sources: SourceInputs,
+    referent: Referent
+) -> Option[String]:
+    written = analysis.written_declaration(sources, referent)
 
-                            direct_line: String = if direct_names.is_empty():
-                                "Requires no ambient permissions."
-                            else if direct_names.length() == 1:
-                                "Requires permission: ${direct_names.format_permission_list()}"
-                            else:
-                                "Requires permissions: ${direct_names.format_permission_list()}"
+    shown: List[String] = match written:
+        Some(row):
+            header = "```blorp\n${row.header}\n```"
 
-                            if allow_names.is_empty():
-                                "`${declared}`\n\n${direct_line}"
-                            else:
-                                "`${declared}`\n\n${direct_line}\n\nUses `allow`: ${allow_names.format_permission_list()}"
-                )
-        PermissionReferent(permission):
-            Some("Permission `${permission.permission_name()}`")
+            match row.documentation:
+                Some(text): [header, text]
+                None: [header]
+        None:
+            []
+
+    parts = shown.concat(analysis.hover_facts(referent, written.is_none()))
+
+    if parts.is_empty():
+        None
+    else:
+        Some(parts.join("\n\n"))
+
+
+-- The module-level declaration `referent` names, from the text the analysis
+-- read: compilation keeps no documentation, so hover parses that one module
+-- again. A method in an `implements` block has no declaration of its own. The
+-- analysis read the module, so it lexes and parses; if it ever did not, hover
+-- would still show the facts below, named.
+private pure func written_declaration(
+    analysis: Analysis,
+    sources: SourceInputs,
+    referent: Referent
+) -> Option[WrittenDeclaration]:
+    declared: Option[Span] = match referent:
+        FunctionReferent(_) | ConstantReferent(_) | TypeReferent(_) | TraitReferent(_):
+            analysis.declaration_span(referent)
         _:
             None
+
+    span ?= declared
+    module ?= span.source.source_module()
+    file ?= sources.modules.get(module.module_number())
+
+    match lex(span.source, file.contents, PROGRAM_NAMES.names):
+        Ok(lexed):
+            match lexed.parse_module(module):
+                Ok(parsed):
+                    lexed
+                        .module_documentation(parsed.module_contents()).declarations
+                        .find(pure func(row: WrittenDeclaration) -> Bool: row.name.span == span)
+                Err(_):
+                    None
+        Err(_):
+            None
+
+
+-- What analysis knows about `referent`. A function is named here only when
+-- `named`: a written declaration names it otherwise.
+private pure func hover_facts(analysis: Analysis, referent: Referent, named: Bool) -> List[String]:
+    match referent:
+        FunctionReferent(id):
+            match analysis.function_hover(id):
+                Some(info):
+                    (declared, facts) = info.function_facts()
+
+                    if named:
+                        ["`${declared}`"].concat(facts)
+                    else:
+                        facts
+                None:
+                    []
+        PermissionReferent(permission):
+            ["Permission `${permission.permission_name()}`"]
+        _:
+            []
+
+
+-- How a function is declared, and its purity and permissions.
+private pure func function_facts(info: FunctionHover) -> (String, List[String]):
+    match info:
+        PureFunctionHover(declared):
+            ("pure ${declared}", ["Pure — requires no permissions."])
+        UnreachedImpureHover(declared):
+            (declared, ["Impure function (permissions inferred when called)."])
+        ImpureFunctionHover(declared, summary):
+            direct_names = summary.direct.permission_set_names()
+            allow_names = summary.internal_allows.permission_set_names()
+
+            direct_line: String = if direct_names.is_empty():
+                "Requires no ambient permissions."
+            else if direct_names.length() == 1:
+                "Requires permission: ${direct_names.format_permission_list()}"
+            else:
+                "Requires permissions: ${direct_names.format_permission_list()}"
+
+            if allow_names.is_empty():
+                (declared, [direct_line])
+            else:
+                (declared, [direct_line, "Uses `allow`: ${allow_names.format_permission_list()}"])
 
 
 -- The `semanticTokens/full` result for a document's text.

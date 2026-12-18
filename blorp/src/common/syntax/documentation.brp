@@ -1,0 +1,248 @@
+---
+What each documentation block describes, found by position in the lexer's and
+the parser's output. Compilation never reads documentation, so only a reader
+that asks runs this: the language server's hover.
+---
+import:
+    bool: and
+    dict: Dict methods, empty
+    list: List methods
+    string: String methods
+    ./parse: ParsedModuleContents
+    ./syntax:
+        Keyword(ImportKeyword),
+        LexedProgram,
+        ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
+        ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        ParsedTypeParameter,
+        Span,
+        Symbol(Newline, RightBracket),
+        Token,
+        TokenKind(KeywordToken, SymbolToken),
+        WrittenName,
+        type_span
+
+
+-- A named declaration at module level, as its module wrote it.
+record WrittenDeclaration {
+    name: WrittenName,
+    -- From its first token after any annotation: a function up to its result
+    -- type, a constant without its value, a type without its members.
+    header: String,
+    documentation: Option[String]
+}
+
+
+record ModuleDocumentation {
+    -- What the module says about itself.
+    module_text: Option[String],
+    -- In written order.
+    declarations: List[WrittenDeclaration],
+    -- The blocks that describe nothing.
+    unattached: List[Span]
+}
+
+
+-- A declaration's first byte, which its block sits directly above, and the
+-- bytes of its header. The header starts there too, except below an
+-- annotation.
+private record DeclarationPlace {
+    start: Int,
+    header_start: Int,
+    header_end: Int,
+    name: WrittenName
+}
+
+
+private pure func placed(first_token: Span, header_end: Int, name: WrittenName) -> DeclarationPlace:
+    {
+        start = first_token.start,
+        header_start = first_token.start,
+        header_end = header_end,
+        name = name
+    }
+
+
+-- The text between a block's fences. Every span here comes from lexing
+-- `source`, so each slice is in range and never empty for want of one.
+private pure func block_text(source: String, block: Span) -> String:
+    lines = source
+        .byte_slice(block.start, block.end)
+        .get_or("")
+        .split("\n")
+
+    lines
+        .take(lines.length() - 1)
+        .drop(1)
+        .join("\n")
+
+
+-- A declaration's block is the one whose closing fence is on the line above
+-- its first token. The first block of a file, with only comments above it,
+-- describes the module when the line below it is `import:`, a blank line or
+-- a comment. Every other block describes nothing.
+pure func module_documentation(
+    lexed: LexedProgram,
+    contents: ParsedModuleContents
+) -> ModuleDocumentation:
+    source = lexed.source_text
+    var blocks: Dict[Int, Span] = empty()
+
+    -- A comment's span ends before its LF, so the line below starts one byte
+    -- later.
+    for comment in lexed.comments:
+        if comment.documentation:
+            blocks = blocks.set(comment.span.end + 1, comment.span)
+
+    var remaining = blocks
+    var declarations: List[WrittenDeclaration] = []
+
+    for place in contents.declaration_places(lexed.tokens):
+        remaining = remaining.remove(place.start)
+
+        declarations = declarations.append({
+            name = place.name,
+            header = source
+                .byte_slice(place.header_start, place.header_end)
+                .get_or(""),
+            documentation = blocks
+                .get(place.start)
+                .map(pure func(block: Span) -> String: source.block_text(block))
+        })
+
+    var module_text: Option[String] = None
+    var unattached: List[Span] = []
+
+    for block in remaining.values():
+        if and(module_text.is_none(), lexed.tokens.describes_the_module(block)):
+            module_text = Some(source.block_text(block))
+        else:
+            unattached = unattached.append(block)
+
+    { module_text = module_text, declarations = declarations, unattached = unattached }
+
+
+-- Whether `block` comes before any code, with `import:`, a blank line or a
+-- comment below it: a blank line or a comment has no token.
+private pure func describes_the_module(tokens: List[Token], block: Span) -> Bool:
+    match tokens.get(0):
+        Some(first):
+            if block.start > first.span.start:
+                False
+            else if first.span.start == block.end + 1:
+                match first.kind:
+                    KeywordToken(ImportKeyword): True
+                    _: False
+            else:
+                True
+        None:
+            True
+
+
+private pure func declaration_places(
+    contents: ParsedModuleContents,
+    tokens: List[Token]
+) -> List[DeclarationPlace]:
+    var places: List[DeclarationPlace] = []
+
+    for entry in contents.builtin_types:
+        (name, header_end) = match entry.kind:
+            IntegerBuiltin(name, _) | FloatBuiltin(name, _): (name, name.span.end)
+            StringBuiltin(name) | VoidBuiltin(name): (name, name.span.end)
+            ListBuiltin(name, element): (name, tokens.closing_bracket_end(element.span.end))
+
+        places = places.append(placed(entry.start, header_end, name))
+
+    for entry in contents.functions:
+        match entry:
+            FreeFunction(function):
+                place = placed(
+                    function.start,
+                    type_span(function.return_type).end,
+                    function.function_name
+                )
+
+                -- An annotation is on its own line, above what the header shows.
+                shown = match function.tail_annotation:
+                    Some(annotation):
+                        match tokens.token_from(annotation.end, is_code):
+                            Some(code): { place | header_start = code.span.start }
+                            None: place
+                    None:
+                        place
+
+                places = places.append(shown)
+            ImplementationGroup(_, _):
+                void
+
+    for entry in contents.traits:
+        header_end = match entry.supertraits.last():
+            Some(supertrait): type_span(supertrait).end
+            None: entry.type_name.span.end
+
+        places = places.append(placed(entry.start, header_end, entry.type_name))
+
+    for entry in contents.unions:
+        header_end = tokens.type_header_end(entry.type_name, entry.type_parameters)
+        places = places.append(placed(entry.start, header_end, entry.type_name))
+
+    for entry in contents.records:
+        header_end = tokens.type_header_end(entry.type_name, entry.type_parameters)
+        places = places.append(placed(entry.start, header_end, entry.type_name))
+
+    for entry in contents.constants:
+        places = places.append(placed(entry.start, type_span(entry.type_name).end, entry.name))
+
+    places.sort_by(pure func(place: DeclarationPlace) -> Int: place.start)
+
+
+-- Where a record's or a union's header ends: after its name, or after the
+-- bracket that closes its type parameters.
+private pure func type_header_end(
+    tokens: List[Token],
+    name: WrittenName,
+    parameters: List[ParsedTypeParameter]
+) -> Int:
+    match parameters.last():
+        Some(last):
+            -- The search starts after the bounds, which may hold brackets.
+            after = match last.bounds.last():
+                Some(bound): type_span(bound).end
+                None: last.name.span.end
+
+            tokens.closing_bracket_end(after)
+        None:
+            name.span.end
+
+
+-- The first token at or after `offset` that `wanted` accepts. Only generic
+-- types and annotated functions search, a few in a module at most, and each
+-- search stops at its token: less work than parsing the module took.
+private pure func token_from(
+    tokens: List[Token],
+    offset: Int,
+    wanted: pure (TokenKind) -> Bool
+) -> Option[Token]:
+    tokens.find(
+        pure func(token: Token) -> Bool: and(token.span.start >= offset, wanted(token.kind))
+    )
+
+
+-- The end of the `]` after `offset`. The parser accepted the type parameters
+-- before it, so the bracket is there.
+private pure func closing_bracket_end(tokens: List[Token], offset: Int) -> Int:
+    closing = tokens.token_from(offset, pure func(kind: TokenKind) -> Bool:
+        match kind:
+            SymbolToken(RightBracket): True
+            _: False
+    )
+
+    match closing:
+        Some(token): token.span.end
+        None: offset
+
+
+private pure func is_code(kind: TokenKind) -> Bool:
+    match kind:
+        SymbolToken(Newline): False
+        _: True

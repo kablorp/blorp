@@ -8,6 +8,14 @@ done.
 
 ## Workstreams
 
+- **Documentation:** [`DOCUMENTATION_PLAN.md`](DOCUMENTATION_PLAN.md).
+  - **Status:** proposed on 2026-12-17, with a spike of landing 1; Keith
+    settled seven choices, among them `README.md` as a folder's page and
+    LLM-written descriptions as ordinary documentation.
+  - **Next:** land landing 1 (hover shows each declaration and its
+    documentation), built on `claude/documentation-plan` in 333 lines against
+    a ceiling Keith raised to 335; then landing 2, `blorp doc`.
+
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
     - The design: `concurrent:` and `first:` blocks on virtual threads, with

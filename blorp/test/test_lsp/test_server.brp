@@ -15,6 +15,10 @@ import:
         LibrarySource(EmbeddedLibrary),
         PackagesSource(EmbeddedPackages, PackagesDirectory),
         library_layout
+    ../../src/common/syntax/documentation: WrittenDeclaration, module_documentation
+    ../../src/common/syntax/lex: lex
+    ../../src/common/syntax/names: PROGRAM_NAMES
+    ../../src/common/syntax/parse: module_contents, parse_module
     ../../src/common/syntax/source:
         ModuleKind(
             UserModule,
@@ -26,7 +30,8 @@ import:
         ModuleSource,
         SourceFile,
         module_id,
-        module_source
+        module_source,
+        ROOT_MODULE_ID
     ../../src/common/syntax/syntax: Diagnostic, Span, COMPILER_SPAN, diagnostic, internal_error
     ../../src/lsp/completion: probe_hole, probe_outcome
     ../../src/lsp/protocol: file_uri, library_uri, package_uri
@@ -3255,9 +3260,11 @@ func test_hover_reports_function_trait_method_and_permission_info() -> Bool:
         on_permission = ready.hover_at(42, 12)
         on_local = ready.hover_at(41, 4)
 
-        expected_print_json = result_reply(
-            9,
-            "{\"contents\":{\"kind\":\"markdown\",\"value\":\"`func print`\\n\\nRequires permission: `Console`\"},\"range\":{\"start\":{\"line\":43,\"character\":8},\"end\":{\"line\":43,\"character\":13}}}"
+        print_shown = and(
+            on_print.has_text("\"value\":\"```blorp\\nfunc print("),
+            on_print.has_text(
+                "\\n\\nRequires permission: `Console`\"},\"range\":{\"start\":{\"line\":43,\"character\":8},\"end\":{\"line\":43,\"character\":13}}}"
+            )
         )
 
         no_def = ready.definition_at(42, 12) == [result_reply(7, "null")]
@@ -3280,29 +3287,34 @@ func test_hover_reports_function_trait_method_and_permission_info() -> Bool:
             and(
                 and(
                     and(
-                        on_print == expected_print_json,
+                        print_shown,
                         on_multi.has_text(
-                            "`func multi`\\n\\nRequires permissions: `Console`, `Environment`"
+                            "```blorp\\nfunc multi() -> Void\\n```\\n\\nRequires permissions: `Console`, `Environment`\""
                         )
                     ),
                     and(
                         on_mixed.has_text(
-                            "`func mixed`\\n\\nRequires permission: `Environment`\\n\\nUses `allow`: `Console`"
+                            "```blorp\\nfunc mixed() -> Void\\n```\\n\\nRequires permission: `Environment`\\n\\nUses `allow`: `Console`\""
                         ),
                         on_main.has_text(
-                            "`func main`\\n\\nRequires no ambient permissions.\\n\\nUses `allow`: `Console`, `Environment`"
+                            "```blorp\\nfunc main() -> Int\\n```\\n\\nRequires no ambient permissions.\\n\\nUses `allow`: `Console`, `Environment`\""
                         )
                     )
                 ),
                 and(
                     and(
-                        on_pure.has_text("`pure func twice`\\n\\nPure — requires no permissions."),
+                        on_pure.has_text(
+                            "```blorp\\npure func twice(n: Int) -> Int\\n```\\n\\nPure — requires no permissions.\""
+                        ),
                         and(
-                            on_unreached.has_text(
-                                "`func read_text`\\n\\nImpure function (permissions inferred when called)."
+                            and(
+                                on_unreached.has_text("\"value\":\"```blorp\\nfunc read_text("),
+                                on_unreached.has_text(
+                                    "\\n\\nImpure function (permissions inferred when called).\""
+                                )
                             ),
                             on_unreached_builtin.has_text(
-                                "`func print_error`\\n\\nImpure function (permissions inferred when called)."
+                                "\"value\":\"```blorp\\nfunc print_error("
                             )
                         )
                     ),
@@ -3320,6 +3332,142 @@ func test_hover_reports_function_trait_method_and_permission_info() -> Bool:
                             on_permission.has_text("Permission `Console`"),
                             and(on_local == result_reply(9, "null"), and(no_def, no_refs))
                         )
+                    )
+                )
+            )
+        )
+    )
+
+
+private DOCUMENTED_PROGRAM: String =
+    |import:
+    |    console/output: print
+    |
+    |
+    |---
+    |A label for a value.
+    |---
+    |record Tag {
+    |    label: String
+    |}
+    |
+    |
+    |---
+    |How many tags fit.
+    |---
+    |LIMIT: Int = 3
+    |
+    |
+    |---
+    |What has a size.
+    |---
+    |trait Sized:
+    |    pure func size(value: Self) -> Int
+    |
+    |
+    |---
+    |Doubles `n`.
+    |---
+    |pure func twice(n: Int) -> Int:
+    |    n * 2
+    |
+    |
+    |pure func plain(n: Int) -> Int:
+    |    n
+    |
+    |
+    |implements Stringable for Tag:
+    |    pure func to_string(value: Self) -> String:
+    |        value.label
+    |
+    |
+    |implements Sized for Tag:
+    |    pure func size(value: Self) -> Int:
+    |        1
+    |
+    |
+    |func main() -> Int:
+    |    tag: Tag = { label = "x" }
+    |    allow Console:
+    |        print(tag.to_string())
+    |    twice(plain(LIMIT))
+
+
+-- The hover's markdown as the reply's JSON writes it, to its closing quote.
+private pure func shows(reply: String, markdown: String) -> Bool:
+    reply.has_text("\"value\":\"${markdown.escaped()}\"")
+
+
+-- `print`'s declaration as the embedded library writes it, found by its name.
+private pure func written_print() -> Option[WrittenDeclaration]:
+    text ?= embedded_library_file("console/output.brp")
+
+    match lex(module_source(ROOT_MODULE_ID), text, PROGRAM_NAMES.names):
+        Ok(lexed):
+            match lexed.parse_module(ROOT_MODULE_ID):
+                Ok(parsed):
+                    lexed
+                        .module_documentation(parsed.module_contents()).declarations
+                        .find(pure func(row: WrittenDeclaration) -> Bool:
+                            text.byte_slice(row.name.span.start, row.name.span.end) == Some("print")
+                        )
+                Err(_):
+                    None
+        Err(_):
+            None
+
+
+-- Hover shows a declaration as written, then its documentation, then what
+-- analysis knows. A method in an `implements` block has no declaration of its
+-- own, so the facts name it.
+func test_hover_shows_each_declaration_and_its_documentation() -> Bool:
+    loading(func(server: Server) -> Bool:
+        ready = server.navigating(DOCUMENTED_PROGRAM)
+        pure_line = "Pure — requires no permissions."
+
+        on_library = match written_print():
+            Some(row):
+                match row.documentation:
+                    Some(documentation):
+                        ready
+                            .hover_at(49, 9)
+                            .shows(
+                                "```blorp\n${row.header}\n```\n\n${documentation}\n\nRequires permission: `Console`"
+                            )
+                    None:
+                        False
+            None:
+                False
+
+        and(
+            and(
+                ready
+                    .hover_at(47, 10)
+                    .shows("```blorp\nrecord Tag\n```\n\nA label for a value."),
+                ready
+                    .hover_at(50, 17)
+                    .shows("```blorp\nLIMIT: Int\n```\n\nHow many tags fit.")
+            ),
+            and(
+                and(
+                    ready
+                        .hover_at(50, 5)
+                        .shows(
+                            "```blorp\npure func twice(n: Int) -> Int\n```\n\nDoubles `n`.\n\n${pure_line}"
+                        ),
+                    ready
+                        .hover_at(50, 11)
+                        .shows("```blorp\npure func plain(n: Int) -> Int\n```\n\n${pure_line}")
+                ),
+                and(
+                    ready
+                        .hover_at(37, 15)
+                        .shows("`pure func to_string`\n\n${pure_line}"),
+                    and(
+                        on_library,
+                        ready
+                            .hover_at(41, 12)
+                            .shows("```blorp\ntrait Sized\n```\n\nWhat has a size.")
                     )
                 )
             )
@@ -3357,7 +3505,7 @@ func test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_f
 
         and(
             and(
-                unchanged_line.has_text("`func print`\\n\\nRequires permission: `Console`"),
+                unchanged_line.has_text("\\n\\nRequires permission: `Console`\""),
                 changed_line == result_reply(9, "null")
             ),
             and(
@@ -3891,6 +4039,10 @@ TESTS: TestSuite = {
         (
             "hover reports function, trait method, and permission info",
             test_hover_reports_function_trait_method_and_permission_info
+        ),
+        (
+            "hover shows each declaration and its documentation",
+            test_hover_shows_each_declaration_and_its_documentation
         ),
         (
             "hover maps through a sealed analysis and returns null for unanalysed files",

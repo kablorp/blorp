@@ -246,6 +246,14 @@ the formatter's 100-column width count Unicode scalar values (1-based for
 diagnostics), while LSP wire positions count 0-based UTF-8 bytes when negotiated
 and UTF-16 code units otherwise.
 
+A documentation block describes the declaration whose first token, such as
+`private`, `pure` or an annotation, is on the line directly below its closing
+fence. The first block of a file, with only comments above it, describes the
+module when the line below it is `import:`, a blank line or a comment, so a
+module with no imports leaves a blank line under its block. Any other block,
+such as one above `implements` or `test`, describes nothing. Its text is
+Markdown, shown as written.
+
 An expression stays on one line, except that a line break inside an open
 bracket continues it. A newline after an operator ends the expression, so wrap
 a long expression in parentheses. A method chain may continue on lines that
@@ -3275,12 +3283,17 @@ the root of a program: it gets the lexer's tokens and no diagnostics, no
 definitions, no references and no hover. Built-in permission names in `allow` and `disallow`
 headers have no declaration, so definition is `null` and references are `[]`.
 
-`textDocument/hover` shows markdown summaries for declared functions (purity,
-inferred required ambient permissions, and internal `allow` permissions) and
-built-in permission names (`Console`, `FileRead`, and so on). Unreached impure
-library imports report that their permissions are inferred when called rather
-than claiming none are required. On other names or whitespace, hover answers
-`null`.
+`textDocument/hover` shows markdown. On a function, constant, record, union,
+trait or built-in type declared at module level, it shows the declaration as
+written, from its first token after any annotation: a function up to its result
+type, a constant without its value, a type without its members. Then come the
+declaration's documentation block, if it has one, and, for a function, its
+purity, inferred required ambient permissions and internal `allow` permissions.
+A method in an `implements` block has no declaration of its own, so its hover
+names it instead (`pure func show`). Unreached impure library imports report
+that their permissions are inferred when called rather than claiming none are
+required. Built-in permission names (`Console`, `FileRead`, and so on) show
+what they are. On other names or whitespace, hover answers `null`.
 
 `initialize` announces `textDocument/completion` with `.` as its trigger
 character. The answer is one complete list that the editor filters as the word
