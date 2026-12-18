@@ -73,12 +73,14 @@ explain, is 4, a fault in `blorp`. With several directories the status is the
 highest. Ctrl-C ends `blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the
 directories that follow, and the total.
 
-`blorp doc [--private] [--library-root DIRECTORY] [--packages-root DIRECTORY] [NAME ...]`
+`blorp doc [--private] [--check] [--undocumented] [--library-root DIRECTORY] [--packages-root DIRECTORY] [NAME ...]`
 prints the documentation of the library, packages and your own code as Markdown
-([Documentation](#documentation)). A usage error, such as a name that is not
-there, is 2; a module of yours that cannot be read is 3, and one that does not
-parse is 1, with its diagnostic. Every NAME is shown, and the status is the
-highest any of them had.
+([Documentation](#documentation)). `--check` and `--undocumented` print no page:
+they report, as diagnostics, blocks that describe nothing and what has no
+documentation, and exit 1 when they report something. A usage error, such as a
+name that is not there, is 2; a module of yours that cannot be read is 3, and
+one that does not parse is 1, with its diagnostic. Every NAME is shown, and the
+status is the highest any of them had.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
@@ -218,6 +220,8 @@ blorp/build/blorp doc url                               # a library module: its 
 blorp/build/blorp doc url.to_url                        # one declaration
 blorp/build/blorp doc ./src/orders/pricing              # your module; ./src/orders/pricing.brp also works
 blorp/build/blorp doc --private ./src/orders/pricing    # with its private declarations
+blorp/build/blorp doc --check ./src                     # blocks below src/ that describe nothing
+blorp/build/blorp doc --undocumented                    # what in this directory has no documentation
 ```
 
 Each module is lexed and parsed on its own, so a program that does not
@@ -228,6 +232,13 @@ members are documented. Without `--private`, a union leaves out the variants
 other modules cannot see. A library name that is not there names the modules
 that declare it (`blorp doc parse_int` suggests `blorp doc string.parse_int`),
 and a path written without `./` is shown with it.
+
+`--check` reports each block that describes nothing, with help that names the
+declaration when only blank lines separate them, the likeliest slip.
+`--undocumented` lists each module and public declaration with no block, a
+work list for a person or an LLM; `--private` adds private declarations. Both
+read whole modules, every module below a folder, and with no NAME the current
+directory, as `blorp format` does.
 
 Writing documentation:
 
@@ -277,7 +288,9 @@ are non-ASCII bytes outside String literals, comments and documentation blocks.
 `--` starts a comment that runs to the end of the line, except directly after
 a value (a name, a literal, `void`, `)`, `]` or `}`), where it is rejected so
 that `a--1` never reads as `a` and a comment. A line holding only `---` at
-column 1 opens a documentation block, which the next such line closes. Comments
+column 1 opens a documentation block, which the next such line closes. A comment
+that is exactly `---` and then text, as Lua and Haskell write documentation, is
+rejected: write `--` for a comment, or put `---` alone on its line. Comments
 and documentation blocks accept valid UTF-8 scalars except C1 controls
 (`U+0080..U+009F`, including `U+0085`), Unicode line and paragraph separators
 (`U+2028`, `U+2029`), and Unicode 16.0 format characters (General Category `Cf`,
@@ -293,8 +306,8 @@ A documentation block describes the declaration whose first token, such as
 fence. The first block of a file, with only comments above it, describes the
 module when the line below it is `import:`, a blank line or a comment, so a
 module with no imports leaves a blank line under its block. Any other block,
-such as one above `implements` or `test`, describes nothing. Its text is
-Markdown, shown as written.
+such as one above `implements` or `test`, describes nothing, and
+`blorp doc --check` reports it. Its text is Markdown, shown as written.
 
 An expression stays on one line, except that a line break inside an open
 bracket continues it. A newline after an operator ends the expression, so wrap

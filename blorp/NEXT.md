@@ -14,9 +14,11 @@ done.
     ordinary documentation. Landing 1 (hover shows each declaration and its
     documentation) landed as `ff965b13f`. Landing 2 (`blorp doc`, types
     shown whole, library module text) landed on 2026-12-17 in 764 lines,
-    against a ceiling Keith raised from 450 to 765.
-  - **Next:** landing 3, `blorp doc --check` and `--undocumented`, and
-    `--- text` as a lexer error (settled choice 11); ceiling 150.
+    against a ceiling Keith raised from 450 to 765. Landing 3 (`blorp doc
+    --check` and `--undocumented`, and `--- text` as a lexer error) landed
+    on 2026-12-18 in 189 lines, against a ceiling Keith raised from 150 to
+    190.
+  - **Next:** landing 4, `blorp doc --json`.
 
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.

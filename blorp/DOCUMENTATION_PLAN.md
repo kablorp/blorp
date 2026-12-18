@@ -2,7 +2,8 @@
 
 Status: proposed on 2026-12-17, against main `a88134b29`. "Settled" holds
 Keith's choices. Landing 1 landed as `ff965b13f` on 2026-12-17 (see "Landing 1
-results"), and landing 2 on 2026-12-17 (see "Landing 2 results").
+results"), and landing 2 as `4e760dc76` the same day (see "Landing 2
+results"). Landing 3 landed on 2026-12-18 (see "Landing 3 results").
 
 ## Problem
 
@@ -277,13 +278,16 @@ help: for the file in this directory, write blorp doc ./src/orders/pricing
   declaration, the help says so: `remove the blank line between this block and
   final_price on line 12`, the likeliest slip;
 - in a block, a link with a path, such as `./pricing.brp#final_price`, with the
-  help `write #final_price`;
+  help `write #final_price` (landing 5: only its link finder knows what in a
+  block is a link, outside code spans, code blocks and escapes);
 - a link into code whose target does not exist (landing 5).
 
 `--undocumented` lists each public declaration and module with no
 documentation, a work list for a person or an LLM (`--private` adds private
 ones). `--check` covers every block. Both exit 1 when they report something,
-as `blorp format --check` does.
+as `blorp format --check` does. Both read whole modules: a library module, your
+file, every module below your folder, and with no NAME the current directory,
+as `blorp format` does; a declaration is a usage error.
 `--undocumented` today lists 104 public library
 declarations: 73 constants, such as HTTP's `GET` and the colours, 28 `decode_*`
 functions that are public only for their tests, and 3 others. Nothing runs it
@@ -520,7 +524,7 @@ changes there; the cost limits still hold.
 | --- | --- | --- |
 | 1 | Hover shows declarations and their documentation, types by their header | 335 (was 260); landed 333 |
 | 2 | `blorp doc`, types shown whole, library module text, README guidance | 765 (was 450); landed 764 |
-| 3 | `--check`, `--undocumented`, and settled 11 | 150 |
+| 3 | `--check`, `--undocumented`, and settled 11 | 190 (was 150); landed 189 |
 | 4 | `--json` | 150 |
 | 5 | Folder pages and checked links | set by its spike |
 
@@ -579,7 +583,7 @@ blorp/scripts/self-compile-cost a88134b29 HEAD --rounds 3
       `blorp doc src/main` suggests `./src/main`.
 - [x] Landing 2: `blorp doc` lists all 64 user-facing library modules, each
       with a description (and the `audio` package, 65 in all).
-- [ ] Landing 3: `blorp doc --check ./standard_library` exits 0; a fixture with
+- [x] Landing 3: `blorp doc --check ./standard_library` exits 0; a fixture with
       a block above `implements` exits 1 with its location.
 - [ ] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
 - [ ] Landing 5: a fixture README with a link to a renamed function exits 1
@@ -681,6 +685,66 @@ Built and landed on 2026-12-17, on top of `ff965b13f`.
   the diagnostics of library modules that do not parse; the CLI tests use a
   fixture library for the suggestion, and cover several names, `--private`
   and the status.
+
+## Landing 3 results
+
+Landed on 2026-12-18, built on top of `faba1ad5c`.
+
+- **What it does.** `blorp doc --check` reports each block that describes
+  nothing as a diagnostic at its opening fence, and names the declaration and
+  its line when only blank lines separate them. `--undocumented` lists the
+  module when it has no text and each public declaration with no block;
+  `--private` adds private ones. Both print no page, read whole modules (a
+  library module, your file, every module below your folder, and with no NAME
+  the current directory, as `blorp format` does), reject a declaration as a
+  usage error (2), and exit 1 when they report something. The lexer rejects a
+  comment that is exactly `---` and then text, wherever it starts, with
+  settled 11's message and help; `----` and an indented `---` alone stay
+  comments, and a fence that ends in CR still gets the line-ending error.
+- **Deferred to landing 5:** the report of a link with a path in a block. Only
+  landing 5's link finder knows what in a block is a link, outside code spans,
+  code blocks and escapes; a pattern here would be the heuristic the "Finding
+  links" risk rules out.
+- **The library.** `blorp doc --check ./standard_library` and `./src` exit 0.
+  `--undocumented ./standard_library` lists 104 declarations in user-facing
+  modules (73 constants, 28 `decode_*` functions and 3 others, as predicted)
+  and 242 items in internal `_` modules, whose headers stay `--` comments.
+- **Tests.** `test_doc_blocks.brp` 11 of 11, `test_documentation.brp` 16 of 16,
+  `test_doc_command.brp` 13 of 13, every lexer suite 208, `test_server.brp`
+  126, `test_tokens.brp` 16, `test_dependencies.brp` 15,
+  `test_command_line.brp` 52, the formatter's suites 100 and
+  `test_conformance.brp` 89 (`blorp/build/scratch/suites-l3*.log` in the
+  worktree); three new CLI cases: a folder, a file and the current directory
+  under `--check`, `--undocumented` with and without `--private`, and a
+  declaration as a usage error. `make -C blorp test-e2e-platform`: 1021 passed,
+  none failed (`e2e-platform-l3.log`, before the CR fix, which only the lexer
+  suites cover). Oracles: dropping the lexer rule, the declaration below a
+  block and `--private` in `--undocumented` at once failed exactly the four
+  tests that protect them (`oracle-l3.log`); the CR test fails on the commit
+  before its fix, as the review showed by hand.
+- **Cost** (`blorp/scripts/self-compile-cost faba1ad5c 8e520cc55 --rounds 3`,
+  on the final source, macOS arm64, samples in the worktree's
+  `blorp/build/self-compile-cost/faba1ad5c-8e520cc55/`): fixed-input
+  allocations 19,370,514 and peak heap 267,229,659 bytes, both +0.0000%,
+  instructions -0.01% (median of 3), C identical (`1e54d25e5d3a298c`); own
+  source allocations +0.15%, peak heap +0.13%, instructions +0.11%.
+- **Lines: 189 net against 190 (was 150)**: `doc_command.brp` +141, `documentation.brp`
+  +27, `lex.brp` +21, `source_walk.brp` 0; tests +269. The 150 was estimated
+  before the code. The first build was 254; folding the checks into the
+  existing show path, name-first boolean calls the formatter keeps on one
+  line, and fewer imports brought it to 186, and the review's CR fix added 3.
+  The review's growth audit found about 10 to 15 more lines that keep every
+  behaviour (the current-directory default moved into option parsing, a
+  declaration rejected before its file is read, no `Result[Int, Int]` in
+  `check_below`), so about 175. Cuts that drop behaviour: the help naming the
+  declaration below a block (about 30, with `UnattachedBlock`), folders and
+  the current directory (about 30). On 2026-12-18 Keith kept the behaviour
+  and raised the ceiling from 150 to 190.
+- **Review** (code-reviewer): no blockers, two should-fixes, both fixed: a
+  CRLF file that opened with a fence got the new error instead of the
+  line-ending one, and this record. Nits: a comment on `for_importers` in
+  `check_module` added; check and undocumented findings print grouped, not in
+  source order; the module's finding shares 1:1 with a declaration on line 1.
 
 ## Reviews
 

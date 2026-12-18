@@ -5,6 +5,7 @@ is lexed and parsed on its own, so code that does not type-check still has
 documentation.
 ---
 import:
+    bool: and, not
     files/entry: entry_kind
     files/read: ReadError, read_text
     path: Path, normalize, to_path
@@ -17,7 +18,7 @@ import:
         embedded_library_text,
         embedded_package_text
     ../common/cli/report: report_failure
-    ../common/cli/source_walk: report_unreadable, walk_sources
+    ../common/cli/source_walk: CURRENT_DIRECTORY, normalized_paths, report_unreadable, walk_sources
     ../common/cli/usage:
         EXIT_PATH,
         EXIT_USAGE,
@@ -32,14 +33,25 @@ import:
     ../common/syntax/lex: lex
     ../common/syntax/names: PROGRAM_NAMES
     ../common/syntax/parse: module_contents, parse_module
+    ../common/syntax/positions: line_index, line_of
     ../common/syntax/source: ModuleKind(UserModule), ROOT_MODULE_ID, SourceInputs, module_source
-    ../common/syntax/syntax: Diagnostic, LexFailure, singleton_diagnostic
+    ../common/syntax/syntax:
+        Diagnostic,
+        Diagnostics,
+        LexFailure,
+        Span,
+        WrittenName,
+        diagnostic,
+        singleton_diagnostic
 
 
 record DocRequest {
     names: List[String],
-    -- Whether private declarations and hidden variants are shown.
+    -- Whether private declarations and hidden variants are shown, or listed.
     with_private: Bool,
+    -- What --check and --undocumented report instead of pages.
+    check: Bool,
+    undocumented: Bool,
     library_root: Option[String],
     packages_root: Option[String]
 }
@@ -56,13 +68,17 @@ DOC_HELP: String =
     |  url.to_url                          one of its declarations
     |  ./src/orders/pricing                your module; ./src/orders/pricing.brp also works
     |  ./src/orders/pricing.final_price    one of your declarations
+    |  ./src/orders                        your folder, for --check and --undocumented
     |
-    |With no NAME it lists the modules of the library and packages. It reads each
-    |module on its own, so a program that does not type-check still has
+    |With no NAME it lists the modules of the library and packages; --check and
+    |--undocumented read the current directory, as blorp format does. It reads
+    |each module on its own, so a program that does not type-check still has
     |documentation.
     |
     |options:
     |  --private                 include private declarations
+    |  --check                   show nothing; report documentation that is wrong
+    |  --undocumented            show nothing; list what has no documentation
     |  --library-root DIRECTORY  use this standard library directory instead of the one
     |                            built into blorp
     |  --packages-root DIRECTORY use this first-party packages directory instead of the
@@ -82,6 +98,16 @@ private pure func read_doc_options(
                 Err(given_twice("--private"))
             else:
                 following.read_doc_options({ request | with_private = True })
+        ["--check", ...following]:
+            if request.check:
+                Err(given_twice("--check"))
+            else:
+                following.read_doc_options({ request | check = True })
+        ["--undocumented", ...following]:
+            if request.undocumented:
+                Err(given_twice("--undocumented"))
+            else:
+                following.read_doc_options({ request | undocumented = True })
         ["--library-root", ...following]:
             single_option_value("--library-root", "DIRECTORY", request.library_root, following).and_then(
                 pure func(root: String): following
@@ -105,6 +131,8 @@ pure func parse_doc(words: List[String]) -> Result[DocRequest, String]:
     words.read_doc_options({
         names = [],
         with_private = False,
+        check = False,
+        undocumented = False,
         library_root = None,
         packages_root = None
     })
@@ -120,6 +148,10 @@ union DocName:
 
 -- How a path of your own starts, as a relative import or an absolute path.
 private OWN_PATH_STARTS: List[String] = [".", "/"]
+
+
+private pure func is_own(written: String) -> Bool:
+    OWN_PATH_STARTS.any(pure func(start: String) -> Bool: written.starts_with(start))
 
 
 -- Your module's file in `folder`, or a usage error for a path, such as `./`,
@@ -143,7 +175,7 @@ private pure func own_module(
 
 -- A trailing `.brp` always means a file, never a declaration named `brp`.
 pure func doc_name(written: String) -> Result[DocName, String]:
-    if OWN_PATH_STARTS.any(pure func(start: String) -> Bool: written.starts_with(start)):
+    if written.is_own():
         parts = written.split("/")
 
         last = parts
@@ -198,15 +230,15 @@ pure func documented(
     })
 
 
-private pure func declared_name(module: DocumentedModule, row: WrittenDeclaration) -> String:
+private pure func spelled(module: DocumentedModule, name: WrittenName) -> String:
     module.text
-        .byte_slice(row.name.span.start, row.name.span.end)
+        .byte_slice(name.span.start, name.span.end)
         .get_or("")
 
 
 -- One declaration: its name, how it is written, and its documentation.
 pure func declaration_section(module: DocumentedModule, row: WrittenDeclaration) -> String:
-    shown = ["## ${module.name}.${module.declared_name(row)}", "```blorp\n${row.declaration}\n```"]
+    shown = ["## ${module.name}.${module.spelled(row.name)}", "```blorp\n${row.declaration}\n```"]
 
     match row.documentation:
         Some(text):
@@ -295,7 +327,7 @@ pure func module_or_declaration_page(
         Some(wanted):
             found = module.documentation.declarations.find(
                 pure func(row: WrittenDeclaration) -> Bool:
-                    (module.declared_name(row) == wanted).and(row.public.or(with_private))
+                    (module.spelled(row.name) == wanted).and(row.public.or(with_private))
             )
 
             found
@@ -306,6 +338,39 @@ pure func module_or_declaration_page(
                         "run blorp doc ${module.name} to list its declarations; --private adds private ones"
                     )
                 )
+
+
+-- What --check reports in a module: each block that describes nothing.
+pure func documentation_problems(module: DocumentedModule) -> List[Diagnostic]:
+    module.documentation.unattached.map(pure func(unattached) -> Diagnostic:
+        help = match unattached.declaration_below:
+            Some(name):
+                line = line_of(module.text.line_index(), name.span.start) + 1
+                "remove the blank lines between this block and `${module.spelled(name)}` on line ${line}"
+            None:
+                "put it directly above the declaration it describes, or write it as -- comments"
+
+        diagnostic(unattached.block, "this documentation block describes nothing", help)
+    )
+
+
+-- What --undocumented lists in a module: the module, then each declaration
+-- shown to its readers, that has no documentation.
+pure func undocumented(module: DocumentedModule, with_private: Bool) -> List[Diagnostic]:
+    var silent: List[Diagnostic] = []
+
+    if module.documentation.module_text.is_none():
+        top: Span = { source = module_source(ROOT_MODULE_ID), start = 0, end = 0 }
+        help = "start the file with a --- block whose first paragraph says what the module is for"
+        silent = [diagnostic(top, "the module has no documentation", help)]
+
+    for row in module.documentation.declarations:
+        if and(row.public.or(with_private), row.documentation.is_none()):
+            message = "`${module.spelled(row.name)}` has no documentation"
+            help = "write a --- block directly above it, saying what it is for"
+            silent = silent.append(diagnostic(row.name.span, message, help))
+
+    silent
 
 
 -- What a usage error about a library name that is not there suggests. A name
@@ -450,10 +515,11 @@ private func library_modules(request: DocRequest) -> Result[List[LibraryModule],
         (Err(status), _) | (_, Err(status)): Err(status)
 
 
--- Prints the diagnostic of a module that did not lex or parse.
-private func failed(path: String, text: String, error: Diagnostic) -> Int:
+-- Prints the diagnostics of the module read from `path`: why it did not lex or
+-- parse, or what --check and --undocumented found.
+private func reported(path: String, text: String, errors: Diagnostics) -> Int:
     sources: SourceInputs = { modules = [{ path = path, contents = text, role = UserModule }] }
-    sources.report_failure(error.singleton_diagnostic())
+    sources.report_failure(errors)
 
 
 -- Every library module documented, or the status after a failure.
@@ -466,7 +532,7 @@ private func documented_library(
     for entry in library:
         match documented(entry.name, entry.text, True):
             Ok(module): modules = modules.append(module)
-            Err(error): status = failed(entry.name, entry.text, error)
+            Err(error): status = reported(entry.name, entry.text, error.singleton_diagnostic())
 
     if status == 0:
         Ok(modules)
@@ -484,33 +550,77 @@ private func printed(page: Result[String, String]) -> Int:
             EXIT_USAGE
 
 
+private func exists(written: String) -> Bool:
+    match written.to_path():
+        Ok(path):
+            match entry_kind(path):
+                Ok(Some(_)): True
+                _: False
+        Err(_):
+            False
+
+
 -- Whether `written`, or its source file, names something in this directory.
 private func is_a_path_here(written: String) -> Bool:
-    var found = False
-
-    for candidate in [written, "${written}.${SOURCE_EXTENSION}"]:
-        match candidate.to_path():
-            Ok(path):
-                match entry_kind(path):
-                    Ok(Some(_)): found = True
-                    _: void
-            Err(_):
-                void
-
-    found
+    written
+        .exists()
+        .or("${written}.${SOURCE_EXTENSION}".exists())
 
 
--- Prints the page `declaration` names in the module `name`, read from `path`.
+-- Whether --check or --undocumented replaces the pages.
+private pure func checks(request: DocRequest) -> Bool:
+    request.check.or(request.undocumented)
+
+
+-- Reports what --check and --undocumented find in the module read from `path`.
+private func check_module(request: DocRequest, path: String, text: String) -> Int:
+    -- What blocks describe does not depend on what importers see.
+    match documented(path, text, False):
+        Err(error):
+            reported(path, text, error.singleton_diagnostic())
+        Ok(module):
+            var found: List[Diagnostic] = []
+
+            if request.check:
+                found = module.documentation_problems()
+
+            if request.undocumented:
+                found = found.concat(module.undocumented(request.with_private))
+
+            match found:
+                []:
+                    0
+                [first, ...remaining]:
+                    reported(path, text, { first = first, remaining = remaining })
+
+
+-- Prints the page `declaration` names in the module `name`, read from `path`,
+-- or what --check and --undocumented find in the whole module.
 private func show_module(
+    request: DocRequest,
     name: String,
     path: String,
     text: String,
-    declaration: Option[String],
-    with_private: Bool
+    declaration: Option[String]
 ) -> Int:
-    match documented(name, text, with_private.not()):
-        Ok(module): printed(module.module_or_declaration_page(declaration, with_private))
-        Err(error): failed(path, text, error)
+    match (request.checks(), declaration):
+        (False, _):
+            match documented(name, text, request.with_private.not()):
+                Ok(module):
+                    printed(module.module_or_declaration_page(declaration, request.with_private))
+                Err(error):
+                    reported(path, text, error.singleton_diagnostic())
+        (True, None):
+            request.check_module(path, text)
+        (True, Some(wanted)):
+            printed(
+                Err(
+                    error_message(
+                        "`${name}.${wanted}` names a declaration, but --check and --undocumented read whole modules",
+                        "name its module instead: ${name}"
+                    )
+                )
+            )
 
 
 -- Whether `entry` declares a public `name`. A module that does not parse
@@ -526,15 +636,15 @@ private pure func declares(entry: LibraryModule, name: String) -> Bool:
 
 
 private func show_library_name(
+    request: DocRequest,
     library: List[LibraryModule],
     written: String,
     module_name: String,
-    declaration: Option[String],
-    with_private: Bool
+    declaration: Option[String]
 ) -> Int:
     match library.find(pure func(entry: LibraryModule) -> Bool: entry.name == module_name):
         Some(entry):
-            show_module(entry.name, entry.name, entry.text, declaration, with_private)
+            request.show_module(entry.name, entry.name, entry.text, declaration)
         None:
             declared_in = library
                 .filter(pure func(entry: LibraryModule) -> Bool: entry.declares(written))
@@ -544,7 +654,7 @@ private func show_library_name(
             printed(Err(error_message("no library module is named `${written}`", help)))
 
 
-private func show_own_module(file: String, declaration: Option[String], with_private: Bool) -> Int:
+private func show_own_module(request: DocRequest, file: String, declaration: Option[String]) -> Int:
     name = file
         .strip_suffix(".${SOURCE_EXTENSION}")
         .get_or(file)
@@ -554,42 +664,73 @@ private func show_own_module(file: String, declaration: Option[String], with_pri
             printed(Err(usage))
         Ok(path):
             match path.read_text():
-                Ok(text): show_module(name, file, text, declaration, with_private)
+                Ok(text): request.show_module(name, file, text, declaration)
                 Err(error): file.could_not_read(error)
 
 
+-- Checks your file at `written`, or each one below your folder there, or
+-- gives the status after saying why it cannot.
+private func check_below(request: DocRequest, written: String) -> Result[Int, Int]:
+    roots ?= normalized_paths([written]).or_usage()
+    walk ?= walk_sources(roots, [], is_source).or_usage()
+    var status = walk.report_unreadable()
+
+    for path in walk.files:
+        checked = match path.read_text():
+            Ok(text): request.check_module(path.to_string(), text)
+            Err(error): could_not_read(path.to_string(), error)
+
+        status = status.max(checked)
+
+    Ok(status)
+
+
+-- One NAME's page. --check and --undocumented read every module below a folder
+-- of yours instead, or a file as it is written.
 private func show_name(request: DocRequest, library: List[LibraryModule], written: String) -> Int:
-    match doc_name(written):
-        Ok(LibraryName(module, declaration)):
-            library.show_library_name(written, module, declaration, request.with_private)
-        Ok(OwnModule(file, declaration)):
-            show_own_module(file, declaration, request.with_private)
-        Err(usage):
-            printed(Err(usage))
+    own_path_here = if and(request.checks(), written.is_own()):
+        written.exists()
+    else:
+        False
+
+    if own_path_here:
+        match request.check_below(written):
+            Ok(status) | Err(status): status
+    else:
+        match doc_name(written):
+            Ok(LibraryName(module, declaration)):
+                request.show_library_name(library, written, module, declaration)
+            Ok(OwnModule(file, declaration)):
+                request.show_own_module(file, declaration)
+            Err(usage):
+                printed(Err(usage))
 
 
 -- Each NAME's page, a blank line between pages; with no NAME, the library's
--- modules. Every NAME is shown whatever happens to the others, and the status
--- is the most severe any of them had.
+-- modules. --check and --undocumented show no page, and with no NAME read the
+-- current directory. Every NAME is read whatever happens to the others, and
+-- the status is the most severe any of them had.
 func doc_request(request: DocRequest) -> Int:
     match request.library_modules():
         Err(status):
             status
         Ok(library):
-            if request.names.is_empty():
+            if and(request.names.is_empty(), not(request.checks())):
                 match library.documented_library():
                     Ok(modules): printed(Ok(library_listing(modules)))
                     Err(status): status
             else:
+                written_names: List[String] = if request.names.is_empty():
+                    [CURRENT_DIRECTORY]
+                else:
+                    request.names
+
                 var status = 0
 
-                for (index, written) in request.names.enumerate():
-                    if index > 0:
+                for (index, written) in written_names.enumerate():
+                    if and(index > 0, not(request.checks())):
                         print("")
 
-                    shown = request.show_name(library, written)
-
-                    if shown > status:
-                        status = shown
+                    status = status.max(request.show_name(library, written))
 
                 status

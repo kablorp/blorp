@@ -1,15 +1,18 @@
 ---
 `blorp doc` from source text: how a NAME is read, what a module page and the
-library's listing show, what a usage error suggests, and that every library
-module users import says what it is for.
+library's listing show, what a usage error suggests, what --check and
+--undocumented report, and that every library module users import says what it
+is for.
 ---
 import:
     bool: and
     test: TestSuite
     ../../src/common/cli/usage: error_message
+    ../../src/common/syntax/syntax: Diagnostic
     ../../src/doc/doc_command:
         DocName(LibraryName, OwnModule),
         DocumentedModule,
+        documentation_problems,
         documented,
         doc_name,
         library_import_name,
@@ -17,7 +20,8 @@ import:
         missing_module_help,
         module_or_declaration_page,
         package_import_name,
-        parse_doc
+        parse_doc,
+        undocumented
     ../driver/file_access: read_file
     ../test_format/repository_sources: source_paths_under
 
@@ -252,21 +256,131 @@ func test_a_missing_module_suggests_where_the_name_is() -> Bool:
     )
 
 
+-- Each diagnostic as its bytes, message and help, one per line, or why the
+-- module did not parse.
+private pure func findings(
+    name: String,
+    text: String,
+    found: pure (DocumentedModule) -> List[Diagnostic]
+) -> String:
+    match documented(name, text, False):
+        Ok(module):
+            found(module)
+                .map(pure func(diagnostic: Diagnostic) -> String:
+                    "${diagnostic.span.start}:${diagnostic.span.end} ${diagnostic.message} | ${diagnostic.help}"
+                )
+                .join("\n")
+        Err(_):
+            "does not parse"
+
+
+private MISPLACED: String =
+    |---
+    |Tags.
+    |---
+    |
+    |
+    |record Tag {
+    |    label: String
+    |}
+    |
+    |
+    |---
+    |How a tag reads.
+    |---
+    |implements Stringable for Tag:
+    |    pure func to_string(value: Self) -> String:
+    |        value.label
+    |
+    |
+    |---
+    |Makes a tag.
+    |---
+    |
+    |
+    |pure func tag(label: String) -> Tag:
+    |    { label = label }
+    |
+
+
+-- A block that describes nothing is reported where it opens; when only blank
+-- lines separate it from a declaration, the help names that declaration.
+func test_check_reports_each_block_that_describes_nothing() -> Bool:
+    shows(
+        findings("tags", MISPLACED, documentation_problems),
+        "51:75 this documentation block describes nothing | put it directly above the declaration it describes, or write it as -- comments\n177:197 this documentation block describes nothing | remove the blank lines between this block and `tag` on line 24"
+    )
+
+
+-- The module and each declaration shown to its readers without documentation,
+-- private ones with --private.
+func test_undocumented_lists_what_has_no_documentation() -> Bool:
+    and(
+        and(
+            shows(
+                findings(
+                    "./pricing",
+                    PRICING,
+                    pure func(module: DocumentedModule): module.undocumented(False)
+                ),
+                "292:298 `Coupon` has no documentation | write a --- block directly above it, saying what it is for"
+            ),
+            shows(
+                findings(
+                    "./pricing",
+                    PRICING,
+                    pure func(module: DocumentedModule): module.undocumented(True)
+                ),
+                "246:253 `rounded` has no documentation | write a --- block directly above it, saying what it is for\n292:298 `Coupon` has no documentation | write a --- block directly above it, saying what it is for"
+            )
+        ),
+        shows(
+            findings(
+                "one",
+                "pure func one() -> Int:\n    1\n",
+                pure func(module: DocumentedModule): module.undocumented(False)
+            ),
+            "0:0 the module has no documentation | start the file with a --- block whose first paragraph says what the module is for\n10:13 `one` has no documentation | write a --- block directly above it, saying what it is for"
+        )
+    )
+
+
 func test_options_are_read_once_each() -> Bool:
     and(
         and(
-            (
-                parse_doc(["--private", "url"])
-                == Ok({
-                    names = ["url"],
-                    with_private = True,
-                    library_root = None,
-                    packages_root = None
-                })
+            and(
+                (
+                    parse_doc(["--private", "url"])
+                    == Ok({
+                        names = ["url"],
+                        with_private = True,
+                        check = False,
+                        undocumented = False,
+                        library_root = None,
+                        packages_root = None
+                    })
+                ),
+                (
+                    parse_doc(["--check", "--undocumented", "./src"])
+                    == Ok({
+                        names = ["./src"],
+                        with_private = False,
+                        check = True,
+                        undocumented = True,
+                        library_root = None,
+                        packages_root = None
+                    })
+                )
             ),
-            (
-                parse_doc(["--private", "--private"])
-                == Err(error_message("`--private` was given twice", "give `--private` once"))
+            and(
+                (
+                    parse_doc(["--private", "--private"])
+                    == Err(error_message("`--private` was given twice", "give `--private` once"))
+                ),
+                (
+                    parse_doc(["--check", "--check"])
+                    == Err(error_message("`--check` was given twice", "give `--check` once"))
+                )
             )
         ),
         and(
@@ -374,6 +488,14 @@ TESTS: TestSuite = {
             test_the_listing_shows_each_module_with_its_first_paragraph
         ),
         ("a module is named as an import names it", test_a_module_is_named_as_an_import_names_it),
+        (
+            "--check reports each block that describes nothing",
+            test_check_reports_each_block_that_describes_nothing
+        ),
+        (
+            "--undocumented lists what has no documentation",
+            test_undocumented_lists_what_has_no_documentation
+        ),
         (
             "a missing module suggests where the name is",
             test_a_missing_module_suggests_where_the_name_is
