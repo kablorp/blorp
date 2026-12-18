@@ -658,12 +658,14 @@ static void a_judging_leaves_at_its_deadline(void) {
     require(atomic_load(&blorp_tls_judging_now) == 1);
     atomic_fetch_add(&tokens, 1);
     everything_given_back();
-    /* A deadline that has passed accepts nothing. */
-    atomic_store(&stalls, 0);
+    /* A deadline that has passed accepts nothing: the waiter looks once and leaves. The readable wait takes an answer that
+     * is already there when it looks, so the judging stays stalled: one that could answer would pass whenever the waiter
+     * is slow to look. */
     for (int64_t late = -SECOND; late <= 0; late += SECOND) {
         claim = claim_of("good.test", &GOOD);
         require(judge(&claim, late, -1) == BLORP_TLS_TIMED_OUT);
         claim_free(&claim);
+        atomic_fetch_add(&tokens, 1);
         everything_given_back();
     }
 }
@@ -752,10 +754,13 @@ static void a_judging_whose_wait_fails(void) {
     }
 }
 /* Judgings that answer as their waiters give up: whichever leaves the record last frees it. ThreadSanitizer's run of this
- * case is the proof that the answer is published by the thread's leaving the record, not by its close. */
+ * case is the proof that the answer is published by the thread's leaving the record, not by its close. Each round waits
+ * for a place: when the trust service is slow, the judgings it gave up on can hold all BLORP_TLS_JUDGINGS_MOST of them,
+ * and the next would be OutOfResources. */
 static void waiters_and_judgings_race(void) {
     struct claim good = claim_of("good.test", &GOOD), evil = claim_of("evil.test", &GOOD);
     for (int round = 0; round < RACE_ROUNDS; round++) {
+        eventually(atomic_load(&blorp_tls_judging_now) < BLORP_TLS_JUDGINGS_MOST);
         atomic_store(&race_delay_microseconds, round % 5 * 400);
         const int is_evil = round % 3 == 0;
         const int64_t code = judge(is_evil ? &evil : &good, round * 7 % 11 * MILLISECOND / 2, -1);
@@ -765,16 +770,20 @@ static void waiters_and_judgings_race(void) {
     claim_free(&evil);
     everything_given_back();
 }
-/* One judging of a kind: a third pass, a third are refused, and a third are left before they end. */
+/* One judging of a kind: a third pass, a third are refused, and a third are left before they end. A left one is stalled
+ * until its waiter has gone. A delay would not do: a waiter slow to look finds the answer already there, and takes it. */
 static void one_judging(int index) {
     struct claim claim = claim_of(index % 3 == 1 ? "evil.test" : "good.test", &GOOD);
     const int is_left = index % 3 == 2;
-    atomic_store(&race_delay_microseconds, is_left ? 3000 : 0);
+    atomic_store(&stalls, is_left);
     const int64_t code = judge(&claim, is_left ? MILLISECOND / 10 : 10 * SECOND, -1);
     require(code == (is_left ? BLORP_TLS_TIMED_OUT : index % 3 == 1 ? BLORP_TLS_WRONG_NAME : 0));
     claim_free(&claim);
-    /* Its thread has read the delay by then. */
-    if (is_left) eventually(atomic_load(&blorp_tls_judging_now) == 0);
+    /* Its thread has read `stalls` by the time it gives back its place. */
+    if (is_left) {
+        atomic_fetch_add(&tokens, 1);
+        eventually(atomic_load(&blorp_tls_judging_now) == 0);
+    }
 }
 /* The counts find any one object. The bytes in use find what a library keeps: the first judgings are not measured, since
  * the system's own caches fill in them. */
