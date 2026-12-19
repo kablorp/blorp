@@ -1,13 +1,12 @@
 ---
 LSP support for `mock` blocks:
-- semantic test-suite detection for both public and `private TESTS: TestSuite`
+- a test file may `mock` in a `test func`
 - non-test files still report `MockInApplicationBuild`
 - semantic tokens, go-to-definition, hover, and find-references on mock targets
 - scoped `"mock"` keyword gating and `mock ¦` / `mock alias.¦` target completion
 ---
 import:
     bool: and, not
-    test: TestSuite
     ../../src/common/analysis/check/check:
         Analysis,
         analyze,
@@ -37,19 +36,27 @@ import:
     ../support/text_search: find_text, replace_first
 
 
-private ROOT: String = "/work/test_mock_lsp.brp"
+-- A test file, whose `test` and `test func` bodies may `mock`.
+private TEST_ROOT: String = "/work/mock_cases.test.brp"
+
+-- A program, whose functions may not.
+private APP_ROOT: String = "/work/app.brp"
 
 private HELPER: String = "/work/helper_mod.brp"
 
 private CURSOR: String = "¦"
 
 
-private func analyze_sources(source: String, extra: List[SourceFile]) -> Result[Analysis, String]:
-    overrides = [{ path = ROOT, contents = source }].concat(extra)
+private test func analyze_sources(
+    root: String,
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Analysis, String]:
+    overrides = [{ path = root, contents = source }].concat(extra)
 
     match load_program_with_sources_in_fs(
         empty_fs(),
-        ROOT,
+        root,
         EmbeddedLibrary,
         EmbeddedPackages,
         overrides,
@@ -63,14 +70,15 @@ private func analyze_sources(source: String, extra: List[SourceFile]) -> Result[
                 Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
 
 
-private func complete_items_with(
+private test func complete_items_with(
+    root: String,
     marked: String,
     extra: List[SourceFile],
     cached: Option[Analysis]
 ) -> List[Offered]:
     text = marked.replace_first(CURSOR, "")
     offset = find_text(marked, CURSOR, 0).get_or(0)
-    overrides = [{ path = ROOT, contents = text }].concat(extra)
+    overrides = [{ path = root, contents = text }].concat(extra)
 
     match completion_plan(text, offset, cached):
         Answered(Some(done)):
@@ -80,7 +88,7 @@ private func complete_items_with(
         Probing(site):
             loaded = load_program_with_sources_in_fs(
                 empty_fs(),
-                ROOT,
+                root,
                 EmbeddedLibrary,
                 EmbeddedPackages,
                 overrides,
@@ -90,39 +98,34 @@ private func complete_items_with(
             probed_completion(site, probe_outcome(loaded), cached).items
 
 
-private func complete_labels_with(
+private test func complete_labels_with(
+    root: String,
     marked: String,
     extra: List[SourceFile],
     cached: Option[Analysis]
 ) -> List[String]:
-    complete_items_with(marked, extra, cached).map(pure func(item: Offered) -> String: item.label)
+    complete_items_with(root, marked, extra, cached).map(
+        pure func(item: Offered) -> String: item.label
+    )
 
 
-private func complete_labels(marked: String, extra: List[SourceFile]) -> List[String]:
-    complete_labels_with(marked, extra, None)
+private test func complete_labels(
+    root: String,
+    marked: String,
+    extra: List[SourceFile]
+) -> List[String]:
+    complete_labels_with(root, marked, extra, None)
 
 
-func test_lsp_recognizes_public_and_private_test_suites_and_rejects_app_files() -> Bool:
-    public_suite =
-        |import:
-        |    test: TestSuite
+test func test_lsp_allows_mock_in_a_test_func_and_rejects_it_in_app_files() -> Bool:
+    test_file =
         |func work() -> Int:
         |    1
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock work = pure func(): 2:
         |        work() == 2
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
-        |
-
-    private_suite =
-        |import:
-        |    test: TestSuite
-        |func work() -> Int:
-        |    1
-        |func test_one() -> Bool:
-        |    mock work = pure func(): 2:
-        |        work() == 2
-        |private TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     app_file =
@@ -133,17 +136,14 @@ func test_lsp_recognizes_public_and_private_test_suites_and_rejects_app_files() 
         |        work()
         |
 
-    app_rejected: Bool = match analyze_sources(app_file, []):
+    app_rejected: Bool = match analyze_sources(APP_ROOT, app_file, []):
         Ok(_): False
         Err(rendered): find_text(rendered, "`mock` belongs in a test", 0).is_some()
 
-    and(
-        and(analyze_sources(public_suite, []).is_ok(), analyze_sources(private_suite, []).is_ok()),
-        app_rejected
-    )
+    and(analyze_sources(TEST_ROOT, test_file, []).is_ok(), app_rejected)
 
 
-func test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets() -> Bool:
+test func test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets() -> Bool:
     helper_src =
         |func remote_step(x: Int) -> Int:
         |    x + 1
@@ -151,17 +151,17 @@ func test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets() -> 
 
     root_src =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func local_step(x: Int) -> Int:
         |    x + 1
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock local_step = pure func(x): x, hmod.remote_step = pure func(x): x:
         |        local_step(1) + hmod.remote_step(1) == 2
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    match analyze_sources(root_src, [{ path = HELPER, contents = helper_src }]):
+    match analyze_sources(TEST_ROOT, root_src, [{ path = HELPER, contents = helper_src }]):
         Err(_):
             False
         Ok(analysis):
@@ -222,7 +222,7 @@ func test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets() -> 
             and(has_local, and(has_mod, has_remote))
 
 
-func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
+test func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
     helper_src =
         |func ok_remote(x: Int) -> Int:
         |    x + 1
@@ -234,23 +234,31 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
     extra: List[SourceFile] = [{ path = HELPER, contents = helper_src }]
 
     test_impure =
-        |import:
-        |    test: TestSuite
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    ¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     test_pure =
-        |import:
-        |    test: TestSuite
         |pure func helper() -> Bool:
         |    ¦
         |    True
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    helper()
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
+        |
+
+    ordinary_func =
+        |test func test_one() -> Bool:
+        |    True
+        |func helper() -> Bool:
+        |    ¦
+        |    True
+        |test "one":
+        |    assert test_one()
         |
 
     app_impure =
@@ -261,64 +269,63 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
 
     mock_target_hole =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func ok_local(x: Int) -> Int:
         |    x
         |pure func generic_local(x: t) -> t:
         |    x
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    local_val = 1
         |    mock ¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     mock_member_hole =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock hmod.¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     mock_replacement_call_arg_hole =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func ok_local(x: Int) -> Int:
         |    x
         |pure func wrap(x: Int) -> pure (Int) -> Int:
         |    pure func(y): x + y
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock ok_local = wrap(hmod.¦)
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     mock_replacement_second_arg_hole =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func ok_local(x: Int) -> Int:
         |    x
         |pure func make(a: Int, b: Int) -> pure (Int) -> Int:
         |    pure func(y): a + b + y
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock ok_local = make(1, hmod.¦)
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     mock_multiline_block_lambda_second_target_hole =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func ok_local(x: Int) -> Int:
         |    x
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock (
         |        ok_local = pure func(x):
         |            x
@@ -326,12 +333,12 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
         |        hmod.¦
         |    ):
         |        ok_local(1) == 1
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     cached_baseline =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as hmod
         |func ok_local(x: Int) -> Int:
         |    x
@@ -339,29 +346,39 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
         |    pure func(y): x + y
         |pure func make(a: Int, b: Int) -> pure (Int) -> Int:
         |    pure func(y): a + b + y
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    hmod.ok_remote(1) == 2
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    cached_analysis: Option[Analysis] = match analyze_sources(cached_baseline, extra):
+    cached_analysis: Option[Analysis] = match analyze_sources(TEST_ROOT, cached_baseline, extra):
         Ok(found): Some(found)
         Err(_): None
 
-    in_test_impure = complete_labels(test_impure, extra)
-    in_test_pure = complete_labels(test_pure, extra)
-    in_app_impure = complete_labels(app_impure, extra)
-    at_target = complete_labels(mock_target_hole, extra)
-    at_member = complete_labels_with(mock_member_hole, extra, cached_analysis)
-    at_repl_call_arg = complete_labels_with(mock_replacement_call_arg_hole, extra, cached_analysis)
+    in_test_impure = complete_labels(TEST_ROOT, test_impure, extra)
+    in_test_pure = complete_labels(TEST_ROOT, test_pure, extra)
+    in_ordinary_func = complete_labels(TEST_ROOT, ordinary_func, extra)
+    in_app_impure = complete_labels(APP_ROOT, app_impure, extra)
+    at_target = complete_labels(TEST_ROOT, mock_target_hole, extra)
+    at_member = complete_labels_with(TEST_ROOT, mock_member_hole, extra, cached_analysis)
+
+    at_repl_call_arg = complete_labels_with(
+        TEST_ROOT,
+        mock_replacement_call_arg_hole,
+        extra,
+        cached_analysis
+    )
 
     at_repl_second_arg = complete_labels_with(
+        TEST_ROOT,
         mock_replacement_second_arg_hole,
         extra,
         cached_analysis
     )
 
     at_multiline_target = complete_labels_with(
+        TEST_ROOT,
         mock_multiline_block_lambda_second_target_hole,
         extra,
         cached_analysis
@@ -369,7 +386,10 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
 
     keyword_ok = and(
         in_test_impure.contains("mock"),
-        and(not(in_test_pure.contains("mock")), not(in_app_impure.contains("mock")))
+        and(
+            not(in_test_pure.contains("mock")),
+            and(not(in_ordinary_func.contains("mock")), not(in_app_impure.contains("mock")))
+        )
     )
 
     target_ok = and(
@@ -401,15 +421,14 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
     )
 
 
-func test_lsp_highlights_first_and_timeout_inside_mock() -> Bool:
+test func test_lsp_highlights_first_and_timeout_inside_mock() -> Bool:
     source =
         |import:
         |    first: First(Finished, Timeout)
-        |    test: TestSuite
         |    time: milliseconds
         |func work(x: Int) -> Int:
         |    x
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    allow Clock:
         |        mock work = pure func(x): x + 1:
         |            r = first:
@@ -419,10 +438,11 @@ func test_lsp_highlights_first_and_timeout_inside_mock() -> Bool:
         |            match r:
         |                Finished(_): True
         |                Timeout: False
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    match analyze_sources(source, []):
+    match analyze_sources(TEST_ROOT, source, []):
         Err(_):
             False
         Ok(analysis):
@@ -444,7 +464,7 @@ func test_lsp_highlights_first_and_timeout_inside_mock() -> Bool:
             and(first_ok, timeout_ok)
 
 
-func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
+test func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
     store_src =
         |record Config { name: String }
         |resource union Handle:
@@ -462,21 +482,21 @@ func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
 
     uses_src =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
         |record Point { x: Int }
         |implements Stringable for Point:
         |    pure func to_string(self: Self) -> String:
         |        "p"
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    p: Point = { x = 1 }
         |    c: store.Config = { name = "a" }
         |    mock store.load_typed[store.Config] = pure func(x): x, to_string[Point] = pure func(_): "q":
         |        (store.load_typed(c).name == "a").and(p.to_string() == "q")
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    uses_ok: Bool = match analyze_sources(uses_src, extra):
+    uses_ok: Bool = match analyze_sources(TEST_ROOT, uses_src, extra):
         Err(_):
             False
         Ok(analysis):
@@ -565,19 +585,19 @@ func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
     cached_baseline =
         |import:
         |    list as list_mod
-        |    test: TestSuite
         |    ./helper_mod as store
         |trait LocalTrait:
         |    func ping(self: Self) -> Int
         |func pair_fn(a: t, b: u) -> t:
         |    a
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    c: store.Config = { name = "a" }
         |    store.load_typed(c).name == "a"
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    cached_analysis: Option[Analysis] = match analyze_sources(cached_baseline, extra):
+    cached_analysis: Option[Analysis] = match analyze_sources(TEST_ROOT, cached_baseline, extra):
         Ok(found): Some(found)
         Err(_): None
 
@@ -585,7 +605,6 @@ func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
         |import:
         |    files/read: fold_lines
         |    list: append
-        |    test: TestSuite
         |    ./helper_mod as store
         |resource union LocalHandle:
         |    private Underlying(Int)
@@ -594,74 +613,99 @@ func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
         |    func drop_handle(self: Self, h: LocalHandle) -> Void
         |func pair_fn(a: t, b: u) -> t:
         |    a
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock ¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     hole_store_member =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock store.¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     hole_after_generic_binding =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
         |func pair_fn(a: t, b: u) -> t:
         |    a
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock pair_fn[Int, String] = pure func(a, _): a, store.¦
         |    True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     hole_inside_type_args =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
         |func pair_fn(a: t, b: u) -> t:
         |    a
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock pair_fn[Int, store.¦] = pure func(a, _): a:
         |        True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     hole_rename_generic_target =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
         |func pair_fn(a: t, b: u) -> t:
         |    a
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock p¦air_fn[Int, String] = pure func(a, _): a:
         |        True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
     hole_rename_qualified_target =
         |import:
-        |    test: TestSuite
         |    ./helper_mod as store
-        |func test_one() -> Bool:
+        |test func test_one() -> Bool:
         |    mock store.l¦oad_typed[Int] = pure func(x): x:
         |        True
-        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |test "one":
+        |    assert test_one()
         |
 
-    bare_items = complete_items_with(hole_bare, extra, cached_analysis)
-    store_items = complete_items_with(hole_store_member, extra, cached_analysis)
-    after_binding_labels = complete_labels_with(hole_after_generic_binding, extra, cached_analysis)
-    inside_args_labels = complete_labels_with(hole_inside_type_args, extra, cached_analysis)
-    rename_labels = complete_labels_with(hole_rename_generic_target, extra, cached_analysis)
-    rename_qual_labels = complete_labels_with(hole_rename_qualified_target, extra, cached_analysis)
+    bare_items = complete_items_with(TEST_ROOT, hole_bare, extra, cached_analysis)
+    store_items = complete_items_with(TEST_ROOT, hole_store_member, extra, cached_analysis)
+
+    after_binding_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_after_generic_binding,
+        extra,
+        cached_analysis
+    )
+
+    inside_args_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_inside_type_args,
+        extra,
+        cached_analysis
+    )
+
+    rename_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_rename_generic_target,
+        extra,
+        cached_analysis
+    )
+
+    rename_qual_labels = complete_labels_with(
+        TEST_ROOT,
+        hole_rename_qualified_target,
+        extra,
+        cached_analysis
+    )
 
     bare_has_method = bare_items.any(
         pure func(item: Offered) -> Bool: and(item.label == "ping", item.kind == MethodItem)
@@ -734,28 +778,21 @@ func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
     all_ok
 
 
-TESTS: TestSuite = {
-    description = "LSP mock support",
-    tests = [
-        (
-            "LSP recognizes public and private TESTS: TestSuite and rejects mock in app files",
-            test_lsp_recognizes_public_and_private_test_suites_and_rejects_app_files
-        ),
-        (
-            "LSP records NameUses for unqualified and qualified mock targets",
-            test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets
-        ),
-        (
-            "LSP gates mock keyword on test impure scope and filters mock target completions",
-            test_lsp_gates_mock_keyword_and_completes_mockable_targets
-        ),
-        (
-            "LSP highlights contextual first and timeout keywords inside mock blocks",
-            test_lsp_highlights_first_and_timeout_inside_mock
-        ),
-        (
-            "LSP handles D2 generic and trait mock targets for uses, hover, and completions",
-            test_lsp_d2_generic_and_trait_name_uses_and_completion
-        )
-    ]
-}
+test "LSP allows mock in a test func of a test file and rejects it in app files":
+    assert test_lsp_allows_mock_in_a_test_func_and_rejects_it_in_app_files()
+
+
+test "LSP records NameUses for unqualified and qualified mock targets":
+    assert test_lsp_records_name_uses_for_unqualified_and_qualified_mock_targets()
+
+
+test "LSP gates mock keyword on test impure scope and filters mock target completions":
+    assert test_lsp_gates_mock_keyword_and_completes_mockable_targets()
+
+
+test "LSP highlights contextual first and timeout keywords inside mock blocks":
+    assert test_lsp_highlights_first_and_timeout_inside_mock()
+
+
+test "LSP handles D2 generic and trait mock targets for uses, hover, and completions":
+    assert test_lsp_d2_generic_and_trait_name_uses_and_completion()

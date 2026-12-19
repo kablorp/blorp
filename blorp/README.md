@@ -3156,9 +3156,10 @@ only once, and a `private TESTS` constant is accepted only in a program's first 
 ### Mocking functions in tests (`mock`)
 
 A `test` or a `test func` that is not `pure` can temporarily replace functions and
-trait methods inside a scoped `mock` block. Outside test files, so can any impure
-function of a program that `blorp test` or `blorp compile --test-suite` builds, which
-the older [suites](#suites) need:
+trait methods inside a scoped `mock` block, as can a function value inside one.
+No other function can, in any module: `blorp test`, `blorp compile --test-suite` and
+the editor refuse it alike. Put the `mock` in a `test`, or make the function a
+`test func`:
 
 ```blorp
 mock files.read_text = fake_read, http.send = fake_send:
@@ -3427,10 +3428,9 @@ first-party package is shown at the start of the open file, led by the file's
 path below its root.
 Modules that import the open file are not part of its program, so their errors
 show only when they are opened themselves. The body of each `test func` of an open
-file is checked, `mock` and `assert` included, whatever the file's name. An ordinary
-function may hold a `mock` block only when the open file declares a public or
-`private TESTS: TestSuite` constant: a shared helper module of suites shows an error
-there when opened on its own, though it checks cleanly when a suite imports it.
+file is checked, `mock` and `assert` included, whatever the file's name. Only a `test`,
+a `test func` and the function values inside them may hold a `mock` block, as in
+`blorp test`, so the editor and the compiler agree about every module.
 The server ends with status 0 after `shutdown` then `exit`, and 1 for an
 `exit` without `shutdown` or input that ends without `exit`.
 

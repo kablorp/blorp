@@ -4,7 +4,7 @@ Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
 ([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is in four
-parts; 13a and 13b are done and 13c is next.
+parts; 13a to 13c are done and 13d is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -1055,10 +1055,32 @@ is written when its turn comes, from the sources of that day.
   passing tests after, and the component run passes all 4,054 cases, with
   no failure and no leak. The script refused six suites, which 13c and 13d
   convert by hand: three use `TestSuite` beyond `TESTS` and three keep a
-  function with a `mock` block. **Landing 13c** lets only a `test` or a
-  `test func` hold `mock`, in every build, and makes `mock_fs.brp`'s loaders
-  `test func`s. **Landing 13d** removes `TESTS` suites and the converter, and
-  moves `test.brp`'s runner to `test/driver/`.
+  function with a `mock` block.
+- **Landing 13c** (done) lets only a `test`, a `test func` that is not `pure`,
+  and the function values inside them hold `mock`, in every build.
+  `place_may_mock` decides from the place alone, so `blorp compile --test-suite`,
+  `blorp test`, the editor and completion agree. `suites_may_mock` is gone, and
+  so is the editor's guess at a `TESTS` suite from the spellings `TESTS`,
+  `TestSuite` and `test` (`root_declares_test_suite`). The leak was an ordinary
+  function of an imported module, which a build for tests let `mock`.
+  `mock_fs.brp`'s three loaders became `test func`s, and so did the functions
+  in 14 files that call them and could not be written inline. The three suites
+  the script refused for a `mock` block, and `test_lsp`'s mock suite, were
+  converted by hand, and the mock tests' embedded programs became test files.
+  New cases refuse `mock` in an ordinary function of the root test file and of
+  an imported module, in an impl method, in a trait's default method and in a
+  lambda inside an ordinary function, each through `check` and `analyze`. A
+  method is now refused before its mock target is read, so `mock id[Self]`
+  cannot be written: two cases went, and `first_parameter_written` no longer
+  looks for `Self`. The library and package helps say "a `test` or a
+  `test func`". The review found no blocker; its fixes pinned those places and
+  removed the dead `Self` arm. Cost (`self-compile-cost 707fb02e8 977cc295d
+  --rounds 3`, Apple M4, macOS): on fixed input, identical C, the same
+  allocations and peak heap, and -0.01% instructions; on own source, -0.04%
+  allocations, -0.03% peak heap and -0.10% instructions. `src/` gained 18 lines
+  and lost 90.
+- **Landing 13d** removes `TESTS` suites and the converter, and moves
+  `test.brp`'s runner to `test/driver/`.
 
 **Landing 13 in more detail.**
 
