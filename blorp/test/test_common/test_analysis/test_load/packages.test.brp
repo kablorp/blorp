@@ -6,6 +6,7 @@ and checker boundaries (`allow`/`disallow`, stdlib builtins, orphan traits).
 import:
     bool: and, not
     path: Path, to_path
+    testing: TestFailure
     ../../../../src/common/analysis/assemble:
         EMPTY_ASSEMBLY,
         append_module,
@@ -37,6 +38,7 @@ import:
     ../../../support/mock_fs:
         VirtualFs,
         empty_fs,
+        load_failure_diagnostic,
         load_program_in_fs,
         load_program_with_sources_in_fs,
         with_file,
@@ -207,71 +209,51 @@ private pure func check_trust_root(layout: LibraryLayout, root_prefix: String) -
     trusted.and(untrusted)
 
 
-pure func test_strict_trust_root_roles_package_name_and_relative_path() -> Bool:
-    match (
-        make_layout(EmbeddedLibrary, EmbeddedPackages),
-        make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs")),
-        make_layout(EmbeddedLibrary, NoPackages)
-    ):
-        (Ok(embedded), Ok(disk), Ok(none_layout)):
-            match (
-                "/work/pkgs_copy/audio/src/audio.brp".to_path(),
-                "<packages>/audio/src/audio.brp".to_path()
-            ):
-                (Ok(sibling), Ok(emb_path)):
-                    check_trust_root(embedded, "<packages>/")
-                        .and(check_trust_root(disk, "/work/pkgs/"))
-                        .and(disk.module_role(sibling) == UserModule)
-                        .and(disk.package_name(sibling) == None)
-                        .and(none_layout.module_role(emb_path) == UserModule)
-                        .and(none_layout.package_name(emb_path) == None)
-                        .and(none_layout.package_relative_path(emb_path) == None)
-                _:
-                    False
-        _:
-            False
+pure test func strict_trust_root_roles_package_name_and_relative_path() -> Result[Void, TestFailure]:
+    embedded ?= make_layout(EmbeddedLibrary, EmbeddedPackages)
+    disk ?= make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs"))
+    none_layout ?= make_layout(EmbeddedLibrary, NoPackages)
+    sibling ?= "/work/pkgs_copy/audio/src/audio.brp".to_path()
+    emb_path ?= "<packages>/audio/src/audio.brp".to_path()
+
+    assert check_trust_root(embedded, "<packages>/")
+    assert check_trust_root(disk, "/work/pkgs/")
+    assert disk.module_role(sibling) == UserModule
+    assert disk.package_name(sibling) == None
+    assert none_layout.module_role(emb_path) == UserModule
+    assert none_layout.package_name(emb_path) == None
+    assert none_layout.package_relative_path(emb_path) == None
+    Ok(void)
 
 
 -- 3. Embedded package stem ambiguity
 
-pure func test_embedded_package_stem_ambiguity() -> Bool:
+pure test func embedded_package_stems_are_ambiguous_only_when_embedded() -> Result[Void, TestFailure]:
     paths = ["audio/src/audio.brp", "audio/src/audio/mix.brp", "audio/src/dsp.brp"]
 
-    match (
-        make_layout(EmbeddedLibrary, EmbeddedPackages),
-        make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs")),
-        make_layout(EmbeddedLibrary, NoPackages)
-    ):
-        (Ok(embedded), Ok(disk), Ok(none_layout)):
-            (embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/audio") == Some(
-                True
-            ))
-                .and(
-                    (
-                        embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/dsp")
-                        == Some(False)
-                    )
-                )
-                .and(
-                    embedded_package_stem_ambiguity(embedded, paths, "<standard library>/audio").is_none()
-                )
-                .and(
-                    embedded_package_stem_ambiguity(disk, paths, "/work/pkgs/audio/src/audio").is_none()
-                )
-                .and(
-                    embedded_package_stem_ambiguity(
-                        none_layout,
-                        paths,
-                        "<packages>/audio/src/audio"
-                    ).is_none()
-                )
-        _:
-            False
+    embedded ?= make_layout(EmbeddedLibrary, EmbeddedPackages)
+    disk ?= make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs"))
+    none_layout ?= make_layout(EmbeddedLibrary, NoPackages)
+
+    assert (
+        embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/audio")
+        == Some(True)
+    )
+
+    assert (
+        embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/dsp")
+        == Some(False)
+    )
+
+    assert embedded_package_stem_ambiguity(embedded, paths, "<standard library>/audio").is_none()
+    assert embedded_package_stem_ambiguity(disk, paths, "/work/pkgs/audio/src/audio").is_none()
+    assert embedded_package_stem_ambiguity(none_layout, paths, "<packages>/audio/src/audio").is_none()
+    Ok(void)
 
 
 -- 4. Package loading, implicit prelude, and ParsedModuleRow.package_name
 
-test func test_package_loading_implicit_prelude_and_parsed_module_row_ownership() -> Bool:
+test func package_loading_implicit_prelude_and_parsed_module_row_ownership() -> Result[Void, TestFailure]:
     pkgs = "/work/pkgs"
     main_file = "/work/main.brp"
 
@@ -296,49 +278,46 @@ test func test_package_loading_implicit_prelude_and_parsed_module_row_ownership(
             )
         ])
 
-    match load_program_in_fs(
+    loaded ?= load_program_in_fs(
         fs,
         main_file,
         LibraryDirectory(LIBRARY_ROOT),
         PackagesDirectory(pkgs)
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            match check(loaded.program):
-                Err(_):
-                    False
-                Ok(_):
-                    rows = loaded.program.parsed_contents().modules
-                    var ok: Bool = True
-                    var saw_alpha_pub: Bool = False
-                    var saw_alpha_priv: Bool = False
-                    var saw_beta_pub: Bool = False
+    ).map_err(load_failure_diagnostic)
 
-                    for i in 0..rows.length():
-                        match (rows.get(i), loaded.sources.modules.get(i)):
-                            (Some(row), Some(src)):
-                                if row.role == UserModule:
-                                    ok = ok.and(row.package_name == None)
-                                else if row.role.is_standard_library():
-                                    ok = ok.and(row.package_name == None)
-                                else if row.role == PackageModule:
-                                    if find_text(src.path, "/alpha/src/", 0).is_some():
-                                        ok = ok.and(row.package_name == Some("alpha"))
-                                        saw_alpha_pub = True
-                                    else if find_text(src.path, "/beta/src/", 0).is_some():
-                                        ok = ok.and(row.package_name == Some("beta"))
-                                        saw_beta_pub = True
-                                else if row.role == InternalPackageModule:
-                                    ok = ok.and(row.package_name == Some("alpha"))
-                                    saw_alpha_priv = True
-                            _:
-                                ok = False
+    _ ?= check(loaded.program).map_err(
+        pure func(failure) -> String: loaded.sources.render_diagnostics(failure.render_failure())
+    )
 
-                    ok
-                        .and(saw_alpha_pub)
-                        .and(saw_alpha_priv)
-                        .and(saw_beta_pub)
+    rows = loaded.program.parsed_contents().modules
+    var saw_alpha_pub: Bool = False
+    var saw_alpha_priv: Bool = False
+    var saw_beta_pub: Bool = False
+
+    for i in 0..rows.length():
+        match (rows.get(i), loaded.sources.modules.get(i)):
+            (Some(row), Some(src)):
+                if row.role == UserModule:
+                    assert row.package_name == None
+                else if row.role.is_standard_library():
+                    assert row.package_name == None
+                else if row.role == PackageModule:
+                    if find_text(src.path, "/alpha/src/", 0).is_some():
+                        assert row.package_name == Some("alpha")
+                        saw_alpha_pub = True
+                    else if find_text(src.path, "/beta/src/", 0).is_some():
+                        assert row.package_name == Some("beta")
+                        saw_beta_pub = True
+                else if row.role == InternalPackageModule:
+                    assert row.package_name == Some("alpha")
+                    saw_alpha_priv = True
+            _:
+                assert False, "expected a parsed row and a source for module ${i}"
+
+    assert saw_alpha_pub
+    assert saw_alpha_priv
+    assert saw_beta_pub
+    Ok(void)
 
 
 -- 5. Complete import admission matrix (bare and relative)
@@ -355,66 +334,48 @@ test func test_package_loading_implicit_prelude_and_parsed_module_row_ownership(
 
 -- 9. `append_module` package_name <-> role invariant
 
-pure func test_append_module_enforces_package_name_role_invariant() -> Bool:
-    lexed = lex(
+pure test func append_module_enforces_package_name_role_invariant() -> Result[Void, TestFailure]:
+    tokens ?= lex(
         module_source(ROOT_MODULE_ID),
         "pure func f() -> Int:\n    1\n",
         assembly_names(EMPTY_ASSEMBLY)
     )
 
-    match lexed:
-        Err(_):
-            False
-        Ok(tokens):
-            match parse_module(tokens, ROOT_MODULE_ID):
-                Err(_):
-                    False
-                Ok(parsed):
-                    missing_pkg: Bool = match EMPTY_ASSEMBLY.append_module(
-                        parsed,
-                        [],
-                        PackageModule,
-                        None,
-                        "<packages>/demo/src/demo.brp"
-                    ):
-                        Err(error):
-                            find_text(
-                                error.message,
-                                "package name must be present if and only if module role is a package module",
-                                0
-                            ).is_some()
-                        Ok(_):
-                            False
+    parsed ?= parse_module(tokens, ROOT_MODULE_ID)
 
-                    extra_pkg: Bool = match EMPTY_ASSEMBLY.append_module(
-                        parsed,
-                        [],
-                        UserModule,
-                        Some("demo"),
-                        "/work/main.brp"
-                    ):
-                        Err(error):
-                            find_text(
-                                error.message,
-                                "package name must be present if and only if module role is a package module",
-                                0
-                            ).is_some()
-                        Ok(_):
-                            False
+    missing_pkg ?= testing.expect_err(
+        EMPTY_ASSEMBLY
+            .append_module(parsed, [], PackageModule, None, "<packages>/demo/src/demo.brp")
+            .map(pure func(_) -> Void: void)
+    )
 
-                    valid_pkg: Bool = EMPTY_ASSEMBLY
-                        .append_module(
-                            parsed,
-                            [],
-                            PackageModule,
-                            Some("demo"),
-                            "<packages>/demo/src/demo.brp"
-                        )
-                        .is_ok()
+    extra_pkg ?= testing.expect_err(
+        EMPTY_ASSEMBLY
+            .append_module(parsed, [], UserModule, Some("demo"), "/work/main.brp")
+            .map(pure func(_) -> Void: void)
+    )
 
-                    missing_pkg
-                        .and(extra_pkg)
-                        .and(valid_pkg)
+    assert find_text(
+        missing_pkg.message,
+        "package name must be present if and only if module role is a package module",
+        0
+    ).is_some()
+
+    assert find_text(
+        extra_pkg.message,
+        "package name must be present if and only if module role is a package module",
+        0
+    ).is_some()
+
+    _ ?= EMPTY_ASSEMBLY.append_module(
+        parsed,
+        [],
+        PackageModule,
+        Some("demo"),
+        "<packages>/demo/src/demo.brp"
+    )
+
+    Ok(void)
 
 
 test "overlapping library and packages roots are rejected":
@@ -455,15 +416,15 @@ test "overlapping library and packages roots are rejected":
 
 
 pure test "strict trust root classifies roles, package names, and relative paths":
-    assert test_strict_trust_root_roles_package_name_and_relative_path()
+    assert strict_trust_root_roles_package_name_and_relative_path()
 
 
 pure test "embedded package stem ambiguity checks only embedded packages":
-    assert test_embedded_package_stem_ambiguity()
+    assert embedded_package_stems_are_ambiguous_only_when_embedded()
 
 
 test "package loading applies implicit prelude and records ParsedModuleRow.package_name":
-    assert test_package_loading_implicit_prelude_and_parsed_module_row_ownership()
+    assert package_loading_implicit_prelude_and_parsed_module_row_ownership()
 
 
 test "import admission matrix rejects every forbidden edge for bare and relative imports":
@@ -1077,4 +1038,4 @@ test "package checker boundaries reject allow/disallow, stdlib builtins, and orp
 
 
 pure test "append_module enforces package_name <-> role invariant":
-    assert test_append_module_enforces_package_name_role_invariant()
+    assert append_module_enforces_package_name_role_invariant()

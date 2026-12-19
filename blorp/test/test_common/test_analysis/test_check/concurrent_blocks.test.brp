@@ -8,6 +8,7 @@ names the filter. Programs load the library on disk, as `make test`
 does; each rejection marks the span of its one diagnostic with `[[` and `]]`.
 ---
 import:
+    testing: TestFailure
     ../../../../src/common/analysis/check/check: check, checked_functions
     ../../../../src/common/analysis/check/model as checked
     ../../../../src/common/analysis/check/render: render_failure
@@ -73,143 +74,6 @@ private UNUSED_VALUE: String = "this concurrent task's value is unused"
 private UNUSED_VALUE_HELP: String = "bind it with name = expression; a concurrent block has no value"
 
 
--- One task is called in place and two run through the join, each call's
--- target holding its task's lambda and what the lambda captures. The test
--- foundation has no concurrency module, and a block needs none.
-pure func test_a_block_calls_its_task_lambdas() -> Bool:
-    source: String =
-        |func main() -> Int:
-        |    amount = 2
-        |    concurrent:
-        |        only = amount
-        |    concurrent:
-        |        left = only
-        |        right = 1
-        |    right
-        |
-
-    var statements: List[checked.CheckedStatement] = []
-
-    match parse_modules([{ source = source, targets = [] }]).map(check):
-        Ok(Ok(program)):
-            match (
-                checked_functions(program).functions
-                    .get(0)
-                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
-            ):
-                Some(checked.ElaboratedBody(body)): statements = body.statements
-                _: void
-        _:
-            void
-
-    var targets: List[checked.CallTarget] = []
-
-    for statement in statements:
-        match statement:
-            checked.InitializeBinding(_, value):
-                match value.form:
-                    checked.InvokeFunction(call): targets = targets.append(call.target)
-                    _: void
-            _:
-                void
-
-    match targets:
-        [checked.RunTask(only), checked.JoinTasks(left, right)]:
-            [only.captures.length(), left.captures.length(), right.captures.length()] == [1, 1, 0]
-        _:
-            False
-
-
--- A block places its tasks by the purity each publishes: pure tasks join, a
--- single impure task runs in place, and otherwise the impure tasks are fibers
--- and the pure ones run beside them, one in place or the rest joined.
-pure func test_a_block_places_its_tasks_by_purity() -> Bool:
-    source: String =
-        |func fetch() -> Int:
-        |    1
-        |
-        |func main() -> Int:
-        |    concurrent:
-        |        a = 1
-        |        b = 2
-        |    concurrent:
-        |        c = fetch()
-        |    concurrent:
-        |        d = fetch()
-        |        e = 3
-        |    concurrent:
-        |        f = fetch()
-        |        g = 4
-        |        h = fetch()
-        |        i = 5
-        |        j = 6
-        |    j
-        |
-
-    none: List[checked.CheckedLambda] = []
-    var lambdas = none
-    var targets: List[checked.CallTarget] = []
-
-    match parse_modules([{ source = source, targets = [] }]).map(check):
-        Ok(Ok(program)):
-            functions = checked_functions(program)
-            lambdas = functions.lambdas
-
-            -- The program's functions come first: `fetch`, then `main`.
-            match (
-                functions.functions
-                    .get(1)
-                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
-            ):
-                Some(checked.ElaboratedBody(body)):
-                    for statement in body.statements:
-                        match statement:
-                            checked.InitializeBinding(_, value):
-                                match value.form:
-                                    checked.InvokeFunction(call):
-                                        targets = targets.append(call.target)
-                                    _:
-                                        void
-                            _:
-                                void
-                _:
-                    void
-        _:
-            void
-
-    published_lambdas = lambdas
-
-    -- Each task's lambda: its purity and whether a block made it of a task or
-    -- of the tasks after one.
-    published = pure func(task: checked.BlockTask) -> Option[(Purity, checked.LambdaOrigin)]:
-        published_lambdas
-            .get(checked.lambda_number(task.lambda))
-            .map(
-                pure func(lambda) -> (Purity, checked.LambdaOrigin): (lambda.purity, lambda.origin)
-            )
-
-    pure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Pure, checked.BlockTask))
-    impure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Impure, checked.BlockTask))
-
-    match targets:
-        [checked.JoinTasks(a, b), checked.RunTask(c), checked.StartFibers(one), checked.StartFibers(two)]:
-            match (one.more, one.beside, two.more, two.beside):
-                ([], Some(checked.OnePureTask(e)), [f], Some(checked.JoinedPureTasks(g, rest))):
-                    [
-                        [published(a), published(b), published(e), published(g)].all(
-                            pure func(found) -> Bool: found == pure_task
-                        ),
-                        [published(c), published(one.first), published(two.first), published(f)].all(
-                            pure func(found) -> Bool: found == impure_task
-                        ),
-                        published(rest) == Some((Pure, checked.BlockRest))
-                    ].all(pure func(held: Bool) -> Bool: held)
-                _:
-                    False
-        _:
-            False
-
-
 private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
 
 
@@ -225,87 +89,76 @@ private PARALLEL_FILTER_DECLARATION: String =
     |
 
 
--- No declaration can name the join, not even a library module's: its
--- label gets the error any unknown label gets, at the label.
-func test_the_join_label_is_unknown() -> Bool:
+test func the_join_label_is_unknown() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
         root = "import:\n    pooled as tasks\n\nfunc main() -> Int:\n    0\n"
         header = "private pure func join(left: pure () -> a, right: pure () -> b) -> (a, b):\n    builtin("
         label = "\"concurrency.join\""
 
-        match (
-            diagnose(root, [{ path = POOLED, contents = "${header}${label})\n" }]),
+        found ?= testing.expect_err(
+            diagnose(root, [{ path = POOLED, contents = "${header}${label})\n" }])
+        )
+
+        ordinary ?= testing.expect_err(
             diagnose(root, [{ path = POOLED, contents = "${header}\"concurrency.never\")\n" }])
-        ):
-            (Err(found), Err(ordinary)):
-                [
-                    found.first.message == "unknown builtin operation",
-                    found.first.help == ordinary.first.help,
-                    found.first.span.start == header.byte_length(),
-                    found.first.span.end == header.byte_length() + label.byte_length()
-                ].all(pure func(held: Bool) -> Bool: held)
-            _:
-                False
+        )
+
+        assert found.first.message == "unknown builtin operation"
+        assert found.first.help == ordinary.first.help
+        assert found.first.span.start == header.byte_length()
+        assert found.first.span.end == header.byte_length() + label.byte_length()
+        Ok(void)
 
 
--- The removed kernel's labels are unknown to every module, a user module and a
--- library module alike, and get the error any unknown label gets, at the label.
-func test_the_kernel_labels_are_unknown() -> Bool:
+test func the_kernel_labels_are_unknown() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
         header = "private pure func take(cell: t) -> t:\n    builtin("
         label = "\"kernel.take\""
         declared = "${header}${label})\n"
         never = "${header}\"kernel.never\")\n"
 
-        in_user = diagnose("${declared}\nfunc main() -> Int:\n    0\n", [])
-        ordinary_user = diagnose("${never}\nfunc main() -> Int:\n    0\n", [])
         root = "import:\n    pooled: take\n\nfunc main() -> Int:\n    0\n"
 
-        in_library = diagnose(root, [{ path = POOLED, contents = declared }])
+        user ?= testing.expect_err(diagnose("${declared}\nfunc main() -> Int:\n    0\n", []))
+        user_ordinary ?= testing.expect_err(diagnose("${never}\nfunc main() -> Int:\n    0\n", []))
+        library ?= testing.expect_err(diagnose(root, [{ path = POOLED, contents = declared }]))
 
-        ordinary_library = diagnose(root, [{ path = POOLED, contents = never }])
+        library_ordinary ?= testing.expect_err(
+            diagnose(root, [{ path = POOLED, contents = never }])
+        )
 
-        match (in_user, ordinary_user, in_library, ordinary_library):
-            (Err(user), Err(user_ordinary), Err(library), Err(library_ordinary)):
-                [
-                    user.first.message == "unknown builtin operation",
-                    user.first.help == user_ordinary.first.help,
-                    user.first.span.start == header.byte_length(),
-                    user.first.span.end == header.byte_length() + label.byte_length(),
-                    library.first.message == "unknown builtin operation",
-                    library.first.help == library_ordinary.first.help,
-                    library.first.span.start == header.byte_length(),
-                    library.first.span.end == header.byte_length() + label.byte_length()
-                ].all(pure func(held: Bool) -> Bool: held)
-            _:
-                False
+        assert user.first.message == "unknown builtin operation"
+        assert user.first.help == user_ordinary.first.help
+        assert user.first.span.start == header.byte_length()
+        assert user.first.span.end == header.byte_length() + label.byte_length()
+        assert library.first.message == "unknown builtin operation"
+        assert library.first.help == library_ordinary.first.help
+        assert library.first.span.start == header.byte_length()
+        assert library.first.span.end == header.byte_length() + label.byte_length()
+        Ok(void)
 
 
--- The callback returns Bool and the result holds the input's elements.
-func test_a_parallel_filter_native_of_another_shape_is_rejected() -> Bool:
+test func a_parallel_filter_native_of_another_shape_is_rejected() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
         header = "import:\n    _base: List, Int\n\npure func kept(values: List[a], keep: pure (a) -> Int) -> List[a]:\n    builtin("
         library = header + "\"concurrency.parallel_filter\")\n"
 
         root = "import:\n    pooled: kept\n\nfunc main() -> Int:\n    0\n"
 
-        match diagnose(root, [{ path = POOLED, contents = library }]):
-            Err(found):
-                (found.first.message == "builtin declaration does not match its runtime contract")
-                    .and(
-                        (
-                            found.first.help
-                            == "declare parallel_filter as a pure function with List[a] and pure (a) -> Bool parameters returning List[a]"
-                        )
-                    )
-                    .and(found.first.span.start == header.byte_length())
-            Ok(_):
-                False
+        found ?= testing.expect_err(diagnose(root, [{ path = POOLED, contents = library }]))
+
+        assert found.first.message == "builtin declaration does not match its runtime contract"
+
+        assert (
+            found.first.help
+            == "declare parallel_filter as a pure function with List[a] and pure (a) -> Bool parameters returning List[a]"
+        )
+
+        assert found.first.span.start == header.byte_length()
+        Ok(void)
 
 
--- simulate's body is an impure callable of no parameters: a pure one is
--- another shape.
-func test_a_simulate_native_of_another_shape_is_rejected() -> Bool:
+test func a_simulate_native_of_another_shape_is_rejected() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
         header = "import:\n    _base: Int\n\nfunc ran(seed: Int, body: pure () -> t) -> t:\n    builtin("
         label = "\"concurrency.simulate\""
@@ -313,28 +166,21 @@ func test_a_simulate_native_of_another_shape_is_rejected() -> Bool:
 
         root = "import:\n    pooled: ran\n\nfunc main() -> Int:\n    0\n"
 
-        match diagnose(root, [{ path = POOLED, contents = library }]):
-            Err(found):
-                [
-                    (
-                        found.first.message
-                        == "builtin declaration does not match its runtime contract"
-                    ),
-                    (
-                        found.first.help
-                        == "declare native_simulate as an impure function with Int and () -> t parameters returning t"
-                    ),
-                    found.first.span.start == header.byte_length(),
-                    found.first.span.end == header.byte_length() + label.byte_length()
-                ].all(pure func(held: Bool) -> Bool: held)
-            Ok(_):
-                False
+        found ?= testing.expect_err(diagnose(root, [{ path = POOLED, contents = library }]))
+
+        assert found.first.message == "builtin declaration does not match its runtime contract"
+
+        assert (
+            found.first.help
+            == "declare native_simulate as an impure function with Int and () -> t parameters returning t"
+        )
+
+        assert found.first.span.start == header.byte_length()
+        assert found.first.span.end == header.byte_length() + label.byte_length()
+        Ok(void)
 
 
--- tcp.accept_each runs its handler on each connection's fiber, so the handler
--- is an impure callable of the connection's descriptor: a pure one is another
--- shape.
-func test_an_accept_each_native_of_another_shape_is_rejected() -> Bool:
+test func an_accept_each_native_of_another_shape_is_rejected() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
         header = "import:\n    _base: Int, Void\n\nfunc each(listener: Int, limit: Int, handle: pure (Int) -> Void) -> Void:\n    builtin("
         label = "\"tcp.accept_each\""
@@ -342,22 +188,18 @@ func test_an_accept_each_native_of_another_shape_is_rejected() -> Bool:
 
         root = "import:\n    pooled: each\n\nfunc main() -> Int:\n    0\n"
 
-        match diagnose(root, [{ path = POOLED, contents = library }]):
-            Err(found):
-                [
-                    (
-                        found.first.message
-                        == "builtin declaration does not match its runtime contract"
-                    ),
-                    (
-                        found.first.help
-                        == "declare native_accept_each as an impure nongeneric function with Int, Int and (Int) -> Void parameters returning Void"
-                    ),
-                    found.first.span.start == header.byte_length(),
-                    found.first.span.end == header.byte_length() + label.byte_length()
-                ].all(pure func(held: Bool) -> Bool: held)
-            Ok(_):
-                False
+        found ?= testing.expect_err(diagnose(root, [{ path = POOLED, contents = library }]))
+
+        assert found.first.message == "builtin declaration does not match its runtime contract"
+
+        assert (
+            found.first.help
+            == "declare native_accept_each as an impure nongeneric function with Int, Int and (Int) -> Void parameters returning Void"
+        )
+
+        assert found.first.span.start == header.byte_length()
+        assert found.first.span.end == header.byte_length() + label.byte_length()
+        Ok(void)
 
 
 test "bindings join the scope after the block":
@@ -859,20 +701,155 @@ test "an inherited default names the task":
         )
 
 
+-- One task is called in place and two run through the join, each call's
+-- target holding its task's lambda and what the lambda captures. The test
+-- foundation has no concurrency module, and a block needs none.
 pure test "a block calls its task lambdas":
-    assert test_a_block_calls_its_task_lambdas()
+    source: String =
+        |func main() -> Int:
+        |    amount = 2
+        |    concurrent:
+        |        only = amount
+        |    concurrent:
+        |        left = only
+        |        right = 1
+        |    right
+        |
+
+    var statements: List[checked.CheckedStatement] = []
+
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(program)):
+            match (
+                checked_functions(program).functions
+                    .get(0)
+                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
+            ):
+                Some(checked.ElaboratedBody(body)): statements = body.statements
+                _: void
+        _:
+            void
+
+    var targets: List[checked.CallTarget] = []
+
+    for statement in statements:
+        match statement:
+            checked.InitializeBinding(_, value):
+                match value.form:
+                    checked.InvokeFunction(call): targets = targets.append(call.target)
+                    _: void
+            _:
+                void
+
+    match targets:
+        [checked.RunTask(only), checked.JoinTasks(left, right)]:
+            assert only.captures.length() == 1
+            assert left.captures.length() == 1
+            assert right.captures.length() == 0
+        _:
+            assert False, "expected a run task then a join, not ${targets.length()} calls"
 
 
+-- A block places its tasks by the purity each publishes: pure tasks join, a
+-- single impure task runs in place, and otherwise the impure tasks are fibers
+-- and the pure ones run beside them, one in place or the rest joined.
 pure test "a block places its tasks by purity":
-    assert test_a_block_places_its_tasks_by_purity()
+    source: String =
+        |func fetch() -> Int:
+        |    1
+        |
+        |func main() -> Int:
+        |    concurrent:
+        |        a = 1
+        |        b = 2
+        |    concurrent:
+        |        c = fetch()
+        |    concurrent:
+        |        d = fetch()
+        |        e = 3
+        |    concurrent:
+        |        f = fetch()
+        |        g = 4
+        |        h = fetch()
+        |        i = 5
+        |        j = 6
+        |    j
+        |
+
+    none: List[checked.CheckedLambda] = []
+    var lambdas = none
+    var targets: List[checked.CallTarget] = []
+
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(program)):
+            functions = checked_functions(program)
+            lambdas = functions.lambdas
+
+            -- The program's functions come first: `fetch`, then `main`.
+            match (
+                functions.functions
+                    .get(1)
+                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
+            ):
+                Some(checked.ElaboratedBody(body)):
+                    for statement in body.statements:
+                        match statement:
+                            checked.InitializeBinding(_, value):
+                                match value.form:
+                                    checked.InvokeFunction(call):
+                                        targets = targets.append(call.target)
+                                    _:
+                                        void
+                            _:
+                                void
+                _:
+                    void
+        _:
+            void
+
+    published_lambdas = lambdas
+
+    -- Each task's lambda: its purity and whether a block made it of a task or
+    -- of the tasks after one.
+    published = pure func(task: checked.BlockTask) -> Option[(Purity, checked.LambdaOrigin)]:
+        published_lambdas
+            .get(checked.lambda_number(task.lambda))
+            .map(
+                pure func(lambda) -> (Purity, checked.LambdaOrigin): (lambda.purity, lambda.origin)
+            )
+
+    pure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Pure, checked.BlockTask))
+    impure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Impure, checked.BlockTask))
+
+    match targets:
+        [checked.JoinTasks(a, b), checked.RunTask(c), checked.StartFibers(one), checked.StartFibers(two)]:
+            match (one.more, one.beside, two.more, two.beside):
+                ([], Some(checked.OnePureTask(e)), [f], Some(checked.JoinedPureTasks(g, rest))):
+                    assert published(a) == pure_task
+                    assert published(b) == pure_task
+                    assert published(e) == pure_task
+                    assert published(g) == pure_task
+                    assert published(c) == impure_task
+                    assert published(one.first) == impure_task
+                    assert published(two.first) == impure_task
+                    assert published(f) == impure_task
+                    assert published(rest) == Some((Pure, checked.BlockRest))
+                (one_more, one_beside, two_more, two_beside):
+                    assert False, "expected two fiber starts shaped as written, not ${debug.to_string(one_more)}, ${debug.to_string(one_beside)}, ${debug.to_string(two_more)}, ${debug.to_string(two_beside)}"
+        _:
+            assert False, "expected a join, a run and two fiber starts, not ${targets.length()} calls"
 
 
+-- No declaration can name the join, not even a library module's: its
+-- label gets the error any unknown label gets, at the label.
 test "the join label is unknown":
-    assert test_the_join_label_is_unknown()
+    assert the_join_label_is_unknown()
 
 
+-- The removed kernel's labels are unknown to every module, a user module and a
+-- library module alike, and get the error any unknown label gets, at the label.
 test "the kernel labels are unknown":
-    assert test_the_kernel_labels_are_unknown()
+    assert the_kernel_labels_are_unknown()
 
 
 test "an impure function given to ParallelList.map names the map":
@@ -1014,13 +991,19 @@ test "library modules declare parallel_filter":
         assert diagnose(root, [{ path = POOLED, contents = library }]).is_ok()
 
 
+-- The callback returns Bool and the result holds the input's elements.
 test "a parallel_filter native of another shape is rejected":
-    assert test_a_parallel_filter_native_of_another_shape_is_rejected()
+    assert a_parallel_filter_native_of_another_shape_is_rejected()
 
 
+-- simulate's body is an impure callable of no parameters: a pure one is
+-- another shape.
 test "a simulate native of another shape is rejected":
-    assert test_a_simulate_native_of_another_shape_is_rejected()
+    assert a_simulate_native_of_another_shape_is_rejected()
 
 
+-- tcp.accept_each runs its handler on each connection's fiber, so the handler
+-- is an impure callable of the connection's descriptor: a pure one is another
+-- shape.
 test "a tcp.accept_each native whose handler is pure is rejected":
-    assert test_an_accept_each_native_of_another_shape_is_rejected()
+    assert an_accept_each_native_of_another_shape_is_rejected()

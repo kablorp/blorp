@@ -14,6 +14,7 @@ import:
     environment: get_current_directory
     int64: INT_MAX, INT_MIN
     path: to_path
+    testing: TestFailure
     time: milliseconds, nanoseconds, seconds
     ../../build/generated/embedded_library: EMBEDDED_PACKAGE_PATHS, embedded_package_file
     ../../scripts/embed_library: package_rows
@@ -142,257 +143,156 @@ private pure func expected_audio_protocol_permissions(
             None
 
 
-func test_embedded_packages_match_packages_directory() -> Bool:
+private pure func permission_names(permissions: PermissionSet) -> String:
+    permissions
+        .permission_set_names()
+        .join(", ")
+
+
+test func embedded_packages_match_packages_directory() -> Result[Void, TestFailure]:
     allow Console, FileRead:
-        match package_rows("blorp/packages"):
-            Err(message):
-                print_error("package_rows failed: ${message}")
-                False
-            Ok(disk_rows):
-                disk_paths = disk_rows.map(pure func(row: (String, String)) -> String:
-                    (path, _) = row
-                    path
-                )
+        disk_rows ?= package_rows("blorp/packages")
 
-                if EMBEDDED_PACKAGE_PATHS.is_empty():
-                    print_error("EMBEDDED_PACKAGE_PATHS is empty")
-                    False
-                else if EMBEDDED_PACKAGE_PATHS != disk_paths:
-                    print_error(
-                        "embedded package paths [${EMBEDDED_PACKAGE_PATHS.join(", ")}] differ from disk [${disk_paths.join(", ")}]"
-                    )
+        disk_paths = disk_rows.map(pure func(row: (String, String)) -> String:
+            (path, _) = row
+            path
+        )
 
-                    False
-                else:
-                    var ok: Bool = True
+        assert EMBEDDED_PACKAGE_PATHS.length() > 0, "EMBEDDED_PACKAGE_PATHS is empty"
 
-                    for row in disk_rows:
-                        (path, contents) = row
+        assert EMBEDDED_PACKAGE_PATHS == disk_paths
 
-                        if embedded_package_file(path) != Some(contents):
-                            print_error(
-                                "embedded package ${path} differs from blorp/packages/${path}"
-                            )
+        for row in disk_rows:
+            (path, contents) = row
+            same = embedded_package_file(path) == Some(contents)
+            assert same, "embedded package ${path} differs from blorp/packages/${path}"
 
-                            ok = False
-
-                    ok
+        Ok(void)
 
 
-func test_whole_packages_check_and_permission_audit() -> Bool:
+test func whole_packages_check_and_permission_audit() -> Result[Void, TestFailure]:
     allow Console, FileRead, Environment:
-        layout_result: Result[LibraryLayout, String] = match get_current_directory():
-            Err(error):
-                Err("get_current_directory failed: ${error}")
-            Ok(cwd):
-                library_layout(
-                    LibraryDirectory("blorp/standard_library"),
-                    PackagesDirectory("blorp/packages"),
-                    cwd
-                ).map_err(pure func(_): "library_layout failed")
+        cwd ?= get_current_directory()
 
-        match layout_result:
-            Err(message):
-                print_error(message)
-                False
-            Ok(disk_layout):
-                match load_program_with_sources(
-                    ROOT,
-                    LibraryDirectory("blorp/standard_library"),
-                    PackagesDirectory("blorp/packages"),
-                    [{ path = ROOT, contents = importing_every_public_package_module() }],
-                    None
-                ):
-                    Err(LoadingFailed(failure)):
-                        print_error(
-                            failure.sources.render_diagnostics(
-                                failure.diagnostic.singleton_diagnostic()
-                            )
-                        )
+        disk_layout ?= library_layout(
+            LibraryDirectory("blorp/standard_library"),
+            PackagesDirectory("blorp/packages"),
+            cwd
+        ).map_err(pure func(_) -> String: "library_layout failed")
 
-                        False
-                    Err(_):
-                        print_error("failed to load whole first-party packages")
-                        False
-                    Ok(loaded):
-                        parsed = loaded.program.parsed_contents()
-                        var loaded_package_paths: List[String] = []
-                        var path_ok: Bool = True
+        loaded ?= load_program_with_sources(
+            ROOT,
+            LibraryDirectory("blorp/standard_library"),
+            PackagesDirectory("blorp/packages"),
+            [{ path = ROOT, contents = importing_every_public_package_module() }],
+            None
+        ).map_err(pure func(failure: SourceLoadFailure) -> String:
+            match failure:
+                LoadingFailed(load_failure):
+                    load_failure.sources.render_diagnostics(
+                        load_failure.diagnostic.singleton_diagnostic()
+                    )
+                _:
+                    "failed to load whole first-party packages"
+        )
 
-                        for module in parsed.modules:
-                            if module.role.is_package_module():
-                                full = match loaded.sources.modules.get(
-                                    module.module.module_number()
-                                ):
-                                    Some(src): src.path
-                                    None: ""
+        parsed = loaded.program.parsed_contents()
+        var loaded_package_paths: List[String] = []
 
-                                match relative_package_path(disk_layout, full):
-                                    Some(rel):
-                                        loaded_package_paths = loaded_package_paths.append(rel)
-                                    None:
-                                        print_error(
-                                            "package_relative_path rejected package module ${full}"
-                                        )
+        for module in parsed.modules:
+            if module.role.is_package_module():
+                full = match loaded.sources.modules.get(module.module.module_number()):
+                    Some(src): src.path
+                    None: ""
 
-                                        path_ok = False
+                match relative_package_path(disk_layout, full):
+                    Some(rel): loaded_package_paths = loaded_package_paths.append(rel)
+                    None: assert False, "package_relative_path rejected package module ${full}"
 
-                        loaded_paths = loaded_package_paths
+        loaded_paths = loaded_package_paths
 
-                        missing_embedded = EMBEDDED_PACKAGE_PATHS.filter(
-                            pure func(path: String): not(loaded_paths.contains(path))
-                        )
+        missing_embedded = EMBEDDED_PACKAGE_PATHS.filter(
+            pure func(path: String): not(loaded_paths.contains(path))
+        )
 
-                        if not(path_ok):
-                            False
-                        else if not(missing_embedded.is_empty()):
-                            print_error(
-                                "embedded package modules not loaded: [${missing_embedded.join(", ")}]"
-                            )
+        assert missing_embedded == []
 
-                            False
-                        else:
-                            match analyze_whole_library(loaded.program):
-                                Err(failure):
-                                    print_error(
-                                        loaded.sources.render_diagnostics(failure.render_failure())
-                                    )
+        analysis ?= analyze_whole_library(loaded.program).map_err(pure func(failure) -> String:
+            loaded.sources.render_diagnostics(failure.render_failure())
+        )
 
-                                    False
-                                Ok(analysis):
-                                    var ok: Bool = True
-                                    var audio_public_count = 0
-                                    var audio_public_perm_count = 0
-                                    var protocol_count = 0
+        var audio_public_count = 0
+        var audio_public_perm_count = 0
+        var protocol_count = 0
 
-                                    for row in parsed.declarations.inventory_functions():
-                                        mod_num = row.declaration.module.module_number()
+        for row in parsed.declarations.inventory_functions():
+            mod_num = row.declaration.module.module_number()
 
-                                        is_pkg: Bool = match parsed.modules.get(mod_num):
-                                            Some(module): module.role.is_package_module()
-                                            None: False
+            is_pkg: Bool = match parsed.modules.get(mod_num):
+                Some(module): module.role.is_package_module()
+                None: False
 
-                                        if is_pkg:
-                                            full = match loaded.sources.modules.get(mod_num):
-                                                Some(src): src.path
-                                                None: ""
+            if is_pkg:
+                full = match loaded.sources.modules.get(mod_num):
+                    Some(src): src.path
+                    None: ""
 
-                                            rel = relative_package_path(disk_layout, full).get_or(
-                                                full
-                                            )
+                rel = relative_package_path(disk_layout, full).get_or(full)
 
-                                            fn_name = parsed.names
-                                                .name_spelling(row.declaration.function_name.id)
-                                                .get_or("")
+                fn_name = parsed.names
+                    .name_spelling(row.declaration.function_name.id)
+                    .get_or("")
 
-                                            match analysis.function_permissions(row.id):
-                                                None:
-                                                    print_error(
-                                                        "missing permission summary for ${rel}:${fn_name}"
-                                                    )
+                match analysis.function_permissions(row.id):
+                    None:
+                        assert False, "missing permission summary for ${rel}:${fn_name}"
+                    Some(summary):
+                        assert (
+                            summary.internal_allows
+                            == EMPTY_PERMISSIONS
+                        ), "${rel}:${fn_name}: unexpectedly has internal_allows"
 
-                                                    ok = False
-                                                Some(summary):
-                                                    if summary.internal_allows != EMPTY_PERMISSIONS:
-                                                        print_error(
-                                                            "${rel}:${fn_name}: unexpectedly has internal_allows"
-                                                        )
+                        is_public: Bool = match row.declaration.visibility:
+                            Public: True
+                            _: False
 
-                                                        ok = False
+                        if and(rel == "audio/src/audio.brp", is_public):
+                            audio_public_count = audio_public_count + 1
 
-                                                    is_public: Bool = match row.declaration.visibility:
-                                                        Public: True
-                                                        _: False
+                            match expected_audio_public_permissions(fn_name):
+                                None:
+                                    assert False, "unexpected public function ${rel}:${fn_name}"
+                                Some(expected):
+                                    if expected != EMPTY_PERMISSIONS:
+                                        audio_public_perm_count = audio_public_perm_count + 1
 
-                                                    if and(rel == "audio/src/audio.brp", is_public):
-                                                        audio_public_count = audio_public_count + 1
+                                    assert (
+                                        summary.direct
+                                        == expected
+                                    ), "${rel}:${fn_name}: expected [${permission_names(expected)}], got [${permission_names(summary.direct)}]"
+                        else if rel == "audio/src/_protocol.brp":
+                            protocol_count = protocol_count + 1
 
-                                                        match expected_audio_public_permissions(
-                                                            fn_name
-                                                        ):
-                                                            None:
-                                                                print_error(
-                                                                    "unexpected public function ${rel}:${fn_name}"
-                                                                )
+                            match expected_audio_protocol_permissions(fn_name):
+                                None:
+                                    assert False, "unexpected protocol function ${rel}:${fn_name}"
+                                Some(expected):
+                                    assert (
+                                        summary.direct
+                                        == expected
+                                    ), "${rel}:${fn_name}: expected [${permission_names(expected)}], got [${permission_names(summary.direct)}]"
+                        else if is_public:
+                            assert False, "unaudited public package function ${rel}:${fn_name}"
 
-                                                                ok = False
-                                                            Some(expected):
-                                                                if expected != EMPTY_PERMISSIONS:
-                                                                    audio_public_perm_count = (
-                                                                        audio_public_perm_count
-                                                                        + 1
-                                                                    )
+        assert audio_public_count == 18, "expected 18 public functions in audio.brp"
 
-                                                                if summary.direct != expected:
-                                                                    got_names = summary.direct
-                                                                        .permission_set_names()
-                                                                        .join(", ")
+        assert (
+            audio_public_perm_count
+            == 2
+        ), "expected 2 permission-bearing public functions in audio.brp"
 
-                                                                    exp_names = expected
-                                                                        .permission_set_names()
-                                                                        .join(", ")
-
-                                                                    print_error(
-                                                                        "${rel}:${fn_name}: expected [${exp_names}], got [${got_names}]"
-                                                                    )
-
-                                                                    ok = False
-                                                    else if rel == "audio/src/_protocol.brp":
-                                                        protocol_count = protocol_count + 1
-
-                                                        match expected_audio_protocol_permissions(
-                                                            fn_name
-                                                        ):
-                                                            None:
-                                                                print_error(
-                                                                    "unexpected protocol function ${rel}:${fn_name}"
-                                                                )
-
-                                                                ok = False
-                                                            Some(expected):
-                                                                if summary.direct != expected:
-                                                                    got_names = summary.direct
-                                                                        .permission_set_names()
-                                                                        .join(", ")
-
-                                                                    exp_names = expected
-                                                                        .permission_set_names()
-                                                                        .join(", ")
-
-                                                                    print_error(
-                                                                        "${rel}:${fn_name}: expected [${exp_names}], got [${got_names}]"
-                                                                    )
-
-                                                                    ok = False
-                                                    else if is_public:
-                                                        print_error(
-                                                            "unaudited public package function ${rel}:${fn_name}"
-                                                        )
-
-                                                        ok = False
-
-                                    if audio_public_count != 18:
-                                        print_error(
-                                            "expected 18 public functions in audio.brp, saw ${audio_public_count}"
-                                        )
-
-                                        ok = False
-
-                                    if audio_public_perm_count != 2:
-                                        print_error(
-                                            "expected 2 permission-bearing public functions in audio.brp, saw ${audio_public_perm_count}"
-                                        )
-
-                                        ok = False
-
-                                    if protocol_count != 15:
-                                        print_error(
-                                            "expected 15 functions in _protocol.brp, saw ${protocol_count}"
-                                        )
-
-                                        ok = False
-
-                                    ok
+        assert protocol_count == 15, "expected 15 functions in _protocol.brp"
+        Ok(void)
 
 
 pure test "DEFAULT_AUDIO_CONFIG and AudioConfig.to_string match contract":
@@ -499,8 +399,8 @@ pure test "protocol error code decoding maps 1..4 and preserves raw backend code
 
 
 test "embedded packages match blorp/packages on disk":
-    assert test_embedded_packages_match_packages_directory()
+    assert embedded_packages_match_packages_directory()
 
 
 test "whole first-party packages check and match exact permission audit":
-    assert test_whole_packages_check_and_permission_audit()
+    assert whole_packages_check_and_permission_audit()

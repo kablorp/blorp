@@ -5,6 +5,7 @@ Whole-library permission audit: loads every standard library module, runs
 `Analysis.function_permissions`.
 ---
 import:
+    testing: TestFailure
     ../../src/common/analysis/assemble: parsed_contents
     ../../src/common/analysis/check/check: analyze_whole_library, function_permissions
     ../../src/common/analysis/check/render: render_failure
@@ -106,98 +107,78 @@ private pure func relative_library_path(full_path: String) -> String:
     matched.get_or(full_path)
 
 
-func test_whole_library_permissions_match_contract() -> Bool:
+private pure func permission_names(permissions: PermissionSet) -> String:
+    permissions
+        .permission_set_names()
+        .join(", ")
+
+
+test func whole_library_permissions_match_contract() -> Result[Void, TestFailure]:
     allow Console, FileRead, Environment:
-        match load_whole_library():
-            Err(message):
-                print_error(message)
-                False
-            Ok(loaded):
-                match analyze_whole_library(loaded.program):
-                    Err(failure):
-                        print_error(loaded.sources.render_diagnostics(failure.render_failure()))
+        loaded ?= load_whole_library()
 
-                        False
-                    Ok(analysis):
-                        parsed = loaded.program.parsed_contents()
-                        var ok: Bool = True
-                        var non_empty_public_count = 0
+        analysis ?= analyze_whole_library(loaded.program).map_err(pure func(failure) -> String:
+            loaded.sources.render_diagnostics(failure.render_failure())
+        )
 
-                        for row in parsed.declarations.inventory_functions():
-                            mod_num = row.declaration.module.module_number()
+        parsed = loaded.program.parsed_contents()
+        var non_empty_public_count = 0
 
-                            is_lib: Bool = match parsed.modules.get(mod_num):
-                                Some(module): module.role.is_standard_library()
-                                None: False
+        for row in parsed.declarations.inventory_functions():
+            mod_num = row.declaration.module.module_number()
 
-                            if is_lib:
-                                summary_opt = analysis.function_permissions(row.id)
+            is_lib: Bool = match parsed.modules.get(mod_num):
+                Some(module): module.role.is_standard_library()
+                None: False
 
-                                match summary_opt:
-                                    None:
-                                        print_error(
-                                            "missing permission summary for stdlib function"
-                                        )
+            if is_lib:
+                full = match loaded.sources.modules.get(mod_num):
+                    Some(src): src.path
+                    None: ""
 
-                                        ok = False
-                                    Some(summary):
-                                        if summary.internal_allows != EMPTY_PERMISSIONS:
-                                            print_error(
-                                                "stdlib function unexpectedly has internal_allows"
-                                            )
+                rel = relative_library_path(full)
 
-                                            ok = False
+                fn_name = parsed.names
+                    .name_spelling(row.declaration.function_name.id)
+                    .get_or("")
 
-                                        is_public: Bool = match row.declaration.visibility:
-                                            Public: True
-                                            _: False
+                match analysis.function_permissions(row.id):
+                    None:
+                        assert False, "${rel}:${fn_name}: missing permission summary"
+                    Some(summary):
+                        assert (
+                            summary.internal_allows
+                            == EMPTY_PERMISSIONS
+                        ), "${rel}:${fn_name}: unexpected internal_allows [${permission_names(summary.internal_allows)}]"
 
-                                        if is_public:
-                                            full = match loaded.sources.modules.get(mod_num):
-                                                Some(src): src.path
-                                                None: ""
+                        is_public: Bool = match row.declaration.visibility:
+                            Public: True
+                            _: False
 
-                                            rel = relative_library_path(full)
+                        if is_public:
+                            expected = expected_public_permissions(rel, fn_name)
 
-                                            fn_name = parsed.names
-                                                .name_spelling(row.declaration.function_name.id)
-                                                .get_or("")
+                            if expected != EMPTY_PERMISSIONS:
+                                non_empty_public_count = non_empty_public_count + 1
 
-                                            expected = expected_public_permissions(rel, fn_name)
+                            assert (
+                                summary.direct
+                                == expected
+                            ), "${rel}:${fn_name}: expected [${permission_names(expected)}], got [${permission_names(summary.direct)}]"
 
-                                            if expected != EMPTY_PERMISSIONS:
-                                                non_empty_public_count = non_empty_public_count + 1
+        -- Exact count of public stdlib functions with non-empty direct permissions:
+        -- 7 console/output + 2 console/read_* + 1 environment + 2 create_directory
+        -- + 2 entry/list + 4 files/read + 5 files/remove/rename/temp + 3 files/write
+        -- + 1 network/_clock + 1 network/dns + 3 network/http_client + 2 network/_reading
+        -- + 3 network/_tls + 5 network/tcp + 3 process + 4 random + 6 terminal
+        -- + 1 termination + 1 _test_runner + 3 time = 59.
+        assert (
+            non_empty_public_count
+            == 59
+        ), "expected 59 permission-bearing public stdlib functions"
 
-                                            if summary.direct != expected:
-                                                got_names = summary.direct
-                                                    .permission_set_names()
-                                                    .join(", ")
-
-                                                exp_names = expected
-                                                    .permission_set_names()
-                                                    .join(", ")
-
-                                                print_error(
-                                                    "${rel}:${fn_name}: expected [${exp_names}], got [${got_names}]"
-                                                )
-
-                                                ok = False
-
-                        -- Exact count of public stdlib functions with non-empty direct permissions:
-                        -- 7 console/output + 2 console/read_* + 1 environment + 2 create_directory
-                        -- + 2 entry/list + 4 files/read + 5 files/remove/rename/temp + 3 files/write
-                        -- + 1 network/_clock + 1 network/dns + 3 network/http_client + 2 network/_reading
-                        -- + 3 network/_tls + 5 network/tcp + 3 process + 4 random + 6 terminal
-                        -- + 1 termination + 1 _test_runner + 3 time = 59.
-                        if non_empty_public_count != 59:
-                            print_error(
-                                "expected 59 permission-bearing public stdlib functions, saw ${non_empty_public_count}"
-                            )
-
-                            ok = False
-
-                        ok
+        Ok(void)
 
 
 test "every standard library module matches its exact expected permissions":
-    assert test_whole_library_permissions_match_contract()
+    assert whole_library_permissions_match_contract()

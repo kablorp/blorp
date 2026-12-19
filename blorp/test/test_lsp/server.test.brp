@@ -9,6 +9,7 @@ import:
     bytes: Bytes, String methods, from_list
     json: Json(Null, Text, Array, Object), parse, render
     path: Path, to_path
+    testing: TestFailure
     ../../build/generated/embedded_library: embedded_library_file
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary),
@@ -398,41 +399,6 @@ private test func analysis_of(text: String) -> DocumentAnalysis:
     analysis_at(ROOT, text)
 
 
-test func test_a_check_failure_reaches_the_server_as_data() -> Bool:
-    result = analysis_of("func main() -> Int:\n    x: Int = \"one\"\n    x\n")
-
-    match result.outcome:
-        CheckFailed(errors):
-            and(
-                and(errors.first.span == in_module(0, 33, 38), errors.remaining.is_empty()),
-                and(
-                    errors.first.message == "expression does not match the expected type",
-                    (
-                        result.sources.modules
-                            .get(0)
-                            .map(pure func(row: ModuleSource) -> ModuleKind: row.role)
-                        == Some(UserModule)
-                    )
-                )
-            )
-        LoadFailed(_) | Analysed(_):
-            False
-
-
-test func test_a_load_failure_reaches_the_server_as_data() -> Bool:
-    match analysis_of("$").outcome:
-        LoadFailed(error):
-            and(error.span == in_module(0, 0, 1), error.message == "unsupported character")
-        CheckFailed(_) | Analysed(_):
-            False
-
-
-test func test_a_program_without_main_analyses() -> Bool:
-    match analysis_of("pure func value() -> Int:\n    1\n").outcome:
-        Analysed(_): True
-        LoadFailed(_) | CheckFailed(_): False
-
-
 -- staleness: a token request on a stale root asks for an analysis first. The
 -- analyses here were rejected, so they need no checked program, and a current
 -- one answers with the lexer's tokens at once.
@@ -704,45 +670,42 @@ private pure func int_declaration() -> Option[String]:
 
 -- `Int` on line 5 is built in, declared in the foundation's own file, which
 -- the client fetches as a `blorp-library:` document.
-test func test_definition_of_a_built_in_type_is_its_builtin_declaration() -> Bool:
-    match (new_server(), int_declaration()):
-        (Some(server), Some(declared)):
-            (
-                server
-                    .navigating_as(INITIALIZE_FETCHING, navigated_text())
-                    .definition_at(5, 8)
-                == [result_reply(7, declared)]
-            )
-        _:
-            False
+test func definition_of_a_built_in_type_is_its_builtin_declaration() -> Result[Void, TestFailure]:
+    server ?= new_server()
+    declared ?= int_declaration()
+
+    assert (
+        server
+            .navigating_as(INITIALIZE_FETCHING, navigated_text())
+            .definition_at(5, 8)
+        == [result_reply(7, declared)]
+    )
+
+    Ok(void)
 
 
 -- A built-in type's declaration leads its references when it is asked for,
 -- as any type's does.
-test func test_references_to_a_built_in_type_list_its_declaration_only_when_asked() -> Bool:
-    match (new_server(), int_declaration()):
-        (Some(server), Some(declared)):
-            ready = server.navigating_as(INITIALIZE_FETCHING, navigated_text())
+test func references_to_a_built_in_type_list_its_declaration_only_when_asked() -> Result[Void, TestFailure]:
+    server ?= new_server()
+    declared ?= int_declaration()
+    ready = server.navigating_as(INITIALIZE_FETCHING, navigated_text())
 
-            without = ready
-                .references_at(5, 8, False)
-                .listed()
+    without = ready
+        .references_at(5, 8, False)
+        .listed()
 
-            and(
-                (
-                    ready
-                        .references_at(5, 8, True)
-                        .listed()
-                        .take(1)
-                    == [declared]
-                ),
-                and(
-                    without.contains(location(ROOT_URI, 5, 7, 10)),
-                    not(without.contains(declared))
-                )
-            )
-        _:
-            False
+    assert (
+        ready
+            .references_at(5, 8, True)
+            .listed()
+            .take(1)
+        == [declared]
+    )
+
+    assert without.contains(location(ROOT_URI, 5, 7, 10))
+    assert not(without.contains(declared))
+    Ok(void)
 
 
 -- The line of `text`, counted from 0, that starts with `prefix`.
@@ -761,23 +724,20 @@ private pure func line_starting(text: String, prefix: String) -> Option[Int]:
 
 -- `print` on line 33 is declared in the library's own file, which the client
 -- fetches as a `blorp-library:` document, on the line of it that declares it.
-test func test_definition_of_a_library_function_is_a_library_location() -> Bool:
-    match (embedded_library_file("console/output.brp"), "console/output.brp".to_path()):
-        (Some(text), Ok(relative)):
-            declared: Option[Int] = text.line_starting("func print(")
+test func definition_of_a_library_function_is_a_library_location() -> Result[Void, TestFailure]:
+    text ?= embedded_library_file("console/output.brp")
+    relative ?= "console/output.brp".to_path()
+    line ?= text.line_starting("func print(")
+    server ?= new_server()
 
-            match (new_server(), declared):
-                (Some(server), Some(line)):
-                    (
-                        server
-                            .navigating_as(INITIALIZE_FETCHING, navigated_text())
-                            .definition_at(33, 10)
-                        == [result_reply(7, location(relative.library_uri(), line, 5, 10))]
-                    )
-                _:
-                    False
-        _:
-            False
+    assert (
+        server
+            .navigating_as(INITIALIZE_FETCHING, navigated_text())
+            .definition_at(33, 10)
+        == [result_reply(7, location(relative.library_uri(), line, 5, 10))]
+    )
+
+    Ok(void)
 
 
 -- The reply to a references request at `line` and `character` of the root.
@@ -864,46 +824,51 @@ private PARTIAL_IMPL_PARAMETER: String =
 -- reads the embedded library, so opening, editing and closing it stale no
 -- root; a change to it is dropped, since its editor is read-only, and once
 -- closed it is forgotten. The foundation's files are the same.
-test func test_a_library_file_the_client_opens_gets_only_lexer_tokens() -> Bool:
-    match (new_server(), "list.brp".to_path(), "_base.brp".to_path()):
-        (Some(server), Ok(list), Ok(base)):
-            uri = list.library_uri()
-            ready = server.navigating(navigated_text())
-            opened = ready.receive(json(did_open(uri, "x = 1")))
-            library = opened.server
-            edited = library.receive(json(did_change(uri, "y = 2")))
-            closed = edited.server.received(did_close(uri))
+test func a_library_file_the_client_opens_gets_only_lexer_tokens() -> Result[Void, TestFailure]:
+    server ?= new_server()
+    list ?= "list.brp".to_path()
+    base ?= "_base.brp".to_path()
+    uri = list.library_uri()
+    ready = server.navigating(navigated_text())
+    opened = ready.receive(json(did_open(uri, "x = 1")))
+    library = opened.server
+    edited = library.receive(json(did_change(uri, "y = 2")))
+    closed = edited.server.received(did_close(uri))
 
-            checks = [
-                opened.answers([]),
-                library.snapshots() == [snapshot(ROOT, navigated_text())],
-                library
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
-                library
-                    .receive(json(definition_request(7, uri, 0, 0)))
-                    .answers([result_reply(7, "null")]),
-                library
-                    .receive(json(references_request(8, uri, 0, 0, True)))
-                    .answers([result_reply(8, "[]")]),
-                edited.answers([]),
-                edited.server
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
-                not(edited.server.stale(ROOT_URI)),
-                closed.answers([]),
-                not(closed.server.stale(ROOT_URI)),
-                closed.server
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([result_reply(9, "null")]),
-                ready
-                    .receive(json(did_open(base.library_uri(), "x = 1")))
-                    .answers([])
-            ]
+    assert opened.answers([])
+    assert library.snapshots() == [snapshot(ROOT, navigated_text())]
 
-            checks.all(pure func(check: Bool) -> Bool: check)
-        _:
-            False
+    assert library
+        .receive(json(tokens_request(9, uri)))
+        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")])
+
+    assert library
+        .receive(json(definition_request(7, uri, 0, 0)))
+        .answers([result_reply(7, "null")])
+
+    assert library
+        .receive(json(references_request(8, uri, 0, 0, True)))
+        .answers([result_reply(8, "[]")])
+
+    assert edited.answers([])
+
+    assert edited.server
+        .receive(json(tokens_request(9, uri)))
+        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")])
+
+    assert not(edited.server.stale(ROOT_URI))
+    assert closed.answers([])
+    assert not(closed.server.stale(ROOT_URI))
+
+    assert closed.server
+        .receive(json(tokens_request(9, uri)))
+        .answers([result_reply(9, "null")])
+
+    assert ready
+        .receive(json(did_open(base.library_uri(), "x = 1")))
+        .answers([])
+
+    Ok(void)
 
 
 -- serving a root that no longer checks from its last analysis that did
@@ -1171,25 +1136,24 @@ private pure func inserted(
 private EMPTY_LIST: String = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"isIncomplete\":false,\"items\":[]}}"
 
 
-test func test_a_library_file_gets_an_empty_list_and_a_closed_document_null() -> Bool:
-    match (new_server(), "list.brp".to_path()):
-        (Some(server), Ok(list)):
-            uri = list.library_uri()
+test func a_library_file_gets_an_empty_list_and_a_closed_document_null() -> Result[Void, TestFailure]:
+    server ?= new_server()
+    list ?= "list.brp".to_path()
+    uri = list.library_uri()
 
-            ready = server
-                .completing(navigated_text())
-                .receive(json(did_open(uri, "x = 1"))).server
+    ready = server
+        .completing(navigated_text())
+        .receive(json(did_open(uri, "x = 1"))).server
 
-            and(
-                ready
-                    .receive(json(completion_request(7, uri, 0, 0)))
-                    .answers([result_reply(7, "{\"isIncomplete\":false,\"items\":[]}")]),
-                ready
-                    .receive(json(completion_request(8, OTHER_URI, 0, 0)))
-                    .answers([result_reply(8, "null")])
-            )
-        _:
-            False
+    assert ready
+        .receive(json(completion_request(7, uri, 0, 0)))
+        .answers([result_reply(7, "{\"isIncomplete\":false,\"items\":[]}")])
+
+    assert ready
+        .receive(json(completion_request(8, OTHER_URI, 0, 0)))
+        .answers([result_reply(8, "null")])
+
+    Ok(void)
 
 
 private pure func hover_request(id: Int, uri: String, line: Int, character: Int) -> String:
@@ -1465,93 +1429,94 @@ private test func outlining(server: Server, uri: String, root: String, text: Str
         .analysed_at(root, analysis_at(root, text)).server
 
 
-test func test_a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only() -> Bool:
-    match (new_server(), "demo/src/demo.brp".to_path()):
-        (Some(server), Ok(rel)):
-            uri = rel.package_uri()
-            ready = server.navigating(navigated_text())
-            opened = ready.receive(json(did_open(uri, "x = 1")))
-            pkg = opened.server
-            edited = pkg.receive(json(did_change(uri, "y = 2")))
-            closed = edited.server.received(did_close(uri))
+test func a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only() -> Result[Void, TestFailure]:
+    server ?= new_server()
+    rel ?= "demo/src/demo.brp".to_path()
+    uri = rel.package_uri()
+    ready = server.navigating(navigated_text())
+    opened = ready.receive(json(did_open(uri, "x = 1")))
+    pkg = opened.server
+    edited = pkg.receive(json(did_change(uri, "y = 2")))
+    closed = edited.server.received(did_close(uri))
 
-            checks = [
-                opened.answers([]),
-                pkg.snapshots() == [snapshot(ROOT, navigated_text())],
-                pkg
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
-                pkg
-                    .receive(json(definition_request(7, uri, 0, 0)))
-                    .answers([result_reply(7, "null")]),
-                pkg
-                    .receive(json(references_request(8, uri, 0, 0, True)))
-                    .answers([result_reply(8, "[]")]),
-                pkg
-                    .receive(json(completion_request(10, uri, 0, 0)))
-                    .answers([result_reply(10, "{\"isIncomplete\":false,\"items\":[]}")]),
-                pkg
-                    .receive(json(hover_request(11, uri, 0, 0)))
-                    .answers([result_reply(11, "null")]),
-                edited.answers([]),
-                edited.server
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
-                not(edited.server.stale(ROOT_URI)),
-                closed.answers([]),
-                not(closed.server.stale(ROOT_URI)),
-                closed.server
-                    .receive(json(tokens_request(9, uri)))
-                    .answers([result_reply(9, "null")])
-            ]
+    assert opened.answers([])
+    assert pkg.snapshots() == [snapshot(ROOT, navigated_text())]
 
-            checks.all(pure func(check: Bool) -> Bool: check)
-        _:
-            False
+    assert pkg
+        .receive(json(tokens_request(9, uri)))
+        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")])
+
+    assert pkg
+        .receive(json(definition_request(7, uri, 0, 0)))
+        .answers([result_reply(7, "null")])
+
+    assert pkg
+        .receive(json(references_request(8, uri, 0, 0, True)))
+        .answers([result_reply(8, "[]")])
+
+    assert pkg
+        .receive(json(completion_request(10, uri, 0, 0)))
+        .answers([result_reply(10, "{\"isIncomplete\":false,\"items\":[]}")])
+
+    assert pkg
+        .receive(json(hover_request(11, uri, 0, 0)))
+        .answers([result_reply(11, "null")])
+
+    assert edited.answers([])
+
+    assert edited.server
+        .receive(json(tokens_request(9, uri)))
+        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")])
+
+    assert not(edited.server.stale(ROOT_URI))
+    assert closed.answers([])
+    assert not(closed.server.stale(ROOT_URI))
+
+    assert closed.server
+        .receive(json(tokens_request(9, uri)))
+        .answers([result_reply(9, "null")])
+
+    Ok(void)
 
 
-test func test_definition_of_a_package_function_uses_package_uri_when_client_fetches() -> Bool:
+test func definition_of_a_package_function_uses_package_uri_when_client_fetches() -> Result[Void, TestFailure]:
     pkgs = "/work/pkgs"
     fs = empty_fs().with_file("${pkgs}/demo/src/demo.brp", "pure func chime() -> Int:\n    7\n")
     user_text = "import:\n    demo: chime\n\npure func run() -> Int:\n    chime()\n"
+    work_dir ?= WORKING_DIRECTORY.to_path()
+    pkg_rel ?= "demo/src/demo.brp".to_path()
+    layout ?= library_layout(EmbeddedLibrary, PackagesDirectory(pkgs), work_dir)
 
-    match (WORKING_DIRECTORY.to_path(), "demo/src/demo.brp".to_path()):
-        (Ok(work_dir), Ok(pkg_rel)):
-            match library_layout(EmbeddedLibrary, PackagesDirectory(pkgs), work_dir):
-                Err(_):
-                    False
-                Ok(layout):
-                    analysis = document_analysis(
-                        load_program_with_sources_in_fs(
-                            fs,
-                            ROOT,
-                            EmbeddedLibrary,
-                            PackagesDirectory(pkgs),
-                            [snapshot(ROOT, user_text)],
-                            None
-                        )
-                    )
+    analysis = document_analysis(
+        load_program_with_sources_in_fs(
+            fs,
+            ROOT,
+            EmbeddedLibrary,
+            PackagesDirectory(pkgs),
+            [snapshot(ROOT, user_text)],
+            None
+        )
+    )
 
-                    fetching_server = start_server(layout)
-                        .after([INITIALIZE_FETCHING, did_open(ROOT_URI, user_text.escaped())]).server
-                        .analysed_root(analysis).server
+    fetching_server = start_server(layout)
+        .after([INITIALIZE_FETCHING, did_open(ROOT_URI, user_text.escaped())]).server
+        .analysed_root(analysis).server
 
-                    plain_server = start_server(layout)
-                        .after([INITIALIZE, did_open(ROOT_URI, user_text.escaped())]).server
-                        .analysed_root(analysis).server
+    plain_server = start_server(layout)
+        .after([INITIALIZE, did_open(ROOT_URI, user_text.escaped())]).server
+        .analysed_root(analysis).server
 
-                    expected_loc = "{\"uri\":\"${pkg_rel.package_uri()}\",\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":15}}}"
+    expected_loc = "{\"uri\":\"${pkg_rel.package_uri()}\",\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":15}}}"
 
-                    and(
-                        fetching_server
-                            .receive(json(definition_request(7, ROOT_URI, 4, 6)))
-                            .answers([result_reply(7, expected_loc)]),
-                        plain_server
-                            .receive(json(definition_request(7, ROOT_URI, 4, 6)))
-                            .answers([result_reply(7, "null")])
-                    )
-        _:
-            False
+    assert fetching_server
+        .receive(json(definition_request(7, ROOT_URI, 4, 6)))
+        .answers([result_reply(7, expected_loc)])
+
+    assert plain_server
+        .receive(json(definition_request(7, ROOT_URI, 4, 6)))
+        .answers([result_reply(7, "null")])
+
+    Ok(void)
 
 
 pure test "initialize chooses UTF-8 when the client offers it":
@@ -2104,15 +2069,45 @@ pure test "the most recently analysed root wins a shared file":
 
 
 test "a check failure reaches the server as data":
-    assert test_a_check_failure_reaches_the_server_as_data()
+    result = analysis_of("func main() -> Int:\n    x: Int = \"one\"\n    x\n")
+
+    match result.outcome:
+        CheckFailed(errors):
+            assert errors.first.span == in_module(0, 33, 38)
+            assert errors.remaining.is_empty()
+            assert errors.first.message == "expression does not match the expected type"
+
+            assert (
+                result.sources.modules
+                    .get(0)
+                    .map(pure func(row: ModuleSource) -> ModuleKind: row.role)
+                == Some(UserModule)
+            )
+        LoadFailed(error):
+            assert False, "expected a check failure, not a load failure: ${error.message}"
+        Analysed(_):
+            assert False, "expected a check failure, but the program analysed"
 
 
 test "a load failure reaches the server as data":
-    assert test_a_load_failure_reaches_the_server_as_data()
+    match analysis_of("$").outcome:
+        LoadFailed(error):
+            assert error.span == in_module(0, 0, 1)
+            assert error.message == "unsupported character"
+        CheckFailed(errors):
+            assert False, "expected a load failure, not a check failure: ${errors.first.message}"
+        Analysed(_):
+            assert False, "expected a load failure, but the program analysed"
 
 
 test "a program without main analyses":
-    assert test_a_program_without_main_analyses()
+    match analysis_of("pure func value() -> Int:\n    1\n").outcome:
+        Analysed(_):
+            void
+        LoadFailed(error):
+            assert False, "expected an analysis, not a load failure: ${error.message}"
+        CheckFailed(errors):
+            assert False, "expected an analysis, not a check failure: ${errors.first.message}"
 
 
 -- ROOT read OTHER from the disk, so opening OTHER, whose unsaved text the next
@@ -2708,11 +2703,11 @@ test "definition of no name is null":
 
 
 test "definition of a built-in type is its builtin declaration":
-    assert test_definition_of_a_built_in_type_is_its_builtin_declaration()
+    assert definition_of_a_built_in_type_is_its_builtin_declaration()
 
 
 test "references to a built-in type list its declaration only when asked":
-    assert test_references_to_a_built_in_type_list_its_declaration_only_when_asked()
+    assert references_to_a_built_in_type_list_its_declaration_only_when_asked()
 
 
 -- A built-in type's references are every use: the root's on lines 5, 23 and
@@ -2753,7 +2748,7 @@ test "references to a built-in type are its every use":
 
 
 test "definition of a library function is a library location":
-    assert test_definition_of_a_library_function_is_a_library_location()
+    assert definition_of_a_library_function_is_a_library_location()
 
 
 -- A client that cannot fetch library files is given the locations in user
@@ -3213,7 +3208,7 @@ test "a changed file the failed analysis read maps through that text":
 
 
 test "a library file the client opens gets only lexer tokens":
-    assert test_a_library_file_the_client_opens_gets_only_lexer_tokens()
+    assert a_library_file_the_client_opens_gets_only_lexer_tokens()
 
 
 -- The locals first, then every name the module can write, with its kind and
@@ -3471,7 +3466,7 @@ test "a stale root completes without an analysis":
 
 
 test "a library file gets an empty list and a closed document null":
-    assert test_a_library_file_gets_an_empty_list_and_a_closed_document_null()
+    assert a_library_file_gets_an_empty_list_and_a_closed_document_null()
 
 
 test "references and definition deduplicate implicit function type parameters":
@@ -3776,7 +3771,7 @@ pure test "the content request routes blorp-package URIs":
 
 
 test "a package file the client opens is readonly with lexer tokens only":
-    assert test_a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only()
+    assert a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only()
 
 
 pure test "package diagnostics publish at root with relative path":
@@ -3806,7 +3801,7 @@ pure test "package diagnostics publish at root with relative path":
 
 
 test "definition of a package function uses blorp-package URI when client fetches":
-    assert test_definition_of_a_package_function_uses_package_uri_when_client_fetches()
+    assert definition_of_a_package_function_uses_package_uri_when_client_fetches()
 
 
 pure test "readonly diagnostic prefix counts 1-based Unicode scalars":

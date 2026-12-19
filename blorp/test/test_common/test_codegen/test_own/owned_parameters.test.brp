@@ -1,4 +1,5 @@
 import:
+    testing: TestFailure
     ../../../../src/common/codegen/lower/lower as lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
@@ -72,6 +73,11 @@ private pure func count_rows(program: own.OwnershipProgram, expected: List[Bool]
         .length()
 
 
+-- The parameter rows of every function, for a failure message.
+private pure func shown_rows(program: own.OwnershipProgram) -> String:
+    debug.to_string(function_rows(program))
+
+
 private pure func owns_nothing(program: own.OwnershipProgram) -> Bool:
     function_rows(program).all(pure func(found): found.all(pure func(owned): owned.not()))
 
@@ -131,7 +137,7 @@ PUSH: String =
     |
 
 
-pure func test_a_reusing_update_makes_its_operand_parameter_owned() -> Bool:
+pure test func a_reusing_update_makes_its_operand_parameter_owned() -> Result[Void, TestFailure]:
     body: String =
         |func main() -> Int:
         |    first: List[Int] = []
@@ -139,25 +145,24 @@ pure func test_a_reusing_update_makes_its_operand_parameter_owned() -> Bool:
         |    length(second)
         |
 
-    match inserted(PUSH + body, own.InferredLabels):
-        None:
-            False
-        Some(program):
+    program ?= inserted(PUSH + body, own.InferredLabels)
+    calls = entry_calls(program)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+
+    match calls:
+        [call]:
             -- At its last use the caller moves its owner: nothing is acquired for the call.
-            moved = match entry_calls(program):
-                [call]:
-                    call.acquired
-                        .is_empty()
-                        .and(consumed_owner(call.arguments.get(0)).is_some())
-                _:
-                    False
+            assert call.acquired.is_empty()
+            assert consumed_owner(call.arguments.get(0)).is_some()
+        _:
+            assert False, "expected one transferring call, not ${calls.length()}"
 
-            has_rows(program, [True, False])
-                .and(moved)
-                .and(verify(program).is_ok())
+    Ok(void)
 
 
-pure func test_a_caller_still_using_its_value_acquires_for_the_transfer() -> Bool:
+pure test func a_caller_still_using_its_value_acquires_for_the_transfer() -> Result[Void, TestFailure]:
     body: String =
         |func main() -> Int:
         |    first: List[Int] = []
@@ -165,23 +170,24 @@ pure func test_a_caller_still_using_its_value_acquires_for_the_transfer() -> Boo
         |    length(first)
         |
 
-    match inserted(PUSH + body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            acquired = match entry_calls(program):
-                [call]:
-                    match consumed_owner(call.arguments.get(0)):
-                        Some(owner): call.acquired.contains(owner)
-                        None: False
-                _:
-                    False
+    program ?= inserted(PUSH + body, own.InferredLabels)
+    calls = entry_calls(program)
 
-            acquired.and(verify(program).is_ok())
+    _ ?= verify(program)
+
+    match calls:
+        [call]:
+            match consumed_owner(call.arguments.get(0)):
+                Some(owner): assert call.acquired.contains(owner)
+                None: assert False, "the call consumes no first argument"
+        _:
+            assert False, "expected one transferring call, not ${calls.length()}"
+
+    Ok(void)
 
 
 -- The provisional analysis owns both parameters; only `items` is consumed.
-pure func test_only_the_parameter_that_reaches_reuse_owns() -> Bool:
+pure test func only_the_parameter_that_reaches_reuse_owns() -> Result[Void, TestFailure]:
     body: String =
         |pure func grow(items: List[Int], other: List[Int]) -> List[Int]:
         |    append(items, length(other))
@@ -191,12 +197,14 @@ pure func test_only_the_parameter_that_reaches_reuse_owns() -> Bool:
         |    length(grow(first, second))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): has_rows(program, [True, False]).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_one_owner_filling_two_owned_positions_moves_once_and_acquires_once() -> Bool:
+pure test func one_owner_filling_two_owned_positions_moves_once_and_acquires_once() -> Result[Void, TestFailure]:
     body: String =
         |pure func both(left: List[Int], right: List[Int]) -> Int:
         |    length(append(left, length(append(right, 1))))
@@ -205,32 +213,30 @@ pure func test_one_owner_filling_two_owned_positions_moves_once_and_acquires_onc
         |    both(first, first)
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            passed = match entry_calls(program):
-                [call]:
-                    match (
-                        consumed_owner(call.arguments.get(0)),
-                        consumed_owner(call.arguments.get(1))
-                    ):
-                        (Some(moved), Some(acquired)):
-                            call.acquired
-                                .contains(moved)
-                                .not()
-                                .and(call.acquired.contains(acquired))
-                        _:
-                            False
+    program ?= inserted(body, own.InferredLabels)
+    calls = entry_calls(program)
+
+    assert has_rows(program, [True, True]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+
+    match calls:
+        [call]:
+            match (consumed_owner(call.arguments.get(0)), consumed_owner(call.arguments.get(1))):
+                (Some(moved), Some(acquired)):
+                    assert call.acquired
+                        .contains(moved)
+                        .not()
+
+                    assert call.acquired.contains(acquired)
                 _:
-                    False
+                    assert False, "expected both arguments consumed, not ${debug.to_string(call.arguments)}"
+        _:
+            assert False, "expected one transferring call, not ${calls.length()}"
 
-            has_rows(program, [True, True])
-                .and(passed)
-                .and(verify(program).is_ok())
+    Ok(void)
 
 
-pure func test_ownership_propagates_along_a_call_chain() -> Bool:
+pure test func ownership_propagates_along_a_call_chain() -> Result[Void, TestFailure]:
     body: String =
         |pure func push_twice(values: List[Int]) -> List[Int]:
         |    push(push(values, 1), 2)
@@ -241,16 +247,15 @@ pure func test_ownership_propagates_along_a_call_chain() -> Bool:
         |    length(outer(first))
         |
 
-    match inserted(PUSH + body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            has_rows(program, [True, False])
-                .and(count_rows(program, [True]).equals(2))
-                .and(verify(program).is_ok())
+    program ?= inserted(PUSH + body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    assert count_rows(program, [True]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_ownership_propagates_through_mutual_recursion() -> Bool:
+pure test func ownership_propagates_through_mutual_recursion() -> Result[Void, TestFailure]:
     body: String =
         |pure func ping(values: List[Int], count: Int) -> List[Int]:
         |    if less_than(count, 1):
@@ -264,16 +269,14 @@ pure func test_ownership_propagates_through_mutual_recursion() -> Bool:
         |    length(ping(first, 3))
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True, False])
-                .equals(2)
-                .and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert count_rows(program, [True, False]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_a_loop_header_take_makes_the_parameter_owned() -> Bool:
+pure test func a_loop_header_take_makes_the_parameter_owned() -> Result[Void, TestFailure]:
     body: String =
         |pure func fill(values: List[Int], count: Int) -> List[Int]:
         |    var items = values
@@ -285,12 +288,14 @@ pure func test_a_loop_header_take_makes_the_parameter_owned() -> Bool:
         |    length(fill(first, 3))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): has_rows(program, [True, False]).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_a_join_entry_makes_the_parameter_owned() -> Bool:
+pure test func a_join_entry_makes_the_parameter_owned() -> Result[Void, TestFailure]:
     body: String =
         |pure func choose(values: List[Int], flag: Int) -> List[Int]:
         |    if less_than(flag, 1):
@@ -302,9 +307,11 @@ pure func test_a_join_entry_makes_the_parameter_owned() -> Bool:
         |    length(choose(first, 0))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): has_rows(program, [True, False]).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- A union whose `Done` payload `extend` appends to in place, so `extend` owns.
@@ -331,19 +338,17 @@ STORED_START: String =
     |
 
 
-pure func test_a_parameter_stored_in_a_variant_reaches_its_consumer() -> Bool:
-    match inserted(OUTCOME + STORED_START, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(2)
-                .and(verify(program).is_ok())
+pure test func a_parameter_stored_in_a_variant_reaches_its_consumer() -> Result[Void, TestFailure]:
+    program ?= inserted(OUTCOME + STORED_START, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- `box` drops before the update is built, so its acquired `items` carries
 -- `box`'s obligation into the record `grow` consumes.
-pure func test_a_parameter_rebuilt_by_a_record_update_reaches_its_consumer() -> Bool:
+pure test func a_parameter_rebuilt_by_a_record_update_reaches_its_consumer() -> Result[Void, TestFailure]:
     body: String =
         |record Box {
         |    items: List[Int],
@@ -358,13 +363,11 @@ pure func test_a_parameter_rebuilt_by_a_record_update_reaches_its_consumer() -> 
         |    length(relabel(first).items)
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(2)
-                .and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- `values` is read after `extend`, so the store acquires: the stored value
@@ -382,15 +385,13 @@ READ_AFTER_START: String =
     |
 
 
-pure func test_a_stored_parameter_read_after_the_call_stays_borrowed() -> Bool:
-    match inserted(OUTCOME + READ_AFTER_START, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(1)
-                .and(has_rows(program, [False]))
-                .and(verify(program).is_ok())
+pure test func a_stored_parameter_read_after_the_call_stays_borrowed() -> Result[Void, TestFailure]:
+    program ?= inserted(OUTCOME + READ_AFTER_START, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 1
+    assert has_rows(program, [False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- A known limit: `values` drops after the store but before the call, so the
@@ -408,19 +409,17 @@ DROPPED_BETWEEN_START: String =
     |
 
 
-pure func test_a_source_dropped_between_store_and_call_stays_borrowed() -> Bool:
-    match inserted(OUTCOME + DROPPED_BETWEEN_START, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(1)
-                .and(has_rows(program, [False]))
-                .and(verify(program).is_ok())
+pure test func a_source_dropped_between_store_and_call_stays_borrowed() -> Result[Void, TestFailure]:
+    program ?= inserted(OUTCOME + DROPPED_BETWEEN_START, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 1
+    assert has_rows(program, [False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- `values` moves into a list literal that `grow_all` appends to in place.
-pure func test_a_parameter_stored_in_a_list_reaches_its_consumer() -> Bool:
+pure test func a_parameter_stored_in_a_list_reaches_its_consumer() -> Result[Void, TestFailure]:
     body: String =
         |pure func grow_all(lists: List[List[Int]]) -> List[List[Int]]:
         |    append(lists, [])
@@ -431,18 +430,16 @@ pure func test_a_parameter_stored_in_a_list_reaches_its_consumer() -> Bool:
         |    length(start(first))
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(2)
-                .and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- `values` moves into a closure's environment, which a record stores and
 -- `grow_job` consumes.
-pure func test_a_parameter_captured_by_a_closure_reaches_its_consumer() -> Bool:
+pure test func a_parameter_captured_by_a_closure_reaches_its_consumer() -> Result[Void, TestFailure]:
     body: String =
         |record Job {
         |    run: pure () -> Int,
@@ -457,20 +454,18 @@ pure func test_a_parameter_captured_by_a_closure_reaches_its_consumer() -> Bool:
         |    length(start(first).items)
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        Some(program):
-            count_rows(program, [True])
-                .equals(2)
-                .and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert count_rows(program, [True]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- `items` leaves the loop as a carried output, reassigned from a borrowed
 -- call, and is appended to after it: on the path with no iterations
 -- `values` reaches the append. The second row is the unmanaged `count` in
 -- the `while` form and the borrowed `counts` in the `for` form.
-pure func test_a_loop_carried_output_reaches_its_consumer() -> Bool:
+pure test func a_loop_carried_output_reaches_its_consumer() -> Result[Void, TestFailure]:
     while_body: String =
         |pure func refresh(values: List[Int]) -> List[Int]:
         |    [length(values)]
@@ -497,19 +492,19 @@ pure func test_a_loop_carried_output_reaches_its_consumer() -> Bool:
         |    length(fill(first, [3]))
         |
 
-    match (inserted(while_body, own.InferredLabels), inserted(for_body, own.InferredLabels)):
-        (Some(with_while), Some(with_for)):
-            has_rows(with_while, [True, False])
-                .and(verify(with_while).is_ok())
-                .and(has_rows(with_for, [True, False]))
-                .and(verify(with_for).is_ok())
-        _:
-            False
+    with_while ?= inserted(while_body, own.InferredLabels)
+    with_for ?= inserted(for_body, own.InferredLabels)
+
+    assert has_rows(with_while, [True, False]), "functions have ${shown_rows(with_while)}"
+    _ ?= verify(with_while)
+    assert has_rows(with_for, [True, False]), "functions have ${shown_rows(with_for)}"
+    _ ?= verify(with_for)
+    Ok(void)
 
 
 -- An inner loop's break links the inner loop's carried outputs, which the
 -- outer loop then carries to the append.
-pure func test_a_nested_loop_carried_output_reaches_its_consumer() -> Bool:
+pure test func a_nested_loop_carried_output_reaches_its_consumer() -> Result[Void, TestFailure]:
     body: String =
         |pure func refresh(values: List[Int]) -> List[Int]:
         |    [length(values)]
@@ -526,13 +521,15 @@ pure func test_a_nested_loop_carried_output_reaches_its_consumer() -> Bool:
         |    length(fill(first, 3))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): has_rows(program, [True, False]).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- A loop's carried output that is only returned reaches nothing.
-pure func test_a_loop_carried_output_only_returned_stays_borrowed() -> Bool:
+pure test func a_loop_carried_output_only_returned_stays_borrowed() -> Result[Void, TestFailure]:
     body: String =
         |pure func refresh(values: List[Int]) -> List[Int]:
         |    [length(values)]
@@ -546,14 +543,16 @@ pure func test_a_loop_carried_output_only_returned_stays_borrowed() -> Bool:
         |    length(keep(first, 3))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): owns_nothing(program).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert owns_nothing(program), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- A container carries one parameter's obligation at most: storing two
 -- leaves both borrowed.
-pure func test_two_parameters_stored_in_one_record_stay_borrowed() -> Bool:
+pure test func two_parameters_stored_in_one_record_stay_borrowed() -> Result[Void, TestFailure]:
     body: String =
         |record Pair {
         |    left: List[Int],
@@ -569,12 +568,14 @@ pure func test_two_parameters_stored_in_one_record_stay_borrowed() -> Bool:
         |    length(make_pair(first, second).left)
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): has_rows(program, [False, False]).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [False, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_a_parameter_only_returned_stays_borrowed() -> Bool:
+pure test func a_parameter_only_returned_stays_borrowed() -> Result[Void, TestFailure]:
     body: String =
         |pure func same(values: List[Int]) -> List[Int]:
         |    values
@@ -583,15 +584,17 @@ pure func test_a_parameter_only_returned_stays_borrowed() -> Bool:
         |    length(same(first))
         |
 
-    match inserted(body, own.InferredLabels):
-        None: False
-        Some(program): owns_nothing(program).and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    assert owns_nothing(program), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- A body taken as a callable keeps the borrowed callable ABI even though it
 -- updates its parameter; the entry is pinned too. The callable is stored, so
 -- specialization cannot turn its invocation into a direct call.
-pure func test_an_instance_taken_as_a_callable_stays_borrowed() -> Bool:
+pure test func an_instance_taken_as_a_callable_stays_borrowed() -> Result[Void, TestFailure]:
     body: String =
         |pure func push_one(values: List[Int]) -> List[Int]:
         |    append(values, 1)
@@ -603,18 +606,19 @@ pure func test_an_instance_taken_as_a_callable_stays_borrowed() -> Bool:
         |        _: length(arguments)
         |
 
-    match (inserted(body, own.InferredLabels), inserted(body, own.AllOwnedExceptPinned)):
-        (Some(program), Some(oracle)):
-            -- Both pinned instances, `push_one` and the entry, keep one borrowed row.
-            owns_nothing(program)
-                .and(verify(program).is_ok())
-                .and(count_rows(oracle, [False]).equals(2))
-                .and(verify(oracle).is_ok())
-        _:
-            False
+    program ?= inserted(body, own.InferredLabels)
+    oracle ?= inserted(body, own.AllOwnedExceptPinned)
+
+    assert owns_nothing(program), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+
+    -- Both pinned instances, `push_one` and the entry, keep one borrowed row.
+    assert count_rows(oracle, [False]) == 2
+    _ ?= verify(oracle)
+    Ok(void)
 
 
-pure func test_each_generic_instance_has_its_own_rows() -> Bool:
+pure test func each_generic_instance_has_its_own_rows() -> Result[Void, TestFailure]:
     body: String =
         |pure func push_any(values: List[t], value: t) -> List[t]:
         |    append(values, value)
@@ -626,18 +630,16 @@ pure func test_each_generic_instance_has_its_own_rows() -> Bool:
         |    subtract(left, subtract(0, right))
         |
 
-    match inserted(body, own.InferredLabels):
-        None:
-            False
-        -- The String instance's second parameter is managed but only stored.
-        Some(program):
-            count_rows(program, [True, False])
-                .equals(2)
-                .and(verify(program).is_ok())
+    program ?= inserted(body, own.InferredLabels)
+
+    -- The String instance's second parameter is managed but only stored.
+    assert count_rows(program, [True, False]) == 2
+    _ ?= verify(program)
+    Ok(void)
 
 
 -- The approved oracles: labels never change what verifies.
-pure func test_both_oracles_verify() -> Bool:
+pure test func both_oracles_verify() -> Result[Void, TestFailure]:
     body: String =
         |pure func grow(items: List[Int], other: List[Int]) -> List[Int]:
         |    append(items, length(other))
@@ -648,31 +650,31 @@ pure func test_both_oracles_verify() -> Bool:
         |    length(third)
         |
 
-    match (inserted(PUSH + body, own.AllBorrowed), inserted(PUSH + body, own.AllOwnedExceptPinned)):
-        (Some(borrowed), Some(owned)):
-            owns_nothing(borrowed)
-                .and(verify(borrowed).is_ok())
-                .and(has_rows(owned, [True, True]))
-                .and(verify(owned).is_ok())
-        _:
-            False
+    borrowed ?= inserted(PUSH + body, own.AllBorrowed)
+    owned ?= inserted(PUSH + body, own.AllOwnedExceptPinned)
+
+    assert owns_nothing(borrowed), "functions have ${shown_rows(borrowed)}"
+    _ ?= verify(borrowed)
+    assert has_rows(owned, [True, True]), "functions have ${shown_rows(owned)}"
+    _ ?= verify(owned)
+    Ok(void)
 
 
-func test_race_environments_and_loop_values_live_through_calls() -> Bool:
+test func race_environments_and_loop_values_live_through_calls() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
-        match (
-            checked_races()
-                .and_then(specialized.specialize)
-                .and_then(lower.lower)
-                .and_then(
-                    pure func(program) -> Result[own.OwnershipProgram, Diagnostic]: own.insert_ownership(
-                        program,
-                        own.AllOwnedExceptPinned
-                    )
+        program ?= checked_races()
+            .and_then(specialized.specialize)
+            .and_then(lower.lower)
+            .and_then(
+                pure func(program) -> Result[own.OwnershipProgram, Diagnostic]: own.insert_ownership(
+                    program,
+                    own.AllOwnedExceptPinned
                 )
-        ):
-            Err(_): False
-            Ok(program): race_owners(program).and(loop_value_survives(program))
+            )
+
+        assert race_owners(program)
+        assert loop_value_survives(program)
+        Ok(void)
 
 
 private pure func race_owners(program: own.OwnershipProgram) -> Bool:
@@ -785,92 +787,92 @@ private pure func loop_value_survives(program: own.OwnershipProgram) -> Bool:
 
 
 test "race environments and loop values live through calls":
-    assert test_race_environments_and_loop_values_live_through_calls()
+    assert race_environments_and_loop_values_live_through_calls()
 
 
 pure test "a reusing update makes its operand parameter owned":
-    assert test_a_reusing_update_makes_its_operand_parameter_owned()
+    assert a_reusing_update_makes_its_operand_parameter_owned()
 
 
 pure test "a caller still using its value acquires for the transfer":
-    assert test_a_caller_still_using_its_value_acquires_for_the_transfer()
+    assert a_caller_still_using_its_value_acquires_for_the_transfer()
 
 
 pure test "only the parameter that reaches reuse owns":
-    assert test_only_the_parameter_that_reaches_reuse_owns()
+    assert only_the_parameter_that_reaches_reuse_owns()
 
 
 pure test "one owner filling two owned positions moves once and acquires once":
-    assert test_one_owner_filling_two_owned_positions_moves_once_and_acquires_once()
+    assert one_owner_filling_two_owned_positions_moves_once_and_acquires_once()
 
 
 pure test "ownership propagates along a call chain":
-    assert test_ownership_propagates_along_a_call_chain()
+    assert ownership_propagates_along_a_call_chain()
 
 
 pure test "ownership propagates through mutual recursion":
-    assert test_ownership_propagates_through_mutual_recursion()
+    assert ownership_propagates_through_mutual_recursion()
 
 
 pure test "a loop header take makes the parameter owned":
-    assert test_a_loop_header_take_makes_the_parameter_owned()
+    assert a_loop_header_take_makes_the_parameter_owned()
 
 
 pure test "a join entry makes the parameter owned":
-    assert test_a_join_entry_makes_the_parameter_owned()
+    assert a_join_entry_makes_the_parameter_owned()
 
 
 pure test "a parameter stored in a variant reaches its consumer":
-    assert test_a_parameter_stored_in_a_variant_reaches_its_consumer()
+    assert a_parameter_stored_in_a_variant_reaches_its_consumer()
 
 
 pure test "a parameter rebuilt by a record update reaches its consumer":
-    assert test_a_parameter_rebuilt_by_a_record_update_reaches_its_consumer()
+    assert a_parameter_rebuilt_by_a_record_update_reaches_its_consumer()
 
 
 pure test "a parameter stored in a list reaches its consumer":
-    assert test_a_parameter_stored_in_a_list_reaches_its_consumer()
+    assert a_parameter_stored_in_a_list_reaches_its_consumer()
 
 
 pure test "a parameter captured by a closure reaches its consumer":
-    assert test_a_parameter_captured_by_a_closure_reaches_its_consumer()
+    assert a_parameter_captured_by_a_closure_reaches_its_consumer()
 
 
 pure test "a stored parameter read after the call stays borrowed":
-    assert test_a_stored_parameter_read_after_the_call_stays_borrowed()
+    assert a_stored_parameter_read_after_the_call_stays_borrowed()
 
 
 pure test "a source dropped between store and call stays borrowed":
-    assert test_a_source_dropped_between_store_and_call_stays_borrowed()
+    assert a_source_dropped_between_store_and_call_stays_borrowed()
 
 
 pure test "two parameters stored in one record stay borrowed":
-    assert test_two_parameters_stored_in_one_record_stay_borrowed()
+    assert two_parameters_stored_in_one_record_stay_borrowed()
 
 
 pure test "a loop carried output reaches its consumer":
-    assert test_a_loop_carried_output_reaches_its_consumer()
+    assert a_loop_carried_output_reaches_its_consumer()
 
 
 pure test "a nested loop carried output reaches its consumer":
-    assert test_a_nested_loop_carried_output_reaches_its_consumer()
+    assert a_nested_loop_carried_output_reaches_its_consumer()
 
 
 pure test "a loop carried output only returned stays borrowed":
-    assert test_a_loop_carried_output_only_returned_stays_borrowed()
+    assert a_loop_carried_output_only_returned_stays_borrowed()
 
 
 pure test "a parameter only returned stays borrowed":
-    assert test_a_parameter_only_returned_stays_borrowed()
+    assert a_parameter_only_returned_stays_borrowed()
 
 
 pure test "an instance taken as a callable stays borrowed":
-    assert test_an_instance_taken_as_a_callable_stays_borrowed()
+    assert an_instance_taken_as_a_callable_stays_borrowed()
 
 
 pure test "each generic instance has its own rows":
-    assert test_each_generic_instance_has_its_own_rows()
+    assert each_generic_instance_has_its_own_rows()
 
 
 pure test "both labelling oracles verify":
-    assert test_both_oracles_verify()
+    assert both_oracles_verify()

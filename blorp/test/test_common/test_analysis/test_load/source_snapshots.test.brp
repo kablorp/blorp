@@ -1,20 +1,19 @@
 import:
     bool: and, not
     environment: CurrentDirectoryError
+    testing: TestFailure
     ../../../../build/generated/embedded_library: embedded_library_file
     ../../../../src/common/analysis/assemble: parsed_contents
     ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary, LibraryDirectory),
         PackagesSource(EmbeddedPackages, NoPackages),
-        SourceLoadFailure(
-            DuplicateSourcePath,
-            SourcePathContainsNul,
-            SourcePathEmpty,
-            LoadingFailed
-        ),
+        SourceLoadFailure(DuplicateSourcePath, SourcePathContainsNul, SourcePathEmpty),
+        LoadedProgram,
         LoadFailure,
         working_directory_result
+    ../../../../src/common/cli/report: render_diagnostics
     ../../../../src/common/syntax/source:
         ModuleKind(
             UserModule,
@@ -34,6 +33,9 @@ import:
     ../../../support/mock_fs:
         VirtualFs,
         empty_fs,
+        failed_load,
+        load_failure_diagnostic,
+        load_failure_explanation,
         load_program_in_fs,
         load_program_with_sources_in_fs,
         virtual_path,
@@ -93,6 +95,22 @@ private pure func row_is(
         None: False
 
 
+-- A load result in a message, without the program a success holds.
+private pure func describe_load(result: Result[LoadedProgram, SourceLoadFailure]) -> String:
+    match result:
+        Ok(_): "a loaded program"
+        Err(failure): load_failure_explanation(failure)
+
+
+-- A failed check as the rendered diagnostics, which show more than the failure's program.
+private pure func check_problem(loaded: LoadedProgram) -> Result[Void, String]:
+    check(loaded.program)
+        .map(pure func(_) -> Void: void)
+        .map_err(pure func(failure) -> String:
+            loaded.sources.render_diagnostics(failure.render_failure())
+        )
+
+
 private pure func character_failure(failure: LoadFailure, position: Int, contents: String) -> Bool:
     error = failure.diagnostic
 
@@ -109,22 +127,21 @@ private pure func character_failure(failure: LoadFailure, position: Int, content
             False
 
 
-test func test_unsaved_root_supplies_exact_source_bytes_without_a_disk_file() -> Bool:
-    match load_program_with_sources_in_fs(
+test func unsaved_root_supplies_exact_source_bytes_without_a_disk_file() -> Result[Void, TestFailure]:
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         MISSING_ROOT,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = MISSING_ROOT, contents = ROOT_CONTENTS }],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            and(
-                row_is(loaded.sources.modules, root_row(), MISSING_ROOT, ROOT_CONTENTS),
-                check(loaded.program).is_ok()
-            )
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), MISSING_ROOT, ROOT_CONTENTS)
+    _ ?= check_problem(loaded)
+    Ok(void)
 
 
 -- The root, the three foundation inputs, then the root's one import.
@@ -139,8 +156,8 @@ private FIRST_ROLES: List[ModuleKind] = [
 
 -- The loader records each row's role where it queues the module, so a reader
 -- of the inventory tells user files from the library's without a layout.
-test func test_each_row_carries_the_role_the_loader_gave_it() -> Bool:
-    match load_program_with_sources_in_fs(
+test func each_row_carries_the_role_the_loader_gave_it() -> Result[Void, TestFailure]:
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         MISSING_ROOT,
         EmbeddedLibrary,
@@ -150,63 +167,68 @@ test func test_each_row_carries_the_role_the_loader_gave_it() -> Bool:
             { path = DEPENDENCY, contents = VALUE_CONTENTS }
         ],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            rows = loaded.sources.modules
-            library = rows.drop(FIRST_ROLES.length())
+    ).map_err(load_failure_explanation)
 
-            and(
-                (
-                    rows
-                        .take(FIRST_ROLES.length())
-                        .map(pure func(row: ModuleSource) -> ModuleKind: row.role)
-                    == FIRST_ROLES
-                ),
-                and(
-                    not(library.is_empty()),
-                    library.all(pure func(row: ModuleSource): row.role == LibraryModule)
-                )
-            )
+    rows = loaded.sources.modules
+    library = rows.drop(FIRST_ROLES.length())
 
+    assert (
+        rows
+            .take(FIRST_ROLES.length())
+            .map(pure func(row: ModuleSource) -> ModuleKind: row.role)
+        == FIRST_ROLES
+    )
 
-test func test_rows_of_a_failed_load_carry_their_roles() -> Bool:
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = MISSING_ROOT, contents = IMPORTING_ROOT }, { path = DEPENDENCY, contents = "$" }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            (
-                failure.sources.modules.map(pure func(row: ModuleSource) -> ModuleKind: row.role)
-                == FIRST_ROLES
-            )
-        _:
-            False
+    assert not(library.is_empty())
+
+    for row in library:
+        assert row.role == LibraryModule
+
+    Ok(void)
 
 
-test func test_existing_root_is_overridden() -> Bool:
-    match load_program_with_sources_in_fs(
+test func rows_of_a_failed_load_carry_their_roles() -> Result[Void, TestFailure]:
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            snapshot_fs(),
+            MISSING_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [
+                { path = MISSING_ROOT, contents = IMPORTING_ROOT },
+                { path = DEPENDENCY, contents = "$" }
+            ],
+            None
+        )
+    )
+
+    roles = failure.sources.modules.map(pure func(row: ModuleSource) -> ModuleKind: row.role)
+
+    assert roles == FIRST_ROLES
+    Ok(void)
+
+
+test func existing_root_is_overridden() -> Result[Void, TestFailure]:
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         DISK_ROOT,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = DISK_ROOT, contents = ROOT_CONTENTS }],
         None
-    ):
-        Err(_): False
-        Ok(loaded): row_is(loaded.sources.modules, root_row(), DISK_ROOT, ROOT_CONTENTS)
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), DISK_ROOT, ROOT_CONTENTS)
+    Ok(void)
 
 
-test func test_unsaved_dependency_and_root_form_one_checked_program() -> Bool:
+test func unsaved_dependency_and_root_form_one_checked_program() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     dependency_path = fs.virtual_path(DEPENDENCY)
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         fs,
         MISSING_ROOT,
         EmbeddedLibrary,
@@ -217,41 +239,41 @@ test func test_unsaved_dependency_and_root_form_one_checked_program() -> Bool:
             { path = "build/lsp-source-snapshots/unused.brp", contents = "$" }
         ],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            and(
-                and(
-                    row_is(loaded.sources.modules, root_row(), MISSING_ROOT, IMPORTING_ROOT),
-                    loaded.sources.modules.any(
-                        pure func(row): and(
-                            row.path == dependency_path,
-                            row.contents == VALUE_CONTENTS
-                        )
-                    )
-                ),
-                and(
-                    check(loaded.program).is_ok(),
-                    loaded.sources.modules.all(pure func(row): row.contents != "$")
-                )
-            )
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), MISSING_ROOT, IMPORTING_ROOT)
+
+    assert rows.any(
+        pure func(row): and(row.path == dependency_path, row.contents == VALUE_CONTENTS)
+    )
+
+    _ ?= check_problem(loaded)
+
+    for row in rows:
+        assert row.contents != "$"
+
+    Ok(void)
 
 
-test func test_normalized_absolute_override_preserves_root_display_path() -> Bool:
+test func normalized_absolute_override_preserves_root_display_path() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     written = "./build/lsp-source-snapshots/extra/../not_on_disk.brp"
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         fs,
         written,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = fs.virtual_path(MISSING_ROOT), contents = ROOT_CONTENTS }],
         None
-    ):
-        Err(_): False
-        Ok(loaded): row_is(loaded.sources.modules, root_row(), written, ROOT_CONTENTS)
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), written, ROOT_CONTENTS)
+    Ok(void)
 
 
 private test func duplicate_is_rejected(
@@ -273,67 +295,75 @@ private test func duplicate_is_rejected(
         _: False
 
 
-test func test_invalid_override_is_authoritative_and_retained_before_parse() -> Bool:
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        DISK_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = DISK_ROOT, contents = "$" }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            and(
-                character_failure(failure, root_row(), "$"),
-                row_is(failure.sources.modules, root_row(), DISK_ROOT, "$")
-            )
-        _:
-            False
+test func invalid_override_is_authoritative_and_retained_before_parse() -> Result[Void, TestFailure]:
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            snapshot_fs(),
+            DISK_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [{ path = DISK_ROOT, contents = "$" }],
+            None
+        )
+    )
+
+    rows = failure.sources.modules
+
+    assert character_failure(failure, root_row(), "$")
+    assert row_is(rows, root_row(), DISK_ROOT, "$")
+    Ok(void)
 
 
-test func test_invalid_dependency_retains_exact_unsaved_bytes() -> Bool:
+test func invalid_dependency_retains_exact_unsaved_bytes() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
 
-    match load_program_with_sources_in_fs(
-        fs,
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = MISSING_ROOT, contents = IMPORTING_ROOT }, { path = DEPENDENCY, contents = "$" }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            and(
-                character_failure(failure, first_discovered_module_number(), "$"),
-                row_is(
-                    failure.sources.modules,
-                    first_discovered_module_number(),
-                    fs.virtual_path(DEPENDENCY),
-                    "$"
-                )
-            )
-        _:
-            False
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            fs,
+            MISSING_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [
+                { path = MISSING_ROOT, contents = IMPORTING_ROOT },
+                { path = DEPENDENCY, contents = "$" }
+            ],
+            None
+        )
+    )
+
+    rows = failure.sources.modules
+
+    assert character_failure(failure, first_discovered_module_number(), "$")
+    assert row_is(rows, first_discovered_module_number(), fs.virtual_path(DEPENDENCY), "$")
+    Ok(void)
 
 
-test func test_empty_override_is_authoritative() -> Bool:
-    match load_program_with_sources_in_fs(
+test func empty_override_is_authoritative() -> Result[Void, TestFailure]:
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         DISK_ROOT,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = DISK_ROOT, contents = "" }],
         None
-    ):
-        Ok(loaded): row_is(loaded.sources.modules, root_row(), DISK_ROOT, "")
-        Err(_): False
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), DISK_ROOT, "")
+    Ok(void)
 
 
-test func test_unoverridden_disk_failure_keeps_ordinary_diagnostic() -> Bool:
+test func unoverridden_disk_failure_keeps_ordinary_diagnostic() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
 
-    match (
-        load_program_in_fs(fs, MISSING_ROOT, EmbeddedLibrary, EmbeddedPackages),
+    expected ?= testing.expect_err(
+        load_program_in_fs(fs, MISSING_ROOT, EmbeddedLibrary, EmbeddedPackages).map(
+            pure func(_) -> Void: void
+        )
+    )
+
+    actual ?= failed_load(
         load_program_with_sources_in_fs(
             fs,
             MISSING_ROOT,
@@ -342,20 +372,17 @@ test func test_unoverridden_disk_failure_keeps_ordinary_diagnostic() -> Bool:
             [],
             None
         )
-    ):
-        (Err(expected), Err(LoadingFailed(actual))):
-            and(
-                and(
-                    expected.diagnostic.message == actual.diagnostic.message,
-                    expected.diagnostic.help == actual.diagnostic.help
-                ),
-                and(
-                    expected.diagnostic.span == actual.diagnostic.span,
-                    actual.sources.modules.is_empty()
-                )
-            )
-        _:
-            False
+    )
+
+    expected_error = expected.diagnostic
+    actual_error = actual.diagnostic
+    actual_rows = actual.sources.modules
+
+    assert expected_error.message == actual_error.message
+    assert expected_error.help == actual_error.help
+    assert expected_error.span == actual_error.span
+    assert actual_rows.is_empty()
+    Ok(void)
 
 
 private test func nul_path_is_rejected(
@@ -375,58 +402,38 @@ private test func nul_path_is_rejected(
         _: False
 
 
-test func test_empty_override_path_is_rejected() -> Bool:
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = "", contents = "" }],
-        None
-    ):
-        Err(SourcePathEmpty): True
-        _: False
+test func empty_root_without_sources_is_an_unusable_path() -> Result[Void, TestFailure]:
+    failure ?= testing.expect_err(
+        load_program_in_fs(snapshot_fs(), "", EmbeddedLibrary, EmbeddedPackages).map(
+            pure func(_) -> Void: void
+        )
+    )
+
+    error = failure.diagnostic
+
+    assert error.message == "`` is not a usable path: a path cannot be empty"
+    assert error.help == "write a nonempty path without NUL bytes"
+    Ok(void)
 
 
-test func test_empty_root_is_refused_with_the_sources() -> Bool:
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        "",
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [],
-        None
-    ):
-        Err(SourcePathEmpty): True
-        _: False
+test func nul_in_contents_remains_a_lexer_failure() -> Result[Void, TestFailure]:
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            snapshot_fs(),
+            MISSING_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [{ path = MISSING_ROOT, contents = "\0" }],
+            None
+        )
+    )
+
+    assert character_failure(failure, root_row(), "\0")
+    Ok(void)
 
 
-test func test_empty_root_without_sources_is_an_unusable_path() -> Bool:
-    match load_program_in_fs(snapshot_fs(), "", EmbeddedLibrary, EmbeddedPackages):
-        Err(failure):
-            and(
-                failure.diagnostic.message == "`` is not a usable path: a path cannot be empty",
-                failure.diagnostic.help == "write a nonempty path without NUL bytes"
-            )
-        Ok(_):
-            False
-
-
-test func test_nul_in_contents_remains_a_lexer_failure() -> Bool:
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = MISSING_ROOT, contents = "\0" }],
-        None
-    ):
-        Err(LoadingFailed(failure)): character_failure(failure, root_row(), "\0")
-        _: False
-
-
-test func test_embedded_library_ignores_caller_files() -> Bool:
-    match load_program_with_sources_in_fs(
+test func embedded_library_ignores_caller_files() -> Result[Void, TestFailure]:
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         MISSING_ROOT,
         EmbeddedLibrary,
@@ -436,197 +443,169 @@ test func test_embedded_library_ignores_caller_files() -> Bool:
             { path = "<standard library>/_base.brp", contents = "$" }
         ],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            match embedded_library_file("_base.brp"):
-                Some(contents):
-                    row_is(
-                        loaded.sources.modules,
-                        base_row(),
-                        "<standard library>/_base.brp",
-                        contents
-                    )
-                None:
-                    False
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+    contents ?= embedded_library_file("_base.brp")
+
+    assert row_is(rows, base_row(), "<standard library>/_base.brp", contents)
+    Ok(void)
 
 
-test func test_directory_foundation_uses_authoritative_override() -> Bool:
+test func directory_foundation_uses_authoritative_override() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     path = "${LIBRARY_ROOT}/_base.brp"
 
-    match load_program_with_sources_in_fs(
-        fs,
-        MISSING_ROOT,
-        LibraryDirectory(LIBRARY_ROOT),
-        NoPackages,
-        [{ path = MISSING_ROOT, contents = ROOT_CONTENTS }, { path = path, contents = "$" }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            and(
-                character_failure(failure, base_row(), "$"),
-                row_is(failure.sources.modules, base_row(), fs.virtual_path(path), "$")
-            )
-        _:
-            False
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            fs,
+            MISSING_ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = MISSING_ROOT, contents = ROOT_CONTENTS }, { path = path, contents = "$" }],
+            None
+        )
+    )
+
+    rows = failure.sources.modules
+
+    assert character_failure(failure, base_row(), "$")
+    assert row_is(rows, base_row(), fs.virtual_path(path), "$")
+    Ok(void)
 
 
-test func test_directory_library_module_uses_authoritative_override() -> Bool:
+test func directory_library_module_uses_authoritative_override() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     path = "${LIBRARY_ROOT}/bool.brp"
     expected = fs.virtual_path(path)
     root = "import:\n    bool: and\n\nfunc main() -> Int:\n    42\n"
 
-    match load_program_with_sources_in_fs(
-        fs,
-        MISSING_ROOT,
-        LibraryDirectory(LIBRARY_ROOT),
-        NoPackages,
-        [{ path = MISSING_ROOT, contents = root }, { path = path, contents = "$" }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            failure.sources.modules.any(
-                pure func(row): and(row.path == expected, row.contents == "$")
-            )
-        _:
-            False
-
-
-test func test_override_outside_the_root_directory_is_accepted_and_unused() -> Bool:
-    fs = snapshot_fs()
-
-    match (
-        load_program_in_fs(fs, DISK_ROOT, EmbeddedLibrary, EmbeddedPackages),
+    failure ?= failed_load(
         load_program_with_sources_in_fs(
             fs,
-            DISK_ROOT,
-            EmbeddedLibrary,
-            EmbeddedPackages,
-            [
-                { path = "../outside_the_root_directory.brp", contents = "$" },
-                { path = "/outside_the_root_directory.brp", contents = "$" }
-            ],
+            MISSING_ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = MISSING_ROOT, contents = root }, { path = path, contents = "$" }],
             None
         )
-    ):
-        (Ok(expected), Ok(actual)): expected.sources == actual.sources
-        _: False
+    )
+
+    rows = failure.sources.modules
+
+    assert rows.any(pure func(row): and(row.path == expected, row.contents == "$"))
+    Ok(void)
 
 
-test func test_paths_differing_only_in_case_are_distinct_keys() -> Bool:
+test func override_outside_the_root_directory_is_accepted_and_unused() -> Result[Void, TestFailure]:
+    fs = snapshot_fs()
+
+    expected ?= load_program_in_fs(fs, DISK_ROOT, EmbeddedLibrary, EmbeddedPackages).map_err(
+        load_failure_diagnostic
+    )
+
+    actual ?= load_program_with_sources_in_fs(
+        fs,
+        DISK_ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [
+            { path = "../outside_the_root_directory.brp", contents = "$" },
+            { path = "/outside_the_root_directory.brp", contents = "$" }
+        ],
+        None
+    ).map_err(load_failure_explanation)
+
+    assert expected.sources == actual.sources
+    Ok(void)
+
+
+test func paths_differing_only_in_case_are_distinct_keys() -> Result[Void, TestFailure]:
     upper = "build/lsp-source-snapshots/NOT_ON_DISK.brp"
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         MISSING_ROOT,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = MISSING_ROOT, contents = ROOT_CONTENTS }, { path = upper, contents = "$" }],
         None
-    ):
-        Ok(loaded):
-            and(
-                row_is(loaded.sources.modules, root_row(), MISSING_ROOT, ROOT_CONTENTS),
-                loaded.sources.modules.all(pure func(row): row.contents != "$")
-            )
-        Err(_):
-            False
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, root_row(), MISSING_ROOT, ROOT_CONTENTS)
+
+    for row in rows:
+        assert row.contents != "$"
+
+    Ok(void)
 
 
-test func test_duplicate_reports_the_normalized_path_of_the_later_row() -> Bool:
-    fs = snapshot_fs()
-
-    match load_program_with_sources_in_fs(
-        fs,
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = "same.brp", contents = "" }, { path = "unused/../././same.brp", contents = "" }],
-        None
-    ):
-        Err(DuplicateSourcePath(path)): path == fs.virtual_path("same.brp")
-        _: False
-
-
-test func test_root_inside_library_keeps_user_role() -> Bool:
+test func root_inside_library_keeps_user_role() -> Result[Void, TestFailure]:
     root = "${LIBRARY_ROOT}/unsaved_application.brp"
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         snapshot_fs(),
         root,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
         [{ path = root, contents = ROOT_CONTENTS }],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            match parsed_contents(loaded.program).modules.get(0):
-                Some(module): module.role == UserModule
-                None: False
+    ).map_err(load_failure_explanation)
+
+    module ?= parsed_contents(loaded.program).modules.get(0)
+
+    assert module.role == UserModule
+    Ok(void)
 
 
-test func test_cycles_keep_normal_paths_and_import_diagnostic() -> Bool:
+test func cycles_keep_normal_paths_and_import_diagnostic() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     dependency = "import:\n    ./not_on_disk: main\n\npure func value() -> Int:\n    42\n"
 
-    match load_program_with_sources_in_fs(
-        fs,
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [
-            { path = MISSING_ROOT, contents = IMPORTING_ROOT },
-            { path = DEPENDENCY, contents = dependency }
-        ],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            error = failure.diagnostic
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            fs,
+            MISSING_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [
+                { path = MISSING_ROOT, contents = IMPORTING_ROOT },
+                { path = DEPENDENCY, contents = dependency }
+            ],
+            None
+        )
+    )
 
-            match module_id(first_discovered_module_number()):
-                Some(id):
-                    and(
-                        and(
-                            (
-                                error.message
-                                == "import cycle: ${MISSING_ROOT} -> ${fs.virtual_path(DEPENDENCY)} -> ${MISSING_ROOT}"
-                            ),
-                            (
-                                error.help
-                                == "move the declarations both modules need into a third module that both import"
-                            )
-                        ),
-                        and(
-                            and(
-                                error.span.source == id.module_source(),
-                                and(error.span.start == 12, error.span.end == 31)
-                            ),
-                            row_is(
-                                failure.sources.modules,
-                                first_discovered_module_number(),
-                                fs.virtual_path(DEPENDENCY),
-                                dependency
-                            )
-                        )
-                    )
-                None:
-                    False
-        _:
-            False
+    error = failure.diagnostic
+    rows = failure.sources.modules
+    id ?= module_id(first_discovered_module_number())
+
+    assert (
+        error.message
+        == "import cycle: ${MISSING_ROOT} -> ${fs.virtual_path(DEPENDENCY)} -> ${MISSING_ROOT}"
+    )
+
+    assert (
+        error.help
+        == "move the declarations both modules need into a third module that both import"
+    )
+
+    assert error.span.source == id.module_source()
+    assert error.span.start == 12
+    assert error.span.end == 31
+    assert row_is(rows, first_discovered_module_number(), fs.virtual_path(DEPENDENCY), dependency)
+    Ok(void)
 
 
-test func test_two_imports_share_one_overridden_module() -> Bool:
+test func two_imports_share_one_overridden_module() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     dependency_path = fs.virtual_path(DEPENDENCY)
     root = "import:\n    ./dependency: value\n    ./other: other\n\nfunc main() -> Int:\n    value()\n"
     other = "import:\n    ./dependency: value\n\npure func other() -> Int:\n    value()\n"
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         fs,
         MISSING_ROOT,
         EmbeddedLibrary,
@@ -637,82 +616,69 @@ test func test_two_imports_share_one_overridden_module() -> Bool:
             { path = "build/lsp-source-snapshots/other.brp", contents = other }
         ],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            and(
-                (
-                    loaded.sources.modules
-                        .filter(pure func(row): row.path == dependency_path)
-                        .length()
-                    == 1
-                ),
-                check(loaded.program).is_ok()
-            )
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert (
+        rows
+            .filter(pure func(row): row.path == dependency_path)
+            .length()
+        == 1
+    )
+
+    _ ?= check_problem(loaded)
+    Ok(void)
 
 
-test func test_existing_import_is_overridden_during_normal_checking() -> Bool:
+test func existing_import_is_overridden_during_normal_checking() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     root = "blorp/test/test_compile/fixtures/test_entry/shared_left.brp"
     dependency = "blorp/test/test_compile/fixtures/test_entry/shared_case.brp"
     contents = "import:\n    ./shared_case: shared_case\n\nfunc main() -> Int:\n    shared_case()\n"
     replacement = "pure func shared_case() -> Int:\n    42\n"
 
-    match load_program_with_sources_in_fs(
+    loaded ?= load_program_with_sources_in_fs(
         fs,
         root,
         EmbeddedLibrary,
         EmbeddedPackages,
         [{ path = root, contents = contents }, { path = dependency, contents = replacement }],
         None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            and(
-                row_is(
-                    loaded.sources.modules,
-                    first_discovered_module_number(),
-                    fs.virtual_path(dependency),
-                    replacement
-                ),
-                check(loaded.program).is_ok()
-            )
+    ).map_err(load_failure_explanation)
+
+    rows = loaded.sources.modules
+
+    assert row_is(rows, first_discovered_module_number(), fs.virtual_path(dependency), replacement)
+    _ ?= check_problem(loaded)
+    Ok(void)
 
 
-test func test_explicit_prelude_import_keeps_role_rejection() -> Bool:
+test func explicit_prelude_import_keeps_role_rejection() -> Result[Void, TestFailure]:
     contents = "import:\n    prelude: unused\n"
 
-    match load_program_with_sources_in_fs(
-        snapshot_fs(),
-        MISSING_ROOT,
-        EmbeddedLibrary,
-        EmbeddedPackages,
-        [{ path = MISSING_ROOT, contents = contents }],
-        None
-    ):
-        Err(LoadingFailed(failure)):
-            error = failure.diagnostic
+    failure ?= failed_load(
+        load_program_with_sources_in_fs(
+            snapshot_fs(),
+            MISSING_ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [{ path = MISSING_ROOT, contents = contents }],
+            None
+        )
+    )
 
-            and(
-                and(
-                    error.message == "the prelude cannot be imported explicitly",
-                    (
-                        error.help
-                        == "remove this import; user modules receive the prelude automatically"
-                    )
-                ),
-                and(
-                    error.span == { source = ROOT_MODULE_ID.module_source(), start = 12, end = 27 },
-                    row_is(failure.sources.modules, root_row(), MISSING_ROOT, contents)
-                )
-            )
-        _:
-            False
+    error = failure.diagnostic
+    rows = failure.sources.modules
+
+    assert error.message == "the prelude cannot be imported explicitly"
+    assert error.help == "remove this import; user modules receive the prelude automatically"
+    assert error.span == { source = ROOT_MODULE_ID.module_source(), start = 12, end = 27 }
+    assert row_is(rows, root_row(), MISSING_ROOT, contents)
+    Ok(void)
 
 
-test func test_sixteen_unused_overrides_preserve_ordinary_source_inventory() -> Bool:
+test func sixteen_unused_overrides_preserve_ordinary_source_inventory() -> Result[Void, TestFailure]:
     fs = snapshot_fs()
     var sources: List[SourceFile] = []
     var position = 0
@@ -725,51 +691,56 @@ test func test_sixteen_unused_overrides_preserve_ordinary_source_inventory() -> 
 
         position = position + 1
 
-    match (
-        load_program_in_fs(fs, DISK_ROOT, EmbeddedLibrary, EmbeddedPackages),
-        load_program_with_sources_in_fs(
-            fs,
-            DISK_ROOT,
-            EmbeddedLibrary,
-            EmbeddedPackages,
-            sources,
-            None
+    expected ?= load_program_in_fs(fs, DISK_ROOT, EmbeddedLibrary, EmbeddedPackages).map_err(
+        load_failure_diagnostic
+    )
+
+    actual ?= load_program_with_sources_in_fs(
+        fs,
+        DISK_ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        sources,
+        None
+    ).map_err(load_failure_explanation)
+
+    assert expected.sources == actual.sources
+    _ ?= check_problem(actual)
+    Ok(void)
+
+
+pure test func unreadable_working_directory_reports_the_error_text() -> Result[Void, TestFailure]:
+    failure ?= testing.expect_err(
+        working_directory_result(Err(CurrentDirectoryError.NotFound)).map(
+            pure func(_) -> Void: void
         )
-    ):
-        (Ok(expected), Ok(actual)):
-            and(expected.sources == actual.sources, check(actual.program).is_ok())
-        _:
-            False
+    )
 
+    error = failure.diagnostic
 
-pure func test_unreadable_working_directory_reports_the_error_text() -> Bool:
-    match working_directory_result(Err(CurrentDirectoryError.NotFound)):
-        Err(failure):
-            (failure.diagnostic.message == "could not determine current directory: no such file").and(
-                failure.diagnostic.help == "run the compiler from an accessible working directory"
-            )
-        Ok(_):
-            False
+    assert error.message == "could not determine current directory: no such file"
+    assert error.help == "run the compiler from an accessible working directory"
+    Ok(void)
 
 
 pure test "an unreadable working directory reports the error text":
-    assert test_unreadable_working_directory_reports_the_error_text()
+    assert unreadable_working_directory_reports_the_error_text()
 
 
 test "unsaved root supplies exact source bytes without a disk file":
-    assert test_unsaved_root_supplies_exact_source_bytes_without_a_disk_file()
+    assert unsaved_root_supplies_exact_source_bytes_without_a_disk_file()
 
 
 test "existing root is overridden":
-    assert test_existing_root_is_overridden()
+    assert existing_root_is_overridden()
 
 
 test "unsaved dependency and root form one checked program":
-    assert test_unsaved_dependency_and_root_form_one_checked_program()
+    assert unsaved_dependency_and_root_form_one_checked_program()
 
 
 test "normalized absolute override preserves root display path":
-    assert test_normalized_absolute_override_preserves_root_display_path()
+    assert normalized_absolute_override_preserves_root_display_path()
 
 
 test "duplicate unused equal sources reject before disk reads":
@@ -782,19 +753,19 @@ test "duplicate relative and absolute sources reject":
 
 
 test "invalid override is authoritative and retained before parse":
-    assert test_invalid_override_is_authoritative_and_retained_before_parse()
+    assert invalid_override_is_authoritative_and_retained_before_parse()
 
 
 test "invalid dependency retains exact unsaved bytes":
-    assert test_invalid_dependency_retains_exact_unsaved_bytes()
+    assert invalid_dependency_retains_exact_unsaved_bytes()
 
 
 test "empty override is authoritative":
-    assert test_empty_override_is_authoritative()
+    assert empty_override_is_authoritative()
 
 
 test "unoverridden disk failure keeps ordinary diagnostic":
-    assert test_unoverridden_disk_failure_keeps_ordinary_diagnostic()
+    assert unoverridden_disk_failure_keeps_ordinary_diagnostic()
 
 
 test "NUL root rejects even with a valid override":
@@ -808,72 +779,107 @@ test "unused NUL override rejects raw path before normalization":
 
 
 test "an empty override path is rejected":
-    assert test_empty_override_path_is_rejected()
+    result = load_program_with_sources_in_fs(
+        snapshot_fs(),
+        MISSING_ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [{ path = "", contents = "" }],
+        None
+    )
+
+    match result:
+        Err(SourcePathEmpty): void
+        _: assert False, "expected SourcePathEmpty, not ${describe_load(result)}"
 
 
 test "an empty root is refused with the sources":
-    assert test_empty_root_is_refused_with_the_sources()
+    result = load_program_with_sources_in_fs(
+        snapshot_fs(),
+        "",
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [],
+        None
+    )
+
+    match result:
+        Err(SourcePathEmpty): void
+        _: assert False, "expected SourcePathEmpty, not ${describe_load(result)}"
 
 
 test "an empty root without sources is an unusable path":
-    assert test_empty_root_without_sources_is_an_unusable_path()
+    assert empty_root_without_sources_is_an_unusable_path()
 
 
 test "NUL in contents remains a lexer failure":
-    assert test_nul_in_contents_remains_a_lexer_failure()
+    assert nul_in_contents_remains_a_lexer_failure()
 
 
 test "embedded library ignores caller files":
-    assert test_embedded_library_ignores_caller_files()
+    assert embedded_library_ignores_caller_files()
 
 
 test "directory foundation uses authoritative override":
-    assert test_directory_foundation_uses_authoritative_override()
+    assert directory_foundation_uses_authoritative_override()
 
 
 test "directory library module uses authoritative override":
-    assert test_directory_library_module_uses_authoritative_override()
+    assert directory_library_module_uses_authoritative_override()
 
 
 test "override outside the root directory is accepted and unused":
-    assert test_override_outside_the_root_directory_is_accepted_and_unused()
+    assert override_outside_the_root_directory_is_accepted_and_unused()
 
 
 test "paths differing only in case are distinct keys":
-    assert test_paths_differing_only_in_case_are_distinct_keys()
+    assert paths_differing_only_in_case_are_distinct_keys()
 
 
 test "duplicate reports the normalized path of the later row":
-    assert test_duplicate_reports_the_normalized_path_of_the_later_row()
+    fs = snapshot_fs()
+
+    result = load_program_with_sources_in_fs(
+        fs,
+        MISSING_ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [{ path = "same.brp", contents = "" }, { path = "unused/../././same.brp", contents = "" }],
+        None
+    )
+
+    match result:
+        Err(DuplicateSourcePath(path)): assert path == fs.virtual_path("same.brp")
+        _: assert False, "expected DuplicateSourcePath, not ${describe_load(result)}"
 
 
 test "root inside library keeps user role":
-    assert test_root_inside_library_keeps_user_role()
+    assert root_inside_library_keeps_user_role()
 
 
 test "cycles keep normal paths and import diagnostic":
-    assert test_cycles_keep_normal_paths_and_import_diagnostic()
+    assert cycles_keep_normal_paths_and_import_diagnostic()
 
 
 test "existing import is overridden during normal checking":
-    assert test_existing_import_is_overridden_during_normal_checking()
+    assert existing_import_is_overridden_during_normal_checking()
 
 
 test "explicit prelude import keeps role rejection":
-    assert test_explicit_prelude_import_keeps_role_rejection()
+    assert explicit_prelude_import_keeps_role_rejection()
 
 
 test "sixteen unused overrides preserve ordinary source inventory":
-    assert test_sixteen_unused_overrides_preserve_ordinary_source_inventory()
+    assert sixteen_unused_overrides_preserve_ordinary_source_inventory()
 
 
 test "two imports share one overridden module":
-    assert test_two_imports_share_one_overridden_module()
+    assert two_imports_share_one_overridden_module()
 
 
 test "each row carries the role the loader gave it":
-    assert test_each_row_carries_the_role_the_loader_gave_it()
+    assert each_row_carries_the_role_the_loader_gave_it()
 
 
 test "rows of a failed load carry their roles":
-    assert test_rows_of_a_failed_load_carry_their_roles()
+    assert rows_of_a_failed_load_carry_their_roles()

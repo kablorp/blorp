@@ -1,4 +1,5 @@
 import:
+    testing: TestFailure
     ../../../../src/common/codegen/lower/lower as lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
@@ -9,36 +10,23 @@ import:
 
 -- Both String parameters are borrowed, and the Void/Int Result has no managed
 -- payload, so nothing owns it.
-pure func test_two_parameters_remain_borrowed_and_result_is_unmanaged() -> Bool:
-    match fs_write_seed(test_base()):
-        Err(_):
-            False
-        Ok(seed):
-            match own.insert_function(seed.query, lower.lowered_functions(seed.lowered).unions, []):
-                Err(_):
-                    False
-                Ok(function):
-                    match (function.operations, function.result):
-                        ([own.DefineValue(path), own.DefineValue(contents), own.DefineValue(result)], own.UnmanagedReturn(value)):
-                            match (result.operation, result.result):
-                                (own.CallDefinition(_, [own.BorrowedArgument(first), own.BorrowedArgument(second)]), own.UnmanagedResult):
-                                    (lower.value_number(first.value) == lower.value_number(path.id))
-                                        .and(
-                                            (
-                                                lower.value_number(second.value)
-                                                == lower.value_number(contents.id)
-                                            )
-                                        )
-                                        .and(
-                                            (
-                                                lower.value_number(value)
-                                                == lower.value_number(result.id)
-                                            )
-                                        )
-                                _:
-                                    False
-                        _:
-                            False
+pure test func two_parameters_remain_borrowed_and_result_is_unmanaged() -> Result[Void, TestFailure]:
+    seed ?= fs_write_seed(test_base())
+    function ?= own.insert_function(seed.query, lower.lowered_functions(seed.lowered).unions, [])
+
+    match (function.operations, function.result):
+        ([own.DefineValue(path), own.DefineValue(contents), own.DefineValue(result)], own.UnmanagedReturn(value)):
+            match (result.operation, result.result):
+                (own.CallDefinition(_, [own.BorrowedArgument(first), own.BorrowedArgument(second)]), own.UnmanagedResult):
+                    assert lower.value_number(first.value) == lower.value_number(path.id)
+                    assert lower.value_number(second.value) == lower.value_number(contents.id)
+                    assert lower.value_number(value) == lower.value_number(result.id)
+                _:
+                    assert False, "expected a call borrowing two arguments with an unmanaged result, not ${debug.to_string(result)}"
+        (operations, returned):
+            assert False, "expected three definitions and an unmanaged return, not ${operations.length()} operations and ${debug.to_string(returned)}"
+
+    Ok(void)
 
 
 private pure func escaped_function() -> Option[own.OwnedFunction]:
@@ -51,82 +39,59 @@ private pure func escaped_function() -> Option[own.OwnedFunction]:
                 Ok(program): program.functions.get(specialized.function_number(seed.escape))
 
 
-pure func test_same_string_is_borrowed_twice_without_acquisition() -> Bool:
-    match escaped_function():
-        Some(function):
-            match function.operations:
-                [own.DefineValue(path), own.DefineValue(result), ...remaining]:
-                    match result.operation:
-                        own.CallDefinition(_, [own.BorrowedArgument(first), own.BorrowedArgument(second)]):
-                            match (first.source, second.source):
-                                (own.ParameterBorrow(first_source), own.ParameterBorrow(second_source)):
-                                    (lower.value_number(first.value) == lower.value_number(path.id))
-                                        .and(
-                                            (
-                                                lower.value_number(second.value)
-                                                == lower.value_number(path.id)
-                                            )
-                                        )
-                                        .and(
-                                            (
-                                                lower.value_number(first_source)
-                                                == lower.value_number(path.id)
-                                            )
-                                        )
-                                        .and(
-                                            (
-                                                lower.value_number(second_source)
-                                                == lower.value_number(path.id)
-                                            )
-                                        )
-                                _:
-                                    False
+pure test func same_string_is_borrowed_twice_without_acquisition() -> Result[Void, TestFailure]:
+    function ?= escaped_function()
+
+    match function.operations:
+        [own.DefineValue(path), own.DefineValue(result), ...remaining]:
+            match result.operation:
+                own.CallDefinition(_, [own.BorrowedArgument(first), own.BorrowedArgument(second)]):
+                    match (first.source, second.source):
+                        (own.ParameterBorrow(first_source), own.ParameterBorrow(second_source)):
+                            assert lower.value_number(first.value) == lower.value_number(path.id)
+                            assert lower.value_number(second.value) == lower.value_number(path.id)
+                            assert lower.value_number(first_source) == lower.value_number(path.id)
+                            assert lower.value_number(second_source) == lower.value_number(path.id)
                         _:
-                            False
+                            assert False, "expected both borrows to come from a parameter, not ${debug.to_string(first.source)} and ${debug.to_string(second.source)}"
                 _:
-                    False
-        None:
-            False
+                    assert False, "expected a call borrowing two arguments, not ${debug.to_string(result.operation)}"
+        _:
+            assert False, "expected two definitions first, not ${debug.to_string(function.operations)}"
+
+    Ok(void)
 
 
 -- The ignored call in main still borrows both literals, but its Result has no
 -- owner to drop.
-pure func test_ignored_result_has_no_owner() -> Bool:
-    owned: Option[own.OwnershipProgram] = match fs_write_seed(test_base()):
-        Err(_):
-            None
-        Ok(seed):
-            match own.own(seed.lowered):
-                Err(_): None
-                Ok(program): Some(program)
+pure test func ignored_result_has_no_owner() -> Result[Void, TestFailure]:
+    seed ?= fs_write_seed(test_base())
+    program ?= own.own(seed.lowered)
+    main ?= program.functions.get(specialized.function_number(entry_function(program.entrypoint)))
 
-    match owned:
-        None:
-            False
-        Some(program):
-            match program.functions.get(
-                specialized.function_number(entry_function(program.entrypoint))
-            ):
-                Some(main):
-                    -- Operations 0 and 1 define the literal operands; 2 is the ignored call.
-                    match main.operations.get(2):
-                        Some(own.DefineValue(result)):
-                            match result.result:
-                                own.UnmanagedResult: True
-                                _: False
-                        _:
-                            False
-                None:
-                    False
+    -- Operations 0 and 1 define the literal operands; 2 is the ignored call.
+    operation ?= main.operations.get(2)
+
+    match operation:
+        own.DefineValue(result):
+            match result.result:
+                own.UnmanagedResult:
+                    void
+                _:
+                    assert False, "expected an unmanaged result, not ${debug.to_string(result.result)}"
+        _:
+            assert False, "expected a definition, not ${debug.to_string(operation)}"
+
+    Ok(void)
 
 
 pure test "two borrowed Strings return one unmanaged Result":
-    assert test_two_parameters_remain_borrowed_and_result_is_unmanaged()
+    assert two_parameters_remain_borrowed_and_result_is_unmanaged()
 
 
 pure test "same String supplies two live borrows":
-    assert test_same_string_is_borrowed_twice_without_acquisition()
+    assert same_string_is_borrowed_twice_without_acquisition()
 
 
 pure test "ignored Void/Int Result has no owner":
-    assert test_ignored_result_has_no_owner()
+    assert ignored_result_has_no_owner()

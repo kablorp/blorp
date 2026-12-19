@@ -127,6 +127,7 @@ import:
         HTTP_VERSION_NOT_SUPPORTED,
         NETWORK_AUTHENTICATION_REQUIRED
     string: String methods, from_codepoint
+    testing: TestFailure
     time: Instant, String methods, from_unix_seconds, minus, nanoseconds
     url: to_url
 
@@ -320,45 +321,6 @@ private pure func repeated_text(text: String, count: Int) -> String:
     repeat(text, count).join("")
 
 
-private pure func test_field_values_keep_obs_text_and_drop_surrounding_whitespace() -> Bool:
-    var raw: List[UInt8] = [233, 255]
-
-    text = (
-        "GET / HTTP/1.1\r\nHost: h\r\nX-Latin: caf".to_bytes()
-        + from_list(raw)
-        + "!\r\nX-Padded:  \t a  b \t \r\nX-Empty:\r\nX-Tab: a\tb\r\n\r\n".to_bytes()
-    )
-
-    match text.read_request_head(0, 0, False, DEFAULT_LIMITS):
-        Complete(head, _):
-            (head.get_field("x-latin") == Some("caf\u{E9}\u{FF}!"))
-                .and(head.get_field("x-padded") == Some("a  b"))
-                .and(head.get_field("x-empty") == Some(""))
-                .and(head.get_field("x-tab") == Some("a\tb"))
-        _:
-            False
-
-
-private pure func test_field_lookup_ignores_case_and_keeps_order() -> Bool:
-    text = get("X-Name: first\r\nx-NAME: second\r\nOther: v\r\n")
-
-    match head_of(text, DEFAULT_LIMITS):
-        Complete(head, _):
-            (head.get_field("X-NAME") == Some("first"))
-                .and(head.get_field_values("x-name") == ["first", "second"])
-                .and(head.get_field("missing") == None)
-                .and(head.get_field_values("missing") == [])
-                .and(head.get_field("HOST") == Some("h"))
-                .and(
-                    (
-                        head.fields.map(pure func(field: Field) -> String: field.name)
-                        == ["host", "x-name", "x-name", "other"]
-                    )
-                )
-        _:
-            False
-
-
 -- A request whose header section is exactly `section_bytes` long (at least 16): the
 -- `Host` line, a filler line and the empty line.
 private pure func section_of(section_bytes: Int) -> String:
@@ -494,46 +456,6 @@ private pure func body_prefixes_agree(framing: Framing, text: String, limits: Li
     agree
 
 
-private pure func test_two_pipelined_requests_are_read_from_one_buffer_by_offset() -> Bool:
-    first = "POST /one HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc"
-    second = "GET /two HTTP/1.1\r\nHost: h\r\n\r\n"
-    both = "${first}${second}".to_bytes()
-
-    match both.read_request_head(0, 0, False, DEFAULT_LIMITS):
-        Complete(head, head_used):
-            match both.read_body_part(head_used, head_used, head.framing, 0, DEFAULT_LIMITS):
-                Complete(Content(part), part_used):
-                    after_part = head_used + part_used
-
-                    match both.read_body_part(
-                        after_part,
-                        after_part,
-                        head.framing,
-                        3,
-                        DEFAULT_LIMITS
-                    ):
-                        Complete(End(_), end_used):
-                            next_start = after_part + end_used
-
-                            next_head = both.read_request_head(
-                                next_start,
-                                next_start,
-                                False,
-                                DEFAULT_LIMITS
-                            )
-
-                            (part == "abc".to_bytes())
-                                .and(next_start == first.byte_length())
-                                .and(shown(next_head).starts_with("GET http://h/two HTTP/1.1"))
-                                .and(shown(next_head).contains("used=${second.byte_length()}"))
-                        _:
-                            False
-                _:
-                    False
-        _:
-            False
-
-
 -- Feeds the buffer one byte at a time, the head beginning at `start`, each call given
 -- the length at the previous incomplete one (`start` for the first): the first answer
 -- that is not incomplete, and how many bytes it took.
@@ -592,54 +514,44 @@ private pure func refusal_of_with(text: String, limits: Limits) -> Option[Reject
         _: None
 
 
-private pure func test_a_written_response_keeps_its_content_apart_from_its_head() -> Bool:
+private pure test func a_written_response_keeps_its_content_apart_from_its_head() -> Result[Void, TestFailure]:
     get_content = "hello".to_bytes()
     ok: Response = { status = OK, fields = [], body = get_content }
     no_content: Response = { status = NO_CONTENT, fields = [], body = get_content }
     not_modified: Response = { status = NOT_MODIFIED, fields = [], body = get_content }
     reset: Response = { status = RESET_CONTENT, fields = [], body = get_content }
+    get_exchange ?= exchange_of("GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False)
+    head_exchange ?= exchange_of("HEAD / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False)
+    from_get = ok.write_response(get_exchange, None)
+    from_head = ok.write_response(head_exchange, None)
+    assert text_of(from_get.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n"
+    assert from_get.content == get_content
+    assert text_of(from_head.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n"
+    assert from_head.content.is_empty()
 
-    match (
-        exchange_of("GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False),
-        exchange_of("HEAD / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes(), True, False)
-    ):
-        (Some(get_exchange), Some(head_exchange)):
-            from_get = ok.write_response(get_exchange, None)
-            from_head = ok.write_response(head_exchange, None)
+    assert (
+        text_of(no_content.write_response(get_exchange, None).head)
+        == "HTTP/1.1 204 No Content\r\n\r\n"
+    )
 
-            (text_of(from_get.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
-                .and(from_get.content == get_content)
-                .and(text_of(from_head.head) == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
-                .and(from_head.content.is_empty())
-                .and(
-                    (
-                        text_of(no_content.write_response(get_exchange, None).head)
-                        == "HTTP/1.1 204 No Content\r\n\r\n"
-                    )
-                )
-                .and(
-                    no_content
-                        .write_response(get_exchange, None).content
-                        .is_empty()
-                )
-                .and(
-                    (
-                        text_of(not_modified.write_response(get_exchange, None).head)
-                        == "HTTP/1.1 304 Not Modified\r\n\r\n"
-                    )
-                )
-                .and(
-                    not_modified
-                        .write_response(get_exchange, None).content
-                        .is_empty()
-                )
-                .and(
-                    reset
-                        .write_response(get_exchange, None).content
-                        .is_empty()
-                )
-        _:
-            False
+    assert no_content
+        .write_response(get_exchange, None).content
+        .is_empty()
+
+    assert (
+        text_of(not_modified.write_response(get_exchange, None).head)
+        == "HTTP/1.1 304 Not Modified\r\n\r\n"
+    )
+
+    assert not_modified
+        .write_response(get_exchange, None).content
+        .is_empty()
+
+    assert reset
+        .write_response(get_exchange, None).content
+        .is_empty()
+
+    Ok(void)
 
 
 -- What the body step says of a chunked part's bytes, given `previous` as the length at
@@ -820,7 +732,7 @@ private pure func copied_fields_reply(request: String) -> String:
             "no head in [${request}]"
 
 
-private pure func test_a_request_field_with_obs_text_is_written_back_as_its_byte() -> Bool:
+private pure test func a_request_field_with_obs_text_is_written_back_as_its_byte() -> Result[Void, TestFailure]:
     obs_byte = from_list([233])
 
     request = (
@@ -835,18 +747,17 @@ private pure func test_a_request_field_with_obs_text_is_written_back_as_its_byte
         + "\r\ncontent-length: 0\r\n\r\n".to_bytes()
     )
 
-    match exchange_of(request, True, False):
-        Some(exchange):
-            copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
+    exchange ?= exchange_of(request, True, False)
+    copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
 
-            (
-                copy
-                    .write_response(exchange, None)
-                    .on_the_wire()
-                == expected
-            )
-        None:
-            False
+    assert (
+        copy
+            .write_response(exchange, None)
+            .on_the_wire()
+        == expected
+    )
+
+    Ok(void)
 
 
 -- The moment `text` names, which the cases below know to be valid.
@@ -966,26 +877,6 @@ private pure func interim_flood(count: Int) -> String:
     repeated_text("HTTP/1.1 102 Processing\r\n\r\n", count)
 
 
-private pure func test_a_reply_head_reads_from_an_offset_and_leaves_the_content() -> Bool:
-    head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
-    data = "xx${head}hello".to_bytes()
-
-    match data.read_response_head(2, 2, GET, DEFAULT_LIMITS):
-        Complete(parsed, used):
-            (used == head.byte_length())
-                .and(parsed.status == OK)
-                .and(
-                    (
-                        data
-                            .slice(2 + used, data.length())
-                            .to_text()
-                        == Some("hello")
-                    )
-                )
-        _:
-            False
-
-
 -- What `write_request` writes for a URL text.
 private pure func request_text(
     method: Method,
@@ -1014,38 +905,6 @@ private pure func crlf_count(text: String) -> Int:
             .length()
         - 1
     )
-
-
-private pure func test_a_written_request_is_read_back_by_the_request_reader() -> Bool:
-    sent = request_text(
-        POST,
-        "http://example.com:8080/up?x=1",
-        fields_made([("Accept", "*/*")]),
-        "hello"
-    )
-
-    match (
-        sent
-            .to_bytes()
-            .read_request_head(0, 0, False, DEFAULT_LIMITS)
-    ):
-        Complete(head, used):
-            (head.method == POST)
-                .and("${head.target}" == "http://example.com:8080/up?x=1")
-                .and(head.get_field("host") == Some("example.com:8080"))
-                .and(head.get_field("accept") == Some("*/*"))
-                .and(head.get_field("connection") == Some("close"))
-                .and(head.framing == Length(5))
-                .and(head.persistent.not())
-                .and(sent.byte_length() - used == 5)
-        _:
-            False
-
-
-private pure func test_a_head_that_ends_one_exchange_is_the_whole_of_what_was_written() -> Bool:
-    wire = "${request_text(GET, "http://h/", [], "")}"
-
-    (wire.ends_with("\r\n\r\n")).and(crlf_count(wire) == 5)
 
 
 pure test "RFC 9112 examples read":
@@ -1367,7 +1226,24 @@ pure test "field faults are refused":
 
 
 pure test "field values keep obs-text and drop surrounding whitespace":
-    assert test_field_values_keep_obs_text_and_drop_surrounding_whitespace()
+    var raw: List[UInt8] = [233, 255]
+
+    text = (
+        "GET / HTTP/1.1\r\nHost: h\r\nX-Latin: caf".to_bytes()
+        + from_list(raw)
+        + "!\r\nX-Padded:  \t a  b \t \r\nX-Empty:\r\nX-Tab: a\tb\r\n\r\n".to_bytes()
+    )
+
+    outcome = text.read_request_head(0, 0, False, DEFAULT_LIMITS)
+
+    match outcome:
+        Complete(head, _):
+            assert head.get_field("x-latin") == Some("caf\u{E9}\u{FF}!")
+            assert head.get_field("x-padded") == Some("a  b")
+            assert head.get_field("x-empty") == Some("")
+            assert head.get_field("x-tab") == Some("a\tb")
+        _:
+            assert False, "expected a complete head, not ${debug.to_string(outcome)}"
 
 
 pure test "a UTF-8 field value is recovered from its code points":
@@ -1381,7 +1257,23 @@ pure test "a UTF-8 field value is recovered from its code points":
 
 
 pure test "field lookup ignores case and keeps order":
-    assert test_field_lookup_ignores_case_and_keeps_order()
+    text = get("X-Name: first\r\nx-NAME: second\r\nOther: v\r\n")
+    outcome = head_of(text, DEFAULT_LIMITS)
+
+    match outcome:
+        Complete(head, _):
+            assert head.get_field("X-NAME") == Some("first")
+            assert head.get_field_values("x-name") == ["first", "second"]
+            assert head.get_field("missing") == None
+            assert head.get_field_values("missing") == []
+            assert head.get_field("HOST") == Some("h")
+
+            assert (
+                head.fields.map(pure func(field: Field) -> String: field.name)
+                == ["host", "x-name", "x-name", "other"]
+            )
+        _:
+            assert False, "expected a complete head, not ${debug.to_string(outcome)}"
 
 
 pure test "both length fields are refused":
@@ -1648,7 +1540,7 @@ pure test "a trailer section and a response head are limited in fields too":
 
 
 pure test "a written response keeps its content apart from its head":
-    assert test_a_written_response_keeps_its_content_apart_from_its_head()
+    assert a_written_response_keeps_its_content_apart_from_its_head()
 
 
 pure test "the header section limit is checked at its bound":
@@ -1940,7 +1832,48 @@ pure test "a request without content ends at once":
 
 
 pure test "two pipelined requests are read from one buffer by offset":
-    assert test_two_pipelined_requests_are_read_from_one_buffer_by_offset()
+    first = "POST /one HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc"
+    second = "GET /two HTTP/1.1\r\nHost: h\r\n\r\n"
+    both = "${first}${second}".to_bytes()
+    head_read = both.read_request_head(0, 0, False, DEFAULT_LIMITS)
+
+    match head_read:
+        Complete(head, head_used):
+            part_read = both.read_body_part(head_used, head_used, head.framing, 0, DEFAULT_LIMITS)
+
+            match part_read:
+                Complete(Content(part), part_used):
+                    after_part = head_used + part_used
+
+                    end_read = both.read_body_part(
+                        after_part,
+                        after_part,
+                        head.framing,
+                        3,
+                        DEFAULT_LIMITS
+                    )
+
+                    match end_read:
+                        Complete(End(_), end_used):
+                            next_start = after_part + end_used
+
+                            next_head = both.read_request_head(
+                                next_start,
+                                next_start,
+                                False,
+                                DEFAULT_LIMITS
+                            )
+
+                            assert part == "abc".to_bytes()
+                            assert next_start == first.byte_length()
+                            assert shown(next_head).starts_with("GET http://h/two HTTP/1.1")
+                            assert shown(next_head).contains("used=${second.byte_length()}")
+                        _:
+                            assert False, "expected the end of the body, not ${debug.to_string(end_read)}"
+                _:
+                    assert False, "expected the body's content, not ${debug.to_string(part_read)}"
+        _:
+            assert False, "expected a complete head, not ${debug.to_string(head_read)}"
 
 
 pure test "chunked bodies with faults are refused":
@@ -2961,7 +2894,7 @@ pure test "a response never writes a name it owns, even when copied":
 
 
 pure test "a request field with obs-text is written back as its byte":
-    assert test_a_request_field_with_obs_text_is_written_back_as_its_byte()
+    assert a_request_field_with_obs_text_is_written_back_as_its_byte()
 
 
 pure test "date is written first when there is a clock":
@@ -3565,7 +3498,23 @@ pure test "a reply head gives the same result one byte at a time":
 
 
 pure test "a reply head reads from an offset and leaves the content":
-    assert test_a_reply_head_reads_from_an_offset_and_leaves_the_content()
+    head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    data = "xx${head}hello".to_bytes()
+    outcome = data.read_response_head(2, 2, GET, DEFAULT_LIMITS)
+
+    match outcome:
+        Complete(parsed, used):
+            assert used == head.byte_length()
+            assert parsed.status == OK
+
+            assert (
+                data
+                    .slice(2 + used, data.length())
+                    .to_text()
+                == Some("hello")
+            )
+        _:
+            assert False, "expected a complete reply head, not ${debug.to_string(outcome)}"
 
 
 pure test "a status prints as its status line and succeeds only in the 200s":
@@ -3802,7 +3751,37 @@ pure test "no caller argument can add a line to a request":
 
 
 pure test "a written request is read back by the request reader":
-    assert test_a_written_request_is_read_back_by_the_request_reader()
+    sent = request_text(
+        POST,
+        "http://example.com:8080/up?x=1",
+        fields_made([("Accept", "*/*")]),
+        "hello"
+    )
+
+    outcome = sent
+        .to_bytes()
+        .read_request_head(0, 0, False, DEFAULT_LIMITS)
+
+    match outcome:
+        Complete(head, used):
+            assert head.method == POST
+            assert "${head.target}" == "http://example.com:8080/up?x=1"
+            assert head.get_field("host") == Some("example.com:8080")
+            assert head.get_field("accept") == Some("*/*")
+            assert head.get_field("connection") == Some("close")
+            assert head.framing == Length(5)
+            assert head.persistent.not()
+            assert sent.byte_length() - used == 5
+        _:
+            assert False, "expected a complete head, not ${debug.to_string(outcome)}"
+
+
+-- A request that ends one exchange has one head and no more, so the head is the
+-- whole of what was written: it ends at the empty line and holds five line ends.
+pure test "a request head that ends one exchange is the whole of what was written":
+    wire = request_text(GET, "http://h/", [], "")
+    assert wire.ends_with("\r\n\r\n")
+    assert crlf_count(wire) == 5
 
 
 pure test "a request is refused for a URL that is not http with a host and no user info":

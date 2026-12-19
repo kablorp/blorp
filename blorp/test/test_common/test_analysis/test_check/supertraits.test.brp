@@ -1,4 +1,5 @@
 import:
+    testing: TestFailure
     ../../../../src/common/analysis/assemble:
         ParsedAssembly,
         ParsedProgram,
@@ -280,7 +281,7 @@ private pure func rejects(
 -- A subtrait may reuse its supertrait's method name, but where both families
 -- are visible they clash, as any two families do. Importing Shape makes the
 -- other module's `name` family visible for it.
-pure func test_closure_traits_sharing_a_visible_name_are_different_families() -> Bool:
+pure test func closure_traits_sharing_a_visible_name_are_different_families() -> Result[Void, TestFailure]:
     shapes: String =
         |trait Named:
         |    pure func name(value: Self) -> Int
@@ -293,34 +294,23 @@ pure func test_closure_traits_sharing_a_visible_name_are_different_families() ->
     import_prefix = "import:\n    ./shapes: Named, "
     prefix = import_prefix + "Shape\ntrait Titled: Named:\n    pure func "
 
-    match program(prefix + ("name(value: Self) -> Int\n") + ENTRY, shapes, equatable()):
-        Err(_):
-            False
-        Ok(parsed):
-            match check(parsed):
-                Ok(_):
-                    False
-                Err(failure):
-                    first = render_failure(failure).first
+    parsed ?= program(prefix + ("name(value: Self) -> Int\n") + ENTRY, shapes, equatable())
+    failure ?= testing.expect_err(check(parsed).map(pure func(_) -> Void: void))
+    first = render_failure(failure).first
+    noted ?= first.note
 
-                    noted = match first.note:
-                        Some(PreviousDeclaration(previous)):
-                            previous.start
-                                .equals(import_prefix.byte_length())
-                                .and(previous.end.equals(import_prefix.byte_length() + 5))
-                        _:
-                            False
+    match noted:
+        PreviousDeclaration(previous):
+            assert previous.start == import_prefix.byte_length()
+            assert previous.end == import_prefix.byte_length() + 5
+        _:
+            assert False, "expected a note naming the previous declaration"
 
-                    noted
-                        .and(first.span.start.equals(prefix.byte_length()))
-                        .and(first.span.end.equals(prefix.byte_length() + 4))
-                        .and(first.message == "different trait method families share this name")
-                        .and(
-                            (
-                                first.help
-                                == "select one family, or reach the other through a module alias"
-                            )
-                        )
+    assert first.span.start == prefix.byte_length()
+    assert first.span.end == prefix.byte_length() + 4
+    assert first.message == "different trait method families share this name"
+    assert first.help == "select one family, or reach the other through a module alias"
+    Ok(void)
 
 
 -- Layer0 declares `base`; each later layer names the one below it twice, so
@@ -344,65 +334,57 @@ private pure func doubled_ladder(depth: Int) -> String:
 private LADDER_DEPTH: Int = 40
 
 
-pure func test_canonical_equatable_cannot_declare_supertraits() -> Bool:
+pure test func canonical_equatable_cannot_declare_supertraits() -> Result[Void, TestFailure]:
     marker = "trait Marker:\n    pure func mark(value: Self) -> Int\ntrait Equatable: "
     contract = marker + ("Marker:\n    pure func equals(left: Self, right: Self) -> Bool\n")
     foundation: Foundation = { traits = contract, implementations = "", imported = ", Equatable" }
+    base ?= module_id(BASE_POSITION)
+    start = FOUNDATION_TYPES.byte_length() + (marker.byte_length())
 
-    match module_id(BASE_POSITION):
-        None:
-            False
-        Some(base):
-            start = FOUNDATION_TYPES.byte_length() + (marker.byte_length())
+    assert rejects_with(
+        ENTRY,
+        "",
+        foundation,
+        module_source(base),
+        start,
+        start + 6,
+        "canonical Equatable cannot declare supertraits",
+        "remove them; automatic equality requires no other trait"
+    )
 
-            rejects_with(
-                ENTRY,
-                "",
-                foundation,
-                module_source(base),
-                start,
-                start + 6,
-                "canonical Equatable cannot declare supertraits",
-                "remove them; automatic equality requires no other trait"
-            )
+    Ok(void)
 
 
 -- A callable is not Equatable, so Rank has no derived equality and Holder's
 -- member `rank` fails. A member without equality makes Holder's automatic equality unavailable;
 -- the help is automatic equality's own, with its note at the member's type.
-pure func test_rejected_automatic_equality_names_the_member() -> Bool:
+pure test func rejected_automatic_equality_names_the_member() -> Result[Void, TestFailure]:
     declarations = ORDERED + "record Rank { call: pure () -> Int }\nrecord Holder { rank: "
     prefix = declarations + "Rank }\nimplements "
     source = prefix + "Ordered for Holder:\n" + BEFORE + ENTRY
 
-    match program(source, "", equatable()):
-        Err(_):
-            False
-        Ok(parsed):
-            match check(parsed):
-                Ok(_):
-                    False
-                Err(failure):
-                    first = render_failure(failure).first
+    parsed ?= program(source, "", equatable())
+    failure ?= testing.expect_err(check(parsed).map(pure func(_) -> Void: void))
+    first = render_failure(failure).first
+    noted ?= first.note
 
-                    noted = match first.note:
-                        Some(RecordFieldDeclaration(member)):
-                            member.start
-                                .equals(declarations.byte_length())
-                                .and(member.end.equals(declarations.byte_length() + 4))
-                        _:
-                            False
+    match noted:
+        RecordFieldDeclaration(member):
+            assert member.start == declarations.byte_length()
+            assert member.end == declarations.byte_length() + 4
+        _:
+            assert False, "expected a note naming the record field"
 
-                    noted
-                        .and(first.span.start.equals(prefix.byte_length()))
-                        .and(first.span.end.equals(prefix.byte_length() + 7))
-                        .and(
-                            (
-                                first.message
-                                == "implementing Ordered for Holder requires an implementation of Equatable"
-                            )
-                        )
-                        .and(first.help == EQUALITY_MEMBER_HELP)
+    assert first.span.start == prefix.byte_length()
+    assert first.span.end == prefix.byte_length() + 7
+
+    assert (
+        first.message
+        == "implementing Ordered for Holder requires an implementation of Equatable"
+    )
+
+    assert first.help == EQUALITY_MEMBER_HELP
+    Ok(void)
 
 
 -- Check's phases up to finalization, with the finite classifier's result
@@ -488,36 +470,29 @@ private pure func obligations_after_removal(parsed: ParsedProgram) -> Result[Voi
 -- No known program reaches the finalizer's removal, so the classifier's
 -- result is injected: Box's automatic equality is removed, and the obligation
 -- check, which reads only final implementations, must see that.
-pure func test_obligations_read_the_final_implementations() -> Bool:
+pure test func obligations_read_the_final_implementations() -> Result[Void, TestFailure]:
     prefix = ORDERED + BOX + "implements "
     source = prefix + "Ordered for [element: Ordered]Box[element]:\n" + BEFORE + ENTRY
 
-    match program(source, "", equatable()):
-        Err(_):
-            False
-        Ok(parsed):
-            match obligations_after_removal(parsed):
-                Ok(_):
-                    False
-                Err(error):
-                    rendered = render_check_error(parsed, error)
+    parsed ?= program(source, "", equatable())
+    error ?= testing.expect_err(obligations_after_removal(parsed))
+    rendered = render_check_error(parsed, error)
 
-                    rendered.span.start
-                        .equals(prefix.byte_length())
-                        .and(rendered.span.end.equals(prefix.byte_length() + 7))
-                        .and(rendered.note.is_none())
-                        .and(
-                            (
-                                rendered.message
-                                == "implementing Ordered for Box requires an implementation of Equatable"
-                            )
-                        )
-                        .and(
-                            (
-                                rendered.help
-                                == "Box's automatic equality cannot be proved finite; write implements Equatable for Box"
-                            )
-                        )
+    assert rendered.span.start == prefix.byte_length()
+    assert rendered.span.end == prefix.byte_length() + 7
+    assert testing.expect_none(rendered.note)
+
+    assert (
+        rendered.message
+        == "implementing Ordered for Box requires an implementation of Equatable"
+    )
+
+    assert (
+        rendered.help
+        == "Box's automatic equality cannot be proved finite; write implements Equatable for Box"
+    )
+
+    Ok(void)
 
 
 -- An entailed bound proves an operator, a method call written either way, and
@@ -632,7 +607,7 @@ pure test "entailment runs one way":
 
 
 pure test "closure traits sharing a visible name are different families":
-    assert test_closure_traits_sharing_a_visible_name_are_different_families()
+    assert closure_traits_sharing_a_visible_name_are_different_families()
 
 
 pure test "an unknown supertrait is rejected":
@@ -769,7 +744,7 @@ pure test "a public trait cannot name a private supertrait":
 
 
 pure test "canonical Equatable cannot declare supertraits":
-    assert test_canonical_equatable_cannot_declare_supertraits()
+    assert canonical_equatable_cannot_declare_supertraits()
 
 
 -- Automatic equality meets an Equatable supertrait, and a bundle's
@@ -806,7 +781,7 @@ pure test "a missing supertrait implementation is rejected":
 
 
 pure test "rejected automatic equality names the member":
-    assert test_rejected_automatic_equality_names_the_member()
+    assert rejected_automatic_equality_names_the_member()
 
 
 pure test "a receiver bound must entail the supertrait bounds":
@@ -885,4 +860,4 @@ pure test "a supertrait method belongs in its own implementation":
 
 
 pure test "obligations read the final implementations":
-    assert test_obligations_read_the_final_implementations()
+    assert obligations_read_the_final_implementations()

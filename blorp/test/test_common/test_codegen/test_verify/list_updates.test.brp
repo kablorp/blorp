@@ -1,4 +1,5 @@
 import:
+    testing: TestFailure
     ../../../../src/common/analysis/check/model as model
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/codegen/lower/lower as lower
@@ -31,190 +32,162 @@ private pure func rejects(program: own.OwnershipProgram, message: String, at: In
                 .and(error.note.is_none())
 
 
-pure func test_independent_consuming_append_verifies() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            verify(
-                raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(1), span(40))])
-            ).is_ok()
+pure test func independent_consuming_append_verifies() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    _ ?= verify(raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(1), span(40))]))
+    Ok(void)
 
 
-pure func test_trailing_old_owner_drop_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            rejects(
-                raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(0), span(40))]),
-                "owner 0 has already been discharged",
-                40
+pure test func trailing_old_owner_drop_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    assert rejects(
+        raw_append(ids, append_arguments(ids), [own.DropOwner(own.owner_id(0), span(40))]),
+        "owner 0 has already been discharged",
+        40
+    )
+
+    Ok(void)
+
+
+pure test func second_operand_cannot_be_consumed() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    arguments = append_arguments(ids).set(1, own.ConsumedArgument(ids.second, own.owner_id(1)))
+
+    assert rejects(
+        raw_append(ids, arguments, []),
+        "consumed argument requires an owned parameter or an in-place operand",
+        30
+    )
+
+    Ok(void)
+
+
+pure test func wrong_list_element_type_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    arguments = append_arguments(ids).set(0, own.ConsumedArgument(ids.second, own.owner_id(1)))
+
+    assert rejects(
+        raw_append(ids, arguments, []),
+        "call argument type does not match its contract",
+        30
+    )
+
+    Ok(void)
+
+
+pure test func stale_list_borrow_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    read: own.OwnedDefinition = {
+        id = ids.fourth,
+        value_type = specialized.IntegerType(Int64Format),
+        operation = own.CallDefinition(
+            specialized.RuntimeFunction(builtins.ListLength(specialized.StringType)),
+            [
+                own.BorrowedArgument({
+                    value = ids.first,
+                    source = own.OwnerBorrow(own.owner_id(0))
+                })
+            ]
+        ),
+        result = own.UnmanagedResult,
+        span = span(40)
+    }
+
+    assert rejects(
+        raw_append(ids, append_arguments(ids), [own.DefineValue(read)]),
+        "borrow refers to discharged owner 0",
+        40
+    )
+
+    Ok(void)
+
+
+pure test func consumed_list_with_unmanaged_integer_verifies() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    _ ?= verify(raw_integer_append(ids, True))
+    Ok(void)
+
+
+pure test func wrong_runtime_target_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    program = raw_integer_append(ids, True)
+
+    match program.functions:
+        [main, worker]:
+            operations = worker.operations.map(pure func(operation) -> own.OwnershipOperation:
+                match operation:
+                    own.DefineValue(definition):
+                        match definition.operation:
+                            own.CallDefinition(_, _):
+                                own.DefineValue(
+                                    { definition |
+                                        value_type = specialized.IntegerType(Int64Format),
+                                        operation = own.CallDefinition(
+                                            specialized.RuntimeFunction(
+                                                builtins.ListLength(
+                                                    specialized.IntegerType(Int64Format)
+                                                )
+                                            ),
+                                            [own.ConsumedArgument(ids.first, own.owner_id(0))]
+                                        ),
+                                        result = own.UnmanagedResult
+                                    }
+                                )
+                            _:
+                                operation
+                    _:
+                        operation
             )
 
+            updated = { worker |
+                parameters = [],
+                return_type = specialized.IntegerType(Int64Format),
+                operations = operations.append(own.DropOwner(own.owner_id(0), span(40))),
+                result = own.UnmanagedReturn(ids.third)
+            }
 
-pure func test_second_operand_cannot_be_consumed() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            arguments = append_arguments(ids).set(
-                1,
-                own.ConsumedArgument(ids.second, own.owner_id(1))
-            )
-
-            rejects(
-                raw_append(ids, arguments, []),
+            assert rejects(
+                { program | functions = [main, updated] },
                 "consumed argument requires an owned parameter or an in-place operand",
                 30
             )
+        _:
+            assert False, "expected a main and a worker, not ${program.functions.length()} functions"
+
+    Ok(void)
 
 
-pure func test_wrong_list_element_type_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            arguments = append_arguments(ids).set(
-                0,
-                own.ConsumedArgument(ids.second, own.owner_id(1))
-            )
+pure test func duplicate_owner_consumption_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
 
-            rejects(
-                raw_append(ids, arguments, []),
-                "call argument type does not match its contract",
-                30
-            )
+    second: own.OwnedDefinition = {
+        id = ids.fourth,
+        value_type = specialized.ListType(specialized.StringType),
+        operation = own.CallDefinition(
+            specialized.RuntimeFunction(builtins.ListAppend(specialized.StringType)),
+            append_arguments(ids)
+        ),
+        result = own.OwnedResult(own.owner_id(3)),
+        span = span(40)
+    }
 
+    assert rejects(
+        raw_append(ids, append_arguments(ids), [own.DefineValue(second)]),
+        "borrow refers to discharged owner 0",
+        40
+    )
 
-pure func test_stale_list_borrow_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            read: own.OwnedDefinition = {
-                id = ids.fourth,
-                value_type = specialized.IntegerType(Int64Format),
-                operation = own.CallDefinition(
-                    specialized.RuntimeFunction(builtins.ListLength(specialized.StringType)),
-                    [
-                        own.BorrowedArgument({
-                            value = ids.first,
-                            source = own.OwnerBorrow(own.owner_id(0))
-                        })
-                    ]
-                ),
-                result = own.UnmanagedResult,
-                span = span(40)
-            }
-
-            rejects(
-                raw_append(ids, append_arguments(ids), [own.DefineValue(read)]),
-                "borrow refers to discharged owner 0",
-                40
-            )
+    Ok(void)
 
 
-pure func test_consumed_list_with_unmanaged_integer_verifies() -> Bool:
-    match input_ids():
-        Err(_): False
-        Ok(ids): verify(raw_integer_append(ids, True)).is_ok()
+pure test func wrong_counted_owner_rejected() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    arguments = append_arguments(ids).set(0, own.ConsumedArgument(ids.first, own.owner_id(1)))
 
-
-pure func test_wrong_runtime_target_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            program = raw_integer_append(ids, True)
-
-            match program.functions:
-                [main, worker]:
-                    operations = worker.operations.map(
-                        pure func(operation) -> own.OwnershipOperation:
-                            match operation:
-                                own.DefineValue(definition):
-                                    match definition.operation:
-                                        own.CallDefinition(_, _):
-                                            own.DefineValue(
-                                                { definition |
-                                                    value_type = specialized.IntegerType(
-                                                        Int64Format
-                                                    ),
-                                                    operation = own.CallDefinition(
-                                                        specialized.RuntimeFunction(
-                                                            builtins.ListLength(
-                                                                specialized.IntegerType(
-                                                                    Int64Format
-                                                                )
-                                                            )
-                                                        ),
-                                                        [
-                                                            own.ConsumedArgument(
-                                                                ids.first,
-                                                                own.owner_id(0)
-                                                            )
-                                                        ]
-                                                    ),
-                                                    result = own.UnmanagedResult
-                                                }
-                                            )
-                                        _:
-                                            operation
-                                _:
-                                    operation
-                    )
-
-                    updated = { worker |
-                        parameters = [],
-                        return_type = specialized.IntegerType(Int64Format),
-                        operations = operations.append(own.DropOwner(own.owner_id(0), span(40))),
-                        result = own.UnmanagedReturn(ids.third)
-                    }
-
-                    rejects(
-                        { program | functions = [main, updated] },
-                        "consumed argument requires an owned parameter or an in-place operand",
-                        30
-                    )
-                _:
-                    False
-
-
-pure func test_duplicate_owner_consumption_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            second: own.OwnedDefinition = {
-                id = ids.fourth,
-                value_type = specialized.ListType(specialized.StringType),
-                operation = own.CallDefinition(
-                    specialized.RuntimeFunction(builtins.ListAppend(specialized.StringType)),
-                    append_arguments(ids)
-                ),
-                result = own.OwnedResult(own.owner_id(3)),
-                span = span(40)
-            }
-
-            rejects(
-                raw_append(ids, append_arguments(ids), [own.DefineValue(second)]),
-                "borrow refers to discharged owner 0",
-                40
-            )
-
-
-pure func test_wrong_counted_owner_rejected() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            arguments = append_arguments(ids).set(
-                0,
-                own.ConsumedArgument(ids.first, own.owner_id(1))
-            )
-
-            rejects(raw_append(ids, arguments, []), "owner 1 does not own value 0", 30)
+    assert rejects(raw_append(ids, arguments, []), "owner 1 does not own value 0", 30)
+    Ok(void)
 
 
 -- The guarded edge is authored directly, independently of ownership insertion.
@@ -326,16 +299,16 @@ private pure func forbidden_selection_call(ids: InputIds) -> own.OwnershipProgra
             base
 
 
-pure func test_selection_edge_cannot_append_a_projected_child() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            rejects(
-                forbidden_selection_call(ids),
-                "selection edge contains an operation outside its local projections",
-                10
-            )
+pure test func selection_edge_cannot_append_a_projected_child() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    assert rejects(
+        forbidden_selection_call(ids),
+        "selection edge contains an operation outside its local projections",
+        10
+    )
+
+    Ok(void)
 
 
 private pure func update_verifies(is_set: Bool) -> Bool:
@@ -350,75 +323,72 @@ private pure func update_verifies(is_set: Bool) -> Bool:
             ).is_ok()
 
 
-pure func test_set_third_argument_cannot_consume() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            arguments = update_arguments(ids, True, True).set(
-                2,
-                own.ConsumedArgument(ids.second, own.owner_id(1))
-            )
+pure test func set_third_argument_cannot_consume() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
 
-            rejects(
-                raw_list_update(ids, True, arguments, []),
-                "consumed argument requires an owned parameter or an in-place operand",
-                30
-            )
+    arguments = update_arguments(ids, True, True).set(
+        2,
+        own.ConsumedArgument(ids.second, own.owner_id(1))
+    )
 
+    assert rejects(
+        raw_list_update(ids, True, arguments, []),
+        "consumed argument requires an owned parameter or an in-place operand",
+        30
+    )
 
-pure func test_set_missing_third_argument_rejects() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            rejects(
-                raw_list_update(
-                    ids,
-                    True,
-                    [
-                        own.ConsumedArgument(ids.first, own.owner_id(0)),
-                        own.UnmanagedArgument(ids.third)
-                    ],
-                    []
-                ),
-                "call is missing its argument",
-                30
-            )
+    Ok(void)
 
 
-pure func test_concat_extra_argument_rejects() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            rejects(
-                raw_list_update(
-                    ids,
-                    False,
-                    update_arguments(ids, False, True).append(own.UnmanagedArgument(ids.third)),
-                    []
-                ),
-                "call has an unexpected argument",
-                30
-            )
+pure test func set_missing_third_argument_rejects() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    assert rejects(
+        raw_list_update(
+            ids,
+            True,
+            [own.ConsumedArgument(ids.first, own.owner_id(0)), own.UnmanagedArgument(ids.third)],
+            []
+        ),
+        "call is missing its argument",
+        30
+    )
+
+    Ok(void)
 
 
-pure func test_set_wrong_index_type_rejects() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            rejects(
-                raw_list_update(
-                    ids,
-                    True,
-                    update_arguments(ids, True, True).set(1, own.UnmanagedArgument(ids.second)),
-                    []
-                ),
-                "call argument type does not match its contract",
-                30
-            )
+pure test func concat_extra_argument_rejects() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    assert rejects(
+        raw_list_update(
+            ids,
+            False,
+            update_arguments(ids, False, True).append(own.UnmanagedArgument(ids.third)),
+            []
+        ),
+        "call has an unexpected argument",
+        30
+    )
+
+    Ok(void)
+
+
+pure test func set_wrong_index_type_rejects() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+
+    assert rejects(
+        raw_list_update(
+            ids,
+            True,
+            update_arguments(ids, True, True).set(1, own.UnmanagedArgument(ids.second)),
+            []
+        ),
+        "call argument type does not match its contract",
+        30
+    )
+
+    Ok(void)
 
 
 private pure func update_wrong_owner_rejects(is_set: Bool) -> Bool:
@@ -485,24 +455,21 @@ private pure func update_stale_borrow_rejects(is_set: Bool) -> Bool:
             )
 
 
-pure func test_concat_same_owner_rhs_rejects_after_discharge() -> Bool:
-    match input_ids():
-        Err(_):
-            False
-        Ok(ids):
-            arguments = [
-                own.ConsumedArgument(ids.first, own.owner_id(0)),
-                own.BorrowedArgument({
-                    value = ids.first,
-                    source = own.OwnerBorrow(own.owner_id(0))
-                })
-            ]
+pure test func concat_same_owner_rhs_rejects_after_discharge() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
 
-            rejects(
-                raw_list_update(ids, False, arguments, [own.DropOwner(own.owner_id(1), span(40))]),
-                "borrow refers to discharged owner 0",
-                30
-            )
+    arguments = [
+        own.ConsumedArgument(ids.first, own.owner_id(0)),
+        own.BorrowedArgument({ value = ids.first, source = own.OwnerBorrow(own.owner_id(0)) })
+    ]
+
+    assert rejects(
+        raw_list_update(ids, False, arguments, [own.DropOwner(own.owner_id(1), span(40))]),
+        "borrow refers to discharged owner 0",
+        30
+    )
+
+    Ok(void)
 
 
 private pure func counted_alias_program(ids: InputIds, consumed: Bool) -> own.OwnershipProgram:
@@ -560,20 +527,20 @@ private pure func counted_alias_program(ids: InputIds, consumed: Bool) -> own.Ow
     { program | functions = functions }
 
 
-pure func test_concat_independent_counted_alias_verifies() -> Bool:
-    match input_ids():
-        Err(_): False
-        Ok(ids): verify(counted_alias_program(ids, True)).is_ok()
+pure test func concat_independent_counted_alias_verifies() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    _ ?= verify(counted_alias_program(ids, True))
+    Ok(void)
 
 
-pure func test_concat_borrowed_counted_alias_control_verifies() -> Bool:
-    match input_ids():
-        Err(_): False
-        Ok(ids): verify(counted_alias_program(ids, False)).is_ok()
+pure test func concat_borrowed_counted_alias_control_verifies() -> Result[Void, TestFailure]:
+    ids ?= input_ids()
+    _ ?= verify(counted_alias_program(ids, False))
+    Ok(void)
 
 
 pure test "concat borrowed counted alias raw control is well formed":
-    assert test_concat_borrowed_counted_alias_control_verifies()
+    assert concat_borrowed_counted_alias_control_verifies()
 
 
 pure test "raw consumed set verifies all three typed operands":
@@ -585,19 +552,19 @@ pure test "raw consumed concat transfers only left owner":
 
 
 pure test "set third argument cannot consume replacement owner":
-    assert test_set_third_argument_cannot_consume()
+    assert set_third_argument_cannot_consume()
 
 
 pure test "set requires its third argument before transfer":
-    assert test_set_missing_third_argument_rejects()
+    assert set_missing_third_argument_rejects()
 
 
 pure test "concat rejects extra argument before transfer":
-    assert test_concat_extra_argument_rejects()
+    assert concat_extra_argument_rejects()
 
 
 pure test "set index contract rejects wrong type":
-    assert test_set_wrong_index_type_rejects()
+    assert set_wrong_index_type_rejects()
 
 
 pure test "set first argument requires its own counted owner":
@@ -625,48 +592,48 @@ pure test "concat later stale left borrow rejects":
 
 
 pure test "concat same owner RHS rejects after first discharge":
-    assert test_concat_same_owner_rhs_rejects_after_discharge()
+    assert concat_same_owner_rhs_rejects_after_discharge()
 
 
 pure test "concat distinct counted alias remains valid after discharge":
-    assert test_concat_independent_counted_alias_verifies()
+    assert concat_independent_counted_alias_verifies()
 
 
 pure test "consumed List accepts unmanaged Int element":
-    assert test_consumed_list_with_unmanaged_integer_verifies()
+    assert consumed_list_with_unmanaged_integer_verifies()
 
 
 pure test "unadmitted List runtime target cannot consume":
-    assert test_wrong_runtime_target_rejected()
+    assert wrong_runtime_target_rejected()
 
 
 pure test "same owner cannot be consumed by two calls":
-    assert test_duplicate_owner_consumption_rejected()
+    assert duplicate_owner_consumption_rejected()
 
 
 pure test "consumption requires the owner of this List value":
-    assert test_wrong_counted_owner_rejected()
+    assert wrong_counted_owner_rejected()
 
 
 pure test "selection edge rejects append before a dependent projection can escape":
-    assert test_selection_edge_cannot_append_a_projected_child()
+    assert selection_edge_cannot_append_a_projected_child()
 
 
 pure test "raw consumed append transfers input and returns fresh owner":
-    assert test_independent_consuming_append_verifies()
+    assert independent_consuming_append_verifies()
 
 
 pure test "transferred List cannot be dropped again":
-    assert test_trailing_old_owner_drop_rejected()
+    assert trailing_old_owner_drop_rejected()
 
 
 pure test "element position cannot consume an owner":
-    assert test_second_operand_cannot_be_consumed()
+    assert second_operand_cannot_be_consumed()
 
 
 pure test "consumed operand must match List element contract":
-    assert test_wrong_list_element_type_rejected()
+    assert wrong_list_element_type_rejected()
 
 
 pure test "later borrow of transferred List is rejected":
-    assert test_stale_list_borrow_rejected()
+    assert stale_list_borrow_rejected()

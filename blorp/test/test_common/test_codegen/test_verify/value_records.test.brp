@@ -4,7 +4,7 @@ pointer it holds, so verification treats each value as an owned value like a
 counted one: it must have an owner, and that owner must be discharged.
 ---
 import:
-    bool: and
+    testing: TestFailure
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verify
@@ -91,137 +91,89 @@ private pure func edited(
     }
 
 
-private pure func rejected_with(outcome: Result[Void, Diagnostic], message: String) -> Bool:
-    match outcome:
-        Ok(_):
-            False
-        Err(error):
-            and(
-                error.message == "ownership verification failed: " + message,
-                error.help == "report this compiler error with the input program"
-            )
+pure test func value_records_verify_through_calls_updates_lists_and_captures() -> Result[Void, TestFailure]:
+    program ?= owned_program(SHAPES)
+
+    assert program.records.any(pure func(layout: specialized.ConcreteRecord) -> Bool:
+        match layout:
+            specialized.ValueFields([specialized.StringType, specialized.IntegerType(Int64Format)]):
+                True
+            _:
+                False
+    )
+
+    _ ?= verify(program)
+    Ok(void)
 
 
-pure func test_value_records_verify_through_calls_updates_lists_and_captures() -> Bool:
-    match owned_program(SHAPES):
-        None:
-            False
-        Some(program):
-            stored = program.records.any(pure func(layout: specialized.ConcreteRecord) -> Bool:
-                match layout:
-                    specialized.ValueFields([specialized.StringType, specialized.IntegerType(Int64Format)]):
-                        True
+pure test func a_value_record_without_an_owner_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(CONSTRUCTED)
+    construction ?= program.value_construction()
+
+    unowned = program.edited(
+        pure func(operations: List[own.OwnershipOperation]) -> List[own.OwnershipOperation]:
+            operations.map(pure func(operation: own.OwnershipOperation) -> own.OwnershipOperation:
+                match operation:
+                    own.DefineValue(definition):
+                        if definition.id == construction.id:
+                            own.DefineValue({ definition | result = own.UnmanagedResult })
+                        else:
+                            operation
                     _:
-                        False
+                        operation
             )
+    )
 
-            and(
-                stored,
-                verify(program)
-                    .map(pure func(_) -> Void: void)
-                    .is_ok()
+    error ?= testing.expect_err(verify(unowned).map(pure func(_) -> Void: void))
+    assert error.message == "ownership verification failed: managed result requires an owner"
+    assert error.help == "report this compiler error with the input program"
+    Ok(void)
+
+
+pure test func a_value_record_owner_left_undropped_is_rejected() -> Result[Void, TestFailure]:
+    program ?= owned_program(CONSTRUCTED)
+    construction ?= program.value_construction()
+
+    id ?= match construction.result:
+        own.OwnedResult(owner): Some(owner)
+        _: None
+
+    kept = program.edited(
+        pure func(operations: List[own.OwnershipOperation]) -> List[own.OwnershipOperation]:
+            operations.filter(pure func(operation: own.OwnershipOperation) -> Bool:
+                match operation:
+                    own.DropOwner(dropped, _): own.owner_number(dropped) != own.owner_number(id)
+                    _: True
             )
+    )
 
+    assert program.functions.any(pure func(function: own.OwnedFunction) -> Bool:
+        function.operations.any(pure func(operation: own.OwnershipOperation) -> Bool:
+            match operation:
+                own.DropOwner(dropped, _): own.owner_number(dropped) == own.owner_number(id)
+                _: False
+        )
+    )
 
-pure func test_a_value_record_without_an_owner_is_rejected() -> Bool:
-    match owned_program(CONSTRUCTED):
-        None:
-            False
-        Some(program):
-            match program.value_construction():
-                None:
-                    False
-                Some(construction):
-                    unowned = program.edited(
-                        pure func(
-                            operations: List[own.OwnershipOperation]
-                        ) -> List[own.OwnershipOperation]:
-                            operations.map(
-                                pure func(
-                                    operation: own.OwnershipOperation
-                                ) -> own.OwnershipOperation:
-                                    match operation:
-                                        own.DefineValue(definition):
-                                            if definition.id == construction.id:
-                                                own.DefineValue(
-                                                    { definition | result = own.UnmanagedResult }
-                                                )
-                                            else:
-                                                operation
-                                        _:
-                                            operation
-                            )
-                    )
+    _ ?= verify(program)
+    error ?= testing.expect_err(verify(kept).map(pure func(_) -> Void: void))
 
-                    rejected_with(
-                        verify(unowned).map(pure func(_) -> Void: void),
-                        "managed result requires an owner"
-                    )
+    assert (
+        error.message
+        == "ownership verification failed: owner ${own.owner_number(id)} remains live at return"
+    )
 
-
-pure func test_a_value_record_owner_left_undropped_is_rejected() -> Bool:
-    match owned_program(CONSTRUCTED):
-        None:
-            False
-        Some(program):
-            owner: Option[own.OwnerId] = match program.value_construction():
-                Some(construction):
-                    match construction.result:
-                        own.OwnedResult(id): Some(id)
-                        _: None
-                None:
-                    None
-
-            match owner:
-                None:
-                    False
-                Some(id):
-                    kept = program.edited(
-                        pure func(
-                            operations: List[own.OwnershipOperation]
-                        ) -> List[own.OwnershipOperation]:
-                            operations.filter(pure func(operation: own.OwnershipOperation) -> Bool:
-                                match operation:
-                                    own.DropOwner(dropped, _):
-                                        own.owner_number(dropped) != own.owner_number(id)
-                                    _:
-                                        True
-                            )
-                    )
-
-                    dropped_once = program.functions.any(
-                        pure func(function: own.OwnedFunction) -> Bool:
-                            function.operations.any(
-                                pure func(operation: own.OwnershipOperation) -> Bool:
-                                    match operation:
-                                        own.DropOwner(dropped, _):
-                                            own.owner_number(dropped) == own.owner_number(id)
-                                        _:
-                                            False
-                            )
-                    )
-
-                    and(
-                        and(
-                            dropped_once,
-                            verify(program)
-                                .map(pure func(_) -> Void: void)
-                                .is_ok()
-                        ),
-                        rejected_with(
-                            verify(kept).map(pure func(_) -> Void: void),
-                            "owner ${own.owner_number(id)} remains live at return"
-                        )
-                    )
+    assert error.help == "report this compiler error with the input program"
+    Ok(void)
 
 
 pure test "value records verify through calls, updates, Lists and captures":
-    assert test_value_records_verify_through_calls_updates_lists_and_captures()
+    assert value_records_verify_through_calls_updates_lists_and_captures()
 
 
 pure test "a value record without an owner is rejected":
-    assert test_a_value_record_without_an_owner_is_rejected()
+    assert a_value_record_without_an_owner_is_rejected()
 
 
 pure test "a value record owner left undropped is rejected":
-    assert test_a_value_record_owner_left_undropped_is_rejected()
+    assert a_value_record_owner_left_undropped_is_rejected()

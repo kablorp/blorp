@@ -1,4 +1,5 @@
 import:
+    testing: TestFailure
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/codegen/lower/lower as lower
     ../../../../src/common/codegen/specialize/specialize as specialized
@@ -12,91 +13,89 @@ import:
 
 -- A call of a builtin function runs its operation at the call, so the result
 -- keeps the span of the callee name `query` writes in the root source.
-pure func test_current_directory_lowers_complete_zero_argument_call() -> Bool:
+pure test func current_directory_lowers_complete_zero_argument_call() -> Result[Void, TestFailure]:
     callee = "current_directory"
     callee_start = find_text(CURRENT_DIRECTORY_SOURCE, callee + "()", 0).get_or(-1)
+    seed ?= current_directory_seed(test_base())
+    steps = seed.query.steps
 
-    match current_directory_seed(test_base()):
-        Err(_):
-            False
-        Ok(seed):
-            match seed.query.steps:
-                [lower.Define(result)]:
-                    match (result.value_type, result.operation):
-                        (specialized.UnionType(owner), lower.CallValue(call, [])):
-                            match call:
-                                specialized.RuntimeFunction(builtins.SystemCall(CurrentDirectory, designated)):
-                                    (specialized.union_number(owner) == specialized.union_number(
-                                        specialized.variant_owner(designated.ok)
-                                    ))
-                                        .and(
-                                            (
-                                                specialized.union_number(owner)
-                                                == specialized.union_number(
-                                                    specialized.variant_owner(designated.err)
-                                                )
-                                            )
-                                        )
-                                        .and(result.span.source == module_source(ROOT_MODULE_ID))
-                                        .and(result.span.start == callee_start)
-                                        .and(result.span.end == callee_start + callee.byte_length())
-                                _:
-                                    False
+    match steps:
+        [lower.Define(result)]:
+            match (result.value_type, result.operation):
+                (specialized.UnionType(owner), lower.CallValue(call, [])):
+                    match call:
+                        specialized.RuntimeFunction(builtins.SystemCall(CurrentDirectory, designated)):
+                            assert (
+                                specialized.union_number(owner)
+                                == specialized.union_number(
+                                    specialized.variant_owner(designated.ok)
+                                )
+                            )
+
+                            assert (
+                                specialized.union_number(owner)
+                                == specialized.union_number(
+                                    specialized.variant_owner(designated.err)
+                                )
+                            )
+
+                            assert result.span.source == module_source(ROOT_MODULE_ID)
+                            assert result.span.start == callee_start
+                            assert result.span.end == callee_start + callee.byte_length()
                         _:
-                            False
-                _:
-                    False
+                            assert False, "expected the current directory system call, not ${debug.to_string(call)}"
+                (value_type, operation):
+                    assert False, "expected a union result of a call with no operands, not ${debug.to_string(value_type)} from ${debug.to_string(operation)}"
+        _:
+            assert False, "expected one definition, not ${steps.length()} steps"
+
+    Ok(void)
 
 
 -- A captured race keeps environments before its deadline in the ABI; the
 -- uncaptured race makes that deadline call the first argument of a call chain.
-func test_race_deadlines_complete_once_before_environments() -> Bool:
+test func race_deadlines_complete_once_before_environments() -> Result[Void, TestFailure]:
     allow FileRead, Environment:
-        match (
-            checked_races()
-                .and_then(specialized.specialize)
-                .and_then(lower.lower)
-        ):
-            Err(_): False
-            Ok(program): lowered_races_in_order(lower.lowered_functions(program))
+        program ?= checked_races()
+            .and_then(specialized.specialize)
+            .and_then(lower.lower)
+
+        contents = lower.lowered_functions(program)
+        var races = 0
+
+        for function in contents.functions:
+            var definitions: List[lower.ValueDefinition] = []
+
+            for step in function.steps:
+                match step:
+                    lower.Define(definition):
+                        match definition.operation:
+                            lower.CallValue(specialized.RaceTasks(_), arguments):
+                                races = races + 1
+                                assert deadline_before_environments(definitions, arguments)
+                            _:
+                                void
+
+                        definitions = definitions.append(definition)
+                    _:
+                        void
+
+        assert races == 2
+        Ok(void)
 
 
-private pure func lowered_races_in_order(contents: lower.LoweredFunctions) -> Bool:
-    var races = 0
-    var valid = True
-
-    for function in contents.functions:
-        var definitions: List[lower.ValueDefinition] = []
-
-        for step in function.steps:
-            match step:
-                lower.Define(definition):
-                    match definition.operation:
-                        lower.CallValue(specialized.RaceTasks(_), arguments):
-                            races = races + 1
-                            valid = valid.and(deadline_before_environments(definitions, arguments))
-                        _:
-                            void
-
-                    definitions = definitions.append(definition)
-                _:
-                    void
-
-    valid.and(races == 2)
-
-
-private pure func deadline_before_environments(
+private pure test func deadline_before_environments(
     definitions: List[lower.ValueDefinition],
     arguments: List[lower.ValueId]
-) -> Bool:
+) -> Result[Void, TestFailure]:
     deadline = arguments.get(arguments.length() - 1)
 
-    match (
-        definitions
-            .enumerate()
-            .find(pure func(entry): Some(entry[1].id) == deadline)
-    ):
-        Some((position, value)):
+    found ?= definitions
+        .enumerate()
+        .find(pure func(entry): Some(entry[1].id) == deadline)
+
+    match found:
+        (position, value):
             match value.operation:
                 lower.CallValue(specialized.UserFunction(callee), _):
                     calls = definitions.filter(pure func(other):
@@ -106,25 +105,23 @@ private pure func deadline_before_environments(
                     )
 
                     ids: List[lower.ValueId] = definitions.map(pure func(other): other.id)
+                    assert calls.length() == 1
 
-                    (calls.length() == 1).and(
-                        arguments
-                            .take(arguments.length() - 1)
-                            .all(pure func(environment):
-                                match ids.index_of(environment):
-                                    Some(found): position < found
-                                    None: False
-                            )
-                    )
+                    for environment in arguments.take(arguments.length() - 1):
+                        match ids.index_of(environment):
+                            Some(defined_at):
+                                assert position < defined_at
+                            None:
+                                assert False, "environment ${debug.to_string(environment)} is not defined before the deadline call"
                 _:
-                    False
-        None:
-            False
+                    assert False, "expected the deadline to be a user function call, not ${debug.to_string(value.operation)}"
+
+    Ok(void)
 
 
 test "race deadlines complete once before environments":
-    assert test_race_deadlines_complete_once_before_environments()
+    assert race_deadlines_complete_once_before_environments()
 
 
 pure test "current directory preserves its concrete call and source span":
-    assert test_current_directory_lowers_complete_zero_argument_call()
+    assert current_directory_lowers_complete_zero_argument_call()
