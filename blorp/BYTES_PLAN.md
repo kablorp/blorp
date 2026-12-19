@@ -695,8 +695,9 @@ primitive, a seed that hosts it, then the library's switch to it.
   `scripts/blorp-seed-qualify`: 392 fixtures identical under A and B, and
   strict accounting of 19,528,115 allocations, all released. Its first run
   failed in the platform e2e suites on the HTTPS judgings count alone (41
-  for 43), likely because a pool helper can take two judgings within its
-  300 ms idle time; the rerun passed.
+  for 43), and the rerun passed. Six fetches that give up at a short
+  deadline or a cancel could give up before their judging on a busy
+  machine; `6e5fe2113` sends them to a port the count leaves out.
 - **The library's switch:** `take`, `drop`, `slice` and `remove` call
   `list.slice`, and `copy_range` is gone (`list.brp` +8 −39). On a 170 MB
   slicing reproduction, retired instructions fell from 6.17 G to 48 M at
