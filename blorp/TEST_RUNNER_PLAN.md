@@ -1098,6 +1098,23 @@ is written when its turn comes, from the sources of that day.
   allocations and peak heap, and -0.01% instructions; on own source, -0.21%
   allocations, -0.17% peak heap and -0.26% instructions. `src/` gained 30 lines
   and lost 290, and the standard library lost 129.
+- **After landing 13** (done), a test file records no name use that its source
+  does not spell. Assembly writes the return type of each test's function,
+  `Result[Void, testing.TestFailure]`, and the value it passes with, `Ok(void)`,
+  and checking recorded those five names at the compiler's span; 13d had weakened
+  the name-uses test to allow them. Checking now reads `ProgramTests.functions`,
+  assembly's record of those functions, by identity: their signatures record no
+  use, as the synthesized entry's did not, and a test's last value records none
+  (`CheckedTest.assembled_tail`). A `test func` writes the same names and keeps
+  them. The language server's references already left out spans in no file, so
+  what an editor shows does not change. Cost (`self-compile-cost 8a4f7f5b6
+  64792710f --rounds 3`, Apple M4, macOS): on fixed input, identical C, the same
+  allocations and peak heap, and -0.03% instructions; on own source, +0.02%
+  allocations, +0.01% peak heap and +0.09% instructions. Both compilers
+  compiling `test_check`'s 82 test files, about 1,080 tests, as one program:
+  identical C, the same allocations, 33 more bytes of peak heap and +0.05%
+  instructions (median of 3), so looking each function up in the list of tests'
+  functions costs nothing measurable. `src/` gained 39 lines and lost 5.
 
 **Landing 13 in more detail.**
 
