@@ -535,6 +535,63 @@ static void copy_floor(void) {
     assert(atomic_load(&text->references) == 1);
     blorp_string_release(text);
 }
+/* Any pair of bounds is valid: both clamp to the source. An empty slice is
+ * the immortal root and allocates nothing; any other is one allocation whose
+ * capacity is its length, and each kept counted slot gains exactly one owner. */
+static void slices(void) {
+    struct blorp_l_0_i *ints = blorp_list_repeat_0_i(0, 5);
+    for (int64_t index = 0; index < 5; index++) ints = blorp_list_set_take_left_0_i(ints, index, 10 * index);
+    const struct { int64_t start, end, first, count; } cases[] = {
+        {1, 3, 1, 2}, {0, 5, 0, 5}, {-4, 2, 0, 2}, {3, 99, 3, 2}, {INT64_MIN, INT64_MAX, 0, 5},
+        {4, 1, 0, 0}, {5, 5, 0, 0}, {7, 9, 0, 0}, {-3, -1, 0, 0}, {INT64_MAX, INT64_MIN, 0, 0},
+    };
+    for (size_t example = 0; example < sizeof cases / sizeof *cases; example++) {
+        const size_t before = allocations;
+        struct blorp_l_0_i *slice = blorp_list_slice_0_i(ints, cases[example].start, cases[example].end);
+        if (cases[example].count == 0) assert(slice == &blorp_list_empty_0_i && allocations == before);
+        else {
+            assert(allocations == before + 1 && slice->length == cases[example].count);
+            assert(slice->capacity == (size_t)cases[example].count);
+            for (int64_t index = 0; index < cases[example].count; index++)
+                assert(slice->values[index] == 10 * (cases[example].first + index));
+        }
+        blorp_list_drop_0_i(slice);
+    }
+    assert(ints->length == 5 && atomic_load(&ints->references) == 1);
+    blorp_list_drop_0_i(ints);
+
+    struct blorp_string *text = blorp_int_to_string(3);
+    struct blorp_l_0_s *texts = blorp_list_repeat_0_s(text, 4);
+    struct blorp_l_0_s *kept = blorp_list_slice_0_s(texts, 1, 3);
+    assert(kept->length == 2 && kept->values[0] == text && kept->values[1] == text);
+    assert(atomic_load(&text->references) == 7 && atomic_load(&texts->references) == 1);
+    blorp_list_drop_0_s(texts);
+    assert(atomic_load(&text->references) == 3);
+    blorp_list_drop_0_s(kept);
+    assert(atomic_load(&text->references) == 1);
+
+    struct blorp_l_0_s *child = blorp_list_repeat_0_s(text, 1);
+    struct blorp_l_1_s *nested = blorp_list_repeat_1_s(child, 3);
+    struct blorp_l_1_s *kept_nested = blorp_list_slice_1_s(nested, -1, 2);
+    assert(kept_nested->length == 2 && kept_nested->values[0] == child && kept_nested->values[1] == child);
+    assert(atomic_load(&child->references) == 6 && atomic_load(&text->references) == 2);
+    blorp_list_drop_1_s(nested); blorp_list_drop_1_s(kept_nested);
+    assert(atomic_load(&child->references) == 1);
+    blorp_list_drop_0_s(child);
+
+    blorp_r_0 entry = observed_allocate(sizeof *entry);
+    atomic_init(&entry->references, 1); entry->blorp_rf_0_0 = text; blorp_string_retain(text);
+    entry->blorp_rf_0_1 = text; blorp_string_retain(text);
+    struct blorp_l_0_r0 *entries = blorp_list_repeat_0_r0(entry, 3);
+    struct blorp_l_0_r0 *kept_entries = blorp_list_slice_0_r0(entries, 2, 3);
+    assert(kept_entries->length == 1 && kept_entries->values[0] == entry);
+    assert(atomic_load(&entry->references) == 5 && atomic_load(&text->references) == 3);
+    blorp_list_drop_0_r0(kept_entries); blorp_list_drop_0_r0(entries);
+    assert(atomic_load(&entry->references) == 1);
+    blorp_record_drop_0(entry);
+    assert(atomic_load(&text->references) == 1);
+    blorp_string_release(text);
+}
 static void bounds(void) {
     assert(BLORP_LIST_DEFAULT_CAPACITY == 4);
     assert(blorp_list_capacity(0, 1, 1) == 1);
@@ -577,6 +634,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "static-empty-extra-drop") == 0) static_empty_extra_drop();
     else if (strcmp(argv[1], "static-empty-missing-drop") == 0) static_empty_missing_drop();
     else if (strcmp(argv[1], "copy-floor") == 0) copy_floor();
+    else if (strcmp(argv[1], "slices") == 0) slices();
     else if (strcmp(argv[1], "bounds") == 0) bounds();
     else if (strcmp(argv[1], "concat-length-overflow") == 0 || strcmp(argv[1], "concat-byte-overflow") == 0) {
         if (signal(SIGABRT, capacity_aborted) == SIG_ERR) return 1;
