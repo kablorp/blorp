@@ -3,7 +3,8 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is next.
+([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is in three
+parts; 13a is done and 13b is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -1023,6 +1024,35 @@ is written when its turn comes, from the sources of that day.
   allocations (2026-12-18): skipping the body where no Dict can reach a debug
   call would take a walk of field types only to move this figure. `src/` gained
   83 lines and lost 26, so 57 net.
+
+- **Landing 13a** (done) made the driver run test files and added the
+  converter. `is_test_source` accepts `test_*.brp` and `*.test.brp`, so the check
+  that every suite is listed covers both. Each component program now runs with
+  `--blorp-test DIR/report 0 verbose`, after the last run's report is removed,
+  since the runtime appends to it. A crash or timeout reads the report with
+  `read_report` from `src/test/directory_end.brp` and adds the test that started
+  and did not finish: `all_suites: killed by signal 11, in FILE:L:C "name"`. The
+  per-program `N passed, M failed` line is no longer printed; the driver's own
+  totals and the exit status are unchanged. `blorp/scripts/migrate-test-files`
+  converts a suite: `git mv` to `NAME.test.brp`, one `test` or `pure test` per
+  case, the `COMPONENT_SOURCES` entry renamed, the file formatted. A case's
+  function is written inline when it is declared in the file, takes nothing,
+  returns `Bool`, is used once and has no `?=`; its last line becomes `assert e`,
+  inside a final `allow`, `disallow` or `mock` block if it ends in one. A function
+  that ends in a `match` stays, as `assert test_x()`. A file is refused, and left
+  as it was, when another file imports it, `TestSuite` is used beyond `TESTS`, or
+  a kept function holds a `mock` block. `test_utils/` and `test_doc/` were the
+  pilot: 50 cases before and after, a broken case failing both ways, and a crash
+  naming its test. Over the other suites the converter writes 3,107 of 3,861
+  cases inline. The review found no blocker; its fixes made each file
+  all-or-nothing, taught the scanner Char literals, kept trailing comments with
+  their case and updated the docs that named only `test_*.brp`. No `src/` file
+  changed, so there is no cost to measure.
+- **Landing 13b** converts the remaining suites with the script, after the lexer
+  and emit suites' shared helpers move into plain modules (`traces.brp`,
+  `emission.brp`), since a test file cannot be imported. **Landing 13c**
+  converts the rest by hand, makes `mock_fs.brp` a `test func`, removes `TESTS`
+  suites and the converter, and moves `test.brp`'s runner to `test/driver/`.
 
 **Landing 13 in more detail.**
 

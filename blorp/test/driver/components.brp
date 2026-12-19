@@ -5,7 +5,7 @@ import:
     process: Captured, CaptureError, Command, Exit(Exited, Cancelled), capture
     test: TestSuite
     time: milliseconds
-    ./file_access: make_directories, kind_of, path_of
+    ./file_access: make_directories, kind_of, path_of, read_file, remove_file_if_present
     ./harness: COMPILATION_TIMEOUT_MS, ending, isolated, reported, required_libraries, run_expecting
     ./selection:
         COMPONENT_TIMEOUT_MS,
@@ -14,7 +14,9 @@ import:
         program_directory,
         compile_arguments,
         link_arguments,
+        report_path,
         run_command,
+        with_running_test,
         without_final_newline
 
 
@@ -63,11 +65,23 @@ private func capture_component(invocation: Command) -> Result[Captured, CaptureE
     result
 
 
+-- The report's text, or nothing when the program wrote none. A report that cannot
+-- be read counts as none: the driver removed the last run's before this one, so
+-- there is no stale report to misname a test, and the message stays as it was.
+private func report_text(report: String) -> String:
+    read_file(report).get_or("")
+
+
 -- Not run_expecting: it prints what the program wrote, however it ended, so a
 -- crash or a timeout keeps the output that explains it, and its error does not
 -- quote that output again. Stdout is flushed before the program's stderr is
--- written, so a log that merges the two shows them in that order.
-private func run_program(program: String, invocation: Command) -> Result[Void, String]:
+-- written, so a log that merges the two shows them in that order. A crash or a
+-- timeout names the test that was running, from the report.
+private func run_program(
+    program: String,
+    invocation: Command,
+    report: String
+) -> Result[Void, String]:
     outcome = first:
         timeout(milliseconds(COMPONENT_TIMEOUT_MS))
         capture_component(invocation)
@@ -79,11 +93,19 @@ private func run_program(program: String, invocation: Command) -> Result[Void, S
             if captured.exit == Exited(0):
                 Ok(void)
             else:
-                Err("${program}: ${captured.exit.ending()}")
+                Err("${program}: " + with_running_test(captured.exit.ending(), report_text(report)))
         Finished(Err(error)):
             Err("${program}: ${error}")
         Timeout:
-            Err("${program}: timed out after ${COMPONENT_TIMEOUT_MS} ms")
+            Err(
+                (
+                    "${program}: "
+                    + with_running_test(
+                        "timed out after ${COMPONENT_TIMEOUT_MS} ms",
+                        report_text(report)
+                    )
+                )
+            )
 
 
 -- The previous run's C and binary stay in the program directory until this run
@@ -100,7 +122,9 @@ private func run_component(tools: Tools, group: ComponentGroup) -> Result[Void, 
     link ?= isolated(tools.c_compiler.path, link_arguments(tools, program).concat(libraries))
     _ ?= run_expecting(program + ".link", link, COMPILATION_TIMEOUT_MS, 0)
     binary ?= path_of(program)
-    run_program(program, run_command(binary))
+    report = report_path(directory)
+    _ ?= remove_file_if_present(report)
+    run_program(program, run_command(binary, report), report)
 
 
 -- One case per group, so a failure names the phase that owns it.

@@ -3224,8 +3224,8 @@ rejected at compile time.
 
 The component gate compiles each phase directory's suites into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
-leak checking. The full run first fails on any `test_*.brp` under `blorp/test/`
-that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
+leak checking. The full run first fails on any `test_*.brp` or `*.test.brp` under
+`blorp/test/` that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
 built with the constructors in [`harness.brp`](test/driver/harness.brp): one
 compile, against its `library_root` (the standard library unless the program
 names another), within its allocation ceiling, then each run with its exact

@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Move Blorp suites from a `TESTS` constant to test files (landing 13 of
+TEST_RUNNER_PLAN.md). It lives only while landing 13 does.
+
+    blorp/scripts/migrate-test-files FILE...    # each a test_NAME.brp with a TESTS suite
+
+For each file: `git mv test_NAME.brp NAME.test.brp`, replace the `TESTS` constant
+with one `test` or `pure test` per case in list order, rename the file's entry in
+COMPONENT_SOURCES (blorp/test/driver/driver.brp), format the file with
+blorp/build/blorp, and print `PATH: N cases, M inlined`.
+
+A case whose function is declared in the file, takes no parameters, returns Bool
+and is named nowhere else is inlined: its statements become the test's, and its
+last statement `e` becomes `assert e`, inside the `allow`, `disallow` and `mock` blocks
+that end it. Otherwise the function stays and the test
+is `assert test_x()`. A file the script cannot convert is refused with the reason,
+nothing is changed (the converted text is formatted on a copy before anything moves),
+and the exit status is 1. The compiler is the check: build the
+directory afterwards and compare its report's `tests N` with the cases printed.
+Python 3 standard library only.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+REPOSITORY = os.path.dirname(os.path.dirname(SCRIPTS))
+FORMATTER = os.path.join(REPOSITORY, "blorp", "build", "blorp")
+DRIVER = "blorp/test/driver/driver.brp"
+BODY_INDENT = 4
+# A statement that starts with one of these is a block, and `assert` cannot take its value.
+BLOCK_KEYWORDS = re.compile(
+    r"(if|match|allow|disallow|mock|for|while|first|concurrent|scoped|else)\b"
+)
+FUNCTION_HEADER = re.compile(r"^(private\s+)?(pure\s+)?func\s+([a-z_0-9]+)\s*(.*)$")
+LAMBDA_HEADER = re.compile(r"^(pure\s+)?func\s*\(\s*\)\s*(?:->\s*Bool\s*)?:", re.S)
+PLAIN_STRING = re.compile(r'^"[^"$]*"$')
+# 'x', '\n', '\'': a Char literal, whose quote must not open a String.
+CHAR_LITERAL = re.compile(r"'(?:\\.[^'\n]*|[^'\\\n])'")
+# Blocks that `assert` may stand inside, so a function ending in one can be inlined.
+EFFECT_BLOCKS = re.compile(r"(allow|disallow|mock)\b")
+
+
+class Refusal(Exception):
+    """A file the script will not change, with the reason a person needs."""
+
+
+# --- Scanning source text: strings, comments and brackets ----------------------
+
+
+def skip_string(text, index):
+    """The index after the quoted String starting at text[index]."""
+    index += 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif text.startswith("${", index):
+            index = skip_hole(text, index + 2)
+        elif char == '"':
+            return index + 1
+        else:
+            index += 1
+    raise Refusal("an unterminated string")
+
+
+def skip_hole(text, index):
+    depth = 1
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            index = skip_string(text, index)
+            continue
+        char_literal = CHAR_LITERAL.match(text, index) if char == "'" else None
+        if char_literal:
+            index = char_literal.end()
+            continue
+        depth += {"{": 1, "}": -1}.get(char, 0)
+        index += 1
+        if depth == 0:
+            return index
+    raise Refusal("an unterminated string hole")
+
+
+def skip_trivia(text, index):
+    """The index after a comment or pipe-String line starting at text[index], or None."""
+    if text.startswith("--", index):
+        end = text.find("\n", index)
+        return len(text) if end < 0 else end
+    if text[index] == "|":
+        line_start = text.rfind("\n", 0, index) + 1
+        if text[line_start:index].strip() == "":
+            end = text.find("\n", index)
+            return len(text) if end < 0 else end
+    return None
+
+
+def mask(text):
+    """The text with Strings and comments blanked, so searches see only code."""
+    masked = list(text)
+    index = 0
+    while index < len(text):
+        skipped = skip_trivia(text, index)
+        if skipped is None and text[index] == '"':
+            skipped = skip_string(text, index)
+        if skipped is None and text[index] == "'":
+            char_literal = CHAR_LITERAL.match(text, index)
+            skipped = char_literal.end() if char_literal else None
+        if skipped is None:
+            index += 1
+            continue
+        for position in range(index, skipped):
+            if masked[position] != "\n":
+                masked[position] = " "
+        index = skipped
+    return "".join(masked)
+
+
+OPEN = "([{"
+CLOSE = ")]}"
+
+
+def matching(masked, index):
+    """The index of the bracket closing the one at masked[index]."""
+    depth = 0
+    for position in range(index, len(masked)):
+        if masked[position] in OPEN:
+            depth += 1
+        elif masked[position] in CLOSE:
+            depth -= 1
+            if depth == 0:
+                return position
+    raise Refusal("unbalanced brackets")
+
+
+def split_top(masked, start, end):
+    """The (from, to) spans of text[start:end] between its top-level commas."""
+    parts, depth, part_start = [], 0, start
+    for index in range(start, end):
+        char = masked[index]
+        if char in OPEN:
+            depth += 1
+        elif char in CLOSE:
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append((part_start, index))
+            part_start = index + 1
+    if masked[part_start:end].strip():
+        parts.append((part_start, end))
+    return parts
+
+
+# --- The declarations of a file -----------------------------------------------
+
+
+class Function:
+    """A top-level function: its lines, its leading comment lines and its header."""
+
+    def __init__(self, name, is_pure, is_test_shaped, first, header, last):
+        self.name = name
+        self.is_test_shaped = is_test_shaped  # takes no parameters and returns Bool
+        self.is_pure = is_pure
+        self.first = first  # index of the first leading comment line
+        self.header = header  # index of the `func` line
+        self.last = last  # index of its last line, inclusive
+
+
+def functions_of(lines, masked_lines):
+    found = {}
+    for index, line in enumerate(masked_lines):
+        match = FUNCTION_HEADER.match(line)
+        if not match or match.group(4).startswith("["):
+            continue
+        end = index
+        for later in range(index + 1, len(lines)):
+            if lines[later].strip() and not lines[later][0].isspace():
+                break
+            if lines[later].strip():
+                end = later
+        first = index
+        if index > 0 and lines[index - 1] == "---":
+            first = index - 1
+            while first > 0 and lines[first - 1] != "---":
+                first -= 1
+            first = first - 1
+        else:
+            while first > 0 and lines[first - 1].startswith("--"):
+                first -= 1
+        found[match.group(3)] = Function(
+            match.group(3),
+            match.group(2) is not None,
+            re.match(r"^\(\s*\)\s*->\s*Bool\s*:\s*$", match.group(4)) is not None,
+            first,
+            index,
+            end,
+        )
+    return found
+
+
+def comment_lines(lines):
+    """Leading comment lines as `--` lines; a `---` block becomes `--` lines."""
+    if lines and lines[0] == "---":
+        return ["-- " + line if line else "--" for line in lines[1:-1]]
+    return list(lines)
+
+
+def dedent(lines, indent):
+    return [line[indent:] if line.strip() else "" for line in lines]
+
+
+def last_statement_start(body, masked_body, indent=BODY_INDENT):
+    """The index of the line where the last statement of `body` starts."""
+    depth, start = 0, None
+    for index, (line, masked) in enumerate(zip(body, masked_body)):
+        stripped = line.strip()
+        continuation = (
+            depth > 0
+            or stripped == ""
+            or stripped[0] in ".)]}|"
+            or stripped.startswith("--")
+            or re.match(r"else\b", stripped)
+            or indentation(line) != indent
+        )
+        if not continuation:
+            start = index
+        depth += sum(masked.count(c) for c in OPEN) - sum(masked.count(c) for c in CLOSE)
+    return start
+
+
+def indentation(line):
+    return len(line) - len(line.lstrip())
+
+
+def lambda_test_body(rest):
+    """The test body of a lambda from after its `:`, or None when it cannot be inlined."""
+    first, *more = rest.split("\n")
+    if first.strip():  # one expression, which may run over several lines
+        indents = [indentation(line) for line in more if line.strip()]
+        shift = 2 * BODY_INDENT - min(indents) if indents else 0
+        return [" " * BODY_INDENT + "assert " + first.strip()] + [
+            " " * shift + line if line.strip() else "" for line in more
+        ]
+    indent = min(indentation(line) for line in more if line.strip())
+    body = [" " * BODY_INDENT + line[indent:] if line.strip() else "" for line in more]
+    return as_test_body(body, mask("\n".join(body)).split("\n"), "a lambda")
+
+
+def asserted_last(body, masked_body, indent):
+    """`body` with its last statement asserted, going into `allow`, `disallow` and
+    `mock` blocks, or None when the last statement is any other block."""
+    start = last_statement_start(body, masked_body, indent)
+    if start is None:
+        return None
+    first = masked_body[start].strip()
+    if EFFECT_BLOCKS.match(first):
+        inner = start + 1
+        content = [i for i in range(inner, len(body)) if body[i].strip()]
+        if not first.endswith(":") or not content:
+            return None
+        changed = asserted_last(
+            body[inner:], masked_body[inner:], indentation(body[content[0]])
+        )
+        return None if changed is None else body[:inner] + changed
+    if BLOCK_KEYWORDS.match(first):
+        return None
+    return body[:start] + [body[start][:indent] + "assert " + body[start][indent:]] + body[start + 1 :]
+
+
+def as_test_body(body, masked_body, context):
+    """`body` with its last statement asserted, or None when `assert` cannot take it."""
+    if last_statement_start(body, masked_body) is None:
+        raise Refusal(f"{context} has no statements")
+    if "?=" in "\n".join(masked_body):
+        return None
+    return asserted_last(body, masked_body, BODY_INDENT)
+
+
+# --- Reading the suite ---------------------------------------------------------
+
+
+class Case:
+    def __init__(self, name, callable_text, leading_comments):
+        self.name = name
+        self.callable_text = callable_text
+        self.leading_comments = leading_comments  # above the entry, and any after its `)`
+
+
+def comments_in(gap):
+    """The `--` comments in `gap`, a stretch of text between two entries."""
+    return [line.strip() for line in re.findall(r"--[^\n]*", gap)]
+
+
+def split_first_line(gap):
+    """`gap` as the part up to its first newline, and the rest."""
+    head, newline, rest = gap.partition("\n")
+    return head, rest
+
+
+def suite_cases(text, masked):
+    """The cases of the file's `TESTS` constant and the span of the constant."""
+    declaration = re.search(r"^TESTS\s*:\s*TestSuite\s*=\s*\{", masked, re.M)
+    if not declaration:
+        raise Refusal("no `TESTS: TestSuite = {...}` constant")
+    close = matching(masked, declaration.end() - 1)
+    listing = re.search(r"\btests\s*=\s*\[", masked[declaration.end() : close])
+    if not listing:
+        raise Refusal("`TESTS` has no literal `tests = [...]` list")
+    open_index = declaration.end() + listing.end() - 1
+    close_index = matching(masked, open_index)
+    cases = []
+    after_last = []  # comments after the last entry, which stay after the last test
+    gap_start = open_index + 1
+    for start, end in split_top(masked, open_index + 1, close_index):
+        entry = masked[start:end].strip()
+        inner = masked[start:end].find("(")
+        malformed = f"`TESTS` entry is not a (name, function) pair: {text[start:end].strip()[:50]!r}"
+        if not entry.startswith("("):
+            raise Refusal(malformed)
+        pair_start = start + inner
+        pair_end = matching(masked, pair_start)
+        if pair_end != start + inner + len(entry) - 1:
+            raise Refusal(malformed)
+        parts = split_top(masked, pair_start + 1, pair_end)
+        if len(parts) != 2:
+            raise Refusal(malformed)
+        # What lies between the entries: the rest of the last entry's line is that
+        # entry's, the lines after it are this entry's.
+        trailing, leading = split_first_line(text[gap_start:pair_start])
+        if cases:
+            cases[-1].leading_comments += comments_in(trailing)
+        else:
+            leading = trailing + "\n" + leading
+        name = text[parts[0][0] : parts[0][1]].strip()
+        callable_text = text[parts[1][0] : parts[1][1]].strip()
+        if not PLAIN_STRING.match(name):
+            raise Refusal(f"a case name is not a plain string literal: {name[:50]}")
+        cases.append(Case(name, callable_text, comments_in(leading)))
+        gap_start = pair_end + 1
+    trailing, rest = split_first_line(text[gap_start:close_index])
+    if cases:
+        cases[-1].leading_comments += comments_in(trailing)
+    after_last = comments_in(rest)
+    names = [case.name for case in cases]
+    for name in names:
+        if names.count(name) > 1:
+            raise Refusal(f"the name {name} is used twice")
+    return cases, after_last, (declaration.start(), close + 1)
+
+
+def imported_by_another_file(path):
+    """The files whose import names `path`, which resolves relative paths as the compiler does."""
+    name = os.path.basename(path)[: -len(".brp")]
+    # POSIX classes: git grep -E on macOS has no \s or \S.
+    pattern = (
+        rf"^[[:space:]]+[^[:space:]]*{re.escape(name)}"
+        r"([[:space:]]*:|[[:space:]]+as([[:space:]]|$)|[[:space:]]*$)"
+    )
+    found = subprocess.run(
+        ["git", "grep", "-nE", pattern, "--", "*.brp"],
+        cwd=REPOSITORY,
+        capture_output=True,
+        text=True,
+    )
+    importers = []
+    for hit in found.stdout.splitlines():
+        other, _, text = hit.split(":", 2)
+        module = text.split()[0].rstrip(":")
+        resolved = os.path.normpath(os.path.join(os.path.dirname(other), module))
+        if resolved == path[: -len(".brp")] and other != path:
+            importers.append(other)
+    return importers
+
+
+# --- Converting one file -------------------------------------------------------
+
+
+def convert(path):
+    """The new text of `path`, how many cases it has, and how many were inlined."""
+    importers = imported_by_another_file(path)
+    if importers:
+        raise Refusal(f"another file imports it: {', '.join(importers)}")
+    with open(os.path.join(REPOSITORY, path), encoding="utf-8") as source:
+        text = source.read()
+    masked = mask(text)
+    cases, after_last, (suite_start, suite_end) = suite_cases(text, masked)
+    lines = text.split("\n")
+    masked_lines = masked.split("\n")
+    functions = functions_of(lines, masked_lines)
+
+    removed = []  # (first, last) line spans of inlined functions
+    tests = []
+    inlined = 0
+    for case in cases:
+        comments = list(case.leading_comments)
+        lambda_match = LAMBDA_HEADER.match(case.callable_text)
+        if lambda_match:
+            result = lambda_test_body(case.callable_text[lambda_match.end() :])
+            if result is None:
+                raise Refusal(
+                    f"the lambda of {case.name} cannot be inlined: "
+                    "its last statement is a block, or it uses `?=`"
+                )
+            tests.append((comments, lambda_match.group(1) is not None, case.name, result))
+            inlined += 1
+            continue
+        if not re.fullmatch(r"[a-z_0-9]+", case.callable_text):
+            raise Refusal(f"the callable of {case.name} is neither a local function nor a lambda")
+        function = functions.get(case.callable_text)
+        if function is None:
+            raise Refusal(f"{case.callable_text} (the callable of {case.name}) is not declared in this file")
+        if not function.is_test_shaped:
+            raise Refusal(f"{function.name} does not take no parameters and return Bool")
+        body = lines[function.header + 1 : function.last + 1]
+        masked_body = masked_lines[function.header + 1 : function.last + 1]
+        used = len(re.findall(rf"\b{function.name}\b", masked))
+        result = None
+        if used == 2:  # its declaration, and this entry
+            result = as_test_body(body, masked_body, function.name)
+        if result is None:
+            if "mock" in re.findall(r"\b\w+\b", "\n".join(masked_body)):
+                raise Refusal(
+                    f"{function.name} has a `mock` block and cannot be inlined: it would have to be a `test func`"
+                )
+            tests.append((comments, function.is_pure, case.name, [f"    assert {function.name}()"]))
+            continue
+        leading = lines[function.first : function.header]
+        tests.append((comments + comment_lines(leading), function.is_pure, case.name, result))
+        removed.append((function.first, function.last))
+        inlined += 1
+
+    # Replace the suite by the tests, and drop the inlined functions.
+    suite_first = text.count("\n", 0, suite_start)
+    suite_last = text.count("\n", 0, suite_end)
+    rendered = []
+    for comments, is_pure, name, body in tests:
+        rendered += comments
+        rendered.append(("pure test " if is_pure else "test ") + name + ":")
+        rendered += body
+        rendered += ["", ""]
+    if after_last:
+        rendered = rendered[:-2] + [""] + after_last + ["", ""]
+    output = []
+    for index, line in enumerate(lines):
+        if any(first <= index <= last for first, last in removed):
+            continue
+        if index == suite_first:
+            output += rendered[:-2]
+        if suite_first <= index <= suite_last:
+            continue
+        output.append(line)
+    return remove_test_import("\n".join(output)), len(cases), inlined
+
+
+def remove_test_import(text):
+    """The text without `TestSuite` in its `test:` import."""
+    masked = mask(text)
+    if len(re.findall(r"\bTestSuite\b", masked)) != 1:
+        raise Refusal("`TestSuite` is used beyond the import and `TESTS`")
+    match = re.search(r"^([ ]+)test:[ ]*(.*)$", text, re.M)
+    if not match or "TestSuite" not in match.group(2):
+        raise Refusal("no single-line `test: TestSuite` import")
+    kept = [name.strip() for name in match.group(2).split(",") if name.strip() != "TestSuite"]
+    replacement = f"{match.group(1)}test: {', '.join(kept)}" if kept else None
+    lines = text.split("\n")
+    at = text.count("\n", 0, match.start())
+    if replacement:
+        lines[at] = replacement
+    else:
+        del lines[at]
+        if at >= 1 and lines[at - 1] == "import:" and (at >= len(lines) or not lines[at].startswith(" ")):
+            del lines[at - 1]
+            if at - 1 < len(lines) and lines[at - 1] == "":
+                del lines[at - 1]
+    return "\n".join(lines)
+
+
+def new_path(path):
+    directory, name = os.path.split(path)
+    stem = name[len("test_") : -len(".brp")]
+    return os.path.join(directory, stem + ".test.brp")
+
+
+def normalized(argument):
+    absolute = os.path.abspath(argument)
+    return os.path.relpath(absolute, REPOSITORY)
+
+
+def formatted(text, name):
+    """`text` laid out by the formatter, which runs on a copy so a failure changes nothing."""
+    with tempfile.TemporaryDirectory() as directory:
+        copy = os.path.join(directory, name)
+        with open(copy, "w", encoding="utf-8") as output:
+            output.write(text)
+        done = subprocess.run([FORMATTER, "format", copy], capture_output=True, text=True)
+        if done.returncode != 0:
+            detail = (done.stdout + done.stderr).strip().splitlines()
+            raise Refusal("the formatter refused the converted file: " + "; ".join(detail[:2]))
+        with open(copy, encoding="utf-8") as source:
+            return source.read()
+
+
+def move_and_write(path, target, text):
+    """Moves `path` to `target` and writes `text` there, or puts everything back."""
+    with open(os.path.join(REPOSITORY, path), encoding="utf-8") as source:
+        original = source.read()
+    try:
+        subprocess.run(["git", "mv", path, target], cwd=REPOSITORY, check=True, capture_output=True)
+    except subprocess.CalledProcessError as failure:
+        raise Refusal(f"git mv failed: {failure.stderr.decode().strip()}")
+    try:
+        with open(os.path.join(REPOSITORY, target), "w", encoding="utf-8") as output:
+            output.write(text)
+    except BaseException:
+        subprocess.run(["git", "mv", target, path], cwd=REPOSITORY, check=True)
+        with open(os.path.join(REPOSITORY, path), "w", encoding="utf-8") as output:
+            output.write(original)
+        raise
+
+
+def main(arguments):
+    if not arguments or arguments[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if arguments else 1
+    with open(os.path.join(REPOSITORY, DRIVER), encoding="utf-8") as source:
+        driver = source.read()
+    refused = 0
+    for argument in arguments:
+        path = normalized(argument)
+        try:
+            if not re.fullmatch(r".*/test_[^/]+\.brp", path):
+                raise Refusal("not a test_NAME.brp file")
+            if f'"{path}"' not in driver:
+                raise Refusal(f"not listed in COMPONENT_SOURCES ({DRIVER})")
+            target = new_path(path)
+            if os.path.exists(os.path.join(REPOSITORY, target)):
+                raise Refusal(f"{target} already exists")
+            text, cases, inlined = convert(path)
+            text = formatted(text, os.path.basename(target))
+            move_and_write(path, target, text)
+        except (Refusal, OSError) as reason:
+            refused = 1
+            print(f"{path}: refused: {reason}", file=sys.stderr)
+            continue
+        # The driver is written after each file, so a stop never leaves it naming a
+        # file that is gone.
+        driver = driver.replace(f'"{path}"', f'"{target}"')
+        with open(os.path.join(REPOSITORY, DRIVER), "w", encoding="utf-8") as output:
+            output.write(driver)
+        print(f"{target}: {cases} cases, {inlined} inlined")
+    return refused
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

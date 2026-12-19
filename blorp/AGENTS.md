@@ -152,17 +152,23 @@ enforces which directory may import which, and fails for a `.brp` file under
 `test_` prefix: [test/driver/](test/driver/) is the test driver and
 [test/support/](test/support/) holds the helper modules several test folders
 share. A helper used by one folder lives in that folder.
-Target component suites declare an ordinary `TESTS: TestSuite` constant in the
-suite file itself.
+A component suite is a test file, `NAME.test.brp` with `test` and `assert`
+([README](README.md#tests)). Until landing 13 of
+[TEST_RUNNER_PLAN.md](TEST_RUNNER_PLAN.md) has moved the rest, a suite may
+instead be `test_NAME.brp` with an ordinary `TESTS: TestSuite` constant in the
+file itself; `scripts/migrate-test-files` converts one. Both shapes must be
+listed in `COMPONENT_SOURCES`. The driver runs each program with
+`--blorp-test REPORT 0 verbose`, so a crash or timeout names the test that was
+running.
 `make -C blorp test` builds the test compiler, `blorp/build/blorp-test`
 (memory diagnostics on), runs the explicit component selection
 (`COMPONENT_SOURCES` in [test/driver/driver.brp](test/driver/driver.brp))
-through its ordinary TestSuite entries, and runs the self-hosted native
+through its test files and `TESTS` suites, and runs the self-hosted native
 e2e selection. `test-target-components` runs that selection
 with the already-built test compiler, which `make -C blorp compiler` or
 `test-compiler` links; `TARGET_COMPONENT_SOURCES=<paths>` makes
-it run exactly those suites instead. Every `test_*.brp` file under
-`blorp/test/` is selected: a full run fails before it builds anything, naming each
+it run exactly those suites instead. Every `test_*.brp` and `*.test.brp` file
+under `blorp/test/` is selected: a full run fails before it builds anything, naming each
 file that `COMPONENT_SOURCES` does not list. Add a new suite to the list, or
 delete it.
 Rejections check exact message, help and span. Embedded programs use aligned
