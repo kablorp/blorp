@@ -69,7 +69,6 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `first` | `First(Finished, Timeout)`, the result of `first:`; `cancelled`; and `simulate` for reproducible concurrent tests | impure: `cancelled`, `simulate` | none (a race's deadline needs `Clock`, and work needs its own permissions; the natives have the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
-| `test` | `TestSuite`, and a small runner for one that a program builds | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |
 | `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`) and the `TestFailure` they return; in scope as `testing` in every test file | pure | none |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
@@ -2749,24 +2748,6 @@ pure test "an order needs a quantity":
 `TestFailure { message, detail, location }` is what a failed check holds. `detail`
 is the lines below the message. `assert` and `?=` add their `where:` line to
 `detail`, and fill `location` in when the failure first passes through one.
-
-### Test registration
-
-`test: TestSuite` holds `description: String` and
-`tests: List[(String, () -> Bool)]`. Declare a `TESTS: TestSuite` constant with
-named callback entries in each suite file itself; a `TESTS()` function or an
-imported `TESTS` is rejected. `blorp test` runs the files that it is given, those of
-one directory as one program, whose entry runs them in command-line order. Both pure
-and impure callbacks run in registration order, including entries after a False
-result, and start default-deny. Empty suites pass.
-
-A program that builds a suite itself runs it with `run_suite`, which prints each
-result and returns 0, or 1 when a test failed, or with `run_suite_result`, which
-returns `TestCounts { passed, failed }`. Both require `Console` and print through
-`write_test_line`, which flushes each line, so a test that crashes leaves the results
-before it. `run_suite_with(suite, write_line)` requires no permissions of its own.
-The compiler's text suite, `blorp/test/test_common/test_utils/test_text.brp`, is
-one.
 
 ## Process execution
 

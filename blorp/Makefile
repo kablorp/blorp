@@ -63,8 +63,8 @@ TARGET_COMPONENT_SOURCES :=
 # blorp/test/test_compile/NAME.brp, as in TARGET_E2E_SUITES="network jobs".
 TARGET_E2E_SUITES :=
 # Beside the component programs, whose root is BUILD_ROOT in
-# test/driver/selection.brp. Component programs are built from `test_*.brp`
-# and `*.test.brp` files, so none is named `driver` and none overwrites it.
+# test/driver/selection.brp. Component programs are built from
+# `*.test.brp` files, so none is named `driver` and none overwrites it.
 TEST_DRIVER_DIRECTORY := blorp/build/self-hosted-tests/driver
 TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 # How many drivers share a test group's cases at once (TEST_SPEED_PLAN.md,
@@ -168,7 +168,7 @@ format-check:
 	"$$compiler_path" format --check \
 		$(addprefix --exclude ,$(FORMAT_EXCLUDED)) $(FORMAT_ROOTS)
 
-# The driver is an ordinary Blorp main(args) running TestSuites; fixtures retain
+# The driver is an ordinary Blorp main(args) running its own TestSuites; fixtures retain
 # their own real mains. It receives all configuration explicitly from Make, and
 # is built by the compiler under test, so a compiler defect cannot hide behind
 # a driver built by another one.
@@ -192,7 +192,7 @@ build-test-driver:
 # One program per phase directory, built and run under strict leak checking in
 # blorp/build/self-hosted-tests/, where a failure can be inspected. With no
 # TARGET_COMPONENT_SOURCES the driver runs its whole selection, and first fails
-# on any test_*.brp or *.test.brp that selection leaves out.
+# on any *.test.brp that selection leaves out.
 test-target-components: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		ulimit -S -s $(DEFAULT_STACK_KIB); \

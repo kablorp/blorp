@@ -123,7 +123,7 @@ native end-to-end cases with it. Every test target runs that build, and
 as `TEST_SHARDS` drivers at once, 4 by default: the first prints as it goes,
 and the others' logs, in `blorp/build/test-shards/`, follow it. `TEST_SHARDS=1`
 runs one driver. [`AGENTS.md`](AGENTS.md) owns
-the test layout and gates; [Tests](#tests) describes `TestSuite`.
+the test layout and gates; [Tests](#tests) describes the test files.
 
 ### Formatting
 
@@ -398,7 +398,7 @@ The case of a declared name says what it is, and the compiler enforces it:
 | Names | Form | Examples |
 | --- | --- | --- |
 | Types, variants, traits | `CapitalizedCamelCase` | `ReadError`, `URLError`, `UInt8` |
-| Module constants | `UPPER_SNAKE_CASE` | `MAX_DEPTH`, `TESTS`, `MAX` |
+| Module constants | `UPPER_SNAKE_CASE` | `MAX_DEPTH`, `LIMIT`, `MAX` |
 | Functions, methods, type parameters, parameters, locals, captures, fields, import aliases | `lower_snake_case` | `read_text`, `utf8_valid`, `x1`, `t`, `key` |
 
 Consecutive capitals are allowed, so `URLError` and `UInt8` stay valid. A single
@@ -2958,6 +2958,17 @@ src: 12 passed, 1 failed, 6 not run
 `--timeout SECONDS` changes the limit for each test, and `--timeout 0` takes it away.
 The limit ends the test program, and not the processes that a test started.
 
+#### Compiling test files (`--test-suite`)
+
+`blorp compile --test-suite FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c` writes the C
+of one program that holds the tests of all the files, and stops; link it as any
+program. Each file may be listed once, and each must be a test file, or `blorp` says
+that it has no tests. Started by a person, the program runs every file's tests in
+command-line order with no time limit, shows each as a `[PASS]` or `[FAIL]` line as
+`--verbose` does, then how many passed and failed, and exits 0 when none failed,
+otherwise 1. People use `blorp test`, which does this for each directory; the test
+driver uses `--test-suite` to build its programs itself.
+
 #### Kept programs
 
 `blorp test` keeps each directory's program in `.blorp-cache`, in the current
@@ -3117,42 +3128,6 @@ and `blorp run` refuse any other use, check its header and leave its body out of
 program. `blorp test` and the editor check its body. `main` cannot be one, and a
 library cannot declare one.
 
-#### Suites
-
-The compiler's own tests still use the older form, a file of any other name that
-declares a `TESTS: TestSuite` constant:
-
-```blorp
-import:
-    test: TestSuite
-private pure func adds() -> Bool:
-    1 + 1 == 2
-TESTS: TestSuite = {
-    description = "arithmetic",
-    tests = [("adds", adds)]
-}
-```
-
-Its entries are named
-callbacks returning `Bool`, or lambdas that capture nothing; a `TESTS`
-function and an imported `TESTS` are rejected. A lowercase `tests` constant is a naming error that
-says to write `TESTS`. No search finds such a file, and `--filter` and `--list` refuse
-one, so name each file to run:
-
-```sh
-blorp/build/blorp test blorp/test/test_common/test_utils/test_text.brp [MORE_SUITES.brp ...]
-```
-
-`blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c` writes the C of
-one program with all of them, and stops. Started by a person, that program runs
-every file's tests in command-line order, shows each of them, as `--verbose` does, and
-how many passed and failed, and exits 0 when none failed, otherwise 1. It has no time
-limit. Test callbacks start default-deny and enclose any impure operations they need in
-their own `allow` blocks. Callbacks may be pure or impure. They run in registration
-order and continue after a failure, and an empty suite passes. A result shows a
-callback as `"DESCRIPTION: NAME"`, without its file. `--test-suite` takes a path
-only once, and a `private TESTS` constant is accepted only in a program's first file.
-
 ### Mocking functions in tests (`mock`)
 
 A `test` or a `test func` that is not `pure` can temporarily replace functions and
@@ -3223,10 +3198,11 @@ again inside its replacement recurses without bound. Direct self-replacement
 (`mock f = f:`, `mock id[Int] = id:`, `mock to_string[Point] = to_string:`) is
 rejected at compile time.
 
-The component gate compiles each phase directory's suites into one program,
+The component gate compiles each phase directory's test files into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
-leak checking. The full run first fails on any `test_*.brp` or `*.test.brp` under
-`blorp/test/` that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
+leak checking. The full run first fails on any `*.test.brp` under
+`blorp/test/`, outside the `fixtures` folders whose programs e2e cases build,
+that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
 built with the constructors in [`harness.brp`](test/driver/harness.brp): one
 compile, against its `library_root` (the standard library unless the program
 names another), within its allocation ceiling, then each run with its exact

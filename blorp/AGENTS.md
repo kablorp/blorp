@@ -128,7 +128,7 @@ test compiler's and the driver's C builds reuse a binary that the same command
 built from the same C (`scripts/cached-link`). `scripts/ci` sets them in its
 test lanes; a build here leaves them unset and compiles every time.
 
-**Tests.** Compiler tests are Blorp `TestSuite`s, not a test `main` or Python.
+**Tests.** Compiler tests are Blorp test files, not a test `main` or Python.
 The one sanctioned shell test is
 [test/test_bootstrap/test_bootstrap.sh](test/test_bootstrap/test_bootstrap.sh): it tests the
 download, verify and cache failure modes of `scripts/blorp-compiler-bootstrap`
@@ -153,22 +153,19 @@ enforces which directory may import which, and fails for a `.brp` file under
 [test/support/](test/support/) holds the helper modules several test folders
 share. A helper used by one folder lives in that folder.
 A component suite is a test file, `NAME.test.brp` with `test` and `assert`
-([README](README.md#tests)). Until landing 13 of
-[TEST_RUNNER_PLAN.md](TEST_RUNNER_PLAN.md) has moved the rest, a suite may
-instead be `test_NAME.brp` with an ordinary `TESTS: TestSuite` constant in the
-file itself; `scripts/migrate-test-files` converts one. Both shapes must be
-listed in `COMPONENT_SOURCES`. The driver runs each program with
+([README](README.md#tests)), listed in `COMPONENT_SOURCES`. The driver runs each program with
 `--blorp-test REPORT 0 verbose`, so a crash or timeout names the test that was
 running.
 `make -C blorp test` builds the test compiler, `blorp/build/blorp-test`
 (memory diagnostics on), runs the explicit component selection
 (`COMPONENT_SOURCES` in [test/driver/driver.brp](test/driver/driver.brp))
-through its test files and `TESTS` suites, and runs the self-hosted native
+through its test files, and runs the self-hosted native
 e2e selection. `test-target-components` runs that selection
 with the already-built test compiler, which `make -C blorp compiler` or
 `test-compiler` links; `TARGET_COMPONENT_SOURCES=<paths>` makes
-it run exactly those suites instead. Every `test_*.brp` and `*.test.brp` file
-under `blorp/test/` is selected: a full run fails before it builds anything, naming each
+it run exactly those suites instead. Every `*.test.brp` file
+under `blorp/test/`, outside the `fixtures` folders whose programs e2e cases
+build, is selected: a full run fails before it builds anything, naming each
 file that `COMPONENT_SOURCES` does not list. Add a new suite to the list, or
 delete it.
 Rejections check exact message, help and span. Embedded programs use aligned
@@ -198,8 +195,8 @@ a selected e2e run at once, each running its share of the cases
 shards share the binary cache, so a program's name must be unique in its run,
 which `build_program` checks.
 The driver's approved orchestration entry is an ordinary `main(args)` that
-constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once
-per invocation with the compiler under test and passes a mode (`components`,
+constructs the `TestSuite`s of [test/driver/suites.brp](test/driver/suites.brp) and
+calls its `run_suite`. Make builds it once per invocation with the compiler under test and passes a mode (`components`,
 `binary-cache`, `e2e-platform`, `e2e-language`, `e2e-selected` or
 `runtime-tsan`), the shard, the exact compiler and C compiler paths, the C
 compiler's stack-probing flag (`STACK_PROBE_FLAG`), for the component modes the
@@ -230,7 +227,7 @@ every affected phase boundary, including intermediate analyses, plus
 separate runtime tests, without weakening production APIs for tests. Test
 ownership insertion and independent verification separately, including
 malformed ownership IR the verifier must reject. Test each invariant in a
-named `TestSuite` callback with small typed inputs and observable outputs;
+named test with small typed inputs and observable outputs;
 phase tests do not run the whole compiler. End-to-end success,
 sanitizers, balanced counts and coverage do not replace them.
 

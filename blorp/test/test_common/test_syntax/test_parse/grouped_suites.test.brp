@@ -6,8 +6,11 @@ import:
         ParsedContents,
         SealFailure(MalformedBundle, ImportCycle),
         append_module,
+        append_tests,
         assembly_names,
+        designate_homes,
         EMPTY_ASSEMBLY,
+        holds_test_code,
         parsed_contents,
         prepare_test_entry,
         seal_program
@@ -19,6 +22,7 @@ import:
         ModuleId,
         ModuleKind(
             UserModule,
+            TestModule,
             LibraryModule,
             FoundationTypesModule,
             FoundationPreludeModule,
@@ -33,7 +37,13 @@ import:
         ROOT_MODULE_ID
     ../../../../src/common/syntax/syntax:
         Diagnostic,
-        ExpressionBase(NameExpression, QualifiedName, QualifiedApplication, ListExpression),
+        ExpressionBase(
+            NameExpression,
+            QualifiedName,
+            QualifiedApplication,
+            ListExpression,
+            TupleExpression
+        ),
         ParsedBody(ParsedValueBody),
         Span,
         ValueExpression,
@@ -44,7 +54,11 @@ import:
 private NO_TESTS: String = "this file has no tests"
 
 
-private NO_TESTS_HELP: String = "write them in fixture.test.brp, or declare TESTS: TestSuite = { description = ..., tests = [...] } here"
+private NO_TESTS_HELP: String = "name it fixture.test.brp and write tests in it, such as test \"adds two numbers\":"
+
+
+-- A test file with one test, whose function is `<test 0>` in its module.
+private ONE_TEST: String = "test \"one\":\n    assert True\n"
 
 
 -- The loader's order: the first root, the foundation inputs at their own
@@ -83,26 +97,37 @@ private pure func append_source(
     )
 
     parsed ?= parse_module(tokens, id)
-    append_module(assembly, parsed, targets, role, None, "fixture.brp")
+    appended ?= append_module(assembly, parsed, targets, role, None, "fixture.brp")
+
+    if parsed.holds_test_code(role):
+        appended.append_tests(parsed, "fixture.test.brp", source)
+    else:
+        Ok(appended)
 
 
--- `root` imports `targets`; `later` is a user module that is a test suite
--- root only when `grouped` names it.
+-- `root` imports `targets`; `later` is a root of the run only when `grouped` names
+-- it. Each has the role given, so that a test file is told from any other module. The
+-- configured test library also stands for testing.brp, which a test file needs: only
+-- its identity matters here.
 private pure func prepared(
     root: String,
+    root_role: ModuleKind,
     targets: List[ModuleId],
     later: String,
+    later_role: ModuleKind,
     grouped: List[ModuleId]
 ) -> Result[ParsedContents, Diagnostic]:
-    first ?= append_source(EMPTY_ASSEMBLY, root, ROOT_MODULE_ID, targets, UserModule)
+    first ?= append_source(EMPTY_ASSEMBLY, root, ROOT_MODULE_ID, targets, root_role)
     second ?= append_source(first, "", FOUNDATION_TYPES_MODULE_ID, [], FoundationTypesModule)
     third ?= append_source(second, "", FOUNDATION_PRELUDE_MODULE_ID, [], FoundationPreludeModule)
     methods ?= append_source(third, "", FOUNDATION_METHODS_MODULE_ID, [], FoundationMethodsModule)
-    fourth ?= append_source(methods, later, ordinal_module(later_root_ordinal()), [], UserModule)
+    fourth ?= append_source(methods, later, ordinal_module(later_root_ordinal()), [], later_role)
     fifth ?= append_source(fourth, "", ordinal_module(library_ordinal()), [], LibraryModule)
 
+    homed ?= designate_homes(fifth, None, None, None, Some(ordinal_module(library_ordinal())))
+
     ready ?= prepare_test_entry(
-        fifth,
+        homed,
         grouped,
         ordinal_module(library_ordinal()),
         FOUNDATION_TYPES_MODULE_ID
@@ -158,52 +183,47 @@ private pure func roots_of_the_run(parsed: ParsedContents) -> Option[List[ValueE
             None
 
 
--- `<runner>.suite_tests(suite)` whose suite operand is located at `end` of the root
--- `origin`; yields that operand's base.
-private pure func suite_run(
-    names: NameTable,
+-- The function of the one test in a root's list of `(number, shown, function)`,
+-- where the function operand is located at `end` of the root `origin`; yields that
+-- operand's base.
+private pure func test_function(
     run: ValueExpression,
     origin: SourceId,
     end: Int
 ) -> Option[ExpressionBase]:
     match run.base:
-        QualifiedApplication(runner, [suite]):
-            if and(
-                spelled(names, runner.name.id, "suite_tests"),
-                and(
-                    suite.span.source == origin,
-                    and(suite.span.start == end, suite.span.end == end)
-                )
-            ):
-                Some(suite.base)
-            else:
-                None
+        ListExpression([test]):
+            match test.base:
+                TupleExpression([_, _, function]):
+                    if and(
+                        function.span.source == origin,
+                        and(function.span.start == end, function.span.end == end)
+                    ):
+                        Some(function.base)
+                    else:
+                        None
+                _:
+                    None
         _:
             None
 
 
--- Root 0's constant runs first through its own name, then the later root's
--- through an import under an alias no source can write, each located at its
--- own root's end.
-pure func test_two_roots_run_both_suites_in_order() -> Bool:
-    root = "TESTS: Int = 1\n"
-    later = "TESTS: Int = 2\n\n"
+-- Root 0's test runs first through its own name, then the later root's through an
+-- import under an alias no source can write, each located at its own root's end.
+pure func test_two_roots_run_both_in_order() -> Bool:
+    later = ONE_TEST + "\n"
 
-    match prepared(root, [], later, [ordinal_module(later_root_ordinal())]):
+    match prepared(ONE_TEST, TestModule, [], later, TestModule, [
+        ordinal_module(later_root_ordinal())
+    ]):
         Err(_):
             False
         Ok(parsed):
             match (roots_of_the_run(parsed), parsed.modules.get(0)):
                 (Some([own, grouped]), Some(root_row)):
                     match (
-                        suite_run(
-                            parsed.names,
-                            own,
-                            module_source(ROOT_MODULE_ID),
-                            root.byte_length()
-                        ),
-                        suite_run(
-                            parsed.names,
+                        test_function(own, module_source(ROOT_MODULE_ID), ONE_TEST.byte_length()),
+                        test_function(
                             grouped,
                             module_source(ordinal_module(later_root_ordinal())),
                             later.byte_length()
@@ -217,9 +237,9 @@ pure func test_two_roots_run_both_suites_in_order() -> Bool:
                                 )
                             )
 
-                            spelled(parsed.names, own_name.id, "TESTS")
+                            spelled(parsed.names, own_name.id, "<test 0>")
                                 .and(spelled(parsed.names, qualified.module.id, "<suite 1>"))
-                                .and(spelled(parsed.names, qualified.name.id, "TESTS"))
+                                .and(spelled(parsed.names, qualified.name.id, "<test 0>"))
                                 .and(imported)
                         _:
                             False
@@ -229,15 +249,13 @@ pure func test_two_roots_run_both_suites_in_order() -> Bool:
 
 -- A single input is a list of one, so there is one code path.
 pure func test_one_root_runs_a_list_of_one() -> Bool:
-    root = "TESTS: Int = 1\n"
-
-    match prepared(root, [], "", []):
+    match prepared(ONE_TEST, TestModule, [], "", UserModule, []):
         Err(_):
             False
         Ok(parsed):
             match roots_of_the_run(parsed):
                 Some([own]):
-                    suite_run(parsed.names, own, module_source(ROOT_MODULE_ID), root.byte_length()).is_some()
+                    test_function(own, module_source(ROOT_MODULE_ID), ONE_TEST.byte_length()).is_some()
                 _:
                     False
 
@@ -245,10 +263,9 @@ pure func test_one_root_runs_a_list_of_one() -> Bool:
 -- The root's own import of a later root keeps its alias, so the module is
 -- imported once and the entry names it as the root wrote it.
 pure func test_an_imported_later_root_keeps_the_root_alias() -> Bool:
-    root = "import:\n    ./fixture as other\nTESTS: Int = 1\n"
-    later = "TESTS: Int = 2\n"
+    root = "import:\n    ./fixture as other\n" + ONE_TEST
 
-    match prepared(root, [ordinal_module(later_root_ordinal())], later, [
+    match prepared(root, TestModule, [ordinal_module(later_root_ordinal())], ONE_TEST, TestModule, [
         ordinal_module(later_root_ordinal())
     ]):
         Err(_):
@@ -264,11 +281,10 @@ pure func test_an_imported_later_root_keeps_the_root_alias() -> Bool:
 
             match (roots_of_the_run(parsed), later_imports):
                 (Some([_, grouped]), [request]):
-                    match suite_run(
-                        parsed.names,
+                    match test_function(
                         grouped,
                         module_source(ordinal_module(later_root_ordinal())),
-                        later.byte_length()
+                        ONE_TEST.byte_length()
                     ):
                         Some(QualifiedName(qualified)):
                             and(
@@ -283,15 +299,19 @@ pure func test_an_imported_later_root_keeps_the_root_alias() -> Bool:
 
 private pure func rejects(
     root: String,
+    root_role: ModuleKind,
     targets: List[ModuleId],
     later: String,
+    later_role: ModuleKind,
     origin: SourceId,
     start: Int,
     end: Int,
     message: String,
     help: String
 ) -> Bool:
-    match prepared(root, targets, later, [ordinal_module(later_root_ordinal())]):
+    match prepared(root, root_role, targets, later, later_role, [
+        ordinal_module(later_root_ordinal())
+    ]):
         Ok(_):
             False
         Err(error):
@@ -309,7 +329,7 @@ private pure func rejects(
 pure func test_a_root_discovery_error_survives_a_missing_later_root() -> Bool:
     root = "pure func helper() -> Int:\n    1\n"
 
-    match prepared(root, [], "", [ordinal_module(absent_ordinal())]):
+    match prepared(root, UserModule, [], "", UserModule, [ordinal_module(absent_ordinal())]):
         Ok(_):
             False
         Err(error):
@@ -326,22 +346,25 @@ pure func test_a_root_discovery_error_survives_a_missing_later_root() -> Bool:
 -- the next function identity, and it becomes the program's entrypoint; the
 -- user's `main` keeps its name.
 pure func test_the_entry_follows_the_root_functions_and_is_the_entrypoint() -> Bool:
-    match prepared("TESTS: Int = 1\nfunc main() -> Int:\n    7\n", [], "", []):
+    match prepared(ONE_TEST + "\nfunc main() -> Int:\n    7\n", TestModule, [], "", UserModule, []):
         Err(_):
             False
         Ok(parsed):
             match inventory_functions(parsed.declarations):
-                [main, entry]:
+                [main, test, entry]:
                     and(
                         and(
-                            and(function_number(main.id) == 0, function_number(entry.id) == 1),
+                            and(function_number(main.id) == 0, function_number(test.id) == 1),
                             and(
-                                spelled(parsed.names, main.declaration.function_name.id, "main"),
-                                parsed.entrypoint == entry.declaration.function_name.id
+                                function_number(entry.id) == 2,
+                                spelled(parsed.names, main.declaration.function_name.id, "main")
                             )
                         ),
                         and(
-                            entry.declaration.module == ROOT_MODULE_ID,
+                            and(
+                                parsed.entrypoint == entry.declaration.function_name.id,
+                                entry.declaration.module == ROOT_MODULE_ID
+                            ),
                             parsed.modules.length() == bundle_modules()
                         )
                     )
@@ -349,8 +372,8 @@ pure func test_the_entry_follows_the_root_functions_and_is_the_entrypoint() -> B
                     False
 
 
-pure test "two roots run both suites in order":
-    assert test_two_roots_run_both_suites_in_order()
+pure test "two roots run both in order":
+    assert test_two_roots_run_both_in_order()
 
 
 pure test "one root runs a list of one":
@@ -361,13 +384,15 @@ pure test "an imported later root keeps the root alias":
     assert test_an_imported_later_root_keeps_the_root_alias()
 
 
-pure test "a later root without tests is rejected at its end":
+pure test "a later root that is no test file is rejected at its end":
     later = "pure func helper() -> Int:\n    1\n"
 
     assert rejects(
-        "TESTS: Int = 1\n",
+        ONE_TEST,
+        TestModule,
         [],
         later,
+        UserModule,
         module_source(ordinal_module(later_root_ordinal())),
         later.byte_length(),
         later.byte_length(),
@@ -376,14 +401,17 @@ pure test "a later root without tests is rejected at its end":
     )
 
 
--- An imported `TESTS` is not declared by the root, so it is not a suite.
-pure test "an imported tests is not a suite":
-    root = "import:\n    ./fixture: TESTS\n"
+-- A `TESTS` constant is not a suite any longer: a file that is no test file has no
+-- tests, whatever it declares.
+pure test "a root that declares tests is not a test file":
+    root = "TESTS: Int = 1\n"
 
     assert rejects(
         root,
-        [ordinal_module(later_root_ordinal())],
-        "TESTS: Int = 2\n",
+        UserModule,
+        [],
+        "",
+        UserModule,
         module_source(ROOT_MODULE_ID),
         root.byte_length(),
         root.byte_length(),

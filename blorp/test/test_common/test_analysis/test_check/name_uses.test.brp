@@ -32,7 +32,8 @@ import:
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        load_program_with_sources
+        load_program_with_sources,
+        load_test_program_with_sources
     ../../../../src/common/syntax/source:
         module_number,
         module_source,
@@ -43,7 +44,6 @@ import:
         FOUNDATION_TYPES,
         ModuleInput,
         parse_modules,
-        parse_test_suite,
         prelude_source,
         test_base
 
@@ -356,29 +356,6 @@ private IMPLEMENTATION_SELF_SOURCE: String =
     |
 
 
--- A test suite root, and the smallest library its written entry can call.
-private SUITE_ROOT: String =
-    |import:
-    |    test: TestSuite
-    |TESTS: TestSuite = { description = "suite" }
-    |
-
-
-private SUITE_LIBRARY: String =
-    |import:
-    |    _base: Bool(True), Int, List, String
-    |record TestSuite {
-    |    description: String,
-    |}
-    |func suite_tests(suite: TestSuite) -> List[Int]:
-    |    []
-    |func run_tests(arguments: List[String], roots: List[List[Int]], report: (Int) -> Bool) -> Int:
-    |    0
-    |func report_event(arguments: List[String], event: Int) -> Bool:
-    |    True
-    |
-
-
 -- A root module alone, or a root that imports the helper module after it.
 private pure func alone(source: String) -> List[ModuleInput]:
     [{ source = source, targets = [] }]
@@ -492,42 +469,6 @@ private ALL_KINDS: List[String] = [
     "module",
     "permission"
 ]
-
-
--- The entry assembly writes calls the library at the root's end and names
--- its own aliases at the compiler's span; none of those names is a use.
-pure func test_the_test_wrapper_records_no_uses() -> Bool:
-    sources = [SUITE_ROOT, SUITE_LIBRARY, FOUNDATION_TYPES, prelude_source(test_base())]
-
-    match parse_test_suite(SUITE_ROOT, SUITE_LIBRARY):
-        Err(_):
-            False
-        Ok(parsed):
-            match analyze(parsed):
-                Err(_):
-                    False
-                Ok(analysis):
-                    uses = analysis.name_uses()
-
-                    in_sources = uses.all(pure func(use: NameUse) -> Bool:
-                        source_module(use.span.source).is_some()
-                    )
-
-                    root: List[String] = uses
-                        .filter(pure func(use: NameUse) -> Bool: in_root(use.span))
-                        .sort_by(pure func(use: NameUse) -> Int: use.span.start)
-                        .map(pure func(use: NameUse) -> String:
-                            declared = analysis.rendered_declaration(sources, use.referent)
-                            "${rendered_span(sources, use.span)} ${kind(use.referent)} -> ${declared}"
-                        )
-
-                    expected = [
-                        "TestSuite@0:2:11 type -> TestSuite@1:3:8",
-                        "TestSuite@0:3:8 type -> TestSuite@1:3:8",
-                        "description@0:3:22 field -> description@1:4:5"
-                    ]
-
-                    in_sources.and(root == expected)
 
 
 pure test "a function call uses the function":
@@ -765,10 +706,6 @@ pure test "an implementation's Self resolves to its receiver type":
     )
 
 
-pure test "the test wrapper records no uses":
-    assert test_the_test_wrapper_records_no_uses()
-
-
 pure test "every use is recorded once and no declaration is a use":
     assert (
         root_uses(alone(EXAMPLE_SOURCE), ALL_KINDS)
@@ -864,6 +801,43 @@ pure test "permission names are recorded once with no declaration span":
             "FileRead@0:6:18 permission -> none"
         ]
     )
+
+
+-- The entry assembly writes calls the runner, binds its own arguments and event at the
+-- compiler's span: none of those names is a use. (The functions that it makes of the
+-- tests spell types and `Ok` there, which are recorded; only a call or a binding is the
+-- entry's.)
+test "the test entry's calls and bindings record no uses":
+    allow FileRead, Environment:
+        root_path = "blorp/build/name_uses_test/entry.test.brp"
+        source: String = "test \"a\":\n    assert True\n"
+
+        unwritten_calls: Bool = match load_test_program_with_sources(
+            root_path,
+            [],
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages,
+            [{ path = root_path, contents = source }]
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match analyze(loaded.program):
+                    Err(_):
+                        False
+                    Ok(analysis):
+                        analysis
+                            .name_uses()
+                            .filter(
+                                pure func(use: NameUse) -> Bool: source_module(use.span.source).is_none()
+                            )
+                            .all(
+                                pure func(use: NameUse) -> Bool: ["function", "binding"]
+                                    .contains(kind(use.referent))
+                                    .not()
+                            )
+
+        assert unwritten_calls
 
 
 test "builtin permission uses follow reachability":

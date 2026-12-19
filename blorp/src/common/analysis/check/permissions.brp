@@ -6246,7 +6246,7 @@ private pure func run_body(
                     })
 
 
--- Module role lookups and synthesized `--test-suite` callback pinpointing.
+-- Module role lookups.
 
 private pure func function_module_role(parsed: ParsedContents, id: FunctionId) -> ModuleKind:
     match (
@@ -6278,178 +6278,6 @@ private pure func lambda_module_role(parsed: ParsedContents, root: BodyRoot) -> 
                         None: UserModule
                 None:
                     UserModule
-
-
-private pure func pinpoint_suite_callback_error(
-    env: ProgramEnv,
-    root: CheckedExpr
-) -> Option[CheckError]:
-    var stack: List[CheckedExpr] = [root]
-    var depth = 1
-    var found: Option[CheckError] = None
-
-    while depth > 0:
-        depth = depth - 1
-
-        match stack.get(depth):
-            None:
-                break
-            Some(expr):
-                match expr.form:
-                    MakeCallable(NamedCallable(fn_id, _)):
-                        summary = env.fn_perms.get_or(
-                            fn_id.function_number(),
-                            EMPTY_FUNCTION_PERMISSIONS
-                        )
-
-                        if summary.direct != EMPTY_PERMISSIONS:
-                            notes = trace_function_notes(env, fn_id, summary.direct, False)
-
-                            found = Some(
-                                permission_error(
-                                    expr.span,
-                                    PermissionDeniedOutsideAllow(
-                                        NamedPermissionCallee(fn_id),
-                                        summary.direct,
-                                        notes
-                                    )
-                                )
-                            )
-
-                            break
-                    MakeCallable(LambdaCallable(lambda_id, _)):
-                        lambda_num = lambda_id.lambda_number()
-
-                        match env.lambdas.get(lambda_num):
-                            Some(lambda):
-                                summary = env.lambda_perms.get_or(
-                                    lambda_num,
-                                    EMPTY_FUNCTION_PERMISSIONS
-                                )
-
-                                if summary.direct != EMPTY_PERMISSIONS:
-                                    match run_body(
-                                        lambda.bindings,
-                                        lambda.statements,
-                                        lambda.body,
-                                        lambda.parameters.length(),
-                                        lambda.captures.length(),
-                                        None,
-                                        True,
-                                        UserModule,
-                                        None,
-                                        EMPTY_FUNCTION_PERMISSIONS,
-                                        VerifyPermissions,
-                                        env
-                                    ):
-                                        RunError(error):
-                                            found = Some(error)
-                                            break
-                                        RunUnchanged | RunUpdated(_) | RunWithActivations(_):
-                                            void
-                            None:
-                                void
-                    _:
-                        children = expr.form.child_expressions()
-                        var child_index = children.length()
-
-                        while child_index > 0:
-                            child_index = child_index - 1
-
-                            match children.get(child_index):
-                                Some(child):
-                                    stack = stack.push_at(depth, child)
-                                    depth = depth + 1
-                                None:
-                                    break
-
-    found
-
-
-private pure func collect_expr_constants(root: CheckedExpr, acc: List[Int]) -> List[Int]:
-    var current = acc
-    var stack: List[CheckedExpr] = [root]
-    var depth = 1
-
-    while depth > 0:
-        depth = depth - 1
-
-        match stack.get(depth):
-            None:
-                break
-            Some(expr):
-                match expr.form:
-                    ReadConstant(const_id):
-                        current = merge_ints(current, [const_id.constant_number()])
-                    _:
-                        children = expr.form.child_expressions()
-                        var child_index = children.length()
-
-                        while child_index > 0:
-                            child_index = child_index - 1
-
-                            match children.get(child_index):
-                                Some(child):
-                                    stack = stack.push_at(depth, child)
-                                    depth = depth + 1
-                                None:
-                                    break
-
-    current
-
-
-private pure func collect_body_constants(body: CheckedFunctionBody) -> List[Int]:
-    var acc: List[Int] = []
-
-    for expr in body.statements.statement_expressions():
-        acc = collect_expr_constants(expr, acc)
-
-    match body.body:
-        CheckedValueBody(ReturnExpression(expr)):
-            collect_expr_constants(expr, acc)
-        CheckedValueBody(RecurWith(args, _)):
-            for arg in args:
-                acc = collect_expr_constants(arg, acc)
-
-            acc
-        CheckedMatchBody(matched):
-            acc = collect_expr_constants(matched.scrutinee, acc)
-
-            for arm in matched.arms:
-                for expr in arm.statements.statement_expressions():
-                    acc = collect_expr_constants(expr, acc)
-
-                match arm.body:
-                    ReturnExpression(expr):
-                        acc = collect_expr_constants(expr, acc)
-                    RecurWith(args, _):
-                        for arg in args:
-                            acc = collect_expr_constants(arg, acc)
-
-            acc
-
-
-private pure func refine_synthesized_entry_error(
-    env: ProgramEnv,
-    entry_body: CheckedFunctionBody,
-    fallback: CheckError
-) -> CheckError:
-    var found: Option[CheckError] = None
-
-    for const_num in collect_body_constants(entry_body):
-        match env.constants.get(const_num):
-            Some(constant):
-                val = env.const_perms.get_or(const_num, EMPTY_VALUE)
-
-                if val.invoked.direct != EMPTY_PERMISSIONS:
-                    found = pinpoint_suite_callback_error(env, constant.value)
-
-                    if found.is_some():
-                        break
-            None:
-                void
-
-    found.get_or(fallback)
 
 
 private pure func has_scoped_flows(summaries: List[FunctionPermissions]) -> Bool:
@@ -6972,7 +6800,6 @@ private pure func eval_mock_statements(
 private pure func run_function(
     function: CheckedFunction,
     is_entry: Bool,
-    synthesized_entry: Option[FunctionId],
     mode: WalkMode,
     env: ProgramEnv
 ) -> RunOutcome:
@@ -6992,7 +6819,7 @@ private pure func run_function(
             else:
                 EMPTY_FUNCTION_PERMISSIONS
 
-            outcome = run_body(
+            run_body(
                 body.bindings,
                 body.statements,
                 body.body,
@@ -7006,15 +6833,6 @@ private pure func run_function(
                 mode,
                 env
             )
-
-            match outcome:
-                RunError(error):
-                    if (mode == VerifyPermissions).and(synthesized_entry == Some(function.id)):
-                        RunError(refine_synthesized_entry_error(env, body, error))
-                    else:
-                        RunError(error)
-                _:
-                    outcome
         _:
             RunUnchanged
 
@@ -7180,7 +6998,6 @@ private pure func append_unique_lambda_ids(
 private pure func verify_scoped_bodies(
     bodies: CheckedBodies,
     entries: List[FunctionId],
-    synthesized_entry: Option[FunctionId],
     mode: WalkMode,
     env: ProgramEnv
 ) -> Result[Void, CheckError]:
@@ -7196,7 +7013,7 @@ private pure func verify_scoped_bodies(
             Some(function):
                 is_entry = (mode == VerifyPermissions).and(entries.contains(fn_id))
 
-                match run_function(function, is_entry, synthesized_entry, mode, env):
+                match run_function(function, is_entry, mode, env):
                     RunError(error):
                         failure = Some(error)
                         break
@@ -8158,7 +7975,7 @@ private pure func infer_summaries(
 
                         step_result = match env_opt:
                             Some(active_env):
-                                run_function(function, False, None, InferSummaries, active_env)
+                                run_function(function, False, InferSummaries, active_env)
                             None:
                                 RunUnchanged
 
@@ -8433,7 +8250,6 @@ pure func check_permissions(
     callable_facts: NominalCallableFacts,
     bodies: CheckedBodies,
     entrypoint: Option[FunctionId],
-    synthesized_entry: Option[FunctionId],
     collect_summaries: Bool
 ) -> Result[List[FunctionPermissionSummary], CheckError]:
     -- Pass 0: structural checks on every body containing `allow`, `disallow`, or `mock`.
@@ -8473,7 +8289,7 @@ pure func check_permissions(
             []
         )
 
-        verify_scoped_bodies(bodies, [], None, CheckScopeStructure, scoped_env)
+        verify_scoped_bodies(bodies, [], CheckScopeStructure, scoped_env)
     else:
         Ok(void)
 
@@ -8542,7 +8358,7 @@ pure func check_permissions(
         for function in bodies.functions:
             is_entry = entries.contains(function.id)
 
-            match run_function(function, is_entry, synthesized_entry, VerifyPermissions, final_env):
+            match run_function(function, is_entry, VerifyPermissions, final_env):
                 RunError(error):
                     failure = Some(error)
                     break
@@ -8588,13 +8404,7 @@ pure func check_permissions(
                     EmptyOutcome(_) | SummaryOutcome(_):
                         void
     else:
-        match verify_scoped_bodies(
-            bodies,
-            entries,
-            synthesized_entry,
-            VerifyPermissions,
-            final_env
-        ):
+        match verify_scoped_bodies(bodies, entries, VerifyPermissions, final_env):
             Err(error): failure = Some(error)
             Ok(_): void
 
@@ -8610,13 +8420,7 @@ pure func check_permissions(
             ):
                 match bodies.functions.get(entry_id.function_number()):
                     Some(function):
-                        match run_function(
-                            function,
-                            True,
-                            synthesized_entry,
-                            VerifyPermissions,
-                            final_env
-                        ):
+                        match run_function(function, True, VerifyPermissions, final_env):
                             RunError(error): failure = Some(error)
                             RunUnchanged | RunUpdated(_) | RunWithActivations(_): void
                     None:

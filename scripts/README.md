@@ -71,14 +71,14 @@ off; a manual run of `blorp-seed.yml` builds and publishes a seed release when
 
 The Makefile's explicit component selection (`COMPONENT_SOURCES` in
 `blorp/test/driver/driver.brp`; `TARGET_COMPONENT_SOURCES=<paths>` overrides
-it) runs through ordinary target TestSuite entries, one program per listed
-directory (its phase), with C11 `-O0` linking and strict native memory checks.
+it) runs the test files, one program per listed directory (its phase), with C11
+`-O0` linking and strict native memory checks.
 The Blorp test driver that `make` builds runs it and the e2e selection, as
 `TEST_SHARDS` drivers at once, each with a share of the cases.
 The native e2e selection runs the real-main cases and process-runtime
 lifecycle checks through ordinary Blorp TestSuites, with exact output, strict
 accounting and ASan/UBSan checks. The test targets use the already-built test
-compiler, `blorp/build/blorp-test`. Every `test_*.brp` file is selected and run; the
+compiler, `blorp/build/blorp-test`. Every `*.test.brp` file is selected and run; the
 full component run fails on one that `COMPONENT_SOURCES` does not list.
 
 ## Blorp seed build

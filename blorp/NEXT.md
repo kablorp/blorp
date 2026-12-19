@@ -235,7 +235,7 @@ done.
     natives. L4 pinned a seed that knows both labels
     (`blorp-seed-d62b0aacb2f1`).
   - **Landed:** `blorp run` (`RUN_AND_TEST_PLAN.md`), at -O0 by default, and `--release` (eliding `debug.log` and linking at -O2) in `DEBUG_PLAN.md` D1.
-  - **Next:** `blorp test`, with first-class tests:
+  - **Landed:** `blorp test`, with first-class tests:
     [`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md). Keith settled its decisions on
     2026-12-14 to 2026-12-16. Landings 1, Ctrl-C while `blorp run` links, 2,
     `blorp test FILE...` for today's suites, 3, role checks through
@@ -245,8 +245,9 @@ done.
     `--list` and `--exclude`, 8, totals, the test that crashed and the time limit, and 9,
     keeping each directory's linked program in `.blorp-cache`, 11, private access
     from test files, 12, the language server in test files, 13a, the driver running
-    test files, 13b, converting Blorp's own suites to test files, and 13c, letting
-    only tests `mock`, are done; landing 13d, removing `TESTS` suites, is next.
+    test files, 13b, converting Blorp's own suites to test files, 13c, letting
+    only tests `mock`, and 13d, removing `TESTS` suites, are done. What remains is
+    in the plan's Later list.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

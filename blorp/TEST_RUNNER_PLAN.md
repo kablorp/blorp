@@ -3,8 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is in four
-parts; 13a to 13c are done and 13d is next.
+([Decisions](#decisions)). Landings 1 to 13 are done.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -386,9 +385,8 @@ landing 10.
 | `test` in `billing.brp` | a test belongs in a test file | move it to `billing.test.brp` |
 | `import: ./billing.test: x` | a test file cannot be imported | move what you share to an ordinary `.brp` file*, as a `test func`* |
 | a test file without a test | this test file has no tests | write one, such as `test "adds two numbers":` |
-| `TESTS` in a test file | a test file cannot declare TESTS | write each of its cases as a test |
 | `blorp run` or `blorp compile` on a test file | this is a test file | run its tests with `blorp test` |
-| `blorp test billing.brp`, without `TESTS` | this file has no tests | write them in `billing.test.brp`, or declare `TESTS` |
+| `blorp test billing.brp` | this file has no tests | name it billing.test.brp and write tests in it, such as `test "adds two numbers":` |
 | a function, alias or local called `testing` | testing is available in every test file | give it another name |
 | an unused `Bool` | this Bool is not checked, so the test would pass either way | write `assert` before it |
 | an unused check, `Result[Void, TestFailure]` | this Result is not checked | write `assert` before it |
@@ -1079,8 +1077,27 @@ is written when its turn comes, from the sources of that day.
   allocations and peak heap, and -0.01% instructions; on own source, -0.04%
   allocations, -0.03% peak heap and -0.10% instructions. `src/` gained 18 lines
   and lost 90.
-- **Landing 13d** removes `TESTS` suites and the converter, and moves
-  `test.brp`'s runner to `test/driver/`.
+- **Landing 13d** (done) removed `TESTS` suites. `blorp compile --test-suite`
+  takes test files only, and refuses any other root with "this file has no
+  tests" and the help "name it X.test.brp and write tests in it, such as
+  `test "adds two numbers":`". `TESTS` is an ordinary name: `root_tests` no
+  longer looks for it, and `suite_tests`, the `<suite N>.TESTS` access and "a
+  test file cannot declare TESTS" are gone. So is the permission pass's search
+  through the constants a made-up entry reads (`pinpoint_suite_callback_error`),
+  since a test is its own function with its own spans. `standard_library/test.brp`
+  became `test/driver/suites.brp`, the driver's runner for its e2e cases; three
+  fixture programs that compile against a copied library get it as a library
+  module (`SUITES_SOURCE` in `harness.brp`). The last two suites were converted
+  by hand. The `TESTS` fixtures and embedded programs became test files, or went
+  where they checked only `TESTS`. The driver selects only `*.test.brp`, and skips
+  `fixtures` folders, whose test files e2e cases build. `--test-suite` has a
+  README section of its own in place of "Suites", and `migrate-test-files` is
+  deleted. The review found no blocker; its fixes restored that description and
+  named test files in the load message. Cost (`self-compile-cost f6538f2e1
+  d60f47fe8 --rounds 3`, Apple M4, macOS): on fixed input, identical C, the same
+  allocations and peak heap, and -0.01% instructions; on own source, -0.21%
+  allocations, -0.17% peak heap and -0.26% instructions. `src/` gained 30 lines
+  and lost 290, and the standard library lost 129.
 
 **Landing 13 in more detail.**
 
