@@ -1,0 +1,235 @@
+---
+A direct call of a function whose body is `builtin(...)` is a call of the
+operation, not of a wrapper instance (EVALUATOR_SPEED_PLAN.md, E1b), while the
+function used as a value keeps its wrapper. Each program is a root over the
+library on disk, run through every phase; its constants run in the evaluator.
+---
+import:
+    bool: not
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../../../src/common/codegen/emit/emit: emit
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(Int64Constant, StringConstant),
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verified_contents, verify
+    ../../../support/text_search: has_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private ROOT: String = "build/direct-builtin-calls/main.brp"
+
+
+-- A program after every phase: its ownership IR, its C and its constants.
+private record Compiled {
+    program: own.OwnershipProgram,
+    code: String,
+    values: List[ConstantValue]
+}
+
+
+private func compiled(source: String) -> Result[Compiled, String]:
+    loaded ?= load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [{ path = ROOT, contents = source }],
+        None
+    ).map_err(pure func(_) -> String: "the program does not load")
+
+    checked ?= check(loaded.program).map_err(
+        pure func(failure) -> String: "check: ${render_failure(failure).first.message}"
+    )
+
+    verified ?= specialized.specialize(checked)
+        .and_then(lower)
+        .and_then(own.own)
+        .and_then(verify)
+        .map_err(pure func(error) -> String: "specialize to verify: ${error.message}")
+
+    table ?= verified
+        .evaluate(LANGUAGE_LIMITS)
+        .map_err(pure func(_) -> String: "a constant failed")
+
+    code ?= verified
+        .emit(table)
+        .map_err(pure func(error) -> String: "emit: ${error.message}")
+
+    Ok({ program = verified.verified_contents(), code = code, values = table.constant_values() })
+
+
+-- Whether `source` compiles and `holds` of the result, saying why not.
+private func holds(source: String, check_compiled: pure (Compiled) -> Bool) -> Bool:
+    match compiled(source):
+        Err(reason):
+            print_error(reason)
+            False
+        Ok(result):
+            check_compiled(result)
+
+
+-- Emit labels each C definition with its function's module and name, so the
+-- wrapper `list.get` declares is `/* list.get */`.
+private pure func emits_no_wrapper(code: String, label: String) -> Bool:
+    not(code.has_text("/* ${label} */"))
+
+
+private pure func holds_value(values: List[ConstantValue], expected: Int) -> Bool:
+    values.any(pure func(value) -> Bool:
+        match value:
+            Int64Constant(held): held == expected
+            _: False
+    )
+
+
+private pure func holds_text(values: List[ConstantValue], expected: String) -> Bool:
+    values.any(pure func(value) -> Bool:
+        match value:
+            StringConstant(held): held == expected
+            _: False
+    )
+
+
+-- Each call is the runtime call, whose scratch result and `_some` flag come
+-- from the operation, and neither wrapper is emitted.
+func test_list_get_and_string_byte_at_call_their_operations_and_emit_no_wrapper() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |func main() -> Int:
+            |    values = [4, 5]
+            |    first = values.get(1)
+            |    letter = "abc".byte_at(1)
+            |    0
+            |
+
+        holds(
+            source,
+            pure func(result) -> Bool: result.code
+                .has_text("_some=blorp_list_get_")
+                .and(result.code.has_text("_some=blorp_string_byte_at_uint8(blorp_vl_"))
+                .and(result.code.emits_no_wrapper("list.get"))
+                .and(result.code.emits_no_wrapper("string.byte_at"))
+        )
+
+
+-- `head_or` is one function at two element types: each instance runs the
+-- operation under its own arguments, as the constants show.
+func test_a_generic_builtin_runs_each_callers_instance_under_its_own_arguments() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |pure func head_or(values: List[t], fallback: t) -> t:
+            |    values.get(0).get_or(fallback)
+            |NUMBER: Int = head_or([7, 8], 0)
+            |WORD: String = head_or(["a", "b"], "none")
+            |func main() -> Int:
+            |    NUMBER + WORD.byte_length()
+            |
+
+        holds(
+            source,
+            pure func(result) -> Bool: result.values
+                .holds_value(7)
+                .and(result.values.holds_text("a"))
+                .and(result.code.emits_no_wrapper("list.get"))
+        )
+
+
+-- The only mention of `byte_at`'s Option[UInt8] is the match's scrutinee, with
+-- no annotation and no wrapper whose written type would prepare it.
+func test_an_unannotated_match_on_byte_at_compiles_and_runs() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |pure func first_byte(text: String) -> Int:
+            |    match text.byte_at(0):
+            |        Some(found): found.to_int()
+            |        None: 0
+            |FIRST: Int = first_byte("A")
+            |func main() -> Int:
+            |    FIRST + first_byte("")
+            |
+
+        holds(
+            source,
+            pure func(result) -> Bool: result.values
+                .holds_value(65)
+                .and(result.code.emits_no_wrapper("string.byte_at"))
+        )
+
+
+-- Used as a value, `size_of` is called through the callback, so it keeps its
+-- wrapper and the callback runs it.
+func test_a_builtin_function_used_as_a_value_keeps_its_wrapper() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |pure func size_of(values: List[t]) -> Int:
+            |    builtin("list.length")
+            |pure func apply(callback: pure (List[Int]) -> Int, values: List[Int]) -> Int:
+            |    callback(values)
+            |SIZE: Int = apply(size_of, [1, 2, 3])
+            |func main() -> Int:
+            |    SIZE
+            |
+
+        holds(
+            source,
+            pure func(result) -> Bool: result.values
+                .holds_value(3)
+                .and(result.code.has_text("/* main.size_of */"))
+        )
+
+
+-- The ten thousand insertions ran past the evaluator's step limit when every
+-- String hash went through the `byte_at` and `byte_value` wrappers.
+func test_a_ten_thousand_key_dict_constant_compiles() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |pure func entries(count: Int) -> Dict[String, Int]:
+            |    var table: Dict[String, Int] = {}
+            |    for index in 0..count:
+            |        table = table.set("key" + index.to_string(), index)
+            |    table
+            |TABLE: Dict[String, Int] = entries(10000)
+            |func main() -> Int:
+            |    TABLE.length()
+            |
+
+        holds(source, pure func(_) -> Bool: True)
+
+
+TESTS: TestSuite = {
+    description = "A direct call of a builtin function is its operation",
+    tests = [
+        (
+            "list.get and string.byte_at call their operations and emit no wrapper",
+            test_list_get_and_string_byte_at_call_their_operations_and_emit_no_wrapper
+        ),
+        (
+            "a generic builtin runs each caller's instance under its own arguments",
+            test_a_generic_builtin_runs_each_callers_instance_under_its_own_arguments
+        ),
+        (
+            "an unannotated match on byte_at compiles and runs",
+            test_an_unannotated_match_on_byte_at_compiles_and_runs
+        ),
+        (
+            "a builtin function used as a value keeps its wrapper",
+            test_a_builtin_function_used_as_a_value_keeps_its_wrapper
+        ),
+        (
+            "a ten thousand key Dict constant compiles",
+            test_a_ten_thousand_key_dict_constant_compiles
+        )
+    ]
+}

@@ -6,7 +6,10 @@ the evaluator faster comes next. Two soundness review rounds shaped it, and
 the spike they asked for is under [Measurements](#measurements). Keith
 accepted D1 to D3 as recommended ("Accept all"). There are two landings, E1
 and E2, and one candidate after them, E1b. E1 landed on 2026-12-01 as
-c7758c1f8, and E2 lands with its record below.
+c7758c1f8, and E2 as f573daaad. The measurement after E2, on 2026-12-18, chose
+E1b. It was planned from a spike and had one soundness review. Keith accepted
+D4 and D5 on 2026-12-18, as recommended ("Accept both"). E1b lands with its
+record below, and the evaluator pauses after it.
 
 ## Problem
 
@@ -245,25 +248,155 @@ decision. Storing a record of several counted fields inline, as a union's
 payload already is, would remove the cost, and is recorded as a compiler
 follow-up.
 
-### E1b, after E1: plain builtin functions
+### E1b: a builtin function's direct call is its operation
 
-`declared_call_target` could make every builtin-bodied function's direct call
-a runtime call, not only the five that reuse an operand. That is the other
-45% of the Dict workload's wrapper calls: −17% more of its steps, by the
-spike.
+E1b does for a direct call what E1 did for a trait-method call: when the
+callee's body is a builtin, the call becomes a call of its operation. After
+E1, these calls are what remains of the wrapper calls, such as
+`string.byte_at` and `string.byte_value` in a String's hash: 21% of the Dict
+workload's steps, and 22% of `PROGRAM_NAMES`'s.
 
-The plain builtins need more than the primitives do:
+- **Where: in `specialize`, not `check`.** The earlier sketch put E1b in
+  check's `declared_call_target` (`check/callables.brp:189`), which already
+  makes the five update builtins `RuntimeTarget`s. But `check` does not know a
+  generic callee's type arguments, and `specialize` already has what E1 built.
+  `builtin_method` names a selected body's operation. `concrete_operation`
+  makes that operation concrete under the body's own substitution. A direct
+  call is a selected body too: `DeclaredBody(declaration)` with the call's
+  concrete type arguments. So E1b adds no fact and no new concretization.
+- **One predicate for every call.** `selected_builtin(functions,
+  mocked_targets, selected)` answers whether a selected body runs as its
+  operation. It says no when a test mocks the body, and otherwise asks
+  `builtin_method`. E1's two trait-method sites call it too, so the mock check
+  is written once instead of in four places. The spike did not make this
+  refactor. It wrote a separate `declared_builtin` for direct calls, so its
+  pair of a mock check and `builtin_method` appears three times.
+- **Preparation.** `prepare_call`'s `UserFunction` arm asks before
+  `prepare_user_call`. A failure to make the type arguments concrete is
+  reported, as `prepare_user_call` reports it. The spike folded it into "not
+  a builtin" and left `prepare_user_call` to report it. A builtin needs no
+  instance, and its result needs no layout request of its own: preparation
+  already requests every expression type of the caller, as E1 found for
+  `Bool`. The `Option[UInt8]` of `string.byte_at` is such a type.
+- **Translation.** `translate_call`'s `UserFunction` arm asks as soon as the
+  type arguments are concrete, before it translates callable operands. A
+  builtin gives `RuntimeFunction(concrete)`. The concretizing call is the one
+  E1's trait-method arm makes, so it moves into a function both arms use. The
+  spike nests the arm about 12 levels deep, so the instance lookup that
+  follows moves into its own function.
+- **What keeps its instance:**
+  - a builtin used as a callable value, which `operand_requests` still
+    requests;
+  - the natives that call back into Blorp (`simulate`, `parallel_map`,
+    `parallel_filter`, `fiber_map`, `fiber_each`, `accept_each`) and
+    `debug.log` and `debug.to_string`. `builtin_method` already excludes them
+    by variant. These six are the library's only builtins with a callable
+    parameter.
+  - a function a test mocks, at both preparation and translation, so the mock
+    still intercepts every call.
+- **Ownership.** As in E1, `own` passes a runtime call's operands by the
+  operation's rule (`reuses_first_operand`). The five update builtins are
+  already direct from `check` and are untouched.
+- **Failures.** As in E1, the calls running when a constant fails no longer
+  include the wrapper. A failure is reported at the nearest call in the
+  user's source, and the depth falls by at most one.
+- **Every program's C changes.** A builtin function's wrapper is emitted only
+  for a use as a value. The baseline program's C falls from 39,067 to 38,744
+  bytes, and the Dict workload's from 106,527 to 103,181.
 
-- generic operations (`list.get`, `list.length`) need the callee's type
-  arguments, as `admit_call_type` gives the three List updates today;
-- results such as `Option[UInt8]` from `string.byte_at` need their union's
-  layout requested, since no written signature does it.
+**The spike, 2026-12-18,** is `a52aad7e5` on the local branch
+`claude/e1b-spike`, on main at 08df46169. It adds +56 production lines in
+`specialize.brp` once formatted (78 added, 22 removed): a `declared_builtin`
+helper and the two arms. It has no tests. Steps, by the measurement's counter:
 
-E1b is measured and planned after E1, not briefed now.
+| Workload | Before | After | Change |
+| --- | --- | --- | --- |
+| `dict.brp`, 3,000 keys | 3,037,585 | 2,406,362 | −20.8% |
+| `dict.brp`, 10,000 keys | over the limit | 6,017,049 | fits |
+| `PROGRAM_NAMES` | 50,004 | 39,247 | −21.5% |
+| `sieve.brp` | 4,320,991 | 4,319,727 | −0.03% |
+| `table.brp` | 1,800,025 | 1,800,025 | 0 |
+
+**The tests the change moves.** On the spike, `make -C blorp test-e2e`
+passes all 1,335 cases, so no program's behaviour changes. `make -C blorp
+test` fails 65 of the component tests, in 20 groups. Each reads the wrapper
+an ordinary call no longer instantiates:
+
+- 63 build their input around a builtin-bodied function's instance:
+  - they find the runtime call inside it: `fs.write_text`,
+    `process.capture_command` and `system.current_directory`, through
+    `test/support/fs_write_inputs.brp`, `process_capture_inputs.brp` and
+    `current_directory_inputs.brp`, in the specialize, lower, own and verify
+    suites;
+  - they write its owned form by hand: `length` in
+    `test_verify/test_borrowed_projections.brp`;
+  - they look for it as the program's one instance that owns a parameter, in
+    `test_verify/test_task_joins.brp`;
+  - or they pin its C, such as
+    `blorp_fs_write_text(blorp_vl_0,blorp_vl_1,&blorp_runtime_2_error)`, whose
+    value names were the wrapper's parameters (14 in the emit suite).
+- One pins a loop's iteration count at the operations limit, which rises from
+  41 to 58, as E1's did.
+- One pins the span of an unhosted operation in a root-module builtin, in
+  three cases: `float32.pow`, `float32.sqrt` and `float32.to_int`. Each
+  failure now points at the user's call, such as `f32_pow(2.0, 3.0)`, not at
+  the builtin's name in the wrapper. Its text is unchanged.
+
+The landing moves each input to the direct call, which is the path programs
+now take. Where a test's subject is the wrapper itself, it keeps the wrapper
+by using the function as a value. It updates the pinned count and spans.
+`test_task_joins.brp` needs a user function with a managed parameter, since
+the `length` wrapper was its program's only instance that owned one.
+
+The verify suite's 33 cases matter most. They are the one independent check
+of the Result and out-parameter shapes of a runtime call, and every program
+now makes those calls directly. So each moved input keeps every case it had:
+the accepted forms, and each rejection (a wrong slot, a double drop, an early
+drop, and the rest), now on the direct call.
+
+Compile instructions with an `-O2` build of each, median of 3 rounds:
+`dict.brp` −19.1%, `table.brp` −0.5%, `sieve.brp` −0.1%. The baseline program
+(`print("0")`) falls 3.6%, because the library's wrapper instances are no
+longer specialized, lowered and emitted. Instructions per step rise
+slightly on `dict.brp`, from 2,617 to 2,665, since the steps E1b removes are
+cheap ones. About 3,000 wrapper-shaped calls remain in the Dict workload,
+about one per insertion. The counter does not name its callees; they are
+probably one-operation functions written in Blorp, which E1b leaves alone.
+
+Fixed-input self-compile against 08df46169, 5 rounds (`self-compile-cost
+08df46169 05bcadb69 --rounds 5`, before formatting): allocations −0.52%,
+peak heap −0.24%, instructions −0.84%. The fixed-input C differs, as every
+program's does. Own source: allocations −0.49%, instructions −0.82%. The
+compiler gains at once, because it compiles the library's wrapper instances
+for every program it builds. Its own C, built by the seed, gains further
+after a seed rotation carries E1b.
+
+**E1b, measured 2026-12-18,** on 7257b3dfc, its parent at landing, at +60
+production lines (`specialize.brp`: the shared `selected_builtin`,
+preparation's `prepare_direct_call`, and translation's `builtin_target` and
+`direct_instance`) and +246 test lines. The predicate's mock check is written
+once, for all four sites. Breaking the direct arm to run `string.byte_length`
+as `string.codepoint_length` failed the constant oracle, and ignoring the mock
+list in `selected_builtin` failed the new mock suite and two of the older
+ones. A failure to make a direct call's type arguments concrete is reported at
+the call, where `prepare_user_call` gave a caller-dependent argument its
+request's span; no checked program reaches it.
+
+Steps, by the counter on the parent and the candidate: `dict.brp` 3,037,585 to
+2,406,362 (−20.8%), `PROGRAM_NAMES` 50,004 to 39,247 (−21.5%), `sieve.brp`
+4,320,991 to 4,319,727, and `table.brp` unchanged. A 10,000-key Dict now takes
+6,017,049 steps, inside the limit. The wrapper-shaped calls that remain, 3,066
+in `dict.brp` and 78 in `PROGRAM_NAMES`, all go to `_base.greater_than`, the
+trait method written in Blorp as `right.less_than(left)`; none goes to a
+builtin's wrapper. Fixed-input self-compile against 7257b3dfc, 5 rounds:
+allocations −0.52%, peak heap −0.23%, instructions −0.81%; the C differs, as
+every program's does. Own source: allocations −0.48%, instructions −0.63%.
+`make -C blorp test`: 5,406 passed, none failed.
 
 ### After E2
 
-Measure again, then decide among these:
+Measure again, then decide among these. The measurement on 2026-12-18 chose
+E1b; the rest are recorded under [Measurements](#measurements).
 
 - **E1b**, as above.
 - **Record-cell reuse.** `{ r | ... }` would reuse a uniquely owned record's
@@ -381,8 +514,13 @@ while outcome.is_none():
   `int.add` in `test_emit/test_builtin_functions.brp` and
   `test_specialize/test_constant_instances.brp`.
 - E2 touches only `evaluate.brp` and its tests.
+- E1b touches `specialize` (the predicate, preparation and translation) and
+  the tests named under "The tests the change moves". The README's limit
+  figure is for a table of Ints, whose steps E1b does not change.
 - Not in scope:
-  - E1b;
+  - folding check's five direct update targets into E1b: they set ownership
+    in `check`, and they cannot be mocked;
+  - one-operation functions written in Blorp, which would need inlining;
   - the five operations L3 left unhosted, which wait for Keith's libm
     decision;
   - emit still writing C for functions only initializers reach;
@@ -401,6 +539,12 @@ while outcome.is_none():
   `Option` and `Result` results.
 - **E2's offsets.** E2 shifts every offset into the block stack. The tests
   below pin each place that reads the stack.
+- **E1b and mocks.** A mocked builtin must keep its instance, or a test's
+  mock silently stops intercepting. The predicate checks the mock list first
+  on both sides, and a test mocks a builtin-bodied function.
+- **E1b and the native callbacks.** A builtin that calls back into Blorp
+  must keep its instance. `builtin_method` excludes the six by variant, so a
+  seventh would need adding there. The same is true of E1 today.
 - **The estimates.** E1's figures come from the spike and its counts, so they
   are measured, not guessed. E2's are an upper bound from self-time samples.
 
@@ -436,9 +580,28 @@ not a primitive.
       caller's loop;
     - a nested loop;
     - a call inside a join arm.
+- **E1b.**
+  - An exact-C test: a direct `list.get` and `string.byte_at` call emits the
+    runtime call, and no wrapper for either is emitted.
+  - A generic builtin called from a generic function instantiated at two
+    types runs each instance's operation.
+  - A module whose only use of `string.byte_at`'s `Option[UInt8]` is an
+    unannotated `match` compiles and runs.
+  - A test that mocks a builtin-bodied function still sees the mock, from a
+    direct call and from a generic caller.
+  - A builtin used as a callable value keeps its wrapper, and the callback
+    runs.
+  - A 10,000-key Dict constant compiles, and a constant calling an unhosted
+    builtin function keeps its message and points at the user's call.
+  - The oracle fixtures still agree, and making E1b select the wrong
+    operation fails one.
+  - Preparation's report of type arguments it cannot make concrete is an
+    internal error, which a checked program does not reach. If the
+    implementer finds a source that reaches it, a test pins that preparation
+    reports it, not that the call silently loses its builtin.
 - **Commands.** Run the focused suites with
   `make -C blorp test-target-components TARGET_COMPONENT_SOURCES=<files>`,
-  then `make -C blorp test INSTRUCTION_CHECK=on`.
+  then `make -C blorp test`.
 
 ## Acceptance criteria
 
@@ -463,6 +626,17 @@ come from `/usr/bin/time -l` with an `-O2` build of each.
   - Every failure text is byte-identical.
 - **Both.** The component suites' CPU time is reported against a back-to-back
   run of the parent. The estimate is in D3.
+- **E1b.** The workloads are rebuilt in the 2026-12-18 measurement; the brief
+  carries their source.
+  - The counter shows no call into a builtin function's wrapper on
+    `dict.brp` or `PROGRAM_NAMES`.
+  - Steps fall by at least 18% on `dict.brp` and on `PROGRAM_NAMES`.
+  - Every fixture's output is unchanged.
+  - Every moved test keeps its cases. A verify input moved to the direct call
+    keeps each rejection it had.
+  - Every failure text is unchanged. Only the spans of the unhosted
+    root-module builtins move, to the user's call.
+  - Fixed-input self-compile instructions fall.
 - **Each landing.** The ceilings hold, the gates pass, and CI is green.
 
 ## Ceilings
@@ -475,6 +649,19 @@ exceeding one stops the landing for a growth audit.
 | --- | --- | --- | --- | --- | --- |
 | E1 | +0% | +0.05% | +0.1% | +70 | +260 (was +150) |
 | E2 | +0.1% | +0.11% (was +0.05%, Keith 2026-12-01) | +0.1% | +70 | +100 |
+| E1b | −0.5% (spike −0.84%) | −0.3% (spike −0.52%) | +0% | +60 | +250 |
+
+E1b's ceilings are set from the spike. Its cost ceilings require a gain, since
+the spike shows one: a landing that falls short has lost something the spike
+had. Its production ceiling comes from the spike's compiled and formatted +56
+lines. The spike did not share the predicate with E1's sites, which should
+remove lines, nor add the error report and the extracted instance lookup,
+which add a few; the landing measures all of it against +60. Its test ceiling
+is an estimate: about 120 lines for the new tests under Testing, and the rest
+for moving the 65 tests' inputs, which the spike did not do. Most of that is
+edited in place, and the hand-written wrapper in
+`test_borrowed_projections.brp` goes away. Exceeding either line ceiling stops
+the landing for a growth audit.
 
 **E1's test ceiling was corrected on 2026-11-30** by the coordinator, under
 the standing delegation for routine budget corrections (`../AGENTS.md`), from
@@ -486,7 +673,22 @@ existing coverage were cut, from +306 to +252.
 
 ## Decisions for Keith
 
-Keith accepted all three on 2026-11-29, as recommended.
+Keith accepted D1 to D3 on 2026-11-29, and D4 and D5 on 2026-12-18, all as
+recommended.
+
+- **D4. E1b changes every program's C, as D1 did.**
+  - Recommended: yes. A builtin function's direct call becomes its operation
+    everywhere, and its wrapper is emitted only for a use as a value. Every
+    compile gains, by 3.6% on the smallest program.
+  - The alternative is to change only constant evaluation, which would repeat
+    the fact in `evaluate`, as D1's alternative would have.
+- **D5. After E1b, pause the evaluator.**
+  - Recommended: yes. After E1b, evaluating `PROGRAM_NAMES` costs about 0.1G
+    instructions, under 0.5% of a self-compile. The other candidates are
+    recorded under Measurements with their measured share. None is worth
+    a landing until a user's constant needs it.
+  - The alternative is to plan the per-step temporaries next, at about 7% of
+    a step.
 
 - **D1. E1 changes every program's C.**
   - Recommended: yes. A primitive trait-method call becomes its operation
@@ -559,3 +761,56 @@ The Dict workload's wrapper calls, by label:
 The workloads, the counter's diff (`counter-wt/`) and the raw samples are in
 the session scratchpad's `evalspeed/`; E1's brief copies them into the
 worktree.
+
+### After E2, measured 2026-12-18
+
+On main at 08df46169, Apple M4, macOS 26.7.1, Apple clang 21.0.0. Instructions
+come from `make`'s `-O2` compiler under `/usr/bin/time -l`, median of 3
+interleaved rounds. Steps come from a scratch counter built at `-O1`, which
+also counts calls into one-operation builtin wrappers and the steps they cost.
+The machine was under load from other sessions, which moves wall time, not
+instruction counts. The `evalspeed/` workloads were lost in a scratchpad
+cleanup, so `table.brp` and `sieve.brp` were recovered from the session's
+record and the Dict workload was rebuilt: `entries(count)` sets
+`"key" + index.to_string()` to `index` in a `{}` Dict, 3,000 times. Programs
+now write `func main() -> Void:` and `allow Console:`.
+
+| Workload | Steps | E2's steps | Instr/step | E2's |
+| --- | --- | --- | --- | --- |
+| `table.brp`, 100,000 | 1,800,025 | 1,800,025 | 2,640 | 2,653 |
+| `sieve.brp`, 100,000 | 4,320,991 | 4,320,991 | 2,519 | 2,519 |
+| `dict.brp`, 3,000 keys | 3,037,585 | 3,031,565 (the lost workload) | 2,622 | 2,618 |
+
+Nothing has moved since E2. A Dict insertion is 995 steps, about 2.6M
+instructions. Since the limit counts steps, a Dict constant tops out near
+7,500 keys; one of 10,000 keys stops at the limit.
+
+**Wrapper calls** were 182,207 of the Dict workload's 267,064 calls, costing
+643,487 steps (21.2%). They were 3,162 of `PROGRAM_NAMES`'s 4,579 calls, at
+11,069 of its 50,004 steps (22.1%), and about none in `table.brp` and
+`sieve.brp`. `PROGRAM_NAMES` is the only constant of the compiler's own over
+1,000 steps: about 0.13G instructions, or 0.6% of a fixed-input self-compile.
+
+**Where a step's time goes:** `sample` at 1 ms on the `-O2` compiler, on
+`table.brp` at 400,000 elements, with self time for the whole compile. The
+Dict workload gave empty stacks under `sample` three times, and table never
+did; the cause was not found.
+
+| Self time | 2026-12-18 | 2026-11-29, before E1 and E2 |
+| --- | --- | --- |
+| Dup and drop helpers | 27.8% | 40.7% |
+| The run loop (`run_initializer`) | 29.0% | 23.8% |
+| `malloc`, `free` and `bzero` | 11.3% | 4.5% |
+| List helpers, and `list.get` | 7.3% | 7.0% |
+
+The hottest drops are `ConstantValue` (6.1%), the run loop's `outcome` (3.0%),
+`Slot` (4.8% with its `List.set`), and the two `Option`s the loop resets each
+step (about 3.9%). The candidates after E1b, by this profile:
+
+- **Per-step temporaries:** about 7% of a step.
+- **Inline multi-field records:** the `malloc` growth is E2's heap
+  `RunningBlock`, one per call, join and loop entry, which Keith accepted on
+  2026-12-01.
+  Inline records would recover it, and would help every program.
+- **A compiled form:** nothing measured here calls for it.
+

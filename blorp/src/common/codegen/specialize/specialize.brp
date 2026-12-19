@@ -4336,6 +4336,21 @@ private record BuiltinMethod {
 }
 
 
+-- The builtin operation a call of `selected` runs in place of its instance,
+-- unless a test mocks the body: a mocked call keeps its instance, whose hook
+-- the mock replaces. Preparation and translation both ask it, so they agree
+-- on which calls have an instance.
+private pure func selected_builtin(
+    functions: List[model.CheckedFunction],
+    mocked_targets: List[model.CheckedMockTarget],
+    selected: model.SelectedMethodBody
+) -> Option[BuiltinMethod]:
+    if is_mocked_target(mocked_targets, selected.body, selected.arguments):
+        None
+    else:
+        functions.builtin_method(selected)
+
+
 -- What a call of the selected body runs in place of its instance, when its
 -- body is a builtin. A native keeps its instance: its call names the
 -- instance of its own callable parameter, a parallel map's or filter's
@@ -4797,16 +4812,7 @@ private pure func prepare_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    method_builtin: Option[BuiltinMethod] = if is_mocked_target(
-                        checked.mocked_targets,
-                        selected.body,
-                        selected.arguments
-                    ):
-                        None
-                    else:
-                        checked.functions.builtin_method(selected)
-
-                    match method_builtin:
+                    match checked.functions.selected_builtin(checked.mocked_targets, selected):
                         -- The call's result is a type of this body, prepared with
                         -- the others, and the operation needs no instance.
                         Some(_):
@@ -4890,7 +4896,7 @@ private pure func prepare_call(
             ):
                 Ok(prepared)
             else:
-                prepared.prepare_user_call(
+                prepared.prepare_direct_call(
                     declaration,
                     arguments,
                     call,
@@ -4949,6 +4955,43 @@ private record CallRequest {
     key: InstanceKey,
     span: Span
 }
+
+
+-- A direct call's instance request. A call of a builtin-bodied function needs
+-- none: it runs its operation, whose result is a type of the caller's body,
+-- prepared with the others.
+private pure func prepare_direct_call(
+    prepared: PreparedInstances,
+    declaration: declared.FunctionId,
+    arguments: List[model.TypeRef],
+    call: model.CheckedCall,
+    request: FunctionRequest,
+    semantic: declarations.Substitution,
+    storage_arguments: List[TypeRef],
+    has_type_parameters: Bool,
+    checked: model.CheckedFunctions
+) -> Result[PreparedInstances, Diagnostic]:
+    concrete ?= arguments.semantic_arguments(semantic, call.span)
+
+    callee: model.SelectedMethodBody = {
+        body = model.DeclaredBody(declaration),
+        arguments = concrete
+    }
+
+    match checked.functions.selected_builtin(checked.mocked_targets, callee):
+        Some(_):
+            Ok(prepared)
+        None:
+            prepared.prepare_user_call(
+                declaration,
+                arguments,
+                call,
+                request,
+                semantic,
+                storage_arguments,
+                has_type_parameters,
+                checked
+            )
 
 
 -- A user function call's argument and callable-operand layouts, then its
@@ -5526,26 +5569,9 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    resolved_builtin: Option[BuiltinMethod] = if is_mocked_target(
-                        context.mocked_targets,
-                        selected.body,
-                        selected.arguments
-                    ):
-                        None
-                    else:
-                        context.functions.builtin_method(selected)
-
-                    match resolved_builtin:
+                    match context.functions.selected_builtin(context.mocked_targets, selected):
                         Some(method_builtin):
-                            method_builtin.operation
-                                .concrete_operation(
-                                    method_builtin.substitution,
-                                    result_type,
-                                    context.unions,
-                                    context.records,
-                                    call.span
-                                )
-                                .map(pure func(concrete): RuntimeFunction(concrete))
+                            context.builtin_target(method_builtin, result_type, call.span)
                         None:
                             context.keys
                                 .runtime_instance(selected.body, selected.arguments, call.span)
@@ -5638,104 +5664,138 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(concrete):
-                    is_mocked_callee = is_mocked_target(
-                        context.mocked_targets,
-                        model.DeclaredBody(declaration),
-                        concrete
-                    )
+                    callee: model.SelectedMethodBody = {
+                        body = model.DeclaredBody(declaration),
+                        arguments = concrete
+                    }
 
-                    var choices: List[CallableMode] = []
-                    var failure: Option[Diagnostic] = None
-
-                    for operand in call.operands:
-                        match operand:
-                            model.ValueOperand(_):
-                                void
-                            model.CallableOperand(written_parameter, written_choice, written_span):
-                                choice_result: Result[CallableMode, Diagnostic] = if is_mocked_callee:
-                                    Ok(RuntimeCallable(written_parameter))
-                                else:
-                                    match written_choice:
-                                        model.ForwardedCallable(parameter):
-                                            context.callables.forward_translation(
-                                                parameter,
-                                                written_parameter,
-                                                written_span
-                                            )
-                                        model.LambdaCallable(id, captures):
-                                            root_arguments = context.substitution.values
-
-                                            id
-                                                .lambda_storage(
-                                                    captures.length(),
-                                                    root_arguments,
-                                                    context.substitution,
-                                                    context.unions,
-                                                    context.records,
-                                                    written_span
-                                                )
-                                                .map(
-                                                    pure func(storage): StaticCallable({
-                                                        parameter = written_parameter,
-                                                        body = model.LambdaBody(id),
-                                                        arguments = root_arguments,
-                                                        storage = storage
-                                                    })
-                                                )
-                                        model.MethodCallable(method):
-                                            method.method_callable(
-                                                written_parameter,
-                                                context.substitution,
-                                                context.callables.traits,
-                                                written_span
-                                            )
-                                        model.NamedCallable(id, named_arguments):
-                                            static_erased_callable(
-                                                written_parameter,
-                                                model.DeclaredBody(id),
-                                                named_arguments,
-                                                context.substitution,
-                                                written_span
-                                            )
-                                        model.VariantCallable(variant, variant_arguments):
-                                            static_erased_callable(
-                                                written_parameter,
-                                                model.VariantConstructorBody(variant),
-                                                variant_arguments,
-                                                context.substitution,
-                                                written_span
-                                            )
-                                        model.StoredCallable(_):
-                                            Ok(RuntimeCallable(written_parameter))
-
-                                match choice_result:
-                                    Ok(choice):
-                                        choices = choices.append(choice)
-                                    Err(error):
-                                        failure = Some(error)
-                                        break
-
-                    match failure:
-                        Some(error):
-                            Err(error)
-                        None:
-                            match context.keys.find_instance(
-                                {
-                                    body = model.DeclaredBody(declaration),
-                                    arguments = concrete,
-                                    callables = choices
-                                },
-                                call.span
-                            ):
-                                Err(error):
-                                    Err(error)
-                                Ok(None):
-                                    Err(internal_error(call.span, "unexpanded function instance"))
-                                Ok(Some(id)):
-                                    Ok(UserFunction(id))
+                    match context.functions.selected_builtin(context.mocked_targets, callee):
+                        Some(direct): context.builtin_target(direct, result_type, call.span)
+                        None: context.direct_instance(declaration, concrete, call)
 
     target ?= target_result
     Ok({ target = target, span = call.span })
+
+
+-- A builtin call's target: its operation, made concrete at the call's result.
+private pure func builtin_target(
+    context: TranslationContext,
+    builtin_call: BuiltinMethod,
+    result_type: TypeRef,
+    span: Span
+) -> Result[CallTarget, Diagnostic]:
+    builtin_call.operation
+        .concrete_operation(
+            builtin_call.substitution,
+            result_type,
+            context.unions,
+            context.records,
+            span
+        )
+        .map(pure func(operation): RuntimeFunction(operation))
+
+
+-- A direct call's instance at its callable operands, which a mocked callee
+-- takes as runtime callables. This mock check chooses how operands are passed;
+-- `selected_builtin`'s chose the instance over the operation.
+private pure func direct_instance(
+    context: TranslationContext,
+    declaration: declared.FunctionId,
+    concrete: List[model.TypeRef],
+    call: model.CheckedCall
+) -> Result[CallTarget, Diagnostic]:
+    is_mocked_callee = is_mocked_target(
+        context.mocked_targets,
+        model.DeclaredBody(declaration),
+        concrete
+    )
+
+    var choices: List[CallableMode] = []
+    var failure: Option[Diagnostic] = None
+
+    for operand in call.operands:
+        match operand:
+            model.ValueOperand(_):
+                void
+            model.CallableOperand(written_parameter, written_choice, written_span):
+                choice_result: Result[CallableMode, Diagnostic] = if is_mocked_callee:
+                    Ok(RuntimeCallable(written_parameter))
+                else:
+                    match written_choice:
+                        model.ForwardedCallable(parameter):
+                            context.callables.forward_translation(
+                                parameter,
+                                written_parameter,
+                                written_span
+                            )
+                        model.LambdaCallable(id, captures):
+                            root_arguments = context.substitution.values
+
+                            id
+                                .lambda_storage(
+                                    captures.length(),
+                                    root_arguments,
+                                    context.substitution,
+                                    context.unions,
+                                    context.records,
+                                    written_span
+                                )
+                                .map(
+                                    pure func(storage): StaticCallable({
+                                        parameter = written_parameter,
+                                        body = model.LambdaBody(id),
+                                        arguments = root_arguments,
+                                        storage = storage
+                                    })
+                                )
+                        model.MethodCallable(method):
+                            method.method_callable(
+                                written_parameter,
+                                context.substitution,
+                                context.callables.traits,
+                                written_span
+                            )
+                        model.NamedCallable(id, named_arguments):
+                            static_erased_callable(
+                                written_parameter,
+                                model.DeclaredBody(id),
+                                named_arguments,
+                                context.substitution,
+                                written_span
+                            )
+                        model.VariantCallable(variant, variant_arguments):
+                            static_erased_callable(
+                                written_parameter,
+                                model.VariantConstructorBody(variant),
+                                variant_arguments,
+                                context.substitution,
+                                written_span
+                            )
+                        model.StoredCallable(_):
+                            Ok(RuntimeCallable(written_parameter))
+
+                match choice_result:
+                    Ok(choice):
+                        choices = choices.append(choice)
+                    Err(error):
+                        failure = Some(error)
+                        break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            match context.keys.find_instance(
+                {
+                    body = model.DeclaredBody(declaration),
+                    arguments = concrete,
+                    callables = choices
+                },
+                call.span
+            ):
+                Err(error): Err(error)
+                Ok(None): Err(internal_error(call.span, "unexpanded function instance"))
+                Ok(Some(id)): Ok(UserFunction(id))
 
 
 -- A call's operation made concrete: its types under `substitution`, which

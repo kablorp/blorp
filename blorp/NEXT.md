@@ -194,9 +194,12 @@ done.
     2026-11-29: E1 makes a primitive trait-method call its operation, and E2
     keeps the running block in the run loop's variables. E1 landed on
     2026-12-01 (evaluator steps -23% to -31%, fixed-input instructions
-    -0.33%), and E2 after it (instructions per step -16% to -18%). Next,
-    by the plan: measure, then choose among E1b, the per-step temporaries
-    and a compiled form.
+    -0.33%), and E2 after it (instructions per step -16% to -18%). The
+    measurement after them (2026-12-18) chose E1b, a builtin function's
+    direct call as its operation: −21% of a Dict constant's steps, and fewer
+    wrapper instances in every program's C. It landed on 2026-12-18 (Dict
+    steps −20.8%, fixed-input instructions −0.81%), and by D5 the evaluator
+    pauses here.
     Then delegating the five operations L3 left unhosted, once Keith decides
     whether constants may use the libm functions, whose results depend on the
     host. The sizes

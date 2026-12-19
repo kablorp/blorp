@@ -283,6 +283,8 @@ pure func test_checked_builtin_reads_its_ordered_parameter_identities() -> Bool:
                     False
 
 
+-- `add(20, 22)` runs the operation in the caller, so the contract is checked
+-- against the call's own argument types.
 pure func test_specialization_keeps_binary_runtime_contract() -> Bool:
     signature = specialized.runtime_signature(builtins.IntegerAdd(Int64Format), COMPILER_SPAN)
 
@@ -290,22 +292,29 @@ pure func test_specialization_keeps_binary_runtime_contract() -> Bool:
         (Err(_), _) | (_, Err(_)):
             False
         (Ok(contract), Ok(program)):
-            match specialized.specialized_contents(program).functions.get(1):
+            match specialized.specialized_contents(program).functions.get(0):
                 Some(function):
                     match function.body:
                         specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
                             match value.form:
-                                specialized.InvokeFunction(call, [_, _]):
-                                    match (
-                                        call.target,
-                                        contract.parameters,
-                                        function.signature.parameters
-                                    ):
-                                        (specialized.RuntimeFunction(builtins.IntegerAdd(Int64Format)), [specialized.IntegerType(Int64Format), specialized.IntegerType(Int64Format)], [specialized.IntegerType(Int64Format), specialized.IntegerType(Int64Format)]):
-                                            (
-                                                contract.return_type
-                                                == specialized.IntegerType(Int64Format)
-                                            )
+                                specialized.InvokeFunction(call, [first, second]):
+                                    match (call.target, contract.parameters):
+                                        (specialized.RuntimeFunction(builtins.IntegerAdd(Int64Format)), [specialized.IntegerType(Int64Format), specialized.IntegerType(Int64Format)]):
+                                            (first.value_type == specialized.IntegerType(
+                                                Int64Format
+                                            ))
+                                                .and(
+                                                    (
+                                                        second.value_type
+                                                        == specialized.IntegerType(Int64Format)
+                                                    )
+                                                )
+                                                .and(
+                                                    (
+                                                        contract.return_type
+                                                        == specialized.IntegerType(Int64Format)
+                                                    )
+                                                )
                                         _:
                                             False
                                 _:
@@ -562,18 +571,19 @@ private UNARY_HELPER: String =
     |
 
 
-private pure func borrows_parameter(function: own.OwnedFunction) -> Bool:
+-- The call borrows the String that `to_string` made, which the caller still
+-- owns and drops after the call.
+private pure func borrows_owned_argument(function: own.OwnedFunction) -> Bool:
     match function.operations:
-        [own.DefineValue(parameter), own.DefineValue(result)]:
-            match (parameter.operation, parameter.result, result.operation):
-                (own.ParameterDefinition(position), own.BorrowedResult(own.ParameterBorrow(source)), own.CallDefinition(call, [own.BorrowedArgument(argument)])):
-                    match (call, argument.source, result.result):
-                        (specialized.RuntimeFunction(builtins.StringByteLength), own.ParameterBorrow(argument_source), own.UnmanagedResult):
-                            (position == 0)
-                                .and(value_number(source) == value_number(parameter.id))
-                                .and(value_number(argument.value) == value_number(parameter.id))
-                                .and(value_number(argument_source) == value_number(parameter.id))
-                                .and(parameter.value_type == specialized.StringType)
+        [own.DefineValue(_), own.DefineValue(text), own.DefineValue(result), own.DropOwner(dropped, _)]:
+            match (text.result, result.operation, result.result):
+                (own.OwnedResult(owner), own.CallDefinition(call, [own.BorrowedArgument(argument)]), own.UnmanagedResult):
+                    match (call, argument.source):
+                        (specialized.RuntimeFunction(builtins.StringByteLength), own.OwnerBorrow(borrowed)):
+                            (value_number(argument.value) == value_number(text.id))
+                                .and(own.owner_number(borrowed) == own.owner_number(owner))
+                                .and(own.owner_number(dropped) == own.owner_number(owner))
+                                .and(text.value_type == specialized.StringType)
                                 .and(result.value_type == specialized.IntegerType(Int64Format))
                         _:
                             False
@@ -583,7 +593,7 @@ private pure func borrows_parameter(function: own.OwnedFunction) -> Bool:
             False
 
 
-pure func test_unary_module_builtin_preserves_managed_parameter_borrow() -> Bool:
+pure func test_unary_module_builtin_borrows_the_caller_owned_argument() -> Bool:
     match (owned_sources([
         { source = UNARY_ROOT, targets = [1] },
         { source = UNARY_HELPER, targets = [] }
@@ -592,21 +602,8 @@ pure func test_unary_module_builtin_preserves_managed_parameter_borrow() -> Bool
             False
         Ok(program):
             match program.functions:
-                [caller, _, helper]:
-                    var dropped: Bool = False
-
-                    for operation in caller.operations:
-                        match operation:
-                            own.DropOwner(owner, _):
-                                dropped = dropped.or(own.owner_number(owner) == 0)
-                            _:
-                                void
-
-                    borrows_parameter(helper)
-                        .and(dropped)
-                        .and(verify(program).is_ok())
-                _:
-                    False
+                [caller]: borrows_owned_argument(caller).and(verify(program).is_ok())
+                _: False
 
 
 pure func test_unary_module_builtin_emits_caller_cleanup() -> Bool:
@@ -617,12 +614,12 @@ pure func test_unary_module_builtin_emits_caller_cleanup() -> Bool:
         Err(_):
             False
         Ok(code):
-            has_text(code, "blorp_string_byte_length(blorp_vl_0)")
+            has_text(code, "blorp_string_byte_length(blorp_vl_1)")
                 .and(has_text(code, "blorp_string_release(blorp_vl_1);"))
                 .and(not(has_text(code, "blorp_int_add")))
 
 
-pure func test_module_builtin_transfers_its_fresh_string_result() -> Bool:
+pure func test_module_builtin_fresh_string_result_is_owned_and_dropped_by_its_caller() -> Bool:
     root: String =
         |import:
         |    ./int: format, length
@@ -686,47 +683,29 @@ pure func test_module_builtin_transfers_its_fresh_string_result() -> Bool:
                     False
                 Ok(program):
                     match program.functions:
-                        [caller, formatter, _]:
-                            match (caller.operations, formatter.operations, formatter.result):
-                                ([own.DefineValue(_), own.DefineValue(formatted), own.DefineValue(_), own.DropOwner(dropped, _)], [own.DefineValue(parameter), own.DefineValue(result)], own.OwnedReturn(value, transferred)):
-                                    match (
-                                        parameter.operation,
-                                        result.operation,
-                                        result.result,
-                                        formatted.result
-                                    ):
-                                        (own.ParameterDefinition(position), own.CallDefinition(call, [own.UnmanagedArgument(argument)]), own.OwnedResult(created), own.OwnedResult(caller_owner)):
+                        [caller]:
+                            match caller.operations:
+                                [own.DefineValue(number), own.DefineValue(formatted), own.DefineValue(_), own.DropOwner(dropped, _)]:
+                                    match (number.operation, formatted.operation, formatted.result):
+                                        (own.IntegerDefinition(_, _), own.CallDefinition(call, [own.UnmanagedArgument(argument)]), own.OwnedResult(created)):
                                             match call:
                                                 specialized.RuntimeFunction(builtins.IntegerToString(Int64Format)):
                                                     checked_result
-                                                        .and(position == 0)
                                                         .and(
                                                             (
-                                                                result.value_type
+                                                                formatted.value_type
                                                                 == specialized.StringType
                                                             )
                                                         )
                                                         .and(
                                                             (
                                                                 value_number(argument)
-                                                                == value_number(parameter.id)
-                                                            )
-                                                        )
-                                                        .and(
-                                                            (
-                                                                value_number(value)
-                                                                == value_number(result.id)
+                                                                == value_number(number.id)
                                                             )
                                                         )
                                                         .and(
                                                             (
                                                                 own.owner_number(created)
-                                                                == own.owner_number(transferred)
-                                                            )
-                                                        )
-                                                        .and(
-                                                            (
-                                                                own.owner_number(caller_owner)
                                                                 == own.owner_number(dropped)
                                                             )
                                                         )
@@ -908,13 +887,13 @@ pure func test_encoder_emission_moves_one_fresh_root_into_some() -> Bool:
         Ok(output):
             has_text(
                 output,
-                "struct blorp_string *blorp_runtime_1=NULL;const uint8_t blorp_runtime_1_some=blorp_string_from_codepoint(blorp_vl_0,&blorp_runtime_1);"
+                "struct blorp_string *blorp_runtime_4=NULL;const uint8_t blorp_runtime_4_some=blorp_string_from_codepoint(blorp_vl_3,&blorp_runtime_4);"
             )
-                .and(has_text(output, "blorp_vl_1=blorp_runtime_1_some?((struct blorp_u_"))
-                .and(has_text(output, ".blorp_uf_0=blorp_runtime_1"))
+                .and(has_text(output, "blorp_vl_4=blorp_runtime_4_some?((struct blorp_u_"))
+                .and(has_text(output, ".blorp_uf_0=blorp_runtime_4"))
                 .and(occurrences(output, "_some=blorp_string_from_codepoint(") == 1)
-                .and(occurrences(output, "blorp_string_retain(blorp_runtime_1)") == 0)
-                .and(occurrences(output, "blorp_string_release(blorp_runtime_1)") == 0)
+                .and(occurrences(output, "blorp_string_retain(blorp_runtime_4)") == 0)
+                .and(occurrences(output, "blorp_string_release(blorp_runtime_4)") == 0)
 
 
 private STRING_UNITS_SOURCE: String =
@@ -1014,16 +993,16 @@ TESTS: TestSuite = {
             test_verifier_checks_second_runtime_argument_type
         ),
         (
-            "unary module builtin borrows managed parameter",
-            test_unary_module_builtin_preserves_managed_parameter_borrow
+            "unary module builtin borrows an argument its caller owns and drops",
+            test_unary_module_builtin_borrows_the_caller_owned_argument
         ),
         (
             "unary module builtin emits caller cleanup",
             test_unary_module_builtin_emits_caller_cleanup
         ),
         (
-            "module builtin transfers fresh String result",
-            test_module_builtin_transfers_its_fresh_string_result
+            "module builtin's fresh String result is owned and dropped by its caller",
+            test_module_builtin_fresh_string_result_is_owned_and_dropped_by_its_caller
         ),
         (
             "imported builtin keeps ordinary declaration identity",
