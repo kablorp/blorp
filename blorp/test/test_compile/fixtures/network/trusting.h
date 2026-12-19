@@ -1,8 +1,9 @@
 /* Put before the https e2e program's C (test/test_compile/https.brp) on macOS, it lets the test's own root judge, which is in no
  * keychain and which no trust setting knows: the judging that the program makes is the one it always makes, with one root
- * more. It also slows the judging of the certificate named "slow", and prints, when the process ends, how many others there
- * were: a judging's thread that has not ended changes that line. Of the slow ones it tells only whether there were any, since a
- * fetch that gives up may do so before its judging starts, and on a busy machine some do. */
+ * more. It also slows the judging of the certificate named "slow", and prints, when the process ends, how many judgings there
+ * were and how many of their threads have not ended. A fetch that gives up may do so before its judging starts, and on a busy
+ * machine some do, so the count leaves out the certificates that such fetches meet, "slow" and "abandoned" (tls_peer.c): of the
+ * slow ones it tells only whether there were any. */
 #define _DARWIN_C_SOURCE
 #include "../../../test_common/test_codegen/test_runtime/fixtures/tls_certificates.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -16,7 +17,7 @@
  * the program: a fetch cancelled after its judging has ended may send its request, since a send is never cancelled. */
 enum { SLOW_JUDGING_MILLISECONDS = 6000, THREADS_END_MILLISECONDS = 10000 };
 
-static atomic_int slow_judgings, judging_threads_started, judging_threads_ended;
+static atomic_int counted_judgings, slow_judgings, judging_threads_started, judging_threads_ended;
 static _Thread_local int judges;
 
 /* The test's root, made once, by the first judging. */
@@ -44,6 +45,8 @@ static bool trusting_evaluate(SecTrustRef trust, CFErrorRef *error) {
     if (CFEqual(subject, CFSTR("slow"))) {
         atomic_fetch_add(&slow_judgings, 1);
         usleep(SLOW_JUDGING_MILLISECONDS * 1000);
+    } else if (!CFEqual(subject, CFSTR("abandoned"))) {
+        atomic_fetch_add(&counted_judgings, 1);
     }
     CFRelease(subject);
     CFRelease(chain);
@@ -80,9 +83,10 @@ __attribute__((destructor)) static void report_what_is_left(void) {
         usleep(10000);
     }
     char line[200];
-    const int started = atomic_load(&judging_threads_started), slow = atomic_load(&slow_judgings);
+    const int slow = atomic_load(&slow_judgings);
     const int length = snprintf(line, sizeof line, "judgings: %d, and %s slow; %d of their threads left\n",
-        started - slow, slow > 0 ? "some" : "none", started - atomic_load(&judging_threads_ended));
+        atomic_load(&counted_judgings), slow > 0 ? "some" : "none",
+        atomic_load(&judging_threads_started) - atomic_load(&judging_threads_ended));
     tls_require(write(report_output, line, (size_t)length) == length);
 }
 

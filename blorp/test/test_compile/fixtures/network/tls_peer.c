@@ -42,10 +42,16 @@ enum { SLOW_READ_MILLISECONDS = 40, SLOW_BUFFER = 1 << 16 };
 enum { STOP_AFTER_BYTES = 1000000 };
 
 /* The kinds of server, in the order of the ports that the client is given. */
-enum { PLAIN, TRUSTED, LOOPBACK6, WRONG_NAME, EXPIRED, STRANGER, SLOW, DRIPPED, SILENT, RSA, CHAINED, ENCIPHERS, THIEF, BREAKS, PORTS };
+enum {
+    PLAIN, TRUSTED, LOOPBACK6, WRONG_NAME, EXPIRED, STRANGER, SLOW, DRIPPED, SILENT, RSA, CHAINED, ENCIPHERS, THIEF, BREAKS,
+    /* Serves as TRUSTED does, for the clients that leave in their own time, at a deadline or a cancel: on a busy machine some
+     * leave before they judge it, or before their handshake finishes. */
+    ABANDONED,
+    PORTS
+};
 static const char *const NAMES[PORTS] = {"plain", "trusted", "loopback6", "wrong name", "expired", "stranger", "slow", "dripped",
-    "silent", "rsa", "chained", "enciphers", "thief", "breaks"};
-/* What each shows. trusting.h knows "test root", and takes its time over "slow". */
+    "silent", "rsa", "chained", "enciphers", "thief", "breaks", "abandoned"};
+/* What each shows. trusting.h knows "test root", takes its time over "slow", and counts no judging of "slow" or "abandoned". */
 #define LOCAL_NAMES {"localhost", "127.0.0.1", "::1"}
 static const struct tls_certificate CERTIFICATES[PORTS] = {
     [TRUSTED] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
@@ -61,7 +67,8 @@ static const struct tls_certificate CERTIFICATES[PORTS] = {
     [CHAINED] = {"chained", "an authority", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
     [ENCIPHERS] = {"enciphers", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, TLS_ENCIPHERS, 0, LOCAL_NAMES, -1, 90},
     [THIEF] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
-    [BREAKS] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90}};
+    [BREAKS] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
+    [ABANDONED] = {"abandoned", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90}};
 
 /* No alert has this number, and closing has 0. */
 enum { NO_ALERT = -1 };
@@ -427,8 +434,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Whether a handshake with ABANDONED finished depends on how busy the machine is, so it has no line. */
     for (int port = TRUSTED; port < PORTS; port++) {
-        if (ports[port].connections == 0) continue;
+        if (port == ABANDONED || ports[port].connections == 0) continue;
         if (ports[port].finished > 0) {
             printf("%s: handshakes finished\n", NAMES[port]);
             continue;
