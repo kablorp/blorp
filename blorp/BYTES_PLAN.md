@@ -673,6 +673,29 @@ T.
   public function, the README's module table taken from main plus a `binary`
   row, and `byte_of` using `wrapped_to_uint8`.
 
+## Native List slice results
+
+The native slice follow-up, built in three landings on 2026-12-18: the
+primitive, a seed that hosts it, then the library's switch to it.
+- **The primitive, `7257b3dfc`:** `list.slice` clamps both bounds, returns
+  `[]` for an empty range, and otherwise copies the kept slots with one
+  `memcpy` and one acquire each. Production +79 −11 lines, inside the
+  60–80 estimate; tests +86 −7. `self-compile-cost <before> <primitive>
+  --rounds 3 --stage2`: fixed-input and stage-2 allocations +0 with
+  identical C at both stages, instructions within ±0.16% under load, and
+  own-source allocations +0.086%, the added compiler source. The constant
+  oracle's run-time allocations rose from 241 to 257, its four new rows' own
+  work.
+- **The rotation:** `bootstrap.env` from `blorp-seed-5f21337a4db2` to
+  `blorp-seed-7257b3dfca82`. All three seeds emit compiler C `f1f9e2b4…`.
+  The Linux pair comes from `scripts/land release` (seed-arm64 647 s,
+  seed-amd64 1,336 s). `aarch64-apple-darwin` was qualified here with
+  `scripts/blorp-seed-qualify`: 392 fixtures identical under A and B, and
+  strict accounting of 19,528,115 allocations, all released. Its first run
+  failed in the platform e2e suites on the HTTPS judgings count alone (41
+  for 43), likely because a pool helper can take two judgings within its
+  300 ms idle time; the rerun passed.
+
 ## Decisions
 
 **Keith, 2026-12-02:** "Accept all six": B1 to B6 as recommended. B6's two
