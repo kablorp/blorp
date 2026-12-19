@@ -6,7 +6,7 @@ documentation.
 ---
 import:
     bool: and, not, or
-    files/entry: entry_kind
+    files/entry: EntryKind(Directory), entry_kind
     files/read: ReadError, read_text
     json: Json(Null, Boolean, Number, Text, Array, Object), integer, render
     list: repeat
@@ -56,7 +56,7 @@ import:
         WrittenName,
         diagnostic,
         singleton_diagnostic
-    ./links: has_scheme, markdown_links
+    ./links: has_scheme, is_heading, markdown_links
 
 
 record DocRequest {
@@ -84,12 +84,13 @@ DOC_HELP: String =
     |  url.to_url                          one of its declarations
     |  ./src/orders/pricing                your module; ./src/orders/pricing.brp also works
     |  ./src/orders/pricing.final_price    one of your declarations
-    |  ./src/orders                        your folder, for --check and --undocumented
+    |  ./src/orders                        your folder: its README.md, then its modules
     |
     |With no NAME it lists the modules of the library and packages, and --json
-    |shows them whole; --check and --undocumented read the current directory, as
-    |blorp format does. It reads each module on its own, so a program that does not
-    |type-check still has documentation.
+    |shows them whole; `blorp doc ./` shows your folder. --check and
+    |--undocumented read the current directory, as blorp format does. It reads
+    |each module on its own, so a program that does not type-check still has
+    |documentation.
     |
     |options:
     |  --private                 include private declarations
@@ -199,7 +200,7 @@ private pure func own_module(
         Err(
             error_message(
                 "`${written}` names no module",
-                "name a module's file, such as ./src/main.brp"
+                "name a module or a folder, such as ./src/main or ./src"
             )
         )
     else:
@@ -259,6 +260,14 @@ private pure func import_spelling(contents: ParsedModuleContents, request: Parse
         LibraryImport: path
         RelativeImport(0): "./${path}"
         RelativeImport(parents): "${repeat("../", parents).join("")}${path}"
+
+
+-- A folder as `blorp doc` shows it: its name, as a NAME writes it, and its
+-- README, if it has one.
+record DocumentedFolder {
+    name: String,
+    page: Option[String]
+}
 
 
 -- The declaration an import names: a function, a constant or a type, or the
@@ -340,19 +349,76 @@ private pure func module_page(module: DocumentedModule, sections: List[String]) 
         .join("\n\n")
 
 
--- Each module with the first paragraph of its text, on one line.
-pure func library_listing(modules: List[DocumentedModule]) -> String:
-    entries = modules.map(pure func(module: DocumentedModule) -> String:
-        match module.documentation.module_text:
-            Some(text):
-                "- `${module.name}`: ${text.split("\n\n").get_or(0, "").split("\n").join(" ")}"
-            None:
-                "- `${module.name}`"
+-- One line of a listing: a name, and the first paragraph of its text.
+private pure func listing_entry(name: String, summary: Option[String]) -> String:
+    match summary:
+        Some(text): "- `${name}`: ${text}"
+        None: "- `${name}`"
+
+
+-- A module's entry in a listing.
+private pure func module_entry(module: DocumentedModule) -> String:
+    summary = module.documentation.module_text.map(
+        pure func(text: String) -> String: text
+            .split("\n\n")
+            .get_or(0, "")
+            .split("\n")
+            .join(" ")
     )
 
+    listing_entry(module.name, summary)
+
+
+-- Each module with the first paragraph of its text, on one line.
+pure func library_listing(modules: List[DocumentedModule]) -> String:
     ["# The standard library and packages", ""]
-        .concat(entries)
+        .concat(modules.map(module_entry))
         .join("\n")
+
+
+-- What a README says first: its first paragraph, after the headings at its
+-- top, on one line.
+private pure func page_summary(page: String) -> Option[String]:
+    var lines: List[String] = []
+
+    for line in page.split("\n"):
+        trimmed = line.trim()
+
+        if or(trimmed.is_empty(), line.is_heading()):
+            if not(lines.is_empty()):
+                break
+        else:
+            lines = lines.append(trimmed)
+
+    if lines.is_empty():
+        None
+    else:
+        Some(lines.join(" "))
+
+
+-- A folder's README, then each of its modules and its subfolders, whose names
+-- end in `/`, with the first paragraph of its text.
+pure func folder_page(
+    folder: DocumentedFolder,
+    modules: List[DocumentedModule],
+    folders: List[DocumentedFolder]
+) -> String:
+    entries = modules
+        .map(module_entry)
+        .concat(
+            folders.map(
+                pure func(below: DocumentedFolder) -> String: listing_entry(
+                    "${below.name}/",
+                    below.page.and_then(page_summary)
+                )
+            )
+        )
+
+    readme = folder.page.get_or("")
+
+    ["# ${folder.name}", readme.trim(), entries.join("\n")]
+        .filter(pure func(section: String) -> Bool: not(section.is_empty()))
+        .join("\n\n")
 
 
 -- The name an import writes for a library file at `relative` below the
@@ -475,8 +541,17 @@ pure func module_json(
     Ok(Object(fields))
 
 
-pure func documentation_json(modules: List[Json]) -> String:
-    render(Object({ "version" => Number(integer(JSON_VERSION)), "modules" => Array(modules) }))
+-- A folder as --json shows it, its README whole.
+pure func folder_json(folder: DocumentedFolder) -> Json:
+    Object({ "name" => Text(folder.name), "documentation" => folder.page.text_or_null() })
+
+
+pure func documentation_json(folders: List[Json], modules: List[Json]) -> String:
+    version: Json = Number(integer(JSON_VERSION))
+
+    render(
+        Object({ "version" => version, "folders" => Array(folders), "modules" => Array(modules) })
+    )
 
 
 -- What a link's destination points at. Module files are named as imports
@@ -661,6 +736,19 @@ private pure func embedded_modules(
     modules
 
 
+-- `path`, which a walk from `root` reached, without `root` and the separator
+-- after it. Once normalized, only `/` ends in a separator.
+pure func below_root(path: String, root: String) -> String:
+    start = if root.ends_with("/"):
+        root
+    else:
+        "${root}/"
+
+    path
+        .strip_prefix(start)
+        .get_or(path)
+
+
 private pure func is_source(path: Path) -> Bool:
     path
         .source_stem()
@@ -702,11 +790,7 @@ private func directory_modules(
     var modules: List[LibraryModule] = []
 
     for path in walk.files:
-        -- The walk joins each name to `root`, so its path starts with it.
-        relative = path
-            .to_string()
-            .strip_prefix("${root}/")
-            .get_or(path.to_string())
+        relative = below_root("${path}", "${root}")
 
         match (import_name(relative), path.read_text()):
             (Some(name), Ok(text)):
@@ -784,14 +868,136 @@ private func printed(page: Result[String, String]) -> Int:
             EXIT_USAGE
 
 
-private func exists(written: String) -> Bool:
+-- What is at `written` here, if anything can be seen there.
+private func entry_at(written: String) -> Option[EntryKind]:
     match written.to_path():
         Ok(path):
             match entry_kind(path):
-                Ok(Some(_)): True
-                _: False
+                Ok(found): found
+                Err(_): None
         Err(_):
+            None
+
+
+private func exists(written: String) -> Bool:
+    written
+        .entry_at()
+        .is_some()
+
+
+-- Whether `written` names a folder of yours here: it ends in `/`, or a folder
+-- is there and no module of that name, which a listing names without `/`.
+-- `written/.` names what a link at `written` names, so a link is followed, as
+-- a walk follows its root.
+private func is_own_folder(written: String) -> Bool:
+    match (written.is_own(), "${written}/.".entry_at()):
+        (True, Some(Directory)):
+            or(written.ends_with("/"), not("${written}.${SOURCE_EXTENSION}".exists()))
+        _:
             False
+
+
+-- The text read from `path`, or the status after saying why it cannot be read.
+private func text_at(path: Path) -> Result[String, Int]:
+    match path.read_text():
+        Ok(text): Ok(text)
+        Err(error): Err(could_not_read("${path}", error))
+
+
+-- Your folder, read: its README, its modules, the subfolders with a module or
+-- a README below them, and the status after saying what could not be read or
+-- parsed.
+private record OwnFolder {
+    folder: DocumentedFolder,
+    modules: List[DocumentedModule],
+    folders: List[DocumentedFolder],
+    status: Int
+}
+
+
+-- Your folder at `written`, read, or the status after saying why it cannot
+-- be. Only its own files and its subfolders' READMEs are read. Each name below
+-- it starts with `written`, without a separator that ends it.
+private func own_folder(request: DocRequest, written: String) -> Result[OwnFolder, Int]:
+    prefix = written
+        .strip_suffix("/")
+        .get_or(written)
+
+    root ?= written
+        .path_argument()
+        .map(normalize)
+        .or_usage()
+
+    wanted = pure func(path: Path) -> Bool: or(path.is_source(), path.is_folder_page())
+    walk ?= walk_sources([root], [], wanted).or_usage()
+    var status = walk.report_unreadable()
+    var page: Option[String] = None
+    var modules: List[DocumentedModule] = []
+    var folders: List[DocumentedFolder] = []
+
+    for path in walk.files:
+        relative = below_root("${path}", "${root}")
+        parts = relative.split("/")
+
+        if parts.length() == 1:
+            match (path.text_at(), path.is_folder_page()):
+                (Ok(text), True):
+                    page = Some(text)
+                (Ok(text), False):
+                    stem = relative
+                        .strip_suffix(".${SOURCE_EXTENSION}")
+                        .get_or(relative)
+
+                    named: NamedModule = {
+                        name = "${prefix}/${stem}",
+                        path = path.to_string(),
+                        text = text,
+                        declaration = None
+                    }
+
+                    match request.documented_for(named):
+                        Ok(module): modules = modules.append(module)
+                        Err(failed): status = status.max(failed)
+                (Err(failed), _):
+                    status = status.max(failed)
+        else:
+            -- The walk visits a folder's files together, so a subfolder seen
+            -- before is the last one.
+            below = "${prefix}/${parts.get_or(0, "")}"
+
+            seen = match folders.last():
+                Some(last): last.name == below
+                None: False
+
+            if not(seen):
+                folders = folders.append({ name = below, page = None })
+
+            if and(parts.length() == 2, path.is_folder_page()):
+                match path.text_at():
+                    Ok(text):
+                        folders = folders
+                            .take(folders.length() - 1)
+                            .append({ name = below, page = Some(text) })
+                    Err(failed):
+                        status = status.max(failed)
+
+    Ok({
+        folder = { name = written, page = page },
+        modules = modules,
+        folders = folders,
+        status = status
+    })
+
+
+-- Prints the page of your folder at `written`, and gives the status after
+-- saying what could not be read or parsed.
+private func show_folder(request: DocRequest, written: String) -> Int:
+    match request.own_folder(written):
+        Err(status):
+            status
+        Ok(read):
+            print(folder_page(read.folder, read.modules, read.folders))
+            read.status
 
 
 -- Whether `written`, or its source file, names something in this directory.
@@ -1046,6 +1252,8 @@ private func show_name(request: DocRequest, library: List[LibraryModule], writte
     if own_path_here:
         match request.check_below(written):
             Ok(status) | Err(status): status
+    else if written.is_own_folder():
+        request.show_folder(written)
     else:
         match library.named_module(written):
             Ok(named): request.show_module(named)
@@ -1075,15 +1283,32 @@ private func print_json(request: DocRequest, library: List[LibraryModule]) -> In
     else:
         request.names
 
+    var folders: List[Json] = []
     var modules: List[Json] = []
     var status = 0
 
     for written in written_names:
-        match request.named_json(library, written):
-            Ok(module): modules = modules.append(module)
-            Err(failed): status = status.max(failed)
+        if written.is_own_folder():
+            match request.own_folder(written):
+                Ok(read):
+                    listed = [read.folder].concat(read.folders)
+                    folders = folders.concat(listed.map(folder_json))
+                    status = status.max(read.status)
 
-    print(documentation_json(modules))
+                    for module in read.modules:
+                        shown = module.module_json(None, request.with_private)
+
+                        match shown.or_usage():
+                            Ok(whole): modules = modules.append(whole)
+                            Err(unshown): status = status.max(unshown)
+                Err(failed):
+                    status = status.max(failed)
+        else:
+            match request.named_json(library, written):
+                Ok(module): modules = modules.append(module)
+                Err(failed): status = status.max(failed)
+
+    print(documentation_json(folders, modules))
     status
 
 

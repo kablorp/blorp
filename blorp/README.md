@@ -219,6 +219,7 @@ then optionally `.` and a declaration:
 blorp/build/blorp doc                                   # each library and package module, with its first paragraph
 blorp/build/blorp doc url                               # a library module: its text, then each public declaration
 blorp/build/blorp doc url.to_url                        # one declaration
+blorp/build/blorp doc ./src/orders                      # your folder: its README.md, then its modules and subfolders
 blorp/build/blorp doc ./src/orders/pricing              # your module; ./src/orders/pricing.brp also works
 blorp/build/blorp doc --private ./src/orders/pricing    # with its private declarations
 blorp/build/blorp doc --check ./src                     # blocks and links below src/ that point nowhere
@@ -234,6 +235,15 @@ members are documented. Without `--private`, a union leaves out the variants
 other modules cannot see. A library name that is not there names the modules
 that declare it (`blorp doc parse_int` suggests `blorp doc string.parse_int`),
 and a path written without `./` is shown with it.
+
+A folder's page is its `README.md` as written, then each module in it and each
+subfolder with a module or a README below it, a subfolder with `/` after its
+name, each with the first paragraph of its text. A subfolder's text is its
+README, whose first paragraph comes after the `#` headings at its top. `blorp
+doc ./` shows the current directory's page. A path names a folder when it ends
+in `/`, or when a folder is there and no module of that name, so each entry
+names what it lists; a link to a folder is followed, as `blorp format` follows
+a root.
 
 `--check` reports each block that describes nothing, with help that names the
 declaration when only blank lines separate them, the likeliest slip.
@@ -260,7 +270,9 @@ directory, as `blorp format` does.
 
 `--json` prints one document holding each NAME's module, or with no NAME every
 library and package module. A declaration NAME gives its module with only that
-declaration, so two declarations of one module give it twice. `--private` adds
+declaration, so two declarations of one module give it twice. A folder NAME
+gives what its page shows: the folder and each subfolder it lists under
+`folders`, each with its README whole or `null`, and its modules whole. `--private` adds
 private declarations, and `--json` cannot go with `--check` or `--undocumented`.
 A NAME that fails is reported on stderr and the document holds the others, so
 a tool checks the status too:
@@ -268,6 +280,7 @@ a tool checks the status too:
 ```json
 {
   "version": 1,
+  "folders": [],
   "modules": [
     {
       "name": "./src/orders/pricing",

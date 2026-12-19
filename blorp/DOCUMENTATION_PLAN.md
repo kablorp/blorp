@@ -5,8 +5,9 @@ Keith's choices. Landing 1 landed as `ff965b13f` on 2026-12-17 (see "Landing 1
 results"), and landing 2 as `4e760dc76` the same day (see "Landing 2
 results"). Landings 3 and 4 landed on 2026-12-18 (see "Landing 3 results"
 and "Landing 4 results"). Landing 5 is split: 5a, the link finder and
-checked links, landed on 2026-12-18 (see "Landing 5a results"), and 5b,
-folder pages, is next.
+checked links, landed on 2026-12-18 (see "Landing 5a results"), and so did
+5b, folder pages (see "Landing 5b results"). Every landing in the table has
+landed; the later ones wait for a need.
 
 ## Problem
 
@@ -211,7 +212,13 @@ Parses `text` as an RFC 3986 URI (section 3), [...]
 
 A module shows its text, then each public declaration in written order. A
 folder shows its `README.md`, then each module and subfolder with its text's
-first paragraph. Several modules: `blorp doc ./src/orders/*.brp`.
+first paragraph. A subfolder is listed, with `/` after its name, when a module
+or a README lies below it; its text is its README, whose first paragraph comes
+after the `#` headings at its top. A path names a folder when it ends in `/`,
+or when a folder is there and no module of that name, so each entry of a
+listing names what it lists. A link to a folder is followed, as `blorp format`
+follows a root. Several
+modules: `blorp doc ./src/orders/*.brp`.
 
 A library name that is not there exits 2, as an unknown command does
 (`blorp help nope`), with help naming the likely meaning:
@@ -323,9 +330,11 @@ finder rather than a full Markdown parser (see "Landing 5 growth audit").
 The same facts as the text, and each module's imports, from parsing alone, in
 one document on one line. With no NAME it holds every library and package
 module whole; a declaration NAME keeps its module with that declaration only.
-`--check` or `--undocumented` beside it is a usage error. `folders` comes with
-folder names in landing 5. A module has no `path`: your module's name is its
-path without `.brp`, and a library module has no file of yours.
+`--check` or `--undocumented` beside it is a usage error. A folder NAME adds
+the facts of its page: the folder and each subfolder its page lists to
+`folders`, each with its README whole or `null`, and its modules whole to
+`modules`. A module has no `path`: your module's name is its path without
+`.brp`, and a library module has no file of yours.
 
 ```json
 {
@@ -534,7 +543,7 @@ changes there; the cost limits still hold.
 | 3 | `--check`, `--undocumented`, and settled 11 | 190 (was 150); landed 189 |
 | 4 | `--json` | 205 (was 150); landed 201 |
 | 5a | The link finder, and `--check` of links in blocks and READMEs | 1,400 (finder 1,155, Keith, 2026-12-18); landed 1,388 |
-| 5b | Folder pages, and `folders` in the JSON | set before it starts |
+| 5b | Folder pages, and `folders` in the JSON | 233 (was 220, Keith, 2026-12-18); landed 233 |
 
 Later, when needed: analysis facts in the JSON, checked examples, HTML.
 
@@ -596,7 +605,10 @@ blorp/scripts/self-compile-cost a88134b29 HEAD --rounds 3
 - [x] Landing 4: `blorp doc --json url` is valid JSON with the shape above.
 - [x] Landing 5a: a fixture README with a link to a renamed function exits 1
       under `--check`, naming the link's line and column.
-- [ ] Every landing: line ceiling met, cost within the limits above.
+- [x] Landing 5b: `blorp doc ./` in a folder with a README, a module and a
+      subfolder with its own README prints the README, then the module and
+      the subfolder, each with its first paragraph.
+- [x] Every landing: line ceiling met, cost within the limits above.
 
 ## Handback
 
@@ -933,6 +945,64 @@ Landed on 2026-12-18, built on top of `46b07e411`.
   runs here (`tls_test.c:762`: the code was neither a timeout nor the
   answer). This landing changes no runtime code, and that code has not
   changed since `00d6b24be`.
+
+## Landing 5b results
+
+Landed on 2026-12-18, built on top of `4c0a5b8d1`. Keith raised its ceiling
+from 220 to 233 on reading the growth audit below.
+
+- **What it does.** A NAME that is your folder shows its page: `#` and the
+  name as written, the README trimmed, then each module and each subfolder
+  with a module or a README below it, the subfolder with `/` after its name,
+  each with the first paragraph of its text. A subfolder's text is its
+  README, after the `#` headings at its top. A path names a folder when it
+  ends in `/`, or when a folder is there and no module of that name, so a
+  listing's entries name what they list; a link to a folder is followed.
+  `--json` always has `folders`; a folder NAME adds the folder and the
+  subfolders its page lists, each with its README whole or `null`, and its
+  modules whole.
+- **Tests.** `test_doc_command.brp` 19 (a folder page, a folder's JSON, a
+  walked path below its root, `/` included), `test_links.brp` 5,
+  `test_documentation.brp` 16, `test_dependencies.brp` 15
+  (`blorp/build/scratch/suites-review-l5b.log` in the worktree). A CLI case
+  shows a folder by its absolute path and as `./` from inside it, a module
+  beside a folder of its name, that folder with `/`, a link to a folder,
+  and `--json` of a folder without a README. Oracle: with every line that
+  starts with `#` taken as a heading, a folder's JSON without its README,
+  and subfolder READMEs never read, exactly the two component tests and the
+  CLI case failed (`oracle-l5b.log`, `oracle-e2e-l5b.log`; the `--json` CLI
+  case failed there too, since it did not yet expect `"folders":[]`). The
+  review saw the code before its fixes show the folder for `./pricing`
+  beside `pricing.brp`, and fail on a link to a folder, which the CLI case
+  now covers. `make -C blorp test-e2e-platform` on the review's fixes: 1025
+  passed, none failed (`e2e-platform-review-l5b.log`).
+- **Growth audit.** The first build was 291 lines against the 220
+  estimate. These cuts kept the behaviour: modules are documented as the
+  folder is read, names come from the folder as written rather than from
+  two naming helpers, the page is a filtered list of sections, and
+  `text_at`, `is_heading` and `documentation_json` are shorter. That gave
+  224. The review's fixes add 9: one rule for a path below a walk's root
+  (a root of `/` named every file a subfolder), following a link, and a
+  module keeping its name beside a folder.
+- **Review** (code reviewer, 2026-12-18): no blocker; 3 should-fix, 4 minor
+  and 2 nits. Applied: a root of `/`; the module-or-folder rule, which first
+  let a folder hide a module of its name; and links to folders. Left: setext
+  headings and HTML at a README's top are not skipped (the README says `#`
+  headings); a module that does not parse, or a README that cannot be read,
+  is left out with status 1 and no test; the subfolder bookkeeping relies on
+  the walk keeping a folder's files together, as a comment says;
+  `own_folder` is about 70 lines; `get_or(0, "")` after `split`; and a
+  failed `lstat` reads as nothing there, as `exists` did.
+- **Cost** (`blorp/scripts/self-compile-cost 4c0a5b8d1 922d76c6b --rounds
+  3`, on the final source, macOS arm64 (Apple M4), samples in the
+  worktree's `blorp/build/self-compile-cost/4c0a5b8d1-922d76c6b/`):
+  fixed-input allocations 19,822,329 and peak heap 272,115,874 bytes, both
+  +0.0000%, instructions -0.12% (median of 3; -0.10% before the review's
+  fixes), C identical (`7c314a3ab2f6d555`); own source allocations +0.20%,
+  peak heap +0.16%, instructions -0.11%.
+- **Lines: 233 net against 233** (was 220): `doc_command.brp` +225,
+  `links.brp` +8;
+  tests +122.
 
 ## Reviews
 

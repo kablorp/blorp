@@ -22,8 +22,11 @@ done.
     Landing 5 is split. 5a, checked links, landed on 2026-12-18 in 1,388
     lines against 1,400: a link finder that reads Markdown as CommonMark
     does, HTML included (Keith's choice), and `--check` of links in blocks
-    and in each folder's README.
-  - **Next:** landing 5b, folder pages.
+    and in each folder's README. 5b, folder pages (`blorp doc ./` shows a
+    folder's README, then its modules and subfolders), landed on 2026-12-18
+    in 233 lines, against a ceiling Keith raised from 220 to 233.
+  - **Next:** none planned. Analysis facts in the JSON, checked examples
+    and HTML wait for a need.
 
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
