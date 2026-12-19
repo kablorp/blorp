@@ -1,0 +1,1535 @@
+import:
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/check: check, check_errors, checked_functions
+    ../../../../src/common/analysis/check/declarations: validate_declarations
+    ../../../../src/common/analysis/check/errors as errors
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/receiver_clashes: admit_receivers
+    ../../../../src/common/analysis/check/render: render_failure, render_check_error
+    ../../../../src/common/analysis/check/traits: accepted_traits
+    ../../../../src/common/analysis/ids: inventory_traits
+    ../../../../src/common/analysis/namespace/namespace: Namespace, build_namespace
+    ../../../../src/common/syntax/source: module_id, module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(Int64Format),
+        Diagnostic,
+        DiagnosticKind(ProgramProblem),
+        DiagnosticNote(PreviousDeclaration, NoteLines, CompetingDeclarations, Declaration),
+        Span,
+        diagnostic,
+        COMPILER_SPAN
+    ../../../support/input as input_helpers: prepare_signatures
+    ../../../support/module_input: ModuleInput, parse_modules, parse_modules_with_prelude
+
+
+private MEASURE: String =
+    |pure func measure(value: Int) -> Int:
+    |    value
+    |
+
+
+private OBSERVE: String =
+    |trait Observe:
+    |    pure func observe(value: Self) -> Int
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |
+
+
+private EMPTY_MAIN: String =
+    |func main() -> Int:
+    |    0
+    |
+
+
+private RECEIVER_MAIN: String =
+    |func main() -> Int:
+    |    7.measure()
+    |
+
+
+private ZERO: String =
+    |pure func zero() -> Int:
+    |    0
+    |
+
+
+private FOO: String =
+    |union Foo:
+    |    Only
+    |
+
+
+private UNKNOWN_HELP: String = "declare the function locally or import it by name; type selections enable receiver calls only"
+
+
+private NO_METHOD_HELP: String = "use a value of a declared receiver type, or import a function accepting this type"
+
+
+private ZERO_HELP: String = "call zero() directly, or choose a function with one parameter"
+
+
+private FAMILY_HELP: String = "rename the free function, or import one declaration through a module alias"
+
+
+private OBSERVE_FAMILY_MESSAGE: String = "`observe` is a method of the trait `Observe`, so no free function can share its name"
+
+
+private OVERLAP_HELP: String = "rename one of them, or change a first parameter so that no value fits both receivers, Int and Int"
+
+
+private pure func site(module: Int, prefix: String, marked: String) -> Span:
+    {
+        source = module_source(module_id(module).get_or(ROOT_MODULE_ID)),
+        start = prefix.byte_length(),
+        end = prefix.byte_length() + (marked.byte_length())
+    }
+
+
+private pure func rejects(parsed: Result[ParsedProgram, Diagnostic], expected: Diagnostic) -> Bool:
+    match parsed:
+        Err(_):
+            False
+        Ok(program):
+            match check(program):
+                Ok(_):
+                    False
+                Err(failure):
+                    actual = render_failure(failure).first
+
+                    (actual.message == expected.message)
+                        .and(actual.help == expected.help)
+                        .and(actual.span == expected.span)
+                        .and(actual.note == expected.note)
+                        .and(check_errors(failure).first.span == expected.span)
+                        .and(check_errors(failure).remaining.is_empty())
+                        .and(render_failure(failure).remaining.is_empty())
+
+
+-- The checked functions and lambdas of a program that parses and checks.
+private pure func checked_rows(
+    parsed: Result[ParsedProgram, Diagnostic]
+) -> Option[model.CheckedFunctions]:
+    match parsed:
+        Err(_):
+            None
+        Ok(input):
+            match check(input):
+                Err(_): None
+                Ok(program): Some(checked_functions(program))
+
+
+-- Whether `calls` select, in order, the functions numbered `expected`.
+private pure func select_in_order(
+    calls: List[model.CheckedCall],
+    rows: model.CheckedFunctions,
+    expected: List[Int]
+) -> Bool:
+    var matches = calls.length() == expected.length()
+    var position: Int = 0
+
+    for call in calls:
+        selected = match (call.target, expected.get(position)):
+            (model.UserFunction(id, _), Some(ordinal)):
+                match rows.functions.get(ordinal):
+                    Some(declaration): id == declaration.id
+                    None: False
+            _:
+                False
+
+        matches = matches.and(selected)
+        position = position + 1
+
+    matches
+
+
+private pure func calls_are(
+    parsed: Result[ParsedProgram, Diagnostic],
+    caller: Int,
+    expected: List[Int]
+) -> Bool:
+    match checked_rows(parsed):
+        None:
+            False
+        Some(rows):
+            match rows.functions.get(caller):
+                None: False
+                Some(function): model.function_calls(function).select_in_order(rows, expected)
+
+
+-- The same for the calls inside the lambdas that the function numbered
+-- `caller` declares.
+private pure func lambda_calls_are(
+    parsed: Result[ParsedProgram, Diagnostic],
+    caller: Int,
+    expected: List[Int]
+) -> Bool:
+    match checked_rows(parsed):
+        None:
+            False
+        Some(rows):
+            match rows.functions.get(caller):
+                None:
+                    False
+                Some(function):
+                    var calls: List[model.CheckedCall] = []
+
+                    for lambda in rows.lambdas:
+                        if lambda.root == model.FunctionRoot(function.id):
+                            calls = calls.concat(model.lambda_calls(lambda))
+
+                    calls.select_in_order(rows, expected)
+
+
+private pure func ordinary(source: String, targets: List[Int]) -> Result[ParsedProgram, Diagnostic]:
+    parse_modules([{ source = source, targets = targets }, { source = MEASURE, targets = [] }])
+
+
+private pure func missing(prefix: String, name: String, suffix: String, targets: List[Int]) -> Bool:
+    rejects(ordinary(prefix + name + suffix, targets), {
+        span = site(0, prefix, name),
+        kind = ProgramProblem,
+        note = None,
+        message = "no method ${name} for Int is in scope",
+        help = NO_METHOD_HELP
+    })
+
+
+private pure func trait_target_is_selected() -> Bool:
+    root: String =
+        |import:
+        |    ./provider: Int methods
+        |func main() -> Int:
+        |    7.observe()
+        |
+
+    match parse_modules([{ source = root, targets = [1] }, { source = OBSERVE, targets = [] }]):
+        Err(_):
+            False
+        Ok(parsed):
+            match (inventory_traits(parsed_contents(parsed).declarations), check(parsed)):
+                ([owner], Ok(program)):
+                    match (owner.methods, checked_functions(program).functions.get(0)):
+                        ([method], Some(main)):
+                            match model.function_calls(main):
+                                [call]:
+                                    match call.target:
+                                        model.TraitMethod(accepted):
+                                            (model.method_identity(accepted) == method.id).and(
+                                                (
+                                                    model.method_receiver(accepted)
+                                                    == model.IntegerType(Int64Format)
+                                                )
+                                            )
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+
+
+private RECEIVER_LIBRARY: String =
+    |import:
+    |    ./types: Foo
+    |pure func measure(value: Foo) -> Foo:
+    |    value
+    |
+
+
+private RECEIVER_PRELUDE: String =
+    |import:
+    |    _base: Int, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    |    ./types: Foo(Only)
+    |    ./left: Foo methods
+    |
+
+
+private pure func prelude(root: String, targets: List[Int]) -> Result[ParsedProgram, Diagnostic]:
+    parse_modules_with_prelude(
+        [
+            { source = root, targets = targets },
+            { source = FOO, targets = [] },
+            { source = RECEIVER_LIBRARY, targets = [1] },
+            { source = RECEIVER_LIBRARY, targets = [1] }
+        ],
+        1,
+        { source = RECEIVER_PRELUDE, targets = [4, 1, 2] }
+    )
+
+
+private pure func overlap(
+    inputs: List[ModuleInput],
+    primary: Span,
+    left: Int,
+    right: Int,
+    first_import: Span
+) -> Bool:
+    rejects(parse_modules(inputs), {
+        span = primary,
+        message = "two functions named measure can accept the same receiver",
+        help = OVERLAP_HELP,
+        kind = ProgramProblem,
+        note = Some(
+            NoteLines([
+                {
+                    span = site(right, "pure func ", "measure"),
+                    text = "receiver Int is declared here"
+                },
+                {
+                    span = site(left, "pure func ", "measure"),
+                    text = "receiver Int is declared here"
+                },
+                { span = first_import, text = "receiver Int is imported here" }
+            ])
+        )
+    })
+
+
+-- Observe on Foo in a library module, so the test's prelude can select its Foo
+-- methods: only the prelude may name the base.
+private OBSERVE_FOO: String =
+    |import:
+    |    ./types: Foo
+    |trait Observe:
+    |    pure func observe(value: Self) -> Foo
+    |implements Observe for Foo:
+    |    pure func observe(value: Self) -> Foo:
+    |        value
+    |
+
+
+-- One module that implements one trait for two receivers, Int and Float, so
+-- selecting both receivers' methods from it offers the same family twice. Two
+-- modules cannot offer one trait's family: an implementation must be in the
+-- trait's module or the receiver's, and Int and Float are declared in `_base`.
+private SHARED_OBSERVE: String =
+    |trait Observe:
+    |    pure func observe(value: Self) -> Int
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |implements Observe for Float:
+    |    pure func observe(value: Self) -> Int:
+    |        0
+    |
+
+
+private OBSERVE_IMPLEMENTATION: String =
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |
+
+
+private OBSERVE_LEFT_FOO: String =
+    |import:
+    |    ./types: Foo
+    |trait Observe:
+    |    pure func observe(value: Self) -> Int
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |
+
+
+private pure func family_trait(name: String, methods: List[String]) -> String:
+    var declared = "trait ${name}:\n"
+    var implemented = "implements ${name} for Int:\n"
+
+    for method in methods:
+        declared = declared + "    pure func ${method}(value: Self) -> Int\n"
+        implemented = implemented + "    pure func ${method}(value: Self) -> Int:\n        value\n"
+
+    declared + implemented
+
+
+-- Real predecessor products; only the dependency-row inventory handed to the
+-- admission boundary is malformed. Each test names its own invariant case.
+private pure func malformed_modules(duplicate: Bool) -> Result[Bool, Diagnostic]:
+    program ?= parse_modules([{ source = EMPTY_MAIN, targets = [] }])
+    parsed = parsed_contents(program)
+
+    namespace: Namespace ?= match build_namespace(program):
+        Ok(accepted):
+            Ok(accepted)
+        Err(_):
+            Err(
+                diagnostic(
+                    COMPILER_SPAN,
+                    "receiver test namespace setup failed",
+                    "fix the test input"
+                )
+            )
+
+    declared ?= validate_declarations(parsed, namespace).map_err(
+        pure func(error) -> Diagnostic: render_check_error(program, error)
+    )
+
+    declarations = declared.declarations
+
+    prepared ?= prepare_signatures(program, namespace).map_err(
+        pure func(error) -> Diagnostic: render_check_error(program, error)
+    )
+
+    availability ?= input_helpers.accepted_traits(program, namespace, prepared, declarations).map_err(
+        pure func(error) -> Diagnostic: render_check_error(program, error)
+    )
+
+    match parsed.dependency_order.get(0):
+        None:
+            Ok(False)
+        Some(first):
+            rows = if duplicate:
+                [first, first]
+            else:
+                []
+
+            span = if duplicate:
+                first.end
+            else:
+                COMPILER_SPAN
+
+            match admit_receivers(
+                namespace,
+                prepared.signatures.functions,
+                parsed.modules.length(),
+                rows,
+                parsed.implicit_sources,
+                accepted_traits(availability)
+            ):
+                Ok(_):
+                    Ok(False)
+                Err(error):
+                    actual = render_check_error(program, error)
+
+                    match error.kind:
+                        errors.InternalInvariant(errors.InvalidReceiverScope):
+                            Ok(
+                                (error.span == span)
+                                    .and(actual.span == span)
+                                    .and(actual.message == "invalid admitted receiver scope")
+                                    .and(
+                                        (
+                                            actual.help
+                                            == "report this compiler error with the input program"
+                                        )
+                                    )
+                                    .and(actual.note.is_none())
+                            )
+                        _:
+                            Ok(False)
+
+
+private pure func test_missing_module_rows_fail_admission_as_an_invariant() -> Bool:
+    match malformed_modules(False):
+        Ok(matches): matches
+        Err(_): False
+
+
+private pure func test_duplicate_module_rows_fail_admission_as_an_invariant() -> Bool:
+    match malformed_modules(True):
+        Ok(matches): matches
+        Err(_): False
+
+
+-- A constructor name is capitalized and a method name is not, so `7.Payload()`
+-- is a parse error before the checker sees a constructor in method position.
+private pure func test_a_capitalized_method_name_is_rejected_by_the_parser() -> Bool:
+    prefix =
+        |union Token:
+        |    Payload(Int)
+        |func main() -> Int:
+        |    7.
+
+    match ordinary(prefix + "Payload()\n", []):
+        Err(error):
+            (error.message == "fields and methods are lower_snake_case")
+                .and(error.help == "write `payload`")
+                .and(error.span == site(0, prefix, "Payload"))
+        Ok(_):
+            False
+
+
+-- `map` takes its result's element type from its lambda, whose body is checked
+-- only after the receiver call that follows `map` is chosen.
+private MAP: String =
+    |pure func map(values: List[t], transform: pure (t) -> u) -> List[u]:
+    |    []
+    |
+
+
+private LIST_JOIN: String =
+    |pure func join(values: List[String], separator: String) -> String:
+    |    separator
+    |
+
+
+private FOO_JOIN: String =
+    |import:
+    |    ./types: Foo
+    |pure func join(base: Foo, child: Foo) -> Foo:
+    |    base
+    |
+
+
+private INT_JOIN: String =
+    |pure func join(left: Int, right: Int) -> Int:
+    |    left
+    |
+
+
+private STRING_DESCRIBE: String =
+    |pure func describe(values: List[String]) -> Int:
+    |    0
+    |
+
+
+private INT_DESCRIBE: String =
+    |pure func describe(values: List[Int]) -> Int:
+    |    0
+    |
+
+
+private MAPPED: String =
+    |    values
+    |        .map(pure func(value: String): value)
+    |        .
+
+
+-- A type whose module declares its methods too. Selecting the type brings them
+-- in; a module that selects only `empty_table` has none of them in scope, as
+-- `path: to_path` brings in no Path methods.
+private TABLE: String =
+    |union Table:
+    |    Rows(List[Int])
+    |pure func empty_table() -> Table:
+    |    Rows([])
+    |pure func map(table: Table, transform: pure (Int) -> u) -> List[u]:
+    |    []
+    |pure func keys(table: Table) -> List[Int]:
+    |    []
+    |
+
+
+-- The caller reaches Table only through `find`, whose module writes the path to
+-- Table's module.
+private FIND_KEYS: String =
+    |import:
+    |    ./lookup: find
+    |pure func first_keys() -> List[Int]:
+    |    find().
+
+
+pure test "missing module rows fail admission as an invariant":
+    assert test_missing_module_rows_fail_admission_as_an_invariant()
+
+
+pure test "duplicate module rows fail admission as an invariant":
+    assert test_duplicate_module_rows_fail_admission_as_an_invariant()
+
+
+pure test "ordinary local name resolves without a trait family":
+    assert calls_are(ordinary(MEASURE + RECEIVER_MAIN, []), 1, [0])
+
+
+pure test "ordinary explicit selection resolves without a method import":
+    source: String =
+        |import:
+        |    ./ops: measure
+        |func main() -> Int:
+        |    7.measure()
+        |
+
+    assert calls_are(ordinary(source, [1]), 0, [1])
+
+
+pure test "named selection admits a bare generic receiver":
+    root: String =
+        |import:
+        |    ./ops: identity
+        |func main() -> Int:
+        |    7.identity()
+        |
+
+    provider: String =
+        |pure func identity(value: element) -> element:
+        |    value
+        |
+
+    assert calls_are(
+        parse_modules([{ source = root, targets = [1] }, { source = provider, targets = [] }]),
+        0,
+        [1]
+    )
+
+
+pure test "duplicate method and named routes preserve one identity":
+    source: String =
+        |import:
+        |    ./ops: Int methods, measure
+        |func main() -> Int:
+        |    7.measure()
+        |
+
+    assert calls_are(ordinary(source, [1]), 0, [1])
+
+
+pure test "missing name is a semantic lookup miss":
+    assert missing("func main() -> Int:\n    7.", "absent", "()\n", [])
+
+
+pure test "a capitalized method name is rejected by the parser":
+    assert test_a_capitalized_method_name_is_rejected_by_the_parser()
+
+
+pure test "zero-parameter local function remains an arity rejection":
+    prefix =
+        |pure func zero() -> Int:
+        |    0
+        |func main() -> Int:
+        |    7.
+
+    assert rejects(ordinary(prefix + "zero()\n", []), {
+        span = site(0, prefix, "zero"),
+        kind = ProgramProblem,
+        note = None,
+        message = "function takes no arguments",
+        help = ZERO_HELP
+    })
+
+
+pure test "zero-parameter named import remains an arity rejection":
+    prefix =
+        |import:
+        |    ./ops: zero
+        |func main() -> Int:
+        |    7.
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "zero()\n", targets = [1] },
+            { source = ZERO, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "zero"),
+            kind = ProgramProblem,
+            note = None,
+            message = "function takes no arguments",
+            help = ZERO_HELP
+        }
+    )
+
+
+pure test "method-only import excludes zero-parameter provider":
+    prefix =
+        |import:
+        |    ./ops: Int methods
+        |func main() -> Int:
+        |    7.
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "zero()\n", targets = [1] },
+            { source = ZERO, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "zero"),
+            kind = ProgramProblem,
+            note = None,
+            message = "no method zero for Int is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+pure test "private provider is excluded from method import":
+    prefix =
+        |import:
+        |    ./ops: Int methods
+        |func main() -> Int:
+        |    7.
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "measure()\n", targets = [1] },
+            { source = "private " + MEASURE, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "measure"),
+            kind = ProgramProblem,
+            note = None,
+            message = "no method measure for Int is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+pure test "private local receiver remains available":
+    assert calls_are(ordinary("private " + MEASURE + RECEIVER_MAIN, []), 1, [0])
+
+
+pure test "public provider publishes the accepted method identity":
+    assert trait_target_is_selected()
+
+
+pure test "prelude receiver reuse and local additions keep their identities":
+    root =
+        |import:
+        |    ./left: Foo methods
+        |pure func local(value: Foo) -> Int:
+        |    1
+        |func main() -> Int:
+        |    first = Only.measure()
+        |    first.local()
+        |
+
+    assert calls_are(prelude(root, [2]), 1, [2, 0])
+
+
+pure test "inherited method prefix resolves without a root import":
+    root: String =
+        |func main() -> Int:
+        |    unused = Only.measure()
+        |    0
+        |
+
+    assert calls_are(prelude(root, []), 0, [1])
+
+
+pure test "repeated calls retain their own occurrence spans":
+    prefix =
+        |import:
+        |    ./ops: measure
+        |func main() -> Int:
+        |    first = 7.measure()
+        |    8.
+
+    assert rejects(ordinary(prefix + "measure(9)\n", [1]), {
+        span = site(0, prefix, "measure"),
+        kind = ProgramProblem,
+        note = None,
+        message = "function requires one argument",
+        help = "pass one expression of the declared parameter type"
+    })
+
+
+-- An integer literal receiver is Int, never a value any receiver admits: with
+-- String's `describe` imported first, `7`, a call whose only source of T is its
+-- literals, and a lambda parameter whose T only a literal gives all select Int's.
+-- Functions are numbered across modules: the root's five, then String's
+-- `describe`, then Int's. `piped` calls `describe` inside its second lambda.
+pure test "a literal receiver selects the Int method over the String one":
+    root: String =
+        |import:
+        |    ./texts: String methods
+        |    ./numbers: Int methods
+        |pure func same(first: t, second: t) -> t:
+        |    first
+        |pure func pipe(seed: t, use: pure (t) -> Int) -> Int:
+        |    use(seed)
+        |pure func paired() -> Int:
+        |    same(7, 8).describe()
+        |pure func piped() -> Int:
+        |    pipe(7, pure func(value): value.describe())
+        |func main() -> Int:
+        |    7.describe()
+        |
+
+    texts: String =
+        |pure func describe(value: String) -> Int:
+        |    0
+        |
+
+    numbers: String =
+        |pure func describe(value: Int) -> Int:
+        |    value
+        |
+
+    parsed = parse_modules([
+        { source = root, targets = [1, 2] },
+        { source = texts, targets = [] },
+        { source = numbers, targets = [] }
+    ])
+
+    assert calls_are(parsed, 4, [6])
+        .and(calls_are(parsed, 2, [0, 6]))
+        .and(calls_are(parsed, 3, [1]))
+        .and(lambda_calls_are(parsed, 3, [6]))
+
+
+pure test "unused overlaps keep the first qualifying duplicate import anchor":
+    root =
+        |import:
+        |    ./left: Int methods, measure
+        |    ./right: Int methods
+        |func main() -> Int:
+        |    0
+        |
+
+    assert overlap(
+        [
+            { source = root, targets = [1, 2] },
+            { source = MEASURE, targets = [] },
+            { source = MEASURE, targets = [] }
+        ],
+        site(0, "import:\n    ./left: Int methods, measure\n    ./right: ", "Int"),
+        1,
+        2,
+        site(0, "import:\n    ./left: Int methods, ", "measure")
+    )
+
+
+pure test "new receiver checks the inherited prelude subset":
+    root: String =
+        |import:
+        |    ./right: Foo methods
+        |func main() -> Int:
+        |    0
+        |
+
+    declaration = "import:\n    ./types: Foo\npure func "
+
+    assert rejects(prelude(root, [3]), {
+        span = site(0, "import:\n    ./right: ", "Foo"),
+        message = "two functions named measure can accept the same receiver",
+        help = "rename one of them, or change a first parameter so that no value fits both receivers, Foo and Foo",
+        kind = ProgramProblem,
+        note = Some(
+            NoteLines([
+                { span = site(3, declaration, "measure"), text = "receiver Foo is declared here" },
+                { span = site(2, declaration, "measure"), text = "receiver Foo is declared here" },
+                {
+                    span = site(
+                        5,
+                        "import:\n    _base: Int, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)\n    ./types: Foo(Only)\n    ./left: ",
+                        "Foo"
+                    ),
+                    text = "receiver Foo is imported here"
+                }
+            ])
+        )
+    })
+
+
+pure test "unused different method families conflict":
+    root: String =
+        |import:
+        |    ./left: Int methods
+        |    ./right: Int methods
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = root, targets = [1, 2] },
+            { source = OBSERVE, targets = [] },
+            { source = OBSERVE, targets = [] }
+        ]),
+        {
+            span = site(0, "import:\n    ./left: Int methods\n    ./right: ", "Int"),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(PreviousDeclaration(site(0, "import:\n    ./left: ", "Int")))
+        }
+    )
+
+
+-- The same family offered for two receivers is one family, so only the third
+-- selection, which brings a different trait's `observe`, conflicts. The note
+-- names the first selection, the one that first held the family.
+pure test "a repeated family then a different one conflicts at the third selection":
+    imports =
+        |import:
+        |    ./shared: Int methods, Float methods
+        |    ./other: Int methods
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = imports + EMPTY_MAIN, targets = [1, 2] },
+            { source = SHARED_OBSERVE, targets = [] },
+            { source = OBSERVE, targets = [] }
+        ]),
+        {
+            span = site(
+                0,
+                "import:\n    ./shared: Int methods, Float methods\n    ./other: ",
+                "Int"
+            ),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(PreviousDeclaration(site(0, "import:\n    ./shared: ", "Int")))
+        }
+    )
+
+
+-- A trait the module declares holds the name before any import is folded, so
+-- an imported family of the same name conflicts with it.
+pure test "an own family conflicts with an imported family":
+    prefix = "import:\n    ./family: Int methods\ntrait Observe:\n    pure func "
+
+    root = prefix + ("observe(value: Self) -> Int\n" + OBSERVE_IMPLEMENTATION + EMPTY_MAIN)
+
+    assert rejects(
+        parse_modules([{ source = root, targets = [1] }, { source = OBSERVE, targets = [] }]),
+        {
+            span = site(0, prefix, "observe"),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(PreviousDeclaration(site(0, "import:\n    ./family: ", "Int")))
+        }
+    )
+
+
+-- `./left` implements Observe for Int only, so selecting its Foo methods
+-- offers no family and the free `observe` stays a free function.
+pure test "a provider of another receiver offers no family":
+    root: String =
+        |import:
+        |    ./types: Foo(Only)
+        |    ./left: Foo methods
+        |pure func observe(value: Foo) -> Int:
+        |    1
+        |func main() -> Int:
+        |    Only.observe()
+        |
+
+    assert calls_are(
+        parse_modules([
+            { source = root, targets = [1, 2] },
+            { source = FOO, targets = [] },
+            { source = OBSERVE_LEFT_FOO, targets = [1] }
+        ]),
+        1,
+        [0]
+    )
+
+
+-- `alpha` is listed first (`./decl` names it) but is offered last; `beta` is
+-- offered first. Both names conflict, and the error is the first name's.
+pure test "two conflicts in one module report the first listed name":
+    imports =
+        |import:
+        |    ./decl: Int methods
+        |    ./quiet: Int methods
+        |    ./wide: Int methods
+        |    ./extra: Int methods
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = imports + EMPTY_MAIN, targets = [1, 2, 3, 4] },
+            { source = "trait Decl:\n    pure func alpha(value: Self) -> Int\n", targets = [] },
+            { source = family_trait("Quiet", ["beta"]), targets = [] },
+            { source = family_trait("Wide", ["alpha", "beta"]), targets = [] },
+            { source = family_trait("Extra", ["alpha"]), targets = [] }
+        ]),
+        {
+            span = site(
+                0,
+                "import:\n    ./decl: Int methods\n    ./quiet: Int methods\n    ./wide: Int methods\n    ./extra: ",
+                "Int"
+            ),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(
+                PreviousDeclaration(
+                    site(
+                        0,
+                        "import:\n    ./decl: Int methods\n    ./quiet: Int methods\n    ./wide: ",
+                        "Int"
+                    )
+                )
+            )
+        }
+    )
+
+
+pure test "local overlap precedes an import-only overlapping name":
+    imports: String =
+        |import:
+        |    ./left: Int methods
+        |    ./right: Int methods
+        |
+
+    local: String =
+        |pure func local(value: Int) -> Int:
+        |    value
+        |
+
+    root = imports + local + EMPTY_MAIN
+
+    assert rejects(
+        parse_modules([
+            { source = root, targets = [1, 2] },
+            { source = MEASURE + local, targets = [] },
+            { source = MEASURE, targets = [] }
+        ]),
+        {
+            span = site(0, "import:\n    ./left: ", "Int"),
+            message = "two functions named local can accept the same receiver",
+            help = OVERLAP_HELP,
+            kind = ProgramProblem,
+            note = Some(
+                NoteLines([
+                    {
+                        span = site(1, MEASURE + "pure func ", "local"),
+                        text = "receiver Int is declared here"
+                    },
+                    {
+                        span = site(0, imports + "pure func ", "local"),
+                        text = "receiver Int is declared here"
+                    }
+                ])
+            )
+        }
+    )
+
+
+pure test "unused family conflict precedes overlap within its module":
+    prefix =
+        |import:
+        |    ./left: Int methods
+        |    ./right: Int methods
+        |    ./family: Int methods
+        |pure func${" "}
+
+    root = prefix + ("observe(value: Int) -> Int:\n    value\nfunc main() -> Int:\n    0\n")
+
+    assert rejects(
+        parse_modules([
+            { source = root, targets = [1, 2, 3] },
+            { source = MEASURE, targets = [] },
+            { source = MEASURE, targets = [] },
+            { source = OBSERVE, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "observe"),
+            message = OBSERVE_FAMILY_MESSAGE,
+            help = FAMILY_HELP,
+            kind = ProgramProblem,
+            note = Some(
+                PreviousDeclaration(
+                    site(
+                        0,
+                        "import:\n    ./left: Int methods\n    ./right: Int methods\n    ./family: ",
+                        "Int"
+                    )
+                )
+            )
+        }
+    )
+
+
+-- A family the prelude brings was never written in the user's module, so the
+-- note shows the trait's method rather than the prelude's import, and the help
+-- offers the trait rather than a module alias.
+pure test "an inherited family conflict names the trait and its method":
+    root: String =
+        |pure func observe(value: Foo) -> Foo:
+        |    value
+        |func main() -> Int:
+        |    0
+        |
+
+    inherited = parse_modules_with_prelude(
+        [
+            { source = root, targets = [] },
+            { source = FOO, targets = [] },
+            { source = OBSERVE_FOO, targets = [1] }
+        ],
+        1,
+        {
+            source = "import:\n    _base: Int\n    ./types: Foo(Only)\n    ./family: Foo methods\n",
+            targets = [3, 1, 2]
+        }
+    )
+
+    assert rejects(inherited, {
+        span = site(0, "pure func ", "observe"),
+        message = OBSERVE_FAMILY_MESSAGE,
+        help = "rename this function, or define observe inside implements Observe for its type",
+        kind = ProgramProblem,
+        note = Some(
+            Declaration(
+                site(2, "import:\n    ./types: Foo\ntrait Observe:\n    pure func ", "observe")
+            )
+        )
+    })
+
+
+-- The reverse: a trait in the user's module meets a free function the prelude
+-- brings. The user can rename only the trait method, so the help says so and
+-- the note shows the function's declaration.
+pure test "an inherited function conflict asks to rename the trait method":
+    root: String =
+        |trait Observe:
+        |    pure func observe(value: Self) -> Foo
+        |func main() -> Int:
+        |    0
+        |
+
+    helpers: String =
+        |import:
+        |    ./types: Foo
+        |pure func observe(value: Foo) -> Foo:
+        |    value
+        |
+
+    inherited = parse_modules_with_prelude(
+        [
+            { source = root, targets = [] },
+            { source = FOO, targets = [] },
+            { source = helpers, targets = [1] }
+        ],
+        1,
+        {
+            source = "import:\n    _base: Int\n    ./types: Foo(Only)\n    ./helpers: Foo methods\n",
+            targets = [3, 1, 2]
+        }
+    )
+
+    assert rejects(inherited, {
+        span = site(0, "trait Observe:\n    pure func ", "observe"),
+        message = OBSERVE_FAMILY_MESSAGE,
+        help = "`observe` is also a function in the prelude; rename the trait method",
+        kind = ProgramProblem,
+        note = Some(Declaration(site(2, "import:\n    ./types: Foo\npure func ", "observe")))
+    })
+
+
+pure test "earliest dependency module precedes a later family conflict":
+    -- Module 2 is visited before module 1. Its overlap must precede module 1's
+    -- family conflict; checking every family's scope first changes this error.
+    root =
+        |import:
+        |    ./early as early
+        |    ./late as late
+        |func main() -> Int:
+        |    0
+        |
+
+    early =
+        |import:
+        |    ./left: Int methods
+        |    ./right: Int methods
+        |
+
+    late =
+        |import:
+        |    ./family: Int methods
+        |pure func observe(value: Int) -> Int:
+        |    value
+        |
+
+    assert overlap(
+        [
+            { source = root, targets = [2, 1] },
+            { source = late, targets = [5] },
+            { source = early, targets = [3, 4] },
+            { source = MEASURE, targets = [] },
+            { source = MEASURE, targets = [] },
+            { source = OBSERVE, targets = [] }
+        ],
+        site(2, "import:\n    ./left: Int methods\n    ./right: ", "Int"),
+        3,
+        4,
+        site(2, "import:\n    ./left: ", "Int")
+    )
+
+
+-- The receiver is a List whose element type is still unknown, which only the
+-- List[String] join can accept, so that join is chosen before the lambda is.
+pure test "a receiver still being inferred selects its one fitting function":
+    root =
+        |import:
+        |    ./map: List methods
+        |    ./list_join: List methods
+        |    ./types: Foo
+        |    ./foo_join: Foo methods
+        |pure func message(values: List[String]) -> String:
+        |
+
+    assert calls_are(
+        parse_modules([
+            { source = root + MAPPED + "join(\",\")\n" + EMPTY_MAIN, targets = [1, 2, 3, 4] },
+            { source = MAP, targets = [] },
+            { source = LIST_JOIN, targets = [] },
+            { source = FOO, targets = [] },
+            { source = FOO_JOIN, targets = [3] }
+        ]),
+        0,
+        [2, 3]
+    )
+
+
+-- Neither join accepts a List of any element type, so no later inference can
+-- choose one.
+pure test "a receiver still being inferred can fit no function":
+    imports =
+        |import:
+        |    ./map: List methods
+        |    ./types: Foo
+        |    ./foo_join: Foo methods
+        |    ./int_join: Int methods
+        |
+
+    prefix = imports + "pure func message(values: List[String]) -> Int:\n" + MAPPED
+    foo_import = "import:\n    ./map: List methods\n    ./types: Foo\n    ./foo_join: "
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "join(1)\n" + EMPTY_MAIN, targets = [1, 2, 3, 4] },
+            { source = MAP, targets = [] },
+            { source = FOO, targets = [] },
+            { source = FOO_JOIN, targets = [2] },
+            { source = INT_JOIN, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "join"),
+            kind = ProgramProblem,
+            note = Some(
+                NoteLines([
+                    {
+                        span = site(0, prefix, "join"),
+                        text = "List[u] has methods in scope: message, map"
+                    },
+                    {
+                        span = site(3, "import:\n    ./types: Foo\npure func ", "join"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(0, foo_import, "Foo"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(4, "pure func ", "join"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(0, foo_import + "Foo methods\n    ./int_join: ", "Int"),
+                        text = "candidate declaration or import here"
+                    }
+                ])
+            ),
+            message = "no method join for List[u] is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+-- Both functions accept a List, and only the lambda's unchecked result would
+-- say which; the call names both rather than an inference failure inside `map`.
+pure test "a receiver still being inferred that fits two functions needs a type":
+    imports =
+        |import:
+        |    ./map: List methods
+        |    ./strings: List methods
+        |    ./numbers: List methods
+        |
+
+    prefix = imports + "pure func message(values: List[String]) -> Int:\n" + MAPPED
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "describe()\n" + EMPTY_MAIN, targets = [1, 2, 3] },
+            { source = MAP, targets = [] },
+            { source = STRING_DESCRIBE, targets = [] },
+            { source = INT_DESCRIBE, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "describe"),
+            kind = ProgramProblem,
+            note = Some(
+                CompetingDeclarations([
+                    site(2, "pure func ", "describe"),
+                    site(0, "import:\n    ./map: List methods\n    ./strings: ", "List"),
+                    site(3, "pure func ", "describe"),
+                    site(
+                        0,
+                        "import:\n    ./map: List methods\n    ./strings: List methods\n    ./numbers: ",
+                        "List"
+                    )
+                ])
+            ),
+            message = "method receiver needs an explicit type",
+            help = "bind the receiver to a local with a declared type, or call a uniquely imported function directly"
+        }
+    )
+
+
+-- The annotated lambda result solves `map`'s element type before `.describe`
+-- is chosen, so the solution, not an open variable, decides the receiver.
+pure test "a receiver variable already solved selects by its solution":
+    root =
+        |import:
+        |    ./map: List methods
+        |    ./strings: List methods
+        |    ./numbers: List methods
+        |pure func message(values: List[String]) -> Int:
+        |    values
+        |        .map(pure func(value: String) -> String: value)
+        |        .describe()
+        |
+
+    assert calls_are(
+        parse_modules([
+            { source = root + EMPTY_MAIN, targets = [1, 2, 3] },
+            { source = MAP, targets = [] },
+            { source = STRING_DESCRIBE, targets = [] },
+            { source = INT_DESCRIBE, targets = [] }
+        ]),
+        0,
+        [2, 3]
+    )
+
+
+-- The caller's own type parameter is rigid, not a variable to solve: whatever
+-- `count` is called with, List[Element] fits neither function.
+pure test "a caller's type parameter stays rigid in receiver selection":
+    imports =
+        |import:
+        |    ./strings: List methods
+        |    ./numbers: List methods
+        |
+
+    prefix = imports + "pure func count(values: List[element]) -> Int:\n    values."
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "describe()\n" + EMPTY_MAIN, targets = [1, 2] },
+            { source = STRING_DESCRIBE, targets = [] },
+            { source = INT_DESCRIBE, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "describe"),
+            kind = ProgramProblem,
+            note = Some(
+                NoteLines([
+                    {
+                        span = site(0, prefix, "describe"),
+                        text = "List[element] has methods in scope: count"
+                    },
+                    {
+                        span = site(1, "pure func ", "describe"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(0, "import:\n    ./strings: ", "List"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(2, "pure func ", "describe"),
+                        text = "candidate declaration or import here"
+                    },
+                    {
+                        span = site(
+                            0,
+                            "import:\n    ./strings: List methods\n    ./numbers: ",
+                            "List"
+                        ),
+                        text = "candidate declaration or import here"
+                    }
+                ])
+            ),
+            message = "no method describe for List[element] is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+-- `map` reaches only the List function, so the call names it alone; its first
+-- parameter cannot take a Table. The call is rejected at `map` before the
+-- lambda is checked, whose constructor would otherwise lack an expected type.
+-- The caller's own library path to Table's module names its methods import.
+pure test "a receiver only another type's function accepts names the import":
+    prefix =
+        |import:
+        |    ./lists: List methods
+        |    table: empty_table
+        |union Shape:
+        |    Round(Int)
+        |pure func wrap() -> List[Shape]:
+        |    empty_table().
+
+    assert rejects(
+        parse_modules([
+            {
+                source = prefix + "map(pure func(number: Int): Round(number))\n" + EMPTY_MAIN,
+                targets = [1, 2]
+            },
+            { source = MAP, targets = [] },
+            { source = TABLE, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "map"),
+            kind = ProgramProblem,
+            note = Some(
+                CompetingDeclarations([
+                    site(1, "pure func ", "map"),
+                    site(0, "import:\n    ./lists: ", "List")
+                ])
+            ),
+            message = "no method map for Table is in scope",
+            help = "import table: Table methods"
+        }
+    )
+
+
+-- List's `append` is a runtime operation rather than a declared call, and its
+-- first parameter must still fit: a Shape receiver is rejected at `append`,
+-- before its argument is checked against the List's element.
+pure test "a runtime operation reached alone must fit its receiver":
+    prefix =
+        |import:
+        |    ./lists: List methods
+        |union Shape:
+        |    Round(Int)
+        |pure func unit() -> Shape:
+        |    Round(1)
+        |pure func grown() -> List[Shape]:
+        |    unit().
+
+    append =
+        |pure func append(values: List[element], value: element) -> List[element]:
+        |    builtin("list.append")
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "append(Round(2))\n" + EMPTY_MAIN, targets = [1] },
+            { source = append, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "append"),
+            kind = ProgramProblem,
+            note = Some(
+                CompetingDeclarations([
+                    site(1, "pure func ", "append"),
+                    site(0, "import:\n    ./lists: ", "List")
+                ])
+            ),
+            message = "no method append for Shape is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+-- No function named `keys` is in scope at all, so the call waits for its
+-- receiver's type. Only `./lookup` writes a path to Table's module, a library
+-- path, which names that module from the caller too.
+pure test "a receiver call no function reaches names the import":
+    lookup =
+        |import:
+        |    table: Table, empty_table
+        |pure func find() -> Table:
+        |    empty_table()
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = FIND_KEYS + "keys()\n" + EMPTY_MAIN, targets = [1] },
+            { source = lookup, targets = [2] },
+            { source = TABLE, targets = [] }
+        ]),
+        {
+            span = site(0, FIND_KEYS, "keys"),
+            kind = ProgramProblem,
+            note = None,
+            message = "no method keys for Table is in scope",
+            help = "import table: Table methods"
+        }
+    )
+
+
+-- The caller already imports the module that declares `perimeter`, by name,
+-- so its own path for that module names the methods import.
+pure test "a receiver call names the methods import of a module the caller imports":
+    prefix =
+        |import:
+        |    ./shapes: unit
+        |func main() -> Int:
+        |    unit().
+
+    shapes =
+        |union Shape:
+        |    Square(Int)
+        |pure func unit() -> Shape:
+        |    Square(1)
+        |pure func perimeter(shape: Shape) -> Int:
+        |    4
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "perimeter()\n", targets = [1] },
+            { source = shapes, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "perimeter"),
+            kind = ProgramProblem,
+            note = None,
+            message = "no method perimeter for Shape is in scope",
+            help = "import ./shapes: Shape methods"
+        }
+    )
+
+
+-- Only `./lookup` writes a path to Table's module, relative to itself, which
+-- does not name that module from the caller.
+pure test "a relative path another module writes is not offered as the import":
+    lookup =
+        |import:
+        |    ./tables: Table, empty_table
+        |pure func find() -> Table:
+        |    empty_table()
+        |
+
+    assert rejects(
+        parse_modules([
+            { source = FIND_KEYS + "keys()\n" + EMPTY_MAIN, targets = [1] },
+            { source = lookup, targets = [2] },
+            { source = TABLE, targets = [] }
+        ]),
+        {
+            span = site(0, FIND_KEYS, "keys"),
+            kind = ProgramProblem,
+            note = None,
+            message = "no method keys for Table is in scope",
+            help = NO_METHOD_HELP
+        }
+    )
+
+
+-- `Only` takes its union from an expected type, which only a function's first
+-- parameter could give it, and no function named `absent` is in scope: the
+-- call is an unknown function, not a constructor that lacks a type.
+pure test "a receiver that only a parameter could type reaches no function":
+    prefix =
+        |import:
+        |    ./types: Foo(Only)
+        |func main() -> Int:
+        |    Only.
+
+    assert rejects(
+        parse_modules([
+            { source = prefix + "absent()\n", targets = [1] },
+            { source = FOO, targets = [] }
+        ]),
+        {
+            span = site(0, prefix, "absent"),
+            kind = ProgramProblem,
+            note = None,
+            message = "unknown function",
+            help = UNKNOWN_HELP
+        }
+    )

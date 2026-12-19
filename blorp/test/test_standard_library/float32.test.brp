@@ -1,0 +1,455 @@
+---
+Float32 standard library operations: arithmetic, comparisons, classification,
+math functions, rounding composed with integer clamps, single-rounded Int
+conversions, and exact Float/Float32 bit reinterpretation.
+---
+import:
+    float32: atan2, float32_from_bits
+    float64: PI, float_from_bits
+    int32: INT32_MAX, INT32_MIN
+    int64: INT_MAX, INT_MIN
+    ../../src/common/analysis/check/check: check, checked_functions
+    ../../src/common/analysis/check/model:
+        CheckedCallOperand(ValueOperand),
+        FunctionElaboration(ElaboratedBody, ElaboratedBuiltin),
+        TypeRef(FloatType),
+        function_calls
+    ../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../src/common/analysis/namespace/builtins:
+        RuntimeOperation(FloatBinary, FloatCopySign, FloatToInt, FloatUnary)
+    ../../src/common/syntax/source: label_text
+    ../../src/common/syntax/syntax:
+        FloatBinaryFunction(ArcTangent, Power),
+        FloatFormat(Float32Format),
+        FloatUnaryFunction(
+            Ceiling,
+            Cosine,
+            Floor,
+            NaturalLogarithm,
+            Round,
+            Sine,
+            SquareRoot,
+            Tangent
+        )
+
+
+private pure func infinity32() -> Float32:
+    (1.0e308 * 10.0).to_float32()
+
+
+private pure func nan32() -> Float32:
+    inf = infinity32()
+    inf - inf
+
+
+private pure func is_negative_zero32(value: Float32) -> Bool:
+    (value == 0.0).and(value.to_bits() == -2147483648)
+
+
+private pure func is_positive_zero32(value: Float32) -> Bool:
+    (value == 0.0).and(value.to_bits() == 0)
+
+
+private pure func near32(value: Float32, expected: Float32) -> Bool:
+    difference = value - expected
+    (difference < 1.0e-6).and(difference > -1.0e-6)
+
+
+private ROOT: String = "build/native-float32/main.brp"
+
+
+private func test_float32_stdlib_operations_stay_native() -> Bool:
+    source: String =
+        |import:
+        |    float32: atan2
+        |func main() -> Int:
+        |    x: Float32 = 2.5
+        |    y: Float32 = -1.5
+        |    a = (x ^ 3.0) + x.copysign(y) + y.abs() + x.square_root()
+        |    b = a.sin() + a.cos() + a.tan() + atan2(a, x) + x.log()
+        |    b.truncate() + b.floor() + b.ceiling() + b.round()
+        |
+
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages,
+            [{ path = ROOT, contents = source }],
+            None
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match check(loaded.program):
+                    Err(_):
+                        False
+                    Ok(checked):
+                        var native_builtins: Int = 0
+                        var native_wrappers: Int = 0
+
+                        for function in checked_functions(checked).functions:
+                            label = function.label.label_text()
+
+                            match function.elaboration:
+                                ElaboratedBuiltin(operation, _):
+                                    matched: Bool = match (label, operation):
+                                        ("float32.power", FloatBinary(Float32Format, Power)):
+                                            True
+                                        ("float32.copysign", FloatCopySign(Float32Format)):
+                                            True
+                                        ("float32.square_root", FloatUnary(Float32Format, SquareRoot)):
+                                            True
+                                        ("float32.truncate", FloatToInt(Float32Format)):
+                                            True
+                                        ("float32.floor_float32", FloatUnary(Float32Format, Floor)):
+                                            True
+                                        ("float32.ceiling_float32", FloatUnary(Float32Format, Ceiling)):
+                                            True
+                                        ("float32.round_float32", FloatUnary(Float32Format, Round)):
+                                            True
+                                        ("float32.sin", FloatUnary(Float32Format, Sine)):
+                                            True
+                                        ("float32.cos", FloatUnary(Float32Format, Cosine)):
+                                            True
+                                        ("float32.tan", FloatUnary(Float32Format, Tangent)):
+                                            True
+                                        ("float32.atan2", FloatBinary(Float32Format, ArcTangent)):
+                                            True
+                                        ("float32.log", FloatUnary(Float32Format, NaturalLogarithm)):
+                                            True
+                                        _:
+                                            False
+
+                                    if matched:
+                                        native_builtins = native_builtins + 1
+                                ElaboratedBody(body):
+                                    is_wrapper = (label == "float32.abs")
+                                        .or(label == "float32.floor")
+                                        .or(label == "float32.ceiling")
+                                        .or(label == "float32.round")
+
+                                    if is_wrapper:
+                                        calls = function.function_calls()
+
+                                        all_bindings_float32 = body.bindings.all(
+                                            pure func(binding) -> Bool: (
+                                                binding.value_type
+                                                == FloatType(Float32Format)
+                                            )
+                                        )
+
+                                        all_calls_float32 = calls.all(pure func(call) -> Bool:
+                                            call.operands.all(pure func(operand) -> Bool:
+                                                match operand:
+                                                    ValueOperand(value):
+                                                        value.value_type == FloatType(Float32Format)
+                                                    _:
+                                                        False
+                                            )
+                                        )
+
+                                        stays_native = (calls.length() > 0)
+                                            .and(all_bindings_float32)
+                                            .and(all_calls_float32)
+
+                                        if stays_native:
+                                            native_wrappers = native_wrappers + 1
+                                _:
+                                    void
+
+                        (native_builtins == 12).and(native_wrappers == 4)
+
+
+pure test "Float32 arithmetic, printing and order":
+    tenth: Float32 = 0.1
+    third: Float32 = 1.0 / 3.0
+    big: Float32 = 16777216.0
+    zero: Float32 = 0.0
+    one: Float32 = 1.0
+    nan = nan32()
+
+    assert (tenth.to_string() == "0.1")
+        .and(third.to_string() == "0.33333334")
+        .and((-zero).to_string() == "-0")
+        .and(big + 1.0 == 16777216.0)
+        .and(big + 2.0 == 16777218.0)
+        .and(one / zero == 0.0)
+        .and(one % zero == 0.0)
+        .and(is_negative_zero32(-zero))
+        .and((nan == nan).not())
+        .and(nan != nan)
+        .and((nan < one).not())
+        .and((nan <= nan).not())
+        .and((nan >= nan).not())
+        .and(max(tenth, one) == one)
+        .and(min(tenth, one) == tenth)
+
+
+pure test "Float32 classification, copysign and abs":
+    zero: Float32 = 0.0
+    neg_zero: Float32 = -0.0
+    neg: Float32 = -3.5
+    pos: Float32 = 3.5
+    inf = infinity32()
+    nan = nan32()
+    neg_nan = float32_from_bits(-4194304)
+
+    assert nan
+        .is_nan()
+        .and(
+            pos
+                .is_nan()
+                .not()
+        )
+        .and(pos.is_finite())
+        .and(
+            inf
+                .is_finite()
+                .not()
+        )
+        .and(
+            nan
+                .is_finite()
+                .not()
+        )
+        .and(is_positive_zero32(neg_zero.abs()))
+        .and(neg.abs() == pos)
+        .and((-inf).abs() == inf)
+        .and(
+            nan
+                .abs()
+                .is_nan()
+        )
+        .and(
+            neg_nan
+                .abs()
+                .is_nan()
+        )
+        .and(pos.copysign(-1.0) == neg)
+        .and(neg.copysign(1.0) == pos)
+        .and(neg.copysign(nan) == pos)
+        .and(neg.copysign(neg_nan) == pos)
+        .and(is_negative_zero32(zero.copysign(-1.0)))
+        .and(is_positive_zero32(neg_zero.copysign(1.0)))
+        .and(is_positive_zero32(neg_zero.copysign(neg_nan)))
+
+
+pure test "Float32 math functions and power":
+    four: Float32 = 4.0
+    two: Float32 = 2.0
+    neg_eight: Float32 = -8.0
+    zero: Float32 = 0.0
+    neg_zero: Float32 = -0.0
+    one: Float32 = 1.0
+    pi32 = PI.to_float32()
+    half_pi = (PI / 2.0).to_float32()
+
+    assert (four.square_root() == 2.0)
+        .and(two.square_root() == 1.4142135)
+        .and(is_negative_zero32(neg_zero.square_root()))
+        .and(
+            (0.0 - one)
+                .square_root()
+                .is_nan()
+        )
+        .and(is_positive_zero32(zero.sin()))
+        .and(is_negative_zero32(neg_zero.sin()))
+        .and(zero.cos() == 1.0)
+        .and(is_positive_zero32(zero.tan()))
+        .and(is_negative_zero32(neg_zero.tan()))
+        .and(near32(half_pi.sin(), 1.0))
+        .and(near32(pi32.cos(), -1.0))
+        .and(
+            near32(
+                (PI / 4.0)
+                    .to_float32()
+                    .tan(),
+                1.0
+            )
+        )
+        .and(is_positive_zero32(atan2(zero, one)))
+        -- PI.to_float32() rounds up above pi, while native atan2f(0.0f, -1.0f) can return <= pi by 1 ULP on arm64/libm.
+        .and(near32(atan2(zero, -one), pi32))
+        .and(is_positive_zero32(one.log()))
+        .and(zero.log() == -infinity32())
+        .and(
+            (0.0 - one)
+                .log()
+                .is_nan()
+        )
+        .and(two ^ 10.0 == 1024.0)
+        .and(two ^ -1.0 == 0.5)
+        .and((-two) ^ 3.0 == -8.0)
+        .and(nan32() ^ 0.0 == 1.0)
+        .and(one ^ nan32() == 1.0)
+        .and(zero ^ -one == infinity32())
+        .and((neg_eight ^ (one / 3.0)).is_nan())
+
+
+pure test "Float32 rounding and composed clamps":
+    half: Float32 = 0.5
+    neg_half_unit: Float32 = -0.5
+    pos_half: Float32 = 2.5
+    neg_half: Float32 = -2.5
+    frac: Float32 = 1.9
+    neg_frac: Float32 = -1.9
+    huge: Float32 = 1.0e38
+    inf = infinity32()
+    nan = nan32()
+    neg_nan = float32_from_bits(-4194304)
+    below_max_int = float32_from_bits(1593835519)
+    at_max_int = float32_from_bits(1593835520)
+    at_min_int = float32_from_bits(-553648128)
+    below_min_int = float32_from_bits(-553648127)
+
+    assert (frac.truncate() == 1)
+        .and(neg_frac.truncate() == -1)
+        .and(frac.floor() == 1)
+        .and(neg_frac.floor() == -2)
+        .and(frac.ceiling() == 2)
+        .and(neg_frac.ceiling() == -1)
+        .and(half.truncate() == 0)
+        .and(half.floor() == 0)
+        .and(half.ceiling() == 1)
+        .and(half.round() == 1)
+        .and(neg_half_unit.truncate() == 0)
+        .and(neg_half_unit.floor() == -1)
+        .and(neg_half_unit.ceiling() == 0)
+        .and(neg_half_unit.round() == -1)
+        .and(pos_half.round() == 3)
+        .and(neg_half.round() == -3)
+        .and(nan.truncate() == 0)
+        .and(nan.floor() == 0)
+        .and(nan.ceiling() == 0)
+        .and(nan.round() == 0)
+        .and(neg_nan.truncate() == 0)
+        .and(neg_nan.floor() == 0)
+        .and(neg_nan.ceiling() == 0)
+        .and(neg_nan.round() == 0)
+        .and(below_max_int.truncate() == 9223371487098961920)
+        .and(below_max_int.floor() == 9223371487098961920)
+        .and(below_max_int.ceiling() == 9223371487098961920)
+        .and(below_max_int.round() == 9223371487098961920)
+        .and(at_max_int.truncate() == INT_MAX)
+        .and(at_max_int.floor() == INT_MAX)
+        .and(at_max_int.ceiling() == INT_MAX)
+        .and(at_max_int.round() == INT_MAX)
+        .and(at_min_int.truncate() == INT_MIN)
+        .and(at_min_int.floor() == INT_MIN)
+        .and(at_min_int.ceiling() == INT_MIN)
+        .and(at_min_int.round() == INT_MIN)
+        .and(below_min_int.truncate() == INT_MIN)
+        .and(below_min_int.floor() == INT_MIN)
+        .and(below_min_int.ceiling() == INT_MIN)
+        .and(below_min_int.round() == INT_MIN)
+        .and(inf.truncate() == INT_MAX)
+        .and(inf.floor() == INT_MAX)
+        .and(inf.ceiling() == INT_MAX)
+        .and(inf.round() == INT_MAX)
+        .and((-inf).truncate() == INT_MIN)
+        .and((-inf).floor() == INT_MIN)
+        .and((-inf).ceiling() == INT_MIN)
+        .and((-inf).round() == INT_MIN)
+        .and(huge.truncate() == INT_MAX)
+        .and((-huge).truncate() == INT_MIN)
+        .and(
+            (
+                huge
+                    .round()
+                    .clamped_to_int32()
+                == INT32_MAX
+            )
+        )
+        .and(
+            (
+                (-huge)
+                    .round()
+                    .clamped_to_int32()
+                == INT32_MIN
+            )
+        )
+        .and(
+            (
+                huge
+                    .round()
+                    .clamped_to_uint8()
+                == 255
+            )
+        )
+        .and(
+            (
+                (-huge)
+                    .round()
+                    .clamped_to_uint8()
+                == 0
+            )
+        )
+        .and(
+            (
+                nan
+                    .round()
+                    .clamped_to_int32()
+                == 0
+            )
+        )
+        .and(
+            (
+                nan
+                    .round()
+                    .clamped_to_uint8()
+                == 0
+            )
+        )
+
+
+-- 2^53 + 2^29 + 1 is strictly above the binary32 midpoint 2^53 + 2^29, so
+-- single-rounded to_float32 rounds up to 2^53 + 2^30, whereas to_float() first
+-- rounds to even (the midpoint) and then rounds down to 2^53.
+pure test "Int.to_float32 rounds once":
+    above_midpoint: Int = 9007199791611905
+    single = above_midpoint.to_float32()
+
+    double_rounded = above_midpoint
+        .to_float()
+        .to_float32()
+
+    assert (single == 9007200328482816.0)
+        .and(double_rounded == 9007199254740992.0)
+        .and(single != double_rounded)
+        .and(INT_MAX.to_float32() == 9223372036854775808.0)
+        .and(INT_MIN.to_float32() == -9223372036854775808.0)
+
+
+pure test "Float and Float32 bits round-trip":
+    one: Float = 1.0
+    neg_zero: Float = -0.0
+    one32: Float32 = 1.0
+    neg_zero32: Float32 = -0.0
+    quiet_nan = 9221120237041090561
+    signalling_nan = 9218868437227405313
+    neg_nan = -2251799813685248
+    quiet_nan32 = 2143289345
+    signalling_nan32 = 2139095041
+    neg_nan32 = -4194304
+
+    assert (one.to_bits() == 4607182418800017408)
+        .and(neg_zero.to_bits() == -9223372036854775808)
+        .and(float_from_bits(4607182418800017408) == 1.0)
+        .and(float_from_bits(quiet_nan).to_bits() == quiet_nan)
+        .and(float_from_bits(signalling_nan).to_bits() == signalling_nan)
+        .and(float_from_bits(neg_nan).to_bits() == neg_nan)
+        .and(one32.to_bits() == 1065353216)
+        .and(neg_zero32.to_bits() == -2147483648)
+        .and(float32_from_bits(1065353216) == 1.0)
+        .and(float32_from_bits(4294967296 + 1065353216) == 1.0)
+        .and(float32_from_bits(quiet_nan32).to_bits() == quiet_nan32)
+        .and(float32_from_bits(signalling_nan32).to_bits() == signalling_nan32)
+        .and(float32_from_bits(neg_nan32).to_bits() == neg_nan32)
+
+
+test "Float32 standard-library operations stay native without widening to Float":
+    assert test_float32_stdlib_operations_stay_native()

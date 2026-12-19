@@ -1,0 +1,297 @@
+---
+Unit tests for `non_empty_list`: constructors, conversions, the total queries
+(`length`, `last`, `maximum`, `minimum`), COW building/combining, transforming,
+reducing, sorting, trait laws (`Equatable`, `Orderable` with NaN and coarse
+orders, `Hashable`), value semantics, Void elements, co-import UFCS, CTFE
+constants, and constructor-function interplay.
+---
+import:
+    bytes: Bytes, from_list
+    non_empty_list: NonEmptyList, non_empty_list, to_non_empty_list
+    sorted_list: SortedList, to_sorted_list
+
+
+private CONST_INTS: NonEmptyList[Int] = non_empty_list(1, [2, 3])
+
+private CONST_SINGLE: NonEmptyList[String] = non_empty_list("only", [])
+
+
+private record Task {
+    priority: Int,
+    label: String
+}
+
+
+private pure func task(priority: Int, label: String) -> Task:
+    { priority = priority, label = label }
+
+
+-- Coarse order: compares only priority, so distinct labels tie.
+implements Orderable for Task:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        left.priority < right.priority
+
+
+pure test "constructors and conversions":
+    single = non_empty_list(42, [])
+    built = non_empty_list(1, [2, 3])
+    literal: NonEmptyList[Int] = { head = 1, tail = [2, 3] }
+
+    empty_list: List[Int] = []
+    from_empty = empty_list.to_non_empty_list()
+    from_one = [7].to_non_empty_list()
+    from_many = [1, 2, 3].to_non_empty_list()
+
+    assert (single.head == 42)
+        .and(single.tail.is_empty())
+        .and(single.to_list() == [42])
+        .and(built == literal)
+        .and(built.to_list() == [1, 2, 3])
+        .and(from_empty == None)
+        .and(from_one == Some(non_empty_list(7, [])))
+        .and(from_many == Some(built))
+
+
+pure test "length, last, maximum, and minimum":
+    single = non_empty_list(9, [])
+    xs = non_empty_list(10, [20, 30, 20])
+    unsorted = non_empty_list(3, [7, -2, 7, 5])
+
+    assert (single.length() == 1)
+        .and(xs.length() == 4)
+        .and(single.last() == 9)
+        .and(xs.last() == 20)
+        .and(single.maximum() == 9)
+        .and(single.minimum() == 9)
+        .and(unsorted.maximum() == 7)
+        .and(unsorted.minimum() == -2)
+        .and(non_empty_list("pear", ["apple", "fig"]).maximum() == "pear")
+        .and(non_empty_list("pear", ["apple", "fig"]).minimum() == "apple")
+
+
+-- Under a coarse order, `maximum` and `minimum` keep the first of equal
+-- elements, as `max` and `min` do.
+pure test "maximum and minimum keep the first of equal elements":
+    tasks = non_empty_list(task(1, "low"), [task(2, "first"), task(1, "low2"), task(2, "second")])
+    lows = non_empty_list(task(1, "a"), [task(1, "b")])
+
+    assert (tasks.maximum() == task(2, "first"))
+        .and(tasks.minimum() == task(1, "low"))
+        .and(lows.maximum() == task(1, "a"))
+        .and(lows.minimum() == task(1, "a"))
+
+
+-- NaN is neither less nor greater than anything, so the element already held
+-- wins: a leading NaN is kept, and a later NaN is passed over.
+pure test "maximum and minimum with Float NaN":
+    infinity = 1.0e308 * 10.0
+    nan = infinity - infinity
+    leading_max = non_empty_list(nan, [1.0]).maximum()
+    leading_min = non_empty_list(nan, [1.0]).minimum()
+
+    assert (leading_max != leading_max)
+        .and(leading_min != leading_min)
+        .and(non_empty_list(1.0, [nan]).maximum() == 1.0)
+        .and(non_empty_list(1.0, [nan]).minimum() == 1.0)
+        .and(non_empty_list(1.0, [nan, 3.0]).maximum() == 3.0)
+        .and(non_empty_list(1.0, [nan, -3.0]).minimum() == -3.0)
+
+
+pure test "append, prepend, concat, and aliasing":
+    base = non_empty_list("é\0", ["b"])
+    appended = base.append("c")
+    prepended = base.prepend("z")
+    concat_single = base.concat(non_empty_list("end", []))
+    concat_many = base.concat(non_empty_list("c", ["d"]))
+    self_concat = base.concat(base)
+    with_empty = base.concat_list([])
+    with_more = base.concat_list(["x", "y"])
+    updated_head = { base | head = "changed" }
+
+    nested = non_empty_list([1, 2], [[3]])
+    nested_self = nested.concat(nested)
+
+    assert (base.to_list() == ["é\0", "b"])
+        .and(appended.to_list() == ["é\0", "b", "c"])
+        .and(prepended.to_list() == ["z", "é\0", "b"])
+        .and(concat_single.to_list() == ["é\0", "b", "end"])
+        .and(concat_many.to_list() == ["é\0", "b", "c", "d"])
+        .and(self_concat.to_list() == ["é\0", "b", "é\0", "b"])
+        .and(with_empty.to_list() == ["é\0", "b"])
+        .and(with_more.to_list() == ["é\0", "b", "x", "y"])
+        .and(updated_head.to_list() == ["changed", "b"])
+        .and(nested.to_list() == [[1, 2], [3]])
+        .and(nested_self.to_list() == [[1, 2], [3], [1, 2], [3]])
+
+
+pure test "map, flat_map, and constructor functions":
+    xs = non_empty_list(1, [2, 3])
+    doubled: NonEmptyList[Int] = xs.map(pure func(n): n * 2)
+    wrapped: NonEmptyList[Option[Int]] = xs.map(Some)
+    singled = xs.map(pure func(n: Int) -> NonEmptyList[Int]: non_empty_list(n, []))
+
+    flat_single: NonEmptyList[Int] = non_empty_list(5, []).flat_map(
+        pure func(n): non_empty_list(n, [n + 1])
+    )
+
+    flat_multi: NonEmptyList[Int] = xs.flat_map(pure func(n): non_empty_list(n, [n * 10]))
+    flattened: NonEmptyList[Int] = singled.flat_map(pure func(inner): inner)
+
+    shared_first = non_empty_list("a", ["b"])
+
+    flat_shared = non_empty_list(1, [2]).flat_map(pure func(n: Int) -> NonEmptyList[String]:
+        if n == 1:
+            shared_first
+        else:
+            non_empty_list("c", ["d"])
+    )
+
+    assert (doubled == non_empty_list(2, [4, 6]))
+        .and(wrapped == non_empty_list(Some(1), [Some(2), Some(3)]))
+        .and(flattened == xs)
+        .and(flat_single == non_empty_list(5, [6]))
+        .and(flat_multi == non_empty_list(1, [10, 2, 20, 3, 30]))
+        .and(flat_shared == non_empty_list("a", ["b", "c", "d"]))
+        .and(shared_first == non_empty_list("a", ["b"]))
+
+
+pure test "reduce and reverse":
+    single = non_empty_list(7, [])
+    nums = non_empty_list(10, [3, 2])
+    two = non_empty_list(1, [2])
+    five = non_empty_list(1, [2, 3, 4, 5])
+    words = non_empty_list("é", ["b", "c"])
+
+    -- Non-associative subtraction verifies left-to-right order: (10 - 3) - 2 == 5.
+    sub_left = nums.reduce(pure func(acc: Int, value: Int) -> Int: acc - value)
+    single_reduced = single.reduce(pure func(acc: Int, value: Int) -> Int: acc - value)
+
+    round_trip = words
+        .reverse()
+        .reverse()
+
+    assert (sub_left == 5)
+        .and(single_reduced == 7)
+        .and(nums.reduce(max) == 10)
+        .and(nums.reduce(min) == 2)
+        .and(single.reverse() == single)
+        .and(two.reverse() == non_empty_list(2, [1]))
+        .and(five.reverse() == non_empty_list(5, [4, 3, 2, 1]))
+        .and(words.reverse() == non_empty_list("c", ["b", "é"]))
+        .and(round_trip == words)
+
+
+pure test "sort and coarse Orderable":
+    single = non_empty_list(task(1, "only"), [])
+    tasks = non_empty_list(task(2, "first"), [task(1, "low"), task(2, "second"), task(1, "low2")])
+    sorted_tasks = tasks.sort()
+    by_length = tasks.sort_by(pure func(t: Task) -> Int: t.label.length())
+    sorted_nums = non_empty_list(3, [1, 4, 1, 5]).sort()
+
+    left_coarse = non_empty_list(task(1, "a"), [task(1, "x")])
+    right_coarse = non_empty_list(task(1, "b"), [task(2, "y")])
+
+    assert (single.sort() == single)
+        .and(
+            (
+                sorted_tasks
+                == non_empty_list(task(1, "low"), [
+                    task(1, "low2"),
+                    task(2, "first"),
+                    task(2, "second")
+                ])
+            )
+        )
+        .and(by_length.head == task(1, "low"))
+        .and(by_length.last() == task(2, "second"))
+        .and(sorted_nums == non_empty_list(1, [1, 3, 4, 5]))
+        .and(left_coarse < right_coarse)
+        .and(left_coarse <= right_coarse)
+        .and((right_coarse < left_coarse).not())
+
+
+pure test "Orderable and Float NaN semantics":
+    infinity = 1.0e308 * 10.0
+    nan = infinity - infinity
+    a = non_empty_list(1, [2])
+    b = non_empty_list(1, [2, 3])
+    c = non_empty_list(2, [])
+
+    head_nan = non_empty_list(nan, [1.0])
+    tail_nan = non_empty_list(1.0, [nan])
+    higher_head = non_empty_list(2.0, [0.0])
+    prefix_one = non_empty_list(1.0, [])
+
+    nested_nan = non_empty_list(tail_nan, [prefix_one])
+    nested_sorted = nested_nan.sort()
+
+    -- Multiple NaNs sort to the end preserving their relative order.
+    tagged_nans = non_empty_list((nan, 1), [(2.0, 2), (nan, 3), (1.0, 4)])
+    sorted_nans = tagged_nans.sort_by(pure func(pair: (Float, Int)) -> Float: pair[0])
+    nan_ids = sorted_nans.map(pure func(pair: (Float, Int)) -> Int: pair[1])
+
+    assert (a < b)
+        .and(a <= b)
+        .and(a <= a)
+        .and(b > a)
+        .and(b >= a)
+        .and(b < c)
+        .and((head_nan == head_nan).not())
+        .and((head_nan < higher_head).not())
+        .and((head_nan <= higher_head).not())
+        .and((head_nan > higher_head).not())
+        .and((head_nan >= higher_head).not())
+        .and((tail_nan < tail_nan).not())
+        .and((tail_nan <= tail_nan).not())
+        .and((tail_nan > tail_nan).not())
+        .and((tail_nan >= tail_nan).not())
+        .and(tail_nan < higher_head)
+        .and(prefix_one < tail_nan)
+        .and(nan_ids == non_empty_list(4, [2, 1, 3]))
+        .and(nested_sorted.head == prefix_one)
+
+
+pure test "Void elements, CTFE constants, and debug formatting":
+    single_void = non_empty_list(void, [])
+    two_voids = non_empty_list(void, [void])
+    from_voids = [void, void].to_non_empty_list()
+    mapped_voids = two_voids.map(pure func(_: Void) -> Int: 1)
+    flat_voids = single_void.flat_map(pure func(_: Void) -> NonEmptyList[Void]: two_voids)
+
+    assert (single_void.length() == 1)
+        .and(single_void.head == void)
+        .and(single_void.last() == void)
+        .and(single_void.to_list() == [void])
+        .and(single_void.reverse() == single_void)
+        .and(from_voids == Some(two_voids))
+        .and(mapped_voids == non_empty_list(1, [1]))
+        .and(flat_voids == two_voids)
+        .and(single_void.hash() == [void].hash())
+        .and(two_voids.hash() == [void, void].hash())
+        .and(CONST_INTS == non_empty_list(1, [2, 3]))
+        .and(CONST_SINGLE == non_empty_list("only", []))
+        .and(debug.to_string(CONST_INTS) == "NonEmptyList { head = 1, tail = [2, 3] }")
+
+
+pure test "co-import UFCS with List, SortedList, and Bytes":
+    nel = non_empty_list(3, [1, 2])
+    plain: List[Int] = [3, 1, 2]
+    sorted: SortedList[Int] = plain.to_sorted_list()
+    expected_bytes: List[UInt8] = [1, 2, 3]
+    raw: Bytes = from_list(expected_bytes)
+
+    assert (nel.length() == 3)
+        .and(plain.length() == 3)
+        .and(sorted.length() == 3)
+        .and(raw.length() == 3)
+        .and(sorted.get(0) == Some(1))
+        .and(raw.get(0) == Some(1))
+        .and(nel.last() == 2)
+        .and(plain.last() == Some(2))
+        .and(sorted.last() == Some(3))
+        .and(nel.maximum() == 3)
+        .and(plain.contains(2))
+        .and(sorted.contains(2))
+        .and(nel.to_list() == [3, 1, 2])
+        .and(sorted.to_list() == [1, 2, 3])
+        .and(raw.to_list() == expected_bytes)

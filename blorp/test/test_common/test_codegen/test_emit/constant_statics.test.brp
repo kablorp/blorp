@@ -1,0 +1,311 @@
+---
+Each constant is a `static const` C value named for its instance, and a read
+copies it. A String, a nonempty List, a counted record and a boxed union are
+static objects at their base counts, which that value links to by address;
+an empty List links to its layout's `[]` root; a by-value record or union is
+an initializer, whose counted children are static objects; a function is its
+code entry with no environment. Evaluation ran each constant's initializer, so
+no initializer is emitted, and every other instance is; a constant that only
+initializers read writes no C. A NaN keeps its sign.
+---
+import:
+    ../../../support/compilation: compile
+    ../../../support/text_search: has_text
+
+
+-- Each constant's C, after the read in `main` that names it.
+private pure func emits(source: String, statics: List[String], read: String) -> Bool:
+    match compile(source):
+        Err(_):
+            False
+        Ok(code):
+            statics
+                .all(pure func(text): has_text(code, text))
+                .and(has_text(code, read))
+
+
+-- SEVEN's initializer calls `seven`, which nothing else reaches.
+private SKIPPED: String =
+    |pure func seven() -> Int:
+    |    7
+    |SEVEN: Int = seven()
+    |func main() -> Int:
+    |    SEVEN
+    |
+
+
+pure func test_only_initializer_instances_are_skipped() -> Bool:
+    match compile(SKIPPED):
+        Err(_):
+            False
+        Ok(code):
+            code
+                .has_text("/* module_0.seven */")
+                .and(code.has_text("/* module_0.main */"))
+                .and(
+                    code
+                        .has_text("/* module_0.SEVEN */")
+                        .not()
+                )
+
+
+-- BASE is read only by DERIVED's initializer, so it was computed but writes no C.
+pure func test_a_constant_only_initializers_read_writes_no_c() -> Bool:
+    source: String =
+        |BASE: Int = 7
+        |DERIVED: Int = BASE
+        |func main() -> Int:
+        |    DERIVED
+        |
+
+    match compile(source):
+        Err(_):
+            False
+        Ok(code):
+            code
+                .has_text("static const int64_t blorp_k_1=INT64_C(7);\n")
+                .and(
+                    code
+                        .has_text("blorp_k_0")
+                        .not()
+                )
+
+
+pure test "a scalar constant is a static value":
+    source: String =
+        |LIMIT: Int = 7
+        |func main() -> Int:
+        |    LIMIT
+        |
+
+    assert emits(
+        source,
+        ["static const int64_t blorp_k_0=INT64_C(7);\n"],
+        "const int64_t blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "an enum constant is its tag":
+    source: String =
+        |union Color:
+        |    Red
+        |    Green
+        |GREEN: Color = Green
+        |pure func code(color: Color) -> Int:
+        |    0
+        |func main() -> Int:
+        |    code(GREEN)
+        |
+
+    assert emits(source, ["static const enum blorp_u_0 blorp_k_0=blorp_v_0_1;\n"], "=blorp_k_0;")
+
+
+pure test "an inline record is a static initializer":
+    source: String =
+        |record Point { x: Int, y: Int }
+        |ORIGIN: Point = { y = 2, x = 1 }
+        |func main() -> Int:
+        |    ORIGIN.x
+        |
+
+    assert emits(
+        source,
+        ["static const blorp_r_0 blorp_k_0={.blorp_rf_0_0=INT64_C(1),.blorp_rf_0_1=INT64_C(2)};\n"],
+        "const blorp_r_0 blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "a by-value record links its static String":
+    source: String =
+        |record Named { name: String, count: Int }
+        |LABEL: Named = { name = "label", count = 3 }
+        |func main() -> Int:
+        |    LABEL.count
+        |
+
+    assert emits(
+        source,
+        [
+            "BLORP_STATIC_STRING(blorp_k_0_0,5,5,{108,97,98,101,108});\n",
+            "static const blorp_r_0 blorp_k_0={.blorp_rf_0_0=&blorp_k_0_0.value,.blorp_rf_0_1=INT64_C(3)};\n"
+        ],
+        "const blorp_r_0 blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "an owning union links its static String":
+    source: String =
+        |union Tagged:
+        |    Text(String)
+        |    Nothing
+        |TAGGED: Tagged = Text("t")
+        |pure func code(value: Tagged) -> Int:
+        |    0
+        |func main() -> Int:
+        |    code(TAGGED)
+        |
+
+    assert emits(
+        source,
+        [
+            "BLORP_STATIC_STRING(blorp_k_0_0,1,1,{116});\n",
+            "static const struct blorp_u_0 blorp_k_0={.tag=blorp_v_0_0,.payload.blorp_up_0={.blorp_uf_0=&blorp_k_0_0.value}};\n"
+        ],
+        "=blorp_k_0;"
+    )
+
+
+pure test "a counted record is a static object":
+    source: String =
+        |record Pair { left: String, right: String }
+        |PAIR: Pair = { left = "l", right = "r" }
+        |pure func code(pair: Pair) -> Int:
+        |    0
+        |func main() -> Int:
+        |    code(PAIR)
+        |
+
+    assert emits(
+        source,
+        [
+            "static struct blorp_r_0 blorp_k_0_2={BLORP_STATIC_RECORD_REFERENCES,.blorp_rf_0_0=&blorp_k_0_0.value,.blorp_rf_0_1=&blorp_k_0_1.value};\n",
+            "static const blorp_r_0 blorp_k_0=&blorp_k_0_2;\n"
+        ],
+        "const blorp_r_0 blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "a boxed union is a chain of static objects":
+    source: String =
+        |union Chain:
+        |    Link(Int, Chain)
+        |    End
+        |CHAIN: Chain = Link(1, End)
+        |pure func code(chain: Chain) -> Int:
+        |    0
+        |func main() -> Int:
+        |    code(CHAIN)
+        |
+
+    assert emits(
+        source,
+        [
+            "static struct blorp_u_0 blorp_k_0_0={BLORP_STATIC_RECORD_REFERENCES,.tag=blorp_v_0_1};\n",
+            "static struct blorp_u_0 blorp_k_0_1={BLORP_STATIC_RECORD_REFERENCES,.tag=blorp_v_0_0,.payload.blorp_up_0={.blorp_uf_0=INT64_C(1),.blorp_uf_1=&blorp_k_0_0}};\n",
+            "static struct blorp_u_0* const blorp_k_0=&blorp_k_0_1;\n"
+        ],
+        "=blorp_k_0;"
+    )
+
+
+pure test "a List is a static object":
+    source: String =
+        |pure func size(values: List[Int]) -> Int:
+        |    0
+        |NUMBERS: List[Int] = [1, 2]
+        |func main() -> Int:
+        |    size(NUMBERS)
+        |
+
+    assert emits(
+        source,
+        [
+            "BLORP_STATIC_LIST(blorp_k_0_0,blorp_l_0_i,int64_t,2,{INT64_C(1),INT64_C(2)});\n",
+            "static struct blorp_l_0_i* const blorp_k_0=&blorp_k_0_0.value;\n"
+        ],
+        "struct blorp_l_0_i* const blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "an empty List links the empty root":
+    source: String =
+        |pure func size(values: List[Int]) -> Int:
+        |    0
+        |NONE: List[Int] = []
+        |func main() -> Int:
+        |    size(NONE)
+        |
+
+    assert emits(
+        source,
+        [
+            "static struct blorp_l_0_i* const blorp_k_0=(struct blorp_l_0_i*)&blorp_list_empty_0_i;\n"
+        ],
+        "struct blorp_l_0_i* const blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "a String is a static object":
+    source: String =
+        |pure func size(text: String) -> Int:
+        |    0
+        |GREETING: String = "hi"
+        |func main() -> Int:
+        |    size(GREETING)
+        |
+
+    assert emits(
+        source,
+        [
+            "BLORP_STATIC_STRING(blorp_k_0_0,2,2,{104,105});\n",
+            "static struct blorp_string* const blorp_k_0=&blorp_k_0_0.value;\n"
+        ],
+        "struct blorp_string* const blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "a function constant is its code entry":
+    source: String =
+        |pure func double(value: Int) -> Int:
+        |    value
+        |DOUBLE: pure (Int) -> Int = double
+        |func main() -> Int:
+        |    f = DOUBLE
+        |    f(2)
+        |
+
+    assert emits(
+        source,
+        [
+            "const struct blorp_co_p1_i_r_i_e blorp_ce_2_0_cp1_i_r_i_e=",
+            "static const struct blorp_c_p1_i_r_i_e blorp_k_0={&blorp_ce_2_0_cp1_i_r_i_e,(void*)0};\n"
+        ],
+        "const struct blorp_c_p1_i_r_i_e blorp_vl_0=blorp_k_0;"
+    )
+
+
+pure test "only initializer instances are skipped":
+    assert test_only_initializer_instances_are_skipped()
+
+
+pure test "a constant only initializers read writes no C":
+    assert test_a_constant_only_initializers_read_writes_no_c()
+
+
+-- An overflow makes an infinity, and its difference with itself a NaN, whose
+-- sign bit `copysign` then sets: division by zero gives zero. No program reads
+-- a NaN's sign (CTFE_PLAN.md, K5), so each NaN is written as `NAN`.
+pure test "every NaN is written as NAN, whatever its sign bit":
+    source: String =
+        |pure func multiply(left: Float, right: Float) -> Float:
+        |    builtin("float.multiply")
+        |pure func subtract(left: Float, right: Float) -> Float:
+        |    builtin("float.subtract")
+        |pure func copysign(value: Float, sign: Float) -> Float:
+        |    builtin("float.copy_sign")
+        |pure func quiet() -> Float:
+        |    infinity = multiply(1.0e300, 1.0e300)
+        |    subtract(infinity, infinity)
+        |NEGATIVE: Float = copysign(quiet(), -1.0)
+        |POSITIVE: Float = copysign(quiet(), 1.0)
+        |pure func used(value: Float) -> Int:
+        |    0
+        |func main() -> Int:
+        |    used(multiply(NEGATIVE, POSITIVE))
+        |
+
+    assert emits(
+        source,
+        ["static const double blorp_k_0=NAN;\n", "static const double blorp_k_1=NAN;\n"],
+        "=blorp_k_1;"
+    )

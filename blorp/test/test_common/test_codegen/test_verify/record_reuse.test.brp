@@ -1,0 +1,196 @@
+---
+Verification checks each reused cell on its own: one owner holding a counted
+record releases it, one construction of that record fills it later in the same
+operation list, and nothing between them may leave the list. The malformed
+programs are made from SOURCE, which ownership insertion and verification
+accept, by moving the cells insertion minted (reuse_edits).
+---
+import:
+    bool: and
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/list_update_inputs: owned_source
+    ./reuse_edits:
+        rejects_a_borrow_of_a_released_owner,
+        rejects_a_cell_filled_before_its_release,
+        rejects_a_cell_filled_by_another_type,
+        rejects_a_cell_filled_in_a_nested_list,
+        rejects_a_cell_filled_twice,
+        rejects_a_cell_held_across_an_exit,
+        rejects_a_cell_of_an_uncounted_owner,
+        rejects_a_cell_released_twice,
+        rejects_a_release_in_a_selection_edge,
+        rejects_an_owner_released_and_dropped,
+        rejects_an_unfilled_cell,
+        release_counts
+
+
+-- `twice` makes two pairings in one list, `paired` builds a Pair after a Bag
+-- pairing, and `chosen` pairs in its body and in one arm. `counted` updates a
+-- record stored by value, and `leaving` and `leaving_deep` break between a
+-- drop and a construction, directly or two ifs deep, so none of them pairs.
+-- `staying` holds a cell across a value join and a nested loop.
+private SOURCE: String =
+    |record Bag { items: List[Int], extra: List[Int] }
+    |record Pair { left: List[Int], right: List[Int] }
+    |record Single { items: List[Int], count: Int }
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |pure func twice(bag: Bag, item: Int) -> Bag:
+    |    first: Bag = { bag | items = append(bag.items, item) }
+    |    { first | extra = append(first.extra, item) }
+    |pure func paired(bag: Bag, item: Int) -> Pair:
+    |    next: Bag = { bag | items = append(bag.items, item) }
+    |    { left = next.items, right = next.extra }
+    |pure func chosen(bag: Bag, item: Int) -> Bag:
+    |    next: Bag = { bag | items = append(bag.items, item) }
+    |    if less_than(item, 3):
+    |        { items = [item], extra = [] }
+    |    else:
+    |        next
+    |pure func counted(single: Single, item: Int) -> Single:
+    |    { single | items = append(single.items, item) }
+    |pure func leaving(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        if less_than(limit, kept):
+    |            break
+    |        fresh: Bag = { items = [kept], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |pure func leaving_deep(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        if less_than(kept, limit):
+    |            if less_than(limit, kept):
+    |                break
+    |        fresh: Bag = { items = [kept], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |pure func staying(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        bonus = if less_than(kept, 3):
+    |            1
+    |        else:
+    |            2
+    |        var inner = 0
+    |        while less_than(inner, kept):
+    |            if less_than(limit, inner):
+    |                break
+    |            inner = plus(inner, 1)
+    |        fresh: Bag = { items = [plus(bonus, inner)], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |func main() -> Int:
+    |    bag: Bag = { items = [], extra = [] }
+    |    single: Single = { items = [], count = 0 }
+    |    bags = plus(length(twice(bag, 1).items), length(paired(bag, 2).left))
+    |    loops = plus(plus(leaving(3), leaving_deep(3)), staying(3))
+    |    plus(plus(bags, loops), plus(length(chosen(bag, 3).items), length(counted(single, 4).items)))
+    |
+
+
+private pure func source_program() -> Option[own.OwnershipProgram]:
+    match owned_source(SOURCE):
+        Ok(program): Some(program)
+        Err(_): None
+
+
+-- `check` holds for SOURCE's program.
+private func checked(check: (own.OwnershipProgram) -> Bool) -> Bool:
+    match source_program():
+        Some(program): check(program)
+        None: False
+
+
+pure func test_the_source_verifies_with_cells_held_across_a_value_join_and_a_loop() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            counts = program.release_counts([
+                "twice",
+                "paired",
+                "chosen",
+                "counted",
+                "leaving",
+                "leaving_deep",
+                "staying"
+            ])
+
+            and(counts == [2, 1, 2, 0, 0, 0, 1], verify(program).is_ok())
+
+
+pure test "the source verifies, with cells held across a value join and a loop":
+    assert test_the_source_verifies_with_cells_held_across_a_value_join_and_a_loop()
+
+
+test "a cell filled twice is rejected":
+    allow Console:
+        assert checked(rejects_a_cell_filled_twice)
+
+
+test "an unfilled cell is rejected":
+    allow Console:
+        assert checked(rejects_an_unfilled_cell)
+
+
+test "a cell released twice is rejected":
+    allow Console:
+        assert checked(rejects_a_cell_released_twice)
+
+
+test "a cell filled before its release is rejected":
+    allow Console:
+        assert checked(rejects_a_cell_filled_before_its_release)
+
+
+-- The released owner's projections are read after its cell is released.
+test "a borrow of a released owner is rejected":
+    allow Console:
+        assert checked(rejects_a_borrow_of_a_released_owner)
+
+
+test "an owner released and dropped is rejected":
+    allow Console:
+        assert checked(rejects_an_owner_released_and_dropped)
+
+
+-- `paired`'s Bag is built fresh and its cell filled by the Pair built later.
+test "a cell filled by another record is rejected":
+    allow Console:
+        assert checked(func(program): rejects_a_cell_filled_by_another_type(program, "paired"))
+
+
+test "a cell filled in a nested list is rejected":
+    allow Console:
+        assert checked(rejects_a_cell_filled_in_a_nested_list)
+
+
+test "a cell held across a loop exit is rejected":
+    allow Console:
+        assert checked(func(program): rejects_a_cell_held_across_an_exit(program, "leaving"))
+
+
+-- The join between them only yields; the join nested in its arm breaks.
+test "a cell held across a loop exit two ifs deep is rejected":
+    allow Console:
+        assert checked(func(program): rejects_a_cell_held_across_an_exit(program, "leaving_deep"))
+
+
+-- `counted` updates a record stored by value.
+test "a cell of an uncounted owner is rejected":
+    allow Console:
+        assert checked(func(program): rejects_a_cell_of_an_uncounted_owner(program, "counted"))
+
+
+test "a release in a selection edge is rejected":
+    allow Console:
+        assert checked(rejects_a_release_in_a_selection_edge)

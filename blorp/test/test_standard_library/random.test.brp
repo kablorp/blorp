@@ -1,0 +1,288 @@
+import:
+    int64: INT_MAX
+    list: repeat
+    random: Random, RandomDraw, RandomSplit, seeded, next_int, next_below, next_float, split
+
+
+-- The first `count` Ints a generator draws.
+private pure func drawn_ints(generator: Random, count: Int) -> List[Int]:
+    var current = generator
+    var values: List[Int] = []
+
+    for _ in 0..count:
+        draw: RandomDraw[Int] = current.next_int()
+        values = values.append(draw.value)
+        current = draw.next
+
+    values
+
+
+-- The first `count` draws below `bound`.
+private pure func drawn_belows(generator: Random, bound: Int, count: Int) -> List[Int]:
+    var current = generator
+    var values: List[Int] = []
+
+    for _ in 0..count:
+        draw: RandomDraw[Int] = current.next_below(bound)
+        values = values.append(draw.value)
+        current = draw.next
+
+    values
+
+
+-- The first `count` Floats a generator draws.
+private pure func drawn_floats(generator: Random, count: Int) -> List[Float]:
+    var current = generator
+    var values: List[Float] = []
+
+    for _ in 0..count:
+        draw: RandomDraw[Float] = current.next_float()
+        values = values.append(draw.value)
+        current = draw.next
+
+    values
+
+
+-- Whether `count` draws below `bound` all land in [0, bound).
+private pure func draws_below_in_range(seed: Int, bound: Int, count: Int) -> Bool:
+    var current = seeded(seed)
+    var in_range: Bool = True
+
+    for _ in 0..count:
+        draw = current.next_below(bound)
+
+        in_range = in_range
+            .and(draw.value >= 0)
+            .and(draw.value < bound)
+
+        current = draw.next
+
+    in_range
+
+
+-- A bound near two thirds of 2^63 leaves a third of the 63-bit draws in the
+-- cut-short second block. Kept, their remainders would put two thirds of the
+-- values in the lower half; rejected and drawn again, half are there. Of
+-- 10,000 draws, 4,700 to 5,300 is a loose bound around 5,000.
+private TWO_THIRDS_BOUND: Int = 6148914691236517205
+
+
+-- Every expected value below comes from java.util.SplittableRandom, run by
+-- build/games/w0-random/Vectors.java (More.java for the constants). Seed
+-- 1234567 is also the reference splitmix64.c's published vector, whose third
+-- and fifth values are unsigned there: these are the same bits as signed Ints.
+pure test "seed 1234567 draws the published vector":
+    assert (
+        drawn_ints(seeded(1234567), 5)
+        == [
+            6457827717110365317,
+            3203168211198807973,
+            -8629252141511181193,
+            4593380528125082431,
+            -2037821214251327795
+        ]
+    )
+
+
+pure test "seed 0 draws the reference values":
+    assert (
+        drawn_ints(seeded(0), 3)
+        == [-2152535657050944081, 7960286522194355700, 487617019471545679]
+    )
+
+
+pure test "the same seed draws the same sequence":
+    assert drawn_ints(seeded(42), 100) == drawn_ints(seeded(42), 100)
+
+
+pure test "neighbouring seeds draw different sequences":
+    assert drawn_ints(seeded(42), 100) != drawn_ints(seeded(43), 100)
+
+
+pure test "next_below stays in range for bounds 1, 2, 7, 1,000 and INT_MAX":
+    assert draws_below_in_range(1, 1, 100)
+        .and(draws_below_in_range(2, 2, 1000))
+        .and(draws_below_in_range(3, 7, 1000))
+        .and(draws_below_in_range(4, 1000, 1000))
+        .and(draws_below_in_range(5, INT_MAX, 1000))
+
+
+pure test "next_below rejects the cut-short block, so its values stay uniform":
+    var current = seeded(6)
+    var lower_half = 0
+    var in_range: Bool = True
+
+    for _ in 0..10000:
+        draw = current.next_below(TWO_THIRDS_BOUND)
+
+        in_range = in_range
+            .and(draw.value >= 0)
+            .and(draw.value < TWO_THIRDS_BOUND)
+
+        if draw.value < TWO_THIRDS_BOUND / 2:
+            lower_half = lower_half + 1
+
+        current = draw.next
+
+    assert in_range
+        .and(lower_half > 4700)
+        .and(lower_half < 5300)
+
+
+pure test "next_below 1 is always zero":
+    var current = seeded(7)
+    var all_zero: Bool = True
+
+    for _ in 0..100:
+        draw = current.next_below(1)
+        all_zero = all_zero.and(draw.value == 0)
+        current = draw.next
+
+    assert all_zero
+
+
+-- As the JDK's mask path, a bound of 1 still draws once: the generator it
+-- returns is the one after a single next_int.
+pure test "next_below 1 advances the generator like next_int":
+    after_bound = seeded(5).next_below(1).next
+
+    after_draw = seeded(5).next_int().next
+
+    assert drawn_ints(after_bound, 3) == drawn_ints(after_draw, 3)
+
+
+pure test "next_below 0 or less gives zero and draws nothing":
+    generator = seeded(8)
+    zero_draw = generator.next_below(0)
+    negative_draw = zero_draw.next.next_below(-5)
+
+    assert (zero_draw.value == 0)
+        .and(negative_draw.value == 0)
+        .and(drawn_ints(negative_draw.next, 3) == drawn_ints(generator, 3))
+
+
+-- 100,000 draws into ten buckets: each expects 10,000, with a standard
+-- deviation near 95, so 9,500 to 10,500 is a loose bound for this fixed seed.
+pure test "next_below fills ten buckets evenly":
+    var counts = repeat(0, 10)
+    var current = seeded(2026)
+
+    for _ in 0..100000:
+        draw = current.next_below(10)
+        counts = counts.set(draw.value, counts.get_or(draw.value, 0) + 1)
+        current = draw.next
+
+    assert counts.all(pure func(count: Int) -> Bool: (count > 9500).and(count < 10500))
+
+
+pure test "next_float stays in [0, 1)":
+    var current = seeded(9)
+    var in_range: Bool = True
+    var total = 0.0
+
+    for _ in 0..10000:
+        draw = current.next_float()
+
+        in_range = in_range
+            .and(draw.value >= 0.0)
+            .and(draw.value < 1.0)
+
+        total = total + draw.value
+        current = draw.next
+
+    -- The mean of 10,000 uniform draws is 0.5 within a few thousandths.
+    mean = total / 10000.0
+
+    assert in_range
+        .and(mean > 0.49)
+        .and(mean < 0.51)
+
+
+-- Vectors.java: seed 42, nextLong(6), five times.
+pure test "next_below 6 matches the JDK":
+    assert drawn_belows(seeded(42), 6, 5) == [0, 3, 3, 0, 5]
+
+
+-- Vectors.java: seed 42, nextLong(8), five times: a power of two keeps the
+-- low bits of one draw.
+pure test "next_below a power of two matches the JDK":
+    assert drawn_belows(seeded(42), 8, 5) == [5, 3, 2, 4, 2]
+
+
+-- Vectors.java: seed 6, nextLong(6148914691236517205), five times.
+pure test "next_below rejection matches the JDK":
+    assert (
+        drawn_belows(seeded(6), TWO_THIRDS_BOUND, 5)
+        == [
+            4116517491300691916,
+            519671533888935843,
+            973424072998808904,
+            5079700175466432403,
+            1776608333908760010
+        ]
+    )
+
+
+-- Vectors.java: seed 42, nextLong(Long.MAX_VALUE), three times.
+pure test "next_below INT_MAX matches the JDK":
+    assert (
+        drawn_belows(seeded(42), INT_MAX, 3)
+        == [6839728766377637706, 1474913046063446145, 2569641874231381929]
+    )
+
+
+-- Vectors.java: seed 42, nextDouble(), three times. Java's spelling of each
+-- reads back as the same double, so == is exact.
+pure test "next_float matches the JDK":
+    assert (
+        drawn_floats(seeded(42), 3)
+        == [0.7415648787718233, 0.1599103928769201, 0.27860113025513866]
+    )
+
+
+-- Vectors.java: seed 42, split(), then three draws from each.
+pure test "split matches the JDK":
+    both: RandomSplit = seeded(42).split()
+
+    assert (drawn_ints(both.parent, 3) == [
+        5139283748462763858,
+        6349198060258255764,
+        701532786141963250
+    ]).and(
+        (
+            drawn_ints(both.child, 3)
+            == [-7511033593127921611, 5410762927873577580, 1172002037136309321]
+        )
+    )
+
+
+-- More.java: seed 11 is the first whose split takes the gamma correction.
+pure test "split corrects a poorly mixed gamma like the JDK":
+    both = seeded(11).split()
+
+    assert (drawn_ints(both.child, 3) == [
+        4571796205088123569,
+        3858759985714206617,
+        -3018208404754226688
+    ]).and(drawn_ints(both.parent, 2) == [-6676940282306817427, -9138258183961285136])
+
+
+-- More.java: seed 42, split() twice, then three draws from the grandchild.
+pure test "a split of a split matches the JDK":
+    grandchild = seeded(42)
+        .split().child
+        .split().child
+
+    assert (
+        drawn_ints(grandchild, 3)
+        == [-2541637959711403433, 8380476641419707743, -7321173624144886280]
+    )
+
+
+pure test "split gives two different streams":
+    generator = seeded(10)
+    both = generator.split()
+    first = drawn_ints(both.parent, 100)
+    second = drawn_ints(both.child, 100)
+
+    assert (first != second).and(first != drawn_ints(generator, 100))

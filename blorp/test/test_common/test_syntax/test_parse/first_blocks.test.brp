@@ -1,0 +1,283 @@
+---
+`first:` is a contextual expression. A branch is one expression; the optional
+`timeout(...)` line is recorded separately, in written order. Rejections mark
+the exact diagnostic span with `[[` and `]]`.
+---
+import:
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(FirstExpression),
+        ParsedFirstLine(FirstBranch, FirstDeadline),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement),
+        ParsedBody(ParsedValueBody)
+    ./parse_rejection: parsed, parse_rejects
+
+
+pure func test_first_is_a_binding_value() -> Bool:
+    source: String =
+        |func work() -> Int:
+        |    answer = first:
+        |        fetch()
+        |        timeout(seconds(1))
+        |        retry()
+        |        (timeout(seconds(3)))
+        |    0
+        |
+
+    match parsed(source):
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(function)]:
+                    match function.statements:
+                        [BindingStatement(binding)]:
+                            match binding.initializer.base:
+                                FirstExpression(block):
+                                    match block.lines:
+                                        [FirstBranch(_), FirstDeadline(_), FirstBranch(_), FirstBranch(_)]:
+                                            True
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+
+pure func test_first_is_a_body_value_without_a_deadline() -> Bool:
+    source: String =
+        |func work() -> First[Int]:
+        |    first:
+        |        fetch()
+        |
+
+    match parsed(source):
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(function)]:
+                    match function.body:
+                        ParsedValueBody(value):
+                            match value.base:
+                                FirstExpression(block): block.lines.length() == 1
+                                _: False
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+
+pure func test_first_and_timeout_remain_binding_names() -> Bool:
+    source: String =
+        |pure func work() -> Int:
+        |    first: Int = 5
+        |    timeout = 6
+        |    first + timeout
+        |
+
+    match parsed(source):
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(function)]: function.statements.length() == 2
+                _: False
+        Err(_):
+            False
+
+
+pure test "detach teaches structured work":
+    marked: String =
+        |func work() -> Int:
+        |    [[detach]] work()
+        |
+
+    assert parse_rejects(
+        marked,
+        "Blorp has no detach: every task belongs to a block that waits for it",
+        "start the work inside a concurrent: block"
+    )
+
+
+pure test "first is a binding value":
+    assert test_first_is_a_binding_value()
+
+
+pure test "first is a body value without a deadline":
+    assert test_first_is_a_body_value_without_a_deadline()
+
+
+pure test "first and timeout remain binding names":
+    assert test_first_and_timeout_remain_binding_names()
+
+
+pure test "header colons keep first as a name":
+    source: String =
+        |pure func choose(first: Bool, second: Int) -> Int:
+        |    if first:
+        |        match second < second:
+        |            True: second
+        |            False: 0
+        |    else:
+        |        0
+        |
+        |pure func smaller(first: Int, second: Int) -> Int:
+        |    match second < first:
+        |        True: second
+        |        False: first
+        |
+        |pure func inline_lambda(first: Int) -> Int:
+        |    match pure func(): first:
+        |        _: 0
+        |
+
+    assert parsed(source).is_ok()
+
+
+pure test "bracketed and parenthesized first parse as first blocks":
+    source: String =
+        |func work() -> Int:
+        |    if handle(
+        |        first:
+        |            fetch()
+        |    ):
+        |        0
+        |    else:
+        |        (first:
+        |            fetch()
+        |        )
+        |
+
+    assert parsed(source).is_ok()
+
+
+pure test "loop headers reset first block state":
+    source: String =
+        |func work(first: Bool, items: List[Int]) -> First[Int]:
+        |    while first:
+        |        inside = first:
+        |            fetch()
+        |        break
+        |    after_while = first:
+        |        fetch()
+        |    for item in first:
+        |        looped = first:
+        |            fetch(item)
+        |    first:
+        |        fetch()
+        |
+
+    assert parsed(source).is_ok()
+
+
+pure test "select block is refused while name remains valid":
+    block_form: String =
+        |func work() -> Int:
+        |    [[select]]:
+        |        fetch()
+        |
+
+    value_form: String =
+        |func work() -> Int:
+        |    answer = [[select]]:
+        |        fetch()
+        |    0
+        |
+
+    ordinary: String =
+        |pure func choose(select: Bool) -> Int:
+        |    if select:
+        |        1
+        |    else:
+        |        0
+        |
+        |pure func bound() -> Int:
+        |    select: Int = 5
+        |    select
+        |
+
+    assert parse_rejects(
+        block_form,
+        "Blorp has no select: block",
+        "use first: to wait for the first branch to finish"
+    )
+        .and(
+            parse_rejects(
+                value_form,
+                "Blorp has no select: block",
+                "use first: to wait for the first branch to finish"
+            )
+        )
+        .and(parsed(ordinary).is_ok())
+
+
+pure test "first needs work":
+    marked: String =
+        |func work() -> First[Int]:
+        |    [[first]]:
+        |        timeout(seconds(1))
+        |
+
+    assert parse_rejects(
+        marked,
+        "first: needs a branch that gives its value",
+        "add the work to race against the deadline"
+    )
+
+
+pure test "first needs an indented body":
+    marked: String =
+        |func work() -> Int:
+        |    [[first]]:
+        |    0
+        |
+
+    assert parse_rejects(
+        marked,
+        "a first: block needs at least one branch",
+        "indent at least one branch expression under first:"
+    )
+
+
+pure test "first has one deadline":
+    marked: String =
+        |func work() -> First[Int]:
+        |    first:
+        |        fetch()
+        |        timeout(seconds(1))
+        |        [[timeout]](seconds(2))
+        |
+
+    assert parse_rejects(marked, "a first: block has one deadline", "remove one")
+
+
+pure test "first branch is one expression":
+    marked: String =
+        |func work() -> First[Int]:
+        |    first:
+        |        [[answer = fetch()]]
+        |
+
+    assert parse_rejects(
+        marked,
+        "a first: branch is one expression",
+        "move the steps into a function and call it"
+    )
+
+
+pure test "first deadline has one value":
+    marked: String =
+        |func work() -> First[Int]:
+        |    first:
+        |        fetch()
+        |        [[timeout]]()
+        |
+
+    assert parse_rejects(
+        marked,
+        "timeout(...) takes one Duration",
+        "import seconds or milliseconds from time and write e.g. timeout(seconds(30))"
+    )

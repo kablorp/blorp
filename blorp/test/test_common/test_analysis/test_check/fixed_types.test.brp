@@ -1,0 +1,411 @@
+---
+A `fixed record` or `fixed union` promises inline storage with no counted
+child: every record field is Int, Float, a fixed record or a fixed union,
+every union payload is one of those or Void,
+and no fixed type contains itself. Type parameters are rejected by the
+parser.
+---
+import:
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/syntax/source: module_id, module_source, ROOT_MODULE_ID
+    ../../../support/module_input: TestFoundation, parse_modules, parse_modules_with_base, test_base
+
+
+private ENTRY: String = "func main() -> Int:\n    0\n"
+private INLINE_PAYLOAD: String = "a fixed union payload must be stored inline"
+private INLINE_FIELD: String = "a fixed record field must be stored inline"
+private INLINE_HELP: String = "use Int, Float, a fixed record or a fixed union, or remove fixed"
+private CONTAINS_ITSELF: String = "a fixed type cannot contain itself"
+
+
+private CONTAINS_ITSELF_HELP: String = "remove fixed from the types on this cycle so they can be stored on the heap"
+
+
+-- A foundation whose Bool is not declared fixed.
+private PLAIN_BOOL_TYPES: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |union Bool:
+    |    True
+    |    False
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |union Result[value, error]:
+    |    Ok(value)
+    |    Err(error)
+    |
+
+
+-- How many checked unions were written `fixed`, counting the foundation's
+-- Bool, when the program is accepted. A fixed record's promise leaves no mark
+-- after Check, so the program's acceptance is the record's.
+private pure func accepted_fixed_types(declarations: String) -> Option[Int]:
+    match parse_modules([{ source = declarations + ENTRY, targets = [] }]):
+        Err(_):
+            None
+        Ok(parsed):
+            match check(parsed):
+                Err(_):
+                    None
+                Ok(accepted):
+                    var count = 0
+
+                    for declaration in checked_functions(accepted).unions:
+                        if declaration.fixed:
+                            count = count + 1
+
+                    Some(count)
+
+
+private pure func rejects(
+    declarations: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match parse_modules([{ source = declarations + ENTRY, targets = [] }]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    rendered = render_failure(failure).first
+
+                    (rendered.span.source == module_source(ROOT_MODULE_ID))
+                        .and(rendered.span.start == start)
+                        .and(rendered.span.end == end)
+                        .and(rendered.message == message)
+                        .and(rendered.help == help)
+                        .and(rendered.note.is_none())
+
+
+private FIXED_RECORD_PAYLOADS: String =
+    |fixed record Point { x: Int, y: Float }
+    |fixed record Line { start: Point, end: Point }
+    |fixed union Shape:
+    |    At(Point)
+    |    Segment(Line)
+    |
+
+
+-- The foundation must declare Bool fixed; a plain Bool is not its designated shape.
+pure func test_plain_foundation_bool_is_rejected() -> Bool:
+    foundation: TestFoundation = { test_base() | types = PLAIN_BOOL_TYPES }
+
+    match parse_modules_with_base([{ source = ENTRY, targets = [] }], foundation):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    rendered = render_failure(failure).first
+
+                    -- The foundation follows the one input, at position 1.
+                    in_foundation = match module_id(1):
+                        Some(module): rendered.span.source == module_source(module)
+                        None: False
+
+                    in_foundation
+                        .and(rendered.span.start == 176)
+                        .and(rendered.span.end == 180)
+                        .and(
+                            (
+                                rendered.message
+                                == "foundation union Bool does not have its designated shape"
+                            )
+                        )
+                        .and(
+                            (
+                                rendered.help
+                                == "declare it as fixed union Bool with exactly the variants True and False"
+                            )
+                        )
+                        .and(rendered.note.is_none())
+
+
+-- A is walked first; C's payload meets D already finished through B.
+private DIAMOND: String =
+    |fixed union A:
+    |    Left(B)
+    |    Right(C)
+    |fixed union B:
+    |    HoldsD(D)
+    |fixed union C:
+    |    AlsoD(D)
+    |fixed union D:
+    |    Leaf(Int)
+    |
+
+
+pure test "a payload-free fixed union is accepted":
+    assert (
+        accepted_fixed_types("union Plain:\n    Only\nfixed union Light:\n    Red\n    Green\n")
+        == Some(2)
+    )
+
+
+pure test "Int, Float and Void payloads are accepted":
+    assert (
+        accepted_fixed_types(
+            "fixed union Reading:\n    Level(Int)\n    Ratio(Float, Int)\n    Unit(Void)\n"
+        )
+        == Some(2)
+    )
+
+
+pure test "a fixed union payload is accepted":
+    assert (
+        accepted_fixed_types(
+            "fixed union Signal:\n    Off\n    Level(Int)\nfixed union Event:\n    Quiet\n    Pulse(Signal)\n"
+        )
+        == Some(3)
+    )
+
+
+pure test "fixed record payloads are accepted":
+    assert accepted_fixed_types(FIXED_RECORD_PAYLOADS) == Some(2)
+
+
+pure test "a String payload is rejected":
+    assert rejects("fixed union Named:\n    Label(String)\n", 29, 35, INLINE_PAYLOAD, INLINE_HELP)
+
+
+pure test "a List payload is rejected":
+    assert rejects(
+        "fixed union Batch:\n    Items(List[Int])\n",
+        29,
+        38,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+pure test "a Bool payload is accepted":
+    assert accepted_fixed_types("fixed union Switch:\n    Flag(Bool)\n") == Some(2)
+
+
+pure test "a foundation Bool not declared fixed is rejected":
+    assert test_plain_foundation_bool_is_rejected()
+
+
+-- Toggle is stored inline today, but it does not promise to stay that way.
+pure test "an ordinary payload-free union payload is rejected":
+    assert rejects(
+        "union Toggle:\n    On\n    Off\nfixed union Switch:\n    Flag(Toggle)\n",
+        58,
+        64,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+-- Point is stored inline today, but it does not promise to stay that way.
+pure test "an ordinary record payload is rejected":
+    assert rejects(
+        "record Point { x: Int }\nfixed union Holder:\n    Held(Point)\n",
+        53,
+        58,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+-- A generic record cannot be fixed, so no instance of one is a fixed payload.
+pure test "a generic record payload is rejected":
+    assert rejects(
+        "record Cell[t] { value: t }\nfixed union Holder:\n    Count(Cell[Int])\n",
+        58,
+        67,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+-- A single self payload is admitted for an ordinary union, which is boxed.
+pure test "a direct self payload is rejected":
+    assert rejects(
+        "fixed union Tree:\n    Leaf\n    Node(Tree)\n",
+        36,
+        40,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+pure test "a repeated self payload reports the first":
+    assert rejects(
+        "fixed union Tree:\n    Leaf\n    Node(Tree, Tree)\n",
+        36,
+        40,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+-- The walk starts at First, so Second's payload closes the cycle.
+pure test "mutual recursion reports the payload that closes the cycle":
+    assert rejects(
+        "fixed union First:\n    Wrap(Second)\nfixed union Second:\n    Back(First)\n    Stop\n",
+        65,
+        70,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+pure test "a diamond of fixed unions is accepted":
+    assert accepted_fixed_types(DIAMOND) == Some(5)
+
+
+-- A only reaches the cycle between B and C; C's payload closes it.
+pure test "a cycle reached from another union is rejected":
+    assert rejects(
+        "fixed union A:\n    ToB(B)\nfixed union B:\n    ToC(C)\nfixed union C:\n    Back(B)\n    Stop\n",
+        76,
+        77,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+pure test "a tuple payload is rejected":
+    assert rejects(
+        "fixed union Holder:\n    Pair((Int, Int))\n",
+        29,
+        39,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+pure test "a callable payload is rejected":
+    assert rejects(
+        "fixed union Holder:\n    Call(pure (Int) -> Int)\n",
+        29,
+        46,
+        INLINE_PAYLOAD,
+        INLINE_HELP
+    )
+
+
+pure test "Int, Float and Bool fields are accepted":
+    assert (
+        accepted_fixed_types("fixed record Sample { count: Int, ratio: Float, set: Bool }\n")
+        == Some(1)
+    )
+
+
+pure test "a fixed record field is accepted":
+    assert (
+        accepted_fixed_types(
+            "fixed record Point { x: Int, y: Int }\nfixed record Line { start: Point, end: Point }\n"
+        )
+        == Some(1)
+    )
+
+
+pure test "a fixed union field is accepted":
+    assert (
+        accepted_fixed_types(
+            "fixed union Signal:\n    Off\n    Level(Int)\nfixed record Reading { signal: Signal }\n"
+        )
+        == Some(2)
+    )
+
+
+pure test "a String field is rejected":
+    assert rejects("fixed record Named { label: String }\n", 28, 34, INLINE_FIELD, INLINE_HELP)
+
+
+pure test "a List field is rejected":
+    assert rejects("fixed record Batch { items: List[Int] }\n", 28, 37, INLINE_FIELD, INLINE_HELP)
+
+
+pure test "a Void field is rejected":
+    assert rejects(
+        "fixed record Marked { value: Int, unit: Void }\n",
+        40,
+        44,
+        INLINE_FIELD,
+        INLINE_HELP
+    )
+
+
+pure test "an ordinary record field is rejected":
+    assert rejects(
+        "record Point { x: Int }\nfixed record Placed { at: Point }\n",
+        50,
+        55,
+        INLINE_FIELD,
+        INLINE_HELP
+    )
+
+
+pure test "an ordinary union field is rejected":
+    assert rejects(
+        "union Toggle:\n    On\n    Off\nfixed record Switch { state: Toggle }\n",
+        58,
+        64,
+        INLINE_FIELD,
+        INLINE_HELP
+    )
+
+
+pure test "a tuple field is rejected":
+    assert rejects("fixed record Pair { both: (Int, Int) }\n", 26, 36, INLINE_FIELD, INLINE_HELP)
+
+
+pure test "a callable field is rejected":
+    assert rejects(
+        "fixed record Handler { call: pure (Int) -> Int }\n",
+        29,
+        46,
+        INLINE_FIELD,
+        INLINE_HELP
+    )
+
+
+-- The field rule accepts Chain, a fixed record; the walk finds the cycle.
+pure test "a fixed record containing itself is rejected":
+    assert rejects(
+        "fixed record Chain { value: Int, next: Chain }\n",
+        39,
+        44,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+-- Unions are walked first: Wrapper reaches Holder, whose field closes the cycle.
+pure test "a fixed record and fixed union cycle is rejected":
+    assert rejects(
+        "fixed record Holder { inner: Wrapper }\nfixed union Wrapper:\n    Held(Holder)\n    Empty\n",
+        29,
+        36,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )
+
+
+-- First is walked first, so Second's field closes the cycle.
+pure test "mutual fixed records are rejected":
+    assert rejects(
+        "fixed record First { next: Second }\nfixed record Second { back: First }\n",
+        64,
+        69,
+        CONTAINS_ITSELF,
+        CONTAINS_ITSELF_HELP
+    )

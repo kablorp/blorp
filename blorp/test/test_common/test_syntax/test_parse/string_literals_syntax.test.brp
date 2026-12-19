@@ -1,0 +1,520 @@
+import:
+    int64 as int_ops
+    string: from_codepoint
+    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/ids: inventory_functions
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/parse: ParsedModule, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem),
+        ExpressionBase(StringExpression),
+        ParsedBody(ParsedValueBody, ParsedBuiltinBody),
+        ParsedFunction,
+        ParsedRuntimeOperation(StringCodepointAtBuiltin, StringFromCodepointBuiltin, SystemBuiltin),
+        SystemOperation(CurrentDirectory),
+        TokenKind(QuotedString)
+    ../../../support/input: parse
+    ../../../support/module_input: parse_modules
+    ../../../support/string_integer_inputs:
+        STRING_INTEGER_SOURCE,
+        CODEPOINT_AT_LABEL_START,
+        ENCODER_LABEL_START
+
+
+private ESCAPE_HELP: String = "use \\n, \\r, \\t, \\0, \\\\, \\\", \\', \\{, \\}, or a Unicode scalar escape such as \\u{E9}"
+
+
+private UNICODE_HELP: String = "write \\u{H} with one to six hexadecimal digits for a scalar from 0 to 10FFFF, excluding D800 through DFFF"
+
+
+private pure func decoded(raw: String) -> Result[String, Diagnostic]:
+    tokens ?= lex(
+        module_source(ROOT_MODULE_ID),
+        "func main() -> String:\n    \"" + raw + "\"\n",
+        PROGRAM_NAMES.names
+    ).map_err(pure func(failure) -> Diagnostic: failure.error)
+
+    parsed ?= parse(tokens)
+
+    missing: Result[String, Diagnostic] = Err({
+        span = tokens.end,
+        kind = ProgramProblem,
+        note = None,
+        message = "missing literal in parser test",
+        help = "fix test"
+    })
+
+    functions = inventory_functions(parsed_contents(parsed).declarations).filter(
+        pure func(row): row.declaration.module == ROOT_MODULE_ID
+    )
+
+    match functions:
+        [row]:
+            match row.declaration.body:
+                ParsedValueBody(value):
+                    match value.base:
+                        StringExpression(bytes): Ok(bytes)
+                        _: missing
+                _:
+                    missing
+        _:
+            missing
+
+
+private pure func parse_rejects(
+    raw: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match decoded(raw):
+        Err(error):
+            (error.span.start == start + 28)
+                .and(error.span.end == end + 28)
+                .and(error.message == message)
+                .and(error.help == help)
+        Ok(_):
+            False
+
+
+private pure func decoded_is(raw: String, expected: String) -> Bool:
+    match decoded(raw):
+        Ok(bytes): bytes == expected
+        Err(_): False
+
+
+private pure func lex_rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
+        Err(failure):
+            (failure.error.span.start == start)
+                .and(failure.error.span.end == end)
+                .and(failure.error.message == message)
+                .and(failure.error.help == help)
+        Ok(_):
+            False
+
+
+-- The target String is valid UTF-8, so a scalar's raw bytes come from its code point.
+private pure func scalar_text(scalar: Int) -> String:
+    from_codepoint(scalar).get_or("")
+
+
+private pure func repeated(text: String, count: Int) -> String:
+    var joined: String = ""
+
+    for _ in 0..count:
+        joined = joined + text
+
+    joined
+
+
+pure func test_parser_rejects_forged_trailing_escape_with_backslash_span() -> Bool:
+    source: String =
+        |func main() -> String:
+        |    "abcX"
+        |
+
+    match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
+        Err(_):
+            False
+        Ok(program):
+            match program.tokens.get(9):
+                Some(token):
+                    match token.kind:
+                        QuotedString(raw):
+                            tokens = program.tokens.set(9, { token | kind = QuotedString("abc\\") })
+
+                            match parse({ program | tokens = tokens }):
+                                Err(error):
+                                    (raw == "abcX")
+                                        .and(token.span.start == 27)
+                                        .and(token.span.end == 33)
+                                        .and(error.span.source == token.span.source)
+                                        .and(error.span.source == module_source(ROOT_MODULE_ID))
+                                        .and(error.span.start == 31)
+                                        .and(error.span.end == 32)
+                                        .and(error.message == "unknown String escape")
+                                        .and(error.help == ESCAPE_HELP)
+                                        .and(error.note.is_none())
+                                Ok(_):
+                                    False
+                        _:
+                            False
+                None:
+                    False
+
+
+private pure func interpolation_accepts(raw: String) -> Bool:
+    lex(
+        module_source(ROOT_MODULE_ID),
+        "func main() -> String:\n    \"" + raw + "\"\n",
+        PROGRAM_NAMES.names
+    )
+        .map_err(pure func(failure) -> Diagnostic: failure.error)
+        .and_then(parse)
+        .is_ok()
+
+
+pure func test_builtin_labels_match_raw_bytes_without_escape_aliases() -> Bool:
+    prefix = "pure func add(a: Int, b: Int) -> Int:\n    builtin("
+    raw = "int\\u{2E}add"
+
+    match (
+        lex(module_source(ROOT_MODULE_ID), prefix + "\"" + raw + "\")", PROGRAM_NAMES.names)
+            .map_err(pure func(failure) -> Diagnostic: failure.error)
+            .and_then(
+                pure func(tokens) -> Result[ParsedModule, Diagnostic]: parse_module(
+                    tokens,
+                    ROOT_MODULE_ID
+                )
+            )
+    ):
+        Err(error):
+            (error.message == "unknown builtin operation")
+                .and(
+                    (
+                        error.help
+                        == "use system.current_directory, process.capture_command, process.run, process.find_program, process.fault, process.exit_interrupted, fs.read_text, fs.read_bytes, fs.write_text, fs.write_bytes, fs.entry_kind, fs.list_directory, fs.create_directory, fs.create_directories, fs.remove_file, fs.remove_directory, fs.rename, fs.remove_directory_tree, fs.create_temporary_directory, fs.open_read, fs.next_lines, fs.close, fs.read_chunk, fs.writer_begin, fs.writer_write_all, fs.writer_finish, fs.writer_discard, console.write, console.write_error, console.flush, console.read_line, console.read_exact, system.random_seed, clock.elapsed, clock.sleep, clock.unix_seconds, terminal.enter_raw_mode, terminal.enter_alternate_screen, terminal.enter_screen_modes, terminal.leave, terminal.read_input, terminal.size, tcp.listen, tcp.close, tcp.connect, tcp.receive, tcp.send, tcp.finish_sending, tcp.discard_input, tcp.local_port, tcp.peer_address, tcp.peer_port, tcp.connection_ceiling, termination.wait, dns.lookup, tls.random, tls.system_judges, tls.judge, tls.system_roots, test.record, audio.open_output, audio.close_output, audio.output_sample_rate, audio.output_channels, audio.output_buffer_frames, audio.writable_frames, audio.queued_frames, audio.underruns, audio.is_connected, audio.push_frames, audio.wait_output, audio.drain_output, audio.pause_output, audio.resume_output, audio.clear_output, int.equals, int.less_than, int.add, int.subtract, int.multiply, int.divide, int.remainder, int.to_string, int.wrap_to_uint8, int.wrap_to_int32, int.bit_and, int.bit_or, int.bit_xor, int.shift_left, int.shift_right, uint8.equals, uint8.less_than, uint8.add, uint8.subtract, uint8.multiply, uint8.divide, uint8.remainder, uint8.to_string, uint8.to_int, uint8.bit_and, uint8.bit_or, uint8.bit_xor, uint8.shift_left, uint8.shift_right, int32.equals, int32.less_than, int32.add, int32.subtract, int32.multiply, int32.divide, int32.remainder, int32.to_string, int32.to_int, float.add, float.subtract, float.multiply, float.divide, float.remainder, float.to_string, float.copy_sign, float.equals, float.less_than, float.to_float32, float32.equals, float32.less_than, float32.add, float32.subtract, float32.multiply, float32.divide, float32.remainder, float32.to_string, float32.to_float, float32.to_bits, float32.from_bits, float32.copy_sign, float32.sqrt, float32.floor, float32.ceil, float32.round, float32.sin, float32.cos, float32.tan, float32.log, float32.atan2, float32.pow, float32.to_int, float.sqrt, float.floor, float.ceil, float.round, float.sin, float.cos, float.tan, float.log, float.atan2, float.pow, float.to_int, float.to_bits, float.from_bits, int.to_float, int.to_float32, string.add, string.append_int, string.print, string.print_error, string.parse_int, string.parse_float, string.byte_at_uint8, string.from_codepoint, string.byte_length, string.byte_slice, string.codepoint_length, string.codepoint_slice, string.codepoint_at, string.equals, string.to_bytes, bytes.to_text, list.repeat, list.length, list.get, list.append, list.set, list.concat, list.slice, concurrency.parallel_map, concurrency.parallel_filter, concurrency.simulate, concurrency.cancelled, concurrency.fiber_map, concurrency.fiber_each, tcp.accept_each, debug.log or debug.to_string"
+                    )
+                )
+                .and(error.span.start == prefix.byte_length())
+                .and(error.span.end == prefix.byte_length() + raw.byte_length() + 2)
+        Ok(_):
+            False
+
+
+pure func test_lexer_preserves_quoted_contents_and_full_span() -> Bool:
+    source = "\"hello -- world\""
+
+    match lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names):
+        Ok(program):
+            match program.tokens:
+                [token, _]:
+                    match token.kind:
+                        QuotedString(raw):
+                            (raw == "hello -- world")
+                                .and(token.span.start == 0)
+                                .and(token.span.end == 16)
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+
+pure func test_lexer_keeps_escape_bytes_without_decoding() -> Bool:
+    match lex(module_source(ROOT_MODULE_ID), "\"a\\\"b\\n\"", PROGRAM_NAMES.names):
+        Ok(program):
+            match program.tokens:
+                [token, _]:
+                    match token.kind:
+                        QuotedString(raw): (raw == "a\\\"b\\n").and(token.span.end == 8)
+                        _: False
+                _:
+                    False
+        Err(_):
+            False
+
+
+pure func test_parser_accepts_a_quoted_expression_with_its_source_span() -> Bool:
+    source: String =
+        |func main() -> String:
+        |    "hello"
+        |
+
+    match (
+        lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names)
+            .map_err(pure func(failure) -> Diagnostic: failure.error)
+            .and_then(parse)
+    ):
+        Ok(parsed):
+            functions = inventory_functions(parsed_contents(parsed).declarations).filter(
+                pure func(row): row.declaration.module == ROOT_MODULE_ID
+            )
+
+            match functions:
+                [row]:
+                    match row.declaration.body:
+                        ParsedValueBody(value):
+                            (value.base_span.start == 27)
+                                .and(value.base_span.end == 34)
+                                .and(value.applications.length() == 0)
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+
+pure func test_string_integer_labels_publish_operations_and_exact_spans() -> Bool:
+    match parse_modules([{ source = STRING_INTEGER_SOURCE, targets = [] }]):
+        Err(_):
+            False
+        Ok(program):
+            match inventory_functions(parsed_contents(program).declarations).map(
+                pure func(row) -> ParsedFunction: row.declaration
+            ):
+                [reader, encoder, _]:
+                    match (reader.body, encoder.body):
+                        (ParsedBuiltinBody(reader_builtin), ParsedBuiltinBody(encoder_builtin)):
+                            reader_span = reader_builtin.label
+                            encoder_span = encoder_builtin.label
+
+                            (reader_builtin.operation == StringCodepointAtBuiltin)
+                                .and(encoder_builtin.operation == StringFromCodepointBuiltin)
+                                .and(reader_span.source == module_source(ROOT_MODULE_ID))
+                                .and(encoder_span.source == module_source(ROOT_MODULE_ID))
+                                .and(int_ops.equals(reader_span.start, CODEPOINT_AT_LABEL_START))
+                                .and(
+                                    int_ops.equals(
+                                        reader_span.end,
+                                        (
+                                            CODEPOINT_AT_LABEL_START
+                                            + "\"string.codepoint_at\"".byte_length()
+                                        )
+                                    )
+                                )
+                                .and(int_ops.equals(encoder_span.start, ENCODER_LABEL_START))
+                                .and(
+                                    int_ops.equals(
+                                        encoder_span.end,
+                                        (
+                                            ENCODER_LABEL_START
+                                            + "\"string.from_codepoint\"".byte_length()
+                                        )
+                                    )
+                                )
+                                .and(reader.statements.is_empty())
+                                .and(encoder.statements.is_empty())
+                        _:
+                            False
+                _:
+                    False
+
+
+pure func test_current_directory_label_keeps_its_operation_and_span() -> Bool:
+    source: String =
+        |func query() -> Result[String, Int]:
+        |    builtin("system.current_directory")
+        |
+
+    match parse_modules([{ source = source, targets = [] }]):
+        Err(_):
+            False
+        Ok(program):
+            match inventory_functions(parsed_contents(program).declarations).get(0):
+                Some(row):
+                    match row.declaration.body:
+                        ParsedBuiltinBody(parsed):
+                            span = parsed.label
+
+                            (parsed.operation == SystemBuiltin(CurrentDirectory))
+                                .and(span.start == 49)
+                                .and(span.end == 75)
+                        _:
+                            False
+                None:
+                    False
+
+
+pure test "current directory label preserves operation and span":
+    assert test_current_directory_label_keeps_its_operation_and_span()
+
+
+pure test "String integer labels publish exact operations and spans":
+    assert test_string_integer_labels_publish_operations_and_exact_spans()
+
+
+-- Each pair is a scalar and the width of its UTF-8 encoding, so a rejected
+-- scalar (which `scalar_text` would turn into "") cannot pass as an empty literal.
+pure test "lexer accepts raw UTF-8 scalar boundaries":
+    var passed: Bool = True
+
+    for (scalar, width) in [
+        (128, 2),
+        (2047, 2),
+        (2048, 3),
+        (55295, 3),
+        (57344, 3),
+        (64976, 3),
+        (65535, 3),
+        (65536, 4),
+        (1114111, 4)
+    ]:
+        raw = scalar_text(scalar)
+
+        passed = passed
+            .and(raw.byte_length() == width)
+            .and(decoded_is(raw, raw))
+
+    assert passed
+
+
+pure test "parser decodes all fixed escapes once":
+    assert decoded_is("\\n\\r\\t\\0\\\\\\\"\\'\\{\\}", "\n\r\t\0\\\"'{}")
+        .and(decoded_is("\\\\n", "\\n"))
+        .and(decoded_is("$\\{", "$" + "{"))
+
+
+pure test "raw UTF-8 and Unicode escapes have identical bytes":
+    assert decoded_is("é😀", "é😀").and(decoded_is("\\u{E9}\\u{1f600}", "é😀"))
+
+
+pure test "Unicode preserves normalization and noncharacters":
+    assert decoded_is("é", "é")
+        .and(decoded_is("é", "é"))
+        .and(decoded_is("\\u{FDD0}\\u{10FFFF}", "﷐􏿿"))
+
+
+pure test "Unicode escape scalar boundaries":
+    assert decoded_is(
+        "\\u{0}\\u{7FF}\\u{800}\\u{D7FF}\\u{E000}\\u{FFFF}\\u{10000}\\u{10FFFF}",
+        "\0߿ࠀ퟿￿𐀀􏿿"
+    )
+
+
+pure test "parser rejects unknown escape with whole character span":
+    assert parse_rejects("a\\q", 1, 3, "unknown String escape", ESCAPE_HELP).and(
+        parse_rejects("\\é", 0, 3, "unknown String escape", ESCAPE_HELP)
+    )
+
+
+pure test "parser rejects forged trailing escape with backslash span":
+    assert test_parser_rejects_forged_trailing_escape_with_backslash_span()
+
+
+pure test "parser rejects Unicode escape shapes and invalid scalars":
+    var passed: Bool = True
+
+    for raw in [
+        "\\u{}",
+        "\\u{G}",
+        "\\u{é}",
+        "\\ué",
+        "\\u{D800}",
+        "\\u{DFFF}",
+        "\\u{110000}",
+        "\\u{1234567}",
+        "\\u{12",
+        "\\uE9"
+    ]:
+        end = if raw == "\\u{G}":
+            4
+        else if raw == "\\u{1234567}":
+            10
+        else if raw == "\\uE9":
+            3
+        else if raw == "\\u{é}":
+            5
+        else:
+            raw.byte_length()
+
+        passed = passed.and(parse_rejects(raw, 0, end, "invalid Unicode escape", UNICODE_HELP))
+
+    assert passed
+
+
+pure test "parser accepts interpolation opener":
+    assert interpolation_accepts("a$" + "{value}")
+
+
+pure test "raw runs and escapes keep their order":
+    assert decoded_is("", "")
+        .and(decoded_is("\\n", "\n"))
+        .and(decoded_is("\\n\\n", "\n\n"))
+        .and(decoded_is("a\\nb", "a\nb"))
+        .and(decoded_is("x\\t", "x\t"))
+        .and(decoded_is("\\tx", "\tx"))
+        .and(decoded_is("é\\tü\\u{E9}😀\\\\z", "é\tüé😀\\z"))
+        .and(decoded_is(repeated("a\\n", 2000), repeated("a\n", 2000)))
+
+
+pure test "a dollar without an opening brace is literal":
+    assert decoded_is("$", "$")
+        .and(decoded_is("a$b", "a$b"))
+        .and(decoded_is("cost$", "cost$"))
+        .and(decoded_is("$$", "$$"))
+        .and(decoded_is("$\\n$", "$\n$"))
+
+
+pure test "parser accepts interpolation after other content":
+    assert interpolation_accepts("$" + "{x}")
+        .and(interpolation_accepts("$$" + "{x}"))
+        .and(interpolation_accepts("é\\n$" + "{x}"))
+
+
+pure test "later escape errors report byte offsets after earlier content":
+    assert parse_rejects("é\\n\\q", 4, 6, "unknown String escape", ESCAPE_HELP).and(
+        parse_rejects("a\\u{41}\\u{G}", 7, 11, "invalid Unicode escape", UNICODE_HELP)
+    )
+
+
+pure test "lexer rejects raw controls":
+    var passed: Bool = True
+
+    for control in [0, 9, 13, 31, 127]:
+        passed = passed.and(
+            lex_rejects(
+                "\"a" + scalar_text(control) + "\"",
+                2,
+                3,
+                "unsupported raw byte in String literal",
+                "use printable text and fixed escapes for control bytes"
+            )
+        )
+
+    assert passed.and(
+        lex_rejects(
+            "\"a\n",
+            2,
+            3,
+            "String literals must stay on one line",
+            "close the quote before LF; write \\n for a newline byte"
+        )
+    )
+
+
+pure test "lexer rejects missing quote and trailing backslash":
+    assert lex_rejects(
+        "\"abc",
+        0,
+        4,
+        "unterminated String literal",
+        "add a closing double quote on the same line"
+    ).and(
+        lex_rejects(
+            "\"abc\\",
+            4,
+            5,
+            "unterminated String escape",
+            "complete the escape and close the double quote on the same line"
+        )
+    )
+
+
+pure test "builtin spelling decodes only as an expression":
+    assert test_builtin_labels_match_raw_bytes_without_escape_aliases()
+
+
+pure test "lexer preserves quoted contents and full span":
+    assert test_lexer_preserves_quoted_contents_and_full_span()
+
+
+pure test "lexer keeps escape bytes without decoding":
+    assert test_lexer_keeps_escape_bytes_without_decoding()
+
+
+pure test "parser accepts quoted expression and source span":
+    assert test_parser_accepts_a_quoted_expression_with_its_source_span()

@@ -1,0 +1,643 @@
+---
+First's public rules are checked against real library loading. Markers delimit
+one exact diagnostic span; missing imports never trigger automatic loading.
+---
+import:
+    bool: and
+    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/check/check: analyze
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile, module_source
+    ../../../../src/common/syntax/syntax: Diagnostics, diagnostic, COMPILER_SPAN
+    ../../../support/marked_rejection: rejects_marked
+    ../../../support/text_search: find_text
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/first-rules/root.brp"
+
+
+private PREFIX: String =
+    |import:
+    |    console/output: print
+    |    first: First(Finished, Timeout)
+    |    time: Duration, seconds
+    |
+    |func work() -> Int:
+    |    1
+    |
+    |func text() -> String:
+    |    "ready"
+    |
+    |
+
+
+private func diagnose(source: String, files: List[SourceFile]) -> Result[Void, Diagnostics]:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        NoPackages,
+        [{ path = ROOT, contents = source }].concat(files),
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "test sources failed to load",
+                    "list each source once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze(loaded.program)
+                .map(pure func(_): void)
+                .map_err(render_failure)
+
+
+private func malformed_home(source: String, type_name: String, declaration: String) -> Bool:
+    root: String = "import:\n    first: First\nfunc main() -> Int:\n    0\n"
+
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        NoPackages,
+        [
+            { path = ROOT, contents = root },
+            { path = "blorp/standard_library/first.brp", contents = source }
+        ],
+        None
+    ):
+        Ok(loaded):
+            match (parsed_contents(loaded.program).first_home, analyze(loaded.program)):
+                (Some(home), Err(failure)):
+                    problem = render_failure(failure).first
+                    expected = find_text(source, type_name, 0).get_or(-1)
+
+                    and(
+                        problem.span.source == home.module_source(),
+                        and(
+                            problem.span.start == expected,
+                            and(
+                                problem.span.end == expected + type_name.byte_length(),
+                                and(
+                                    (
+                                        problem.message
+                                        == "designated union ${type_name} does not have its designated shape"
+                                    ),
+                                    problem.help == "declare it as ${declaration}"
+                                )
+                            )
+                        )
+                    )
+                _:
+                    False
+        _:
+            False
+
+
+test "a race stands as a whole value":
+    allow Console, FileRead, Environment:
+        in_call: String =
+            |func handle(value: First[Int]) -> Int:
+            |    0
+            |func race() -> Int:
+            |    handle(
+            |        [[first:
+            |            work()]]
+            |    )
+            |
+
+        in_header_call: String =
+            |func check(value: First[Int]) -> Bool:
+            |    True
+            |func race() -> Int:
+            |    if check(
+            |        [[first:
+            |            work()]]
+            |    ):
+            |        1
+            |    else:
+            |        0
+            |
+
+        parenthesized: String =
+            |func race() -> First[Int]:
+            |    ([[first:
+            |        work()]]
+            |    )
+            |
+
+        assert and(
+            rejects(
+                PREFIX + in_call,
+                "first: stands only as a binding's value or a body's last expression",
+                "bind it first: answer = first:, then pass answer"
+            ),
+            and(
+                rejects(
+                    PREFIX + in_header_call,
+                    "first: stands only as a binding's value or a body's last expression",
+                    "bind it first: answer = first:, then pass answer"
+                ),
+                rejects(
+                    PREFIX + parenthesized,
+                    "first: stands only as a binding's value or a body's last expression",
+                    "bind it first: answer = first:, then pass answer"
+                )
+            )
+        )
+
+
+test "first home must be imported directly":
+    allow Console, FileRead, Environment:
+        race: String =
+            |func race() -> Int:
+            |    answer = [[first]]:
+            |        1
+            |    0
+            |
+
+        message = "first: needs First, from the first module"
+        help = "import it: first: First(Finished, Timeout)"
+
+        bridge: String =
+            |import:
+            |    first: First
+            |func work() -> Int:
+            |    1
+            |
+
+        lookalike: String =
+            |union First[t]:
+            |    Finished(t)
+            |    Timeout
+            |
+
+        absent = rejects(race, message, help)
+
+        transitive = rejects_marked(
+            "import:\n    ./bridge: work\n" + race,
+            message,
+            help,
+            func(source: String) -> Result[Void, Diagnostics]: diagnose(source, [
+                { path = "build/first-rules/bridge.brp", contents = bridge }
+            ])
+        )
+
+        nominal = rejects_marked(
+            "import:\n    ./lookalike: First\n" + race,
+            message,
+            help,
+            func(source: String) -> Result[Void, Diagnostics]: diagnose(source, [
+                { path = "build/first-rules/lookalike.brp", contents = lookalike }
+            ])
+        )
+
+        assert and(absent, and(transitive, nominal))
+
+
+test "designation validates both nominal shapes":
+    allow FileRead, Environment:
+        wrong_first: String =
+            |import:
+            |    _base: Int
+            |fixed union Duration:
+            |    private Underlying(Int)
+            |union First[t]:
+            |    Finished(t)
+            |    Unexpected
+            |
+
+        wrong_duration: String =
+            |import:
+            |    _base: UInt8
+            |fixed union Duration:
+            |    private Underlying(UInt8)
+            |union First[t]:
+            |    Finished(t)
+            |    Timeout
+            |
+
+        assert and(
+            malformed_home(
+                wrong_first,
+                "First",
+                "union First[t] with exactly the variants Finished(t) and Timeout"
+            ),
+            malformed_home(
+                wrong_duration,
+                "Duration",
+                "fixed union Duration with one variant carrying Int"
+            )
+        )
+
+
+test "Duration timeout binding preserves returned callback permissions":
+    allow Console, FileRead, Environment:
+        source: String =
+            |func callback() -> (String) -> Void:
+            |    print
+            |
+            |func race() -> First[(String) -> Void]:
+            |    timeout = seconds(1)
+            |    answer: First[(String) -> Void] = first:
+            |        timeout(timeout)
+            |        callback()
+            |    answer
+            |
+
+        called: String =
+            |func main() -> Int:
+            |    answer = allow Clock:
+            |        race()
+            |    match answer:
+            |        Finished(write): [[write]]("output")
+            |        Timeout: void
+            |    0
+            |
+
+        assert and(
+            diagnose(PREFIX + source, []).is_ok(),
+            rejects(
+                PREFIX + source + called,
+                "callback requires permission `Console`, which is not allowed here",
+                "wrap this call in `allow Console:`"
+            )
+        )
+
+
+test "propagation cannot leave a race branch":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        if True:
+            |            value [[?=]] Ok(1)
+            |            work()
+            |        else:
+            |            work()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "`?=` cannot leave a concurrent task",
+            "match the result inside the task, or use ?= after the block"
+        )
+
+
+test "scoped callables cannot enter a race":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func use(callback: (Int) -> Void) -> Int:
+            |    1
+            |
+            |func race(callback: scoped (Int) -> Void) -> First[Int]:
+            |    first:
+            |        use([[callback]])
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "callback is scoped, so a concurrent task cannot use it",
+            "call it before or after the block"
+        )
+
+
+test "resources cannot enter a race":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |resource union Writer:
+            |    private Underlying(Int)
+            |
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        work() + [ [[writer]] ].length()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "writer is a resource, so a concurrent task cannot use it",
+            "use the resource before or after the block"
+        )
+
+
+test "mutable captures are refused":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> First[Int]:
+            |    var count = 1
+            |    first:
+            |        work() + [[count]]
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "a concurrent task cannot read var count",
+            "copy count to an immutable binding before the block"
+        )
+
+
+test "a bound callback named timeout conflicts":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> First[Int]:
+            |    timeout = work
+            |    first:
+            |        [[timeout]](seconds(1))
+            |        work()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+            "rename the function; a line written timeout(...) directly inside first: is the deadline"
+        )
+
+
+test "a race value cannot be ignored":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> Int:
+            |    [[first]]:
+            |        work()
+            |    0
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "this first: block's value is unused",
+            "bind it: done = first:, and match done to see whether the deadline came first"
+        )
+
+
+test "pure functions cannot race":
+    allow Console, FileRead, Environment:
+        pure_fn: String =
+            |pure func race() -> First[Int]:
+            |    [[first]]:
+            |        work()
+            |
+
+        pure_lambda: String =
+            |func race() -> Int:
+            |    f = pure func() -> First[Int]:
+            |        [[first]]:
+            |            work()
+            |    0
+            |
+
+        constant_init: String =
+            |ANSWER: First[Int] = [[first]]:
+            |    work()
+            |
+
+        assert and(
+            rejects(
+                PREFIX + pure_fn,
+                "first: is impure, so a pure function cannot use it",
+                "remove pure from the function"
+            ),
+            and(
+                rejects(
+                    PREFIX + pure_lambda,
+                    "first: is impure, so a pure lambda cannot use it",
+                    "remove pure from the lambda"
+                ),
+                rejects(
+                    PREFIX + constant_init,
+                    "first: is impure and cannot initialize a module constant",
+                    "compute this inside an impure function instead"
+                )
+            )
+        )
+
+
+test "deadline rejects control forms":
+    allow Console, FileRead, Environment:
+        allow_deadline: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        timeout(
+            |            [[allow Clock:
+            |                seconds(1)]]
+            |        )
+            |        work()
+            |
+
+        if_deadline: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        timeout(
+            |            [[if True:
+            |                seconds(1)
+            |            else:
+            |                seconds(2)]]
+            |        )
+            |        work()
+            |
+
+        first_deadline: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        timeout(
+            |            [[first:
+            |                work()]]
+            |        )
+            |        work()
+            |
+
+        assert and(
+            rejects(
+                PREFIX + allow_deadline,
+                "an `allow` or `disallow` block cannot appear inside another expression",
+                "bind its result to a local first, or put the block on its own line"
+            ),
+            and(
+                rejects(
+                    PREFIX + if_deadline,
+                    "an if nested inside another expression is not supported yet",
+                    "bind the if result to a local before using it here"
+                ),
+                rejects(
+                    PREFIX + first_deadline,
+                    "first: stands only as a binding's value or a body's last expression",
+                    "bind it first: answer = first:, then pass answer"
+                )
+            )
+        )
+
+
+test "pure branches are refused":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        [[1]]
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "this branch is pure, so first: cannot stop it",
+            "run pure work before or after the race, as its own concurrent: task"
+        )
+
+
+test "a deadline requires duration":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> First[Int]:
+            |    first:
+            |        timeout([[30]])
+            |        work()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "the deadline is a Duration, not Int",
+            "import seconds or milliseconds from time and write e.g. timeout(seconds(30))"
+        )
+
+
+test "a named timeout conflicts with the clause":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func timeout(value: Duration) -> Int:
+            |    1
+            |
+            |func race() -> First[Int]:
+            |    first:
+            |        [[timeout]](seconds(1))
+            |        work()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+            "rename the function; a line written timeout(...) directly inside first: is the deadline"
+        )
+
+
+test "a callable parameter conflicts with the clause":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race(timeout: () -> Int) -> First[Int]:
+            |    first:
+            |        [[timeout]](seconds(1))
+            |        work()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+            "rename the function; a line written timeout(...) directly inside first: is the deadline"
+        )
+
+
+test "branches have one type":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> Int:
+            |    answer = first:
+            |        work()
+            |        [[text()]]
+            |    0
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "the branches of first: have different types: this one is String, the first is Int",
+            "give every branch the same type, for example by wrapping each in a variant of one union"
+        )
+
+
+test "a generic first branch needs context":
+    allow Console, FileRead, Environment:
+        bare_none: String =
+            |func race() -> Int:
+            |    answer = first:
+            |        [[None]]
+            |    0
+            |
+
+        applied_ok: String =
+            |func race() -> Int:
+            |    answer = first:
+            |        [[Ok]](work())
+            |    0
+            |
+
+        assert and(
+            rejects(
+                PREFIX + bare_none,
+                "cannot infer the result type of this first: block",
+                "annotate the result, as in reply: First[Reply] = first:"
+            ),
+            rejects(
+                PREFIX + applied_ok,
+                "cannot infer the result type of this first: block",
+                "annotate the result, as in reply: First[Reply] = first:"
+            )
+        )
+
+
+test "an unimported cancelled teaches the import":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> Bool:
+            |    [[cancelled]]()
+            |
+
+        assert rejects(PREFIX + marked, "unknown function", "import it: first: cancelled")
+
+
+test "timeout is a direct clause":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> Int:
+            |    seconds(1).[[timeout]]()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "no method timeout for Duration is in scope",
+            "timeout(...) is a first: block's deadline, written directly inside it"
+        )
+
+
+test "cancelled as method teaches direct call":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func race() -> Bool:
+            |    1.[[cancelled]]()
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "no method cancelled for Int is in scope",
+            "cancelled() takes no arguments; import first: cancelled and call cancelled() directly"
+        )
+
+
+test "a deadline requires clock in main":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    answer = first:
+            |        [[timeout]](seconds(1))
+            |        work()
+            |    0
+            |
+
+        assert rejects(
+            PREFIX + marked,
+            "`timeout(...)` requires permission `Clock`, which is not allowed here",
+            "wrap this first: block in `allow Clock:`"
+        )

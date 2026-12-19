@@ -1,0 +1,254 @@
+---
+Which of the `var`s a loop or match carries are read after it. Each case reads
+`function` in SOURCE form and lists, for every loop and match in written order,
+outer ones first, the carried names that later code reads and those it does not.
+---
+import:
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/model as checked
+    ../../../support/input: elaborated_bodies
+    ../../../support/module_input: parse_modules
+
+
+private record FlowReads {
+    read: List[String],
+    unread: List[String]
+}
+
+
+private pure func carried_in_expression(
+    value: checked.CheckedExpr
+) -> List[checked.CarriedBindings]:
+    match value.form:
+        checked.Match(join):
+            var found = [join.carried]
+
+            for arm in join.arms:
+                found = found
+                    .concat(carried_in_statements(arm.statements))
+                    .concat(carried_in_expression(arm.value))
+
+            found
+        _:
+            []
+
+
+private pure func carried_in_statements(
+    statements: List[checked.CheckedStatement]
+) -> List[checked.CarriedBindings]:
+    var found: List[checked.CarriedBindings] = []
+
+    for statement in statements:
+        flows: List[checked.CarriedBindings] = match statement:
+            checked.InitializeBinding(_, value) | checked.ReassignBinding(_, value):
+                carried_in_expression(value)
+            checked.DiscardExpression(value):
+                carried_in_expression(value)
+            checked.RunWhile(loop):
+                [loop.carried].concat(carried_in_statements(loop.body))
+            checked.RunFor(loop):
+                [loop.carried].concat(carried_in_statements(loop.body))
+            _:
+                []
+
+        found = found.concat(flows)
+
+    found
+
+
+-- The carrying loops and matches of the first function, whose source is
+-- `lines` indented below a fixed signature. A flow that carries nothing is
+-- left out.
+private pure func flow_reads(lines: String) -> List[FlowReads]:
+    source = SIGNATURE + lines + ENTRY
+
+    bodies: List[checked.CheckedFunctionBody] = match parse_modules([
+        { source = source, targets = [] }
+    ]):
+        Err(_):
+            []
+        Ok(program):
+            match check(program):
+                Err(_): []
+                Ok(accepted): elaborated_bodies(checked_functions(accepted).functions)
+
+    match bodies.get(0):
+        None:
+            []
+        Some(body):
+            carried_in_statements(body.statements)
+                .filter(pure func(flow: checked.CarriedBindings) -> Bool: not_empty(flow.bindings))
+                .map(
+                    pure func(flow: checked.CarriedBindings) -> FlowReads: {
+                        read = body.names(source, flow, True),
+                        unread = body.names(source, flow, False)
+                    }
+                )
+
+
+private pure func not_empty(bindings: List[checked.BindingId]) -> Bool:
+    bindings
+        .is_empty()
+        .not()
+
+
+-- A binding's definition spans its name.
+private pure func names(
+    body: checked.CheckedFunctionBody,
+    source: String,
+    flow: checked.CarriedBindings,
+    wanted: Bool
+) -> List[String]:
+    var found: List[String] = []
+
+    for id in flow.bindings:
+        if checked.read_after(body.last_reads, id, flow.exit) == wanted:
+            match body.bindings.get(checked.binding_number(id)):
+                Some(definition):
+                    span = definition.span
+                    found = found.append(source.slice(span.start, span.end))
+                None:
+                    void
+
+    found
+
+
+private SIGNATURE: String = "pure func example(flag: Bool, other: Bool) -> Int:\n"
+
+
+private ENTRY: String = "func main() -> Int:\n    0\n"
+
+
+pure test "a loop with no later read hands out nothing":
+    lines =
+        |    var last = 0
+        |    while flag:
+        |        last = 1
+        |    0
+        |
+
+    assert flow_reads(lines) == [{ read = [], unread = ["last"] }]
+
+
+pure test "only the variable read later is read after the loop":
+    lines =
+        |    var kept = 0
+        |    var last = 0
+        |    while flag:
+        |        last = kept
+        |        kept = 1
+        |    kept
+        |
+
+    assert flow_reads(lines) == [{ read = ["kept"], unread = ["last"] }]
+
+
+-- The outer loop's next round reads what the inner loop left, though the read
+-- is written above the inner loop.
+pure test "a read in an enclosing loop's next round is after the inner loop":
+    lines =
+        |    var last = 0
+        |    while flag:
+        |        seen = last
+        |        while other:
+        |            last = seen
+        |    0
+        |
+
+    assert flow_reads(lines) == [{ read = [], unread = ["last"] }, { read = ["last"], unread = [] }]
+
+
+-- Nothing names `last` outside the inner loop, but the outer loop carries it,
+-- so each round starts from what the round before left.
+pure test "an enclosing loop reads what it carries into its next round":
+    lines =
+        |    var last = 0
+        |    while flag:
+        |        while other:
+        |            last = last
+        |    0
+        |
+
+    assert flow_reads(lines) == [{ read = [], unread = ["last"] }, { read = ["last"], unread = [] }]
+
+
+-- Each round makes its own `last`, so no round reads the one before.
+pure test "a variable declared in a round is not read by the next":
+    lines =
+        |    while flag:
+        |        var last = 0
+        |        seen = last
+        |        while other:
+        |            last = seen
+        |    0
+        |
+
+    assert flow_reads(lines) == [{ read = [], unread = ["last"] }]
+
+
+-- The read is written above the loop and in the other branch, but the next round
+-- may take that branch.
+pure test "a read in one branch is after a loop in the other on the next round":
+    lines =
+        |    var last = 0
+        |    var total = 0
+        |    while flag:
+        |        if flag:
+        |            total = last
+        |        else:
+        |            while other:
+        |                last = 1
+        |    total
+        |
+
+    assert (
+        flow_reads(lines)
+        == [
+            { read = ["total"], unread = ["last"] },
+            { read = ["last", "total"], unread = [] },
+            { read = ["last"], unread = [] }
+        ]
+    )
+
+
+pure test "a condition and a branch after the loop read it":
+    lines =
+        |    var tested = other
+        |    var last = 0
+        |    while flag:
+        |        tested = flag
+        |        last = 1
+        |    if tested:
+        |        0
+        |    else:
+        |        last
+        |
+
+    assert flow_reads(lines) == [{ read = ["tested", "last"], unread = [] }]
+
+
+-- The second loop starts from what the first left, even when it only replaces it.
+pure test "a later loop that carries the variable reads it":
+    lines =
+        |    var last = 0
+        |    while flag:
+        |        last = 1
+        |    while other:
+        |        last = 2
+        |    0
+        |
+
+    assert flow_reads(lines) == [{ read = ["last"], unread = [] }, { read = [], unread = ["last"] }]
+
+
+pure test "a lambda after the loop reads the variable through its copy":
+    lines =
+        |    var last = 0
+        |    while flag:
+        |        last = 1
+        |    kept = last
+        |    read = pure func() -> Int: kept
+        |    read()
+        |
+
+    assert flow_reads(lines) == [{ read = ["last"], unread = [] }]

@@ -244,9 +244,10 @@ done.
     `Result` or `Option`, and 7, finding the test files of a folder, with `--filter`,
     `--list` and `--exclude`, 8, totals, the test that crashed and the time limit, and 9,
     keeping each directory's linked program in `.blorp-cache`, 11, private access
-    from test files, 12, the language server in test files, and 13a, the driver
-    running test files, are done; landing 13b, converting Blorp's own suites to
-    test files, is next.
+    from test files, 12, the language server in test files, 13a, the driver running
+    test files, and 13b, converting Blorp's own suites to test files, are done;
+    landings 13c, letting only tests `mock`, and 13d, removing `TESTS` suites,
+    are next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

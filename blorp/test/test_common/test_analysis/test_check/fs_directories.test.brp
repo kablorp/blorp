@@ -1,0 +1,177 @@
+import:
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/syntax/source: module_id, module_source
+    ../../../support/fs_native_inputs: LIBRARY_IMPORT, library_program
+
+
+private HELP_LIST_DIRECTORY: String = "declare an impure nongeneric function with one String parameter returning Result[List[String], Int]"
+
+
+private HELP_ONE_PATH: String = "declare an impure nongeneric function with one String parameter returning Result[Void, Int]"
+
+
+private HELP_RENAME: String = "declare an impure nongeneric function with two String parameters returning Result[Void, Int]"
+
+
+private HELP_TEMPORARY_DIRECTORY: String = "declare an impure nongeneric function with two String parameters returning Result[String, Int]"
+
+
+private pure func body_for(label: String, authority: String) -> String:
+    "\n    builtin(\"${label}\", ${authority})\nfunc main() -> Int:\n    0\n"
+
+
+private pure func accepts(header: String, label: String, authority: String) -> Bool:
+    match library_program("${header}${body_for(label, authority)}"):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_): True
+                Err(_): False
+
+
+-- The declaration must be refused where the label is written, with the help
+-- rendered from the operation's contract row.
+private pure func rejects(header: String, label: String, authority: String, help: String) -> Bool:
+    match library_program("${header}${body_for(label, authority)}"):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    errors = render_failure(failure)
+                    actual = errors.first
+
+                    start = (
+                        LIBRARY_IMPORT.byte_length()
+                        + header.byte_length()
+                        + ("\n    builtin(".byte_length())
+                    )
+
+                    actual.message
+                        .equals("builtin declaration does not match its runtime contract")
+                        .and(actual.help.equals(help))
+                        .and(actual.span.start.equals(start))
+                        .and(actual.span.end.equals(start + ("\"${label}\"".byte_length())))
+                        .and(
+                            (
+                                Some(actual.span.source)
+                                == module_id(1).map(pure func(module): module_source(module))
+                            )
+                        )
+                        .and(errors.remaining.is_empty())
+                        .and(actual.note.is_none())
+
+
+private pure func list_directory_rejects(header: String) -> Bool:
+    rejects(header, "fs.list_directory", "FileRead", HELP_LIST_DIRECTORY)
+
+
+private pure func rename_rejects(header: String) -> Bool:
+    rejects(header, "fs.rename", "FileWrite", HELP_RENAME)
+
+
+private pure func temporary_directory_rejects(header: String) -> Bool:
+    rejects(header, "fs.create_temporary_directory", "FileWrite", HELP_TEMPORARY_DIRECTORY)
+
+
+private ONE_PATH_LABELS: List[String] = [
+    "fs.create_directory",
+    "fs.create_directories",
+    "fs.remove_file",
+    "fs.remove_directory",
+    "fs.remove_directory_tree"
+]
+
+
+pure test "each exact contract is accepted":
+    assert accepts(
+        "func listing(path: String) -> Result[List[String], Int]:",
+        "fs.list_directory",
+        "FileRead"
+    )
+        .and(
+            ONE_PATH_LABELS.all(
+                pure func(label: String) -> Bool: accepts(
+                    "func operate(path: String) -> Result[Void, Int]:",
+                    label,
+                    "FileWrite"
+                )
+            )
+        )
+        .and(
+            accepts(
+                "func move(source: String, destination: String) -> Result[Void, Int]:",
+                "fs.rename",
+                "FileWrite"
+            )
+        )
+        .and(
+            accepts(
+                "func temporary(parent: String, prefix: String) -> Result[String, Int]:",
+                "fs.create_temporary_directory",
+                "FileWrite"
+            )
+        )
+
+
+-- The listing's success is the new List[String] payload: no other List and no
+-- single String takes its place.
+pure test "fs.list_directory succeeds with a List[String] and nothing else":
+    assert [
+        "func listing(path: String) -> Result[String, Int]:",
+        "func listing(path: String) -> Result[List[Int], Int]:",
+        "func listing(path: String) -> Result[List[List[String]], Int]:",
+        "func listing(path: String) -> Result[Void, Int]:",
+        "func listing(path: String) -> Result[List[String], String]:"
+    ].all(list_directory_rejects)
+
+
+pure test "fs.list_directory takes one String and is impure and nongeneric":
+    assert [
+        "func listing() -> Result[List[String], Int]:",
+        "func listing(paths: List[String]) -> Result[List[String], Int]:",
+        "pure func listing(path: String) -> Result[List[String], Int]:",
+        "func listing(path: element) -> Result[List[String], Int]:"
+    ].all(list_directory_rejects)
+
+
+-- Each of the five takes one path and succeeds with Void.
+pure test "the create and remove operations take one String and succeed with Void":
+    headers = [
+        "func operate(path: String) -> Result[List[String], Int]:",
+        "func operate(path: String) -> Result[Void, String]:",
+        "func operate(path: String, other: String) -> Result[Void, Int]:",
+        "pure func operate(path: String) -> Result[Void, Int]:"
+    ]
+
+    assert ONE_PATH_LABELS.all(
+        pure func(label: String) -> Bool: headers.all(
+            pure func(header: String) -> Bool: rejects(header, label, "FileWrite", HELP_ONE_PATH)
+        )
+    )
+
+
+pure test "fs.rename takes two Strings and succeeds with Void":
+    assert [
+        "func move(source: String) -> Result[Void, Int]:",
+        "func move(source: String, destination: Int) -> Result[Void, Int]:",
+        "func move(source: String, destination: String) -> Result[Int, Int]:",
+        "pure func move(source: String, destination: String) -> Result[Void, Int]:"
+    ].all(rename_rejects)
+
+
+-- The new directory's path is the success: Void, the rename's shape, is refused.
+pure test "fs.create_temporary_directory takes two Strings and succeeds with a String":
+    assert [
+        "func temporary(parent: String, prefix: String) -> Result[Void, Int]:",
+        "func temporary(parent: String, prefix: String) -> Result[List[String], Int]:",
+        "func temporary(parent: String, prefix: String) -> Result[String, String]:",
+        "func temporary(parent: String) -> Result[String, Int]:",
+        "func temporary(parent: String, prefix: Int) -> Result[String, Int]:",
+        "pure func temporary(parent: String, prefix: String) -> Result[String, Int]:",
+        "func temporary(parent: element, prefix: String) -> Result[String, Int]:"
+    ].all(temporary_directory_rejects)

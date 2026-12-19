@@ -1,0 +1,513 @@
+import:
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: NameTable, PROGRAM_NAMES, name_spelling
+    ../../../../src/common/syntax/parse: ParsedModule, module_contents, module_names, parse_module
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax:
+        IntegerLiteral(SignedLiteral),
+        Diagnostic,
+        Span,
+        ValueExpression,
+        ArithmeticOperator(
+            AddOperator,
+            SubtractOperator,
+            MultiplyOperator,
+            DivideOperator,
+            RemainderOperator,
+            PowerOperator
+        ),
+        ComparisonOperator(
+            EqualOperator,
+            NotEqualOperator,
+            LessOperator,
+            GreaterOperator,
+            LessEqualOperator,
+            GreaterEqualOperator
+        ),
+        ExpressionBase(
+            NameExpression,
+            IntegerExpression,
+            FloatExpression,
+            ArithmeticExpression,
+            NegationExpression,
+            ComparisonExpression,
+            RangeExpression
+        ),
+        ParsedBody(ParsedValueBody)
+    ../../../support/parse_function_inputs: free_functions
+
+
+private HEADER: String = "func main() -> Int:\n"
+private MISSING_OPERAND: String = "expected a return expression"
+
+
+private MISSING_OPERAND_HELP: String = "use a literal, a parameter or variant name, or a call as the entire body"
+
+
+private POSTFIX_HELP: String = "prefix '-' applies after method calls"
+
+
+private record ParsedValue {
+    body: ValueExpression,
+    names: NameTable
+}
+
+
+private pure func parse_source(source: String) -> Result[ParsedModule, Diagnostic]:
+    tokens ?= lex(module_source(ROOT_MODULE_ID), source, PROGRAM_NAMES.names).map_err(
+        pure func(failure) -> Diagnostic: failure.error
+    )
+
+    parse_module(tokens, ROOT_MODULE_ID)
+
+
+-- The body of `main` after HEADER, which is 20 bytes, so a body written as
+-- "\t..." starts its expression at byte 21.
+private pure func value(source: String) -> Option[ParsedValue]:
+    match parse_source(HEADER + source):
+        Err(_):
+            None
+        Ok(parsed):
+            match (
+                free_functions(module_contents(parsed).functions)
+                    .get(0)
+                    .map(pure func(function) -> ParsedBody: function.body)
+            ):
+                Some(ParsedValueBody(body)): Some({ body = body, names = module_names(parsed) })
+                _: None
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match parse_source(HEADER + source):
+        Ok(_):
+            False
+        Err(error):
+            error.span.start
+                .equals(start)
+                .and(error.span.end.equals(end))
+                .and(error.message == message)
+                .and(error.help == help)
+                .and(error.note.is_none())
+
+
+private pure func spans(span: Span, start: Int, end: Int) -> Bool:
+    span.start
+        .equals(start)
+        .and(span.end.equals(end))
+
+
+private pure func arithmetic_symbol(operator: ArithmeticOperator) -> String:
+    match operator:
+        AddOperator: "+"
+        SubtractOperator: "-"
+        MultiplyOperator: "*"
+        DivideOperator: "/"
+        RemainderOperator: "%"
+        PowerOperator: "^"
+
+
+private pure func comparison_symbol(operator: ComparisonOperator) -> String:
+    match operator:
+        EqualOperator: "=="
+        NotEqualOperator: "!="
+        LessOperator: "<"
+        GreaterOperator: ">"
+        LessEqualOperator: "<="
+        GreaterEqualOperator: ">="
+
+
+-- The tree as prefix notation: `(+ a (* b c))`. Each postfix operation adds
+-- `.()`, and prefix minus is `neg`, so a folded literal shows as a number.
+private pure func shape(expression: ValueExpression, names: NameTable) -> String:
+    base = match expression.base:
+        NameExpression(name):
+            name_spelling(names, name.id).get_or("?")
+        IntegerExpression(SignedLiteral(number)):
+            number.to_string()
+        FloatExpression(written):
+            written.nearest.float64.to_string()
+        ArithmeticExpression(operator, _, left, right):
+            "(${arithmetic_symbol(operator)} ${shape(left, names)} ${shape(right, names)})"
+        NegationExpression(_, operand):
+            "(neg ${shape(operand, names)})"
+        ComparisonExpression(operator, _, left, right):
+            "(${comparison_symbol(operator)} ${shape(left, names)} ${shape(right, names)})"
+        RangeExpression(low, high):
+            "(.. ${shape(low, names)} ${shape(high, names)})"
+        _:
+            "?"
+
+    var shaped = base
+
+    for _ in expression.applications:
+        shaped = shaped + ".()"
+
+    shaped
+
+
+private POWER_SIGN_HELP: String = "'^' binds tighter than prefix '-', so a sign before a power is ambiguous"
+
+
+private pure func parses_as(source: String, expected: String) -> Bool:
+    match value("\t" + source + "\n"):
+        Some(parsed): shape(parsed.body, parsed.names) == expected
+        None: False
+
+
+private pure func all_parse(cases: List[(String, String)]) -> Bool:
+    cases.all(pure func(case): parses_as(case[0], case[1]))
+
+
+-- The token span locates dispatch errors; the expression spans both operands.
+pure func test_each_operator_keeps_its_token_and_operands() -> Bool:
+    match value("\ta % bc\n"):
+        Some(parsed):
+            match parsed.body.base:
+                ArithmeticExpression(RemainderOperator, token, left, right):
+                    spans(token, 23, 24)
+                        .and(spans(left.span, 21, 22))
+                        .and(spans(right.span, 25, 27))
+                        .and(spans(parsed.body.span, 21, 27))
+                _:
+                    False
+        None:
+            False
+
+
+pure test "each operator keeps its token and operands":
+    assert test_each_operator_keeps_its_token_and_operands()
+
+
+pure test "multiplicative binds above additive":
+    assert all_parse([
+        ("a + b * c", "(+ a (* b c))"),
+        ("a * b + c", "(+ (* a b) c)"),
+        ("a - b / c % d", "(- a (% (/ b c) d))"),
+        ("a % b - c * d", "(- (% a b) (* c d))")
+    ])
+
+
+pure test "binary levels associate left":
+    assert all_parse([
+        ("a - b - c", "(- (- a b) c)"),
+        ("a - b + c", "(+ (- a b) c)"),
+        ("a / b / c", "(/ (/ a b) c)"),
+        ("a / b * c % d", "(% (* (/ a b) c) d)")
+    ])
+
+
+-- Prefix minus binds below postfix operations and above `*`.
+pure test "prefix minus binds between postfix and multiplication":
+    assert all_parse([
+        ("-x.abs()", "(neg x.())"),
+        ("-x * y", "(* (neg x) y)"),
+        ("x * -y", "(* x (neg y))"),
+        ("-2 * 3", "(* -2 3)"),
+        ("- -x", "(neg (neg x))"),
+        ("-(-x)", "(neg (neg x))"),
+        ("a.f() * b.g()", "(* a.() b.())")
+    ])
+
+
+-- Arithmetic sits between ranges and postfix operations, so it binds above
+-- ranges and comparison.
+pure test "arithmetic binds above ranges and comparison":
+    assert all_parse([
+        ("0..n-1", "(.. 0 (- n 1))"),
+        ("a+1..b*2", "(.. (+ a 1) (* b 2))"),
+        ("a + b < c * d", "(< (+ a b) (* c d))"),
+        ("a - b == -c", "(== (- a b) (neg c))")
+    ])
+
+
+-- Spacing never matters: each form is the same subtraction or addition.
+pure test "spacing does not change the tree":
+    assert all_parse([
+        ("a-1", "(- a 1)"),
+        ("a -1", "(- a 1)"),
+        ("a - 1", "(- a 1)"),
+        ("a+1", "(+ a 1)"),
+        ("a +1", "(+ a 1)")
+    ])
+
+
+-- A parenthesized first operand enters through the statement-line path, which
+-- reads both arithmetic levels before ranges and comparison.
+pure test "both entry paths parse arithmetic":
+    spanned = match value("\t(a) + b\n"):
+        Some(parsed):
+            match parsed.body.base:
+                ArithmeticExpression(AddOperator, token, _, _):
+                    spans(token, 25, 26).and(spans(parsed.body.span, 21, 28))
+                _:
+                    False
+        None:
+            False
+
+    assert spanned.and(
+        all_parse([
+            ("(a) + b * c", "(+ a (* b c))"),
+            ("(a) * b - c", "(- (* a b) c)"),
+            ("(a) - b < c", "(< (- a b) c)"),
+            ("(a)..b+1", "(.. a (+ b 1))"),
+            ("(a - b) * c", "(* (- a b) c)")
+        ])
+    )
+
+
+-- A minus applied directly to a literal token is that literal, whatever the
+-- spacing, so the range check sees the sign. A grouped operand is negated.
+pure test "minus folds into a directly following literal":
+    folded = match (value("\t-9223372036854775808\n"), value("\t- 1\n"), value("\t-0.0\n")):
+        (Some(minimum), Some(spaced), Some(zero)):
+            int_minimum = match minimum.body.base:
+                IntegerExpression(SignedLiteral(number)):
+                    (number == -9223372036854775808)
+                        .and(spans(minimum.body.span, 21, 41))
+                        .and(minimum.body.applications.is_empty())
+                _:
+                    False
+
+            int_spaced = match spaced.body.base:
+                IntegerExpression(SignedLiteral(number)):
+                    (number == -1).and(spans(spaced.body.span, 21, 24))
+                _:
+                    False
+
+            -- Negative zero equals 0.0 and keeps its sign when spelled.
+            float_zero = match zero.body.base:
+                FloatExpression(written):
+                    (written.nearest.float64 == 0.0)
+                        .and(written.nearest.float64.to_string() == "-0")
+                        .and(written.spelling == "-0.0")
+                _:
+                    False
+
+            int_minimum
+                .and(int_spaced)
+                .and(float_zero)
+        _:
+            False
+
+    assert folded.and(all_parse([("-(1)", "(neg 1)"), ("-1.5e2", "-150")]))
+
+
+-- The fold keeps the literal range check, with the sign inside it.
+pure test "a folded literal keeps the range check":
+    assert rejects(
+        "\t9223372036854775808\n",
+        21,
+        40,
+        "integer literal is outside the Int64 range",
+        "use a value from -9223372036854775808 to 9223372036854775807"
+    ).and(
+        rejects(
+            "\t-9223372036854775809\n",
+            21,
+            41,
+            "integer literal is outside the Int64 range",
+            "use a value from -9223372036854775808 to 9223372036854775807"
+        )
+    )
+
+
+-- `-2.abs()` would fold to `(-2).abs()`, but precedence reads `-(2.abs())`, so
+-- it is rejected at the minus sign with both explicit forms of the first
+-- postfix operation, arguments and index elided.
+pure test "a folded literal followed by a postfix is rejected":
+    assert rejects(
+        "\t-2.abs()\n",
+        21,
+        22,
+        "write (-2).abs() or -(2.abs()) to say which is meant",
+        POSTFIX_HELP
+    )
+        .and(
+            rejects(
+                "\tx = - 7.to_string()\n",
+                25,
+                26,
+                "write (-7).to_string() or -(7.to_string()) to say which is meant",
+                POSTFIX_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-1.5[0]\n",
+                21,
+                22,
+                "write (-1.5)[...] or -(1.5[...]) to say which is meant",
+                POSTFIX_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-2.pow(3).abs()\n",
+                21,
+                22,
+                "write (-2).pow(...) or -(2.pow(...)) to say which is meant",
+                POSTFIX_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-2.size\n",
+                21,
+                22,
+                "write (-2).size or -(2.size) to say which is meant",
+                POSTFIX_HELP
+            )
+        )
+        .and(all_parse([("(-2).abs()", "-2.()"), ("-(2.abs())", "(neg 2.())")]))
+
+
+-- `^` binds tighter than `* / %` and prefix `-`, and groups to the right: its
+-- exponent is a whole prefix expression, so `2 ^ -1` needs no parentheses.
+pure test "power binds above multiplication and groups right":
+    assert all_parse([
+        ("a * b ^ 2", "(* a (^ b 2))"),
+        ("a ^ b * c", "(* (^ a b) c)"),
+        ("2 ^ 3 ^ 2", "(^ 2 (^ 3 2))"),
+        ("x.abs() ^ 2", "(^ x.() 2)"),
+        ("2 ^ -1", "(^ 2 -1)"),
+        ("a - b ^ 2", "(- a (^ b 2))"),
+        ("a ^ b + c ^ d", "(+ (^ a b) (^ c d))"),
+        ("a+b^c", "(+ a (^ b c))"),
+        ("a ^ b < c", "(< (^ a b) c)")
+    ])
+
+
+-- Parentheses make a sign before a power legal, and a line that begins with
+-- `(` still sees a `^` after its first operand.
+pure test "parenthesized powers and signs parse":
+    assert all_parse([
+        ("-(x ^ 2)", "(neg (^ x 2))"),
+        ("(-x) ^ 2", "(^ (neg x) 2)"),
+        ("(a ^ b) ^ c", "(^ (^ a b) c)"),
+        ("(a) ^ b ^ c", "(^ a (^ b c))"),
+        ("(a) ^ b * c", "(* (^ a b) c)"),
+        ("(a) * b ^ c", "(* a (^ b c))"),
+        ("(a) ^ b..c", "(.. (^ a b) c)"),
+        ("(-2) ^ 2", "(^ -2 2)"),
+        ("-(2 ^ 2)", "(neg (^ 2 2))")
+    ])
+
+
+-- A sign directly before a power is rejected at the minus, spelling both
+-- groupings with the operands as written when they are names or literals.
+pure test "a sign before a power is rejected with both groupings":
+    assert rejects(
+        "\t-x ^ 2\n",
+        21,
+        22,
+        "write -(x ^ 2) or (-x) ^ 2 to say which is meant",
+        POWER_SIGN_HELP
+    )
+        .and(
+            rejects(
+                "\t-2 ^ 2\n",
+                21,
+                22,
+                "write -(2 ^ 2) or (-2) ^ 2 to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-2.5 ^ 2.0\n",
+                21,
+                22,
+                "write -(2.5 ^ 2.0) or (-2.5) ^ 2.0 to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-x.abs() ^ 2\n",
+                21,
+                22,
+                "write -(x.abs() ^ 2) or (-x.abs()) ^ 2 to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t2 ^ -x ^ 2\n",
+                25,
+                26,
+                "write -(x ^ 2) or (-x) ^ 2 to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+
+
+-- An operand that cannot be spelled makes both read `a` and `b`, and the
+-- earliest error wins when the exponent itself does not parse.
+pure test "unspellable power operands are named a and b":
+    assert rejects(
+        "\t-(x) ^ 2\n",
+        21,
+        22,
+        "write -(a ^ b) or (-a) ^ b to say which is meant",
+        POWER_SIGN_HELP
+    )
+        .and(
+            rejects(
+                "\t-2 ^ -x ^ 2\n",
+                21,
+                22,
+                "write -(a ^ b) or (-a) ^ b to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-2 ^ )\n",
+                21,
+                22,
+                "write -(a ^ b) or (-a) ^ b to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+        .and(
+            rejects(
+                "\t-x ^ f(1)\n",
+                21,
+                22,
+                "write -(a ^ b) or (-a) ^ b to say which is meant",
+                POWER_SIGN_HELP
+            )
+        )
+
+
+pure test "prefix plus is rejected":
+    assert rejects(
+        "\t+a\n",
+        21,
+        22,
+        "Blorp has no prefix '+'",
+        "remove the '+'; values are positive unless negated"
+    ).and(
+        rejects(
+            "\ta * +1\n",
+            25,
+            26,
+            "Blorp has no prefix '+'",
+            "remove the '+'; values are positive unless negated"
+        )
+    )
+
+
+-- Outside brackets a newline ends the expression, so the operand is missing;
+-- inside them layout is suppressed.
+pure test "a newline after an operator ends the expression":
+    assert parses_as("(a +\n\t\tb)", "(+ a b)")
+        .and(rejects("\ta +\n\t\tb\n", 24, 25, MISSING_OPERAND, MISSING_OPERAND_HELP))
+        .and(rejects("\ta *\n\t\tb\n", 24, 25, MISSING_OPERAND, MISSING_OPERAND_HELP))
+        .and(rejects("\t-\n\t\tb\n", 22, 23, MISSING_OPERAND, MISSING_OPERAND_HELP))

@@ -1,0 +1,744 @@
+---
+Tests for the `blorp` command's argument parsing: every command's request, the
+defaults, and the exact text of each usage error.
+---
+import:
+    bool: and
+    path: Path
+    terminal: RunExit(Exited, Signaled, Cancelled)
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
+    ../../src/common/cli/usage: path_argument
+    ../../src/common/launch/launch: RunOutcome(ExitWith, Interrupted)
+    ../../src/common/utils/results: translated_list
+    ../../src/compile/compile_command: CompileInputs(ProgramInput, SuiteInputs)
+    ../../src/main: Command(Compile, Format, Run, LanguageServer, Help), parse_command
+    ../../src/run/run_command: run_status
+
+
+-- What a rejection prints: the error line, then the help line.
+private pure func usage(message: String, help: String) -> String:
+    "blorp: error: ${message}\nhelp: ${help}"
+
+
+private pure func default_packages(library: LibrarySource) -> PackagesSource:
+    match library:
+        EmbeddedLibrary: EmbeddedPackages
+        LibraryDirectory(_): NoPackages
+
+
+-- The paths a request holds are Paths; a text that is no path fails the case.
+private pure func compile_request(
+    inputs: CompileInputs,
+    output: String,
+    library: LibrarySource
+) -> Result[Command, String]:
+    compile_request_full(inputs, output, library, default_packages(library), False)
+
+
+private pure func compile_request_with_release(
+    inputs: CompileInputs,
+    output: String,
+    library: LibrarySource,
+    release: Bool
+) -> Result[Command, String]:
+    compile_request_full(inputs, output, library, default_packages(library), release)
+
+
+private pure func compile_request_full(
+    inputs: CompileInputs,
+    output: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+) -> Result[Command, String]:
+    written ?= path_argument(output)
+
+    Ok(
+        Compile({
+            inputs = inputs,
+            output = written,
+            library = library,
+            packages = packages,
+            release = release
+        })
+    )
+
+
+private pure func format_request(
+    roots: List[String],
+    excluded: List[String],
+    check_only: Bool
+) -> Result[Command, String]:
+    root_paths ?= translated_list(roots, path_argument)
+    excluded_paths ?= translated_list(excluded, path_argument)
+    Ok(Format({ roots = root_paths, excluded = excluded_paths, check_only = check_only }))
+
+
+private pure func run_request(
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[String],
+    library: LibrarySource
+) -> Result[Command, String]:
+    run_request_full(input, arguments, c_compiler, library, default_packages(library), False)
+
+
+private pure func run_request_with_release(
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[String],
+    library: LibrarySource,
+    release: Bool
+) -> Result[Command, String]:
+    run_request_full(input, arguments, c_compiler, library, default_packages(library), release)
+
+
+private pure func run_request_full(
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[String],
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+) -> Result[Command, String]:
+    compiler: Option[Path] ?= match c_compiler:
+        Some(text): path_argument(text).map(pure func(path: Path) -> Option[Path]: Some(path))
+        None: Ok(None)
+
+    Ok(
+        Run({
+            input = input,
+            arguments = arguments,
+            c_compiler = compiler,
+            library = library,
+            packages = packages,
+            release = release
+        })
+    )
+
+
+private pure func rejected(words: List[String], message: String, help: String) -> Bool:
+    parse_command(words) == Err(usage(message, help))
+
+
+-- Whether `words` print a help text that begins with `first_line`.
+private pure func prints_help(words: List[String], first_line: String) -> Bool:
+    match parse_command(words):
+        Ok(Help(text)): text.starts_with(first_line)
+        _: False
+
+
+private OVERVIEW_START: String = "blorp compiles, runs and tests Blorp programs and formats Blorp source."
+
+
+private COMPILE_HELP_START: String = "usage: blorp compile INPUT.brp"
+
+private FORMAT_HELP_START: String = "usage: blorp format"
+
+private HELP_HELP_START: String = "usage: blorp help"
+
+private LSP_HELP_START: String = "usage: blorp lsp"
+
+private RUN_HELP_START: String = "usage: blorp run"
+
+private TEST_HELP_START: String = "usage: blorp test"
+
+
+-- compile
+
+
+-- format
+
+
+-- lsp
+
+
+-- help and dispatch
+
+
+pure func test_no_command_prints_the_overview_as_the_error() -> Bool:
+    match parse_command([]):
+        Err(text): text.starts_with(OVERVIEW_START)
+        Ok(_): False
+
+
+-- run
+
+
+pure test "compile defaults the output to the input stem in the current directory":
+    assert (
+        parse_command(["compile", "src/main.brp", "--library-root", "lib"])
+        == compile_request(ProgramInput("src/main.brp"), "main.c", LibraryDirectory("lib"))
+    )
+
+
+pure test "compile takes the output from -o":
+    assert (
+        parse_command(["compile", "main.brp", "-o", "out/main.c", "--library-root", "lib"])
+        == (compile_request(ProgramInput("main.brp"), "out/main.c", LibraryDirectory("lib")))
+    )
+
+
+pure test "compile options may come before the input":
+    assert (
+        parse_command(["compile", "--library-root", "lib", "-o", "o.c", "a.brp"])
+        == compile_request(ProgramInput("a.brp"), "o.c", LibraryDirectory("lib"))
+    )
+
+
+pure test "compile --test-suite takes the first suite, then the rest in order":
+    assert (
+        parse_command([
+            "compile",
+            "--test-suite",
+            "a.brp",
+            "b/c.brp",
+            "d.brp",
+            "-o",
+            "suites.c",
+            "--library-root",
+            "lib"
+        ])
+        == compile_request(
+            SuiteInputs("a.brp", ["b/c.brp", "d.brp"]),
+            "suites.c",
+            LibraryDirectory("lib")
+        )
+    )
+
+
+pure test "compile --test-suite may follow the suites":
+    assert (
+        parse_command([
+            "compile",
+            "a.brp",
+            "--test-suite",
+            "-o",
+            "suites.c",
+            "--library-root",
+            "lib"
+        ])
+        == compile_request(SuiteInputs("a.brp", []), "suites.c", LibraryDirectory("lib"))
+    )
+
+
+pure test "compile names a missing input":
+    assert rejected(
+        ["compile", "--library-root", "lib"],
+        "blorp compile needs an input file",
+        "run blorp compile INPUT.brp, or blorp help compile"
+    )
+
+
+pure test "compile names the extra input":
+    assert rejected(
+        ["compile", "a.brp", "b.brp", "--library-root", "lib"],
+        "blorp compile takes one input file, but `b.brp` follows it",
+        "pass one INPUT.brp, or use --test-suite to compile several suite files into one program"
+    )
+
+
+pure test "compile rejects an input without the source suffix":
+    assert rejected(
+        ["compile", "main.c", "--library-root", "lib"],
+        "`main.c` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure test "compile rejects an input with an empty stem":
+    assert rejected(
+        ["compile", "src/.brp", "--library-root", "lib"],
+        "`src/.brp` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure test "compile rejects a suite without the source suffix":
+    assert rejected(
+        ["compile", "--test-suite", "a.brp", "b.txt", "-o", "o.c", "--library-root", "lib"],
+        "`b.txt` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure test "compile without a library root uses the embedded library":
+    assert and(
+        (
+            parse_command(["compile", "src/main.brp"])
+            == compile_request(ProgramInput("src/main.brp"), "main.c", EmbeddedLibrary)
+        ),
+        (
+            parse_command(["compile", "--test-suite", "a.brp", "-o", "o.c"])
+            == compile_request(SuiteInputs("a.brp", []), "o.c", EmbeddedLibrary)
+        )
+    )
+
+
+pure test "compile rejects an output that is the input":
+    assert rejected(
+        ["compile", "src/main.brp", "-o", "./src/../src/main.brp", "--library-root", "lib"],
+        "the output `./src/../src/main.brp` is also an input",
+        "write the C to a different file with -o"
+    )
+
+
+pure test "compile rejects an output that is a suite":
+    assert rejected(
+        ["compile", "--test-suite", "a.brp", "b.brp", "-o", "b.brp", "--library-root", "lib"],
+        "the output `b.brp` is also an input",
+        "write the C to a different file with -o"
+    )
+
+
+pure test "compile --test-suite requires -o":
+    assert rejected(
+        ["compile", "--test-suite", "a.brp", "--library-root", "lib"],
+        "blorp compile --test-suite needs -o",
+        "pass -o OUTPUT.c, the C file for the suite program"
+    )
+
+
+pure test "compile --test-suite requires a suite":
+    assert rejected(
+        ["compile", "--test-suite", "-o", "o.c", "--library-root", "lib"],
+        "blorp compile --test-suite needs at least one suite file",
+        "list the suite files, such as --test-suite a.brp b.brp"
+    )
+
+
+pure test "compile names an option without its value":
+    assert and(
+        rejected(["compile", "a.brp", "-o"], "`-o` needs a value", "write -o OUTPUT.c"),
+        rejected(
+            ["compile", "a.brp", "--library-root"],
+            "`--library-root` needs a value",
+            "write --library-root DIRECTORY"
+        )
+    )
+
+
+pure test "compile does not read an option as a value":
+    assert rejected(
+        ["compile", "a.brp", "-o", "--library-root", "lib"],
+        "`-o` needs a value",
+        "write -o OUTPUT.c"
+    )
+
+
+pure test "compile names a repeated option":
+    assert and(
+        rejected(
+            ["compile", "a.brp", "-o", "x.c", "-o", "y.c"],
+            "`-o` was given twice",
+            "give `-o` once"
+        ),
+        and(
+            rejected(
+                ["compile", "a.brp", "--library-root", "x", "--library-root", "y"],
+                "`--library-root` was given twice",
+                "give `--library-root` once"
+            ),
+            rejected(
+                ["compile", "--test-suite", "a.brp", "--test-suite"],
+                "`--test-suite` was given twice",
+                "give `--test-suite` once"
+            )
+        )
+    )
+
+
+pure test "compile names an unknown option":
+    assert rejected(
+        ["compile", "a.brp", "--check"],
+        "unknown option `--check` for blorp compile",
+        "run blorp help compile to list its options"
+    )
+
+
+pure test "run reads options before the input":
+    assert (
+        parse_command(["run", "--cc", "/usr/bin/cc", "--library-root", "lib", "a.brp"])
+        == run_request("a.brp", [], Some("/usr/bin/cc"), LibraryDirectory("lib"))
+    )
+
+
+pure test "run without options uses the embedded library and a found compiler":
+    assert parse_command(["run", "a.brp"]) == run_request("a.brp", [], None, EmbeddedLibrary)
+
+
+pure test "run passes every word after the input to the program":
+    assert (
+        parse_command(["run", "a.brp", "--help", "-h", "-x", "--cc", "gcc", "plain"])
+        == (run_request(
+            "a.brp",
+            ["--help", "-h", "-x", "--cc", "gcc", "plain"],
+            None,
+            EmbeddedLibrary
+        ))
+    )
+
+
+pure test "run help is asked for only before the input":
+    assert prints_help(["run", "--help"], RUN_HELP_START)
+        .and(prints_help(["run", "-h", "a.brp"], RUN_HELP_START))
+        .and(prints_help(["run", "--cc", "gcc", "--help"], RUN_HELP_START))
+        .and(prints_help(["help", "run"], RUN_HELP_START))
+        .and(prints_help(["run", "a.brp", "--help"], RUN_HELP_START).not())
+
+
+pure test "run names a missing input":
+    assert rejected(
+        ["run", "--library-root", "lib"],
+        "blorp run needs an input file",
+        "run blorp run INPUT.brp, or blorp help run; options go before the input"
+    )
+
+
+pure test "run names an unknown option":
+    assert rejected(
+        ["run", "--fast", "a.brp"],
+        "unknown option `--fast` for blorp run",
+        "run blorp help run to list its options"
+    )
+
+
+pure test "run names an option without its value":
+    assert rejected(["run", "--cc"], "`--cc` needs a value", "write --cc PATH")
+
+
+pure test "run names a repeated option":
+    assert rejected(
+        ["run", "--library-root", "a", "--library-root", "b", "m.brp"],
+        "`--library-root` was given twice",
+        "give `--library-root` once"
+    )
+
+
+pure test "compile and run parse --release and reject it twice":
+    assert (parse_command(["compile", "--release", "a.brp"]) == compile_request_with_release(
+        ProgramInput("a.brp"),
+        "a.c",
+        EmbeddedLibrary,
+        True
+    ))
+        .and(
+            (
+                parse_command(["run", "--release", "a.brp", "--release"])
+                == run_request_with_release("a.brp", ["--release"], None, EmbeddedLibrary, True)
+            )
+        )
+        .and(
+            rejected(
+                ["compile", "--release", "--release", "a.brp"],
+                "`--release` was given twice",
+                "give `--release` once"
+            )
+        )
+        .and(
+            rejected(
+                ["run", "--release", "--release", "a.brp"],
+                "`--release` was given twice",
+                "give `--release` once"
+            )
+        )
+
+
+pure test "compile and run parse --packages-root and validate usage":
+    assert (parse_command(["compile", "a.brp", "--packages-root", "pkgs"]) == compile_request_full(
+        ProgramInput("a.brp"),
+        "a.c",
+        EmbeddedLibrary,
+        PackagesDirectory("pkgs"),
+        False
+    ))
+        .and(
+            (
+                parse_command([
+                    "compile",
+                    "a.brp",
+                    "--library-root",
+                    "lib",
+                    "--packages-root",
+                    "pkgs"
+                ])
+                == compile_request_full(
+                    ProgramInput("a.brp"),
+                    "a.c",
+                    LibraryDirectory("lib"),
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            (
+                parse_command(["run", "--packages-root", "pkgs", "a.brp", "--packages-root", "arg"])
+                == run_request_full(
+                    "a.brp",
+                    ["--packages-root", "arg"],
+                    None,
+                    EmbeddedLibrary,
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            (
+                parse_command(["run", "--library-root", "lib", "--packages-root", "pkgs", "a.brp"])
+                == run_request_full(
+                    "a.brp",
+                    [],
+                    None,
+                    LibraryDirectory("lib"),
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            rejected(
+                ["compile", "a.brp", "--packages-root"],
+                "`--packages-root` needs a value",
+                "write --packages-root DIRECTORY"
+            )
+        )
+        .and(
+            rejected(
+                ["compile", "a.brp", "--packages-root", "x", "--packages-root", "y"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+        .and(
+            rejected(
+                ["run", "--packages-root"],
+                "`--packages-root` needs a value",
+                "write --packages-root DIRECTORY"
+            )
+        )
+        .and(
+            rejected(
+                ["run", "--packages-root", "x", "--packages-root", "y", "a.brp"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+
+
+pure test "run rejects an input that is not a source file":
+    assert rejected(
+        ["run", "main.c"],
+        "`main.c` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure test "run status passes the exit status through":
+    assert (run_status(Exited(0)) == ExitWith(0)).and(run_status(Exited(3)) == ExitWith(3))
+
+
+pure test "run status reports a signal as a shell does":
+    assert (run_status(Signaled(6)) == ExitWith(134))
+        .and(run_status(Signaled(9)) == ExitWith(137))
+        .and(run_status(Cancelled) == ExitWith(137))
+
+
+pure test "run status repeats Ctrl-C instead of reporting it":
+    assert run_status(Signaled(2)) == Interrupted
+
+
+pure test "format without paths formats the current directory":
+    assert parse_command(["format"]) == format_request(["."], [], False)
+
+
+pure test "format normalizes paths and keeps their order":
+    assert (
+        parse_command(["format", "./src/", "b/../a.brp", "tests//x"])
+        == format_request(["src", "a.brp", "tests/x"], [], False)
+    )
+
+
+pure test "format takes --check and repeated --exclude":
+    assert (
+        parse_command(["format", "--check", "--exclude", "a/./b", "src", "--exclude", "c"])
+        == (format_request(["src"], ["a/b", "c"], True))
+    )
+
+
+pure test "format takes --exclude with an explicit root":
+    assert (
+        parse_command(["format", "--exclude", "tests/format", "."])
+        == format_request(["."], ["tests/format"], False)
+    )
+
+
+pure test "format --exclude without paths formats the current directory":
+    assert parse_command(["format", "--exclude", "../x"]) == format_request(["."], ["../x"], False)
+
+
+pure test "format names an exclude without its value":
+    assert rejected(["format", "--exclude"], "`--exclude` needs a value", "write --exclude PATH")
+
+
+pure test "format names a repeated --check":
+    assert rejected(
+        ["format", "--check", "--check"],
+        "`--check` was given twice",
+        "give `--check` once"
+    )
+
+
+pure test "format names an unknown option":
+    assert rejected(
+        ["format", "--library-root", "lib"],
+        "unknown option `--library-root` for blorp format",
+        "run blorp help format to list its options"
+    )
+
+
+pure test "help prints the overview and each command's help":
+    assert and(
+        prints_help(["help"], OVERVIEW_START),
+        and(
+            prints_help(["help", "compile"], COMPILE_HELP_START),
+            and(
+                prints_help(["help", "format"], FORMAT_HELP_START),
+                prints_help(["help", "help"], HELP_HELP_START).and(
+                    prints_help(["help", "test"], TEST_HELP_START)
+                )
+            )
+        )
+    )
+
+
+pure test "help flags anywhere in a command print that command's help":
+    assert and(
+        prints_help(["-h"], OVERVIEW_START),
+        and(
+            prints_help(["--help"], OVERVIEW_START),
+            and(
+                prints_help(["compile", "-h"], COMPILE_HELP_START),
+                and(
+                    prints_help(["compile", "a.brp", "--help", "-o"], COMPILE_HELP_START),
+                    and(
+                        prints_help(["format", "--check", "-h"], FORMAT_HELP_START),
+                        prints_help(["help", "-h"], HELP_HELP_START).and(
+                            prints_help(["test", "a.brp", "-h"], TEST_HELP_START)
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+
+pure test "lsp takes no arguments":
+    assert and(
+        parse_command(["lsp"]) == Ok(LanguageServer),
+        and(
+            rejected(
+                ["lsp", "--stdio"],
+                "unknown option `--stdio` for blorp lsp",
+                "run blorp help lsp to list its options"
+            ),
+            rejected(
+                ["lsp", "main.brp"],
+                "blorp lsp takes no arguments, but `main.brp` was given",
+                "run blorp lsp alone; the editor sends the files it opens"
+            )
+        )
+    )
+
+
+pure test "help lsp and the flag print its help":
+    assert and(
+        prints_help(["help", "lsp"], LSP_HELP_START),
+        prints_help(["lsp", "-h"], LSP_HELP_START)
+    )
+
+
+pure test "help names an unknown command":
+    assert rejected(
+        ["help", "frobnicate"],
+        "unknown command `frobnicate`",
+        "run blorp help to list the commands"
+    )
+
+
+pure test "help takes at most one command":
+    assert rejected(
+        ["help", "compile", "format"],
+        "blorp help takes at most one command, but `format` follows `compile`",
+        "run blorp help COMMAND"
+    )
+
+
+pure test "an unknown command is named":
+    assert rejected(
+        ["frobnicate", "x"],
+        "unknown command `frobnicate`",
+        "run blorp help to list the commands"
+    )
+
+
+pure test "an unknown first option is named and there is no version":
+    assert rejected(
+        ["--version"],
+        "unknown option `--version`",
+        "options follow a command; run blorp help to list the commands"
+    )
+
+
+pure test "no command prints the overview as the error":
+    assert test_no_command_prints_the_overview_as_the_error()
+
+
+-- An empty string names no path, so it is a usage error that carries
+-- PathError's text, whichever argument it is.
+pure test "an empty path argument is a usage error":
+    assert and(
+        and(
+            rejected(["format", ""], "a path cannot be empty", "write a nonempty path"),
+            rejected(
+                ["format", "--exclude", "", "src"],
+                "a path cannot be empty",
+                "write a nonempty path"
+            )
+        ),
+        and(
+            and(
+                rejected(
+                    ["compile", "a.brp", "-o", ""],
+                    "a path cannot be empty",
+                    "write a nonempty path"
+                ),
+                rejected(["compile", ""], "a path cannot be empty", "write a nonempty path")
+            ),
+            rejected(
+                ["compile", "--test-suite", "", "-o", "o.c"],
+                "a path cannot be empty",
+                "write a nonempty path"
+            )
+        )
+    )
+
+
+-- A source argument that ends in a separator names a directory, whatever
+-- precedes it, so neither an input nor a suite may be one.
+pure test "a source argument ending in a separator is refused":
+    assert and(
+        rejected(
+            ["compile", "x.brp/"],
+            "`x.brp/` ends in a separator, so it names a directory",
+            "name the file itself, such as main.brp"
+        ),
+        rejected(
+            ["compile", "--test-suite", "a.brp", "dir.brp/", "-o", "o.c"],
+            "`dir.brp/` ends in a separator, so it names a directory",
+            "name the file itself, such as main.brp"
+        )
+    )

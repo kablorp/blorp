@@ -1,0 +1,559 @@
+---
+Checking `assert`, `?=` in a `test func` and the values a test drops: each
+rejection with its message, help and place, and what stays accepted.
+`test_main/cli.brp` runs tests.
+---
+import:
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        PackagesSource(EmbeddedPackages)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs: empty_fs, load_test_program_in_fs, with_file
+
+
+private TEST_FILE: String = "billing.test.brp"
+
+private ACCEPTED: String = ""
+
+
+-- A function whose result only its caller gives a type. `lookup.brp` holds it.
+private EMPTY: String =
+    |pure func empty(count: Int) -> Result[List[t], String]:
+    |    Ok([])
+    |
+
+
+-- What `blorp test` reports about a file with `source`, without its directory.
+private func reported(path: String, source: String) -> String:
+    fs = empty_fs()
+        .with_file(path, source)
+        .with_file("lookup.brp", EMPTY)
+
+    match fs.load_test_program_in_fs(path, [], EmbeddedLibrary, EmbeddedPackages):
+        Err(failure):
+            failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+        Ok(loaded):
+            match loaded.program.check():
+                Ok(_): ACCEPTED
+                Err(failure): loaded.sources.render_diagnostics(failure.render_failure())
+
+
+private func accepts(source: String) -> Bool:
+    report = TEST_FILE.reported(source)
+
+    if report != ACCEPTED:
+        allow Console:
+            print_error(report)
+
+    report == ACCEPTED
+
+
+-- `source` is rejected at `place` with this message and help, and no note.
+private func rejects(source: String, place: String, message: String, help: String) -> Bool:
+    report = TEST_FILE.reported(source)
+    expected = "${TEST_FILE}:${place}: error: ${message}\nhelp: ${help}"
+
+    if report != expected:
+        allow Console:
+            print_error(report)
+
+    report == expected
+
+
+-- `body` indented as the body of one test, whose first line is line 2.
+private pure func in_test(body: String) -> String:
+    "test \"a\":\n    ${body.replace("\n", "\n    ")}\n"
+
+
+-- `body` indented as the body of a `test func`, whose first line is line 2, before
+-- a test that uses nothing.
+private pure func in_test_func(body: String) -> String:
+    "test func a() -> Result[Void, testing.TestFailure]:\n    ${body.replace("\n", "\n    ")}\n    Ok(void)\n\ntest \"a\":\n    assert True\n"
+
+
+private CANNOT_END: String = "`assert` cannot end the test from a function value, a task or a block that gives a value"
+
+
+private CANNOT_END_HELP: String = "assert the result after it, directly in the test or `test func`"
+
+
+private func cannot_end(body: String, place: String) -> Bool:
+    rejects(in_test(body), place, CANNOT_END, CANNOT_END_HELP)
+
+
+private OUTSIDE: String = "`assert` belongs in a test"
+
+
+private OUTSIDE_HELP: String = "move it into a `test` in a file whose name ends in .test.brp, or declare this function `test func`"
+
+
+private UNUSED_BOOL: String = "this Bool is not checked, so the test would pass either way"
+private WRITE_ASSERT: String = "write `assert` before it"
+
+
+private EACH: String =
+    |pure func each(items: List[Int], run: pure (Int) -> Void) -> Void:
+    |    for item in items:
+    |        run(item)
+    |
+    |    void
+    |
+    |
+
+
+-- Functions that give a `test func` something to take out, each with its own error type.
+private SOURCES: String =
+    |pure func parsed(text: String) -> Result[Int, String]:
+    |    Ok(text.length())
+    |
+    |pure func found(index: Int) -> Result[Int, Int]:
+    |    Err(index)
+    |
+    |
+
+
+test "a test file cannot declare a suite":
+    assert rejects(
+        in_test("assert True") + "\n\nprivate TESTS: Int = 1\n",
+        "5:9",
+        "a test file cannot declare TESTS",
+        "write each of its cases as a test"
+    )
+
+
+test "an assert takes a Bool or a Result of a check":
+    assert accepts(in_test("assert 1 == 1\nassert [1].is_empty(), \"why\"\nassert True"))
+        .and(
+            accepts(
+                in_test(
+                    "assert testing.expect_equal(1, 1)\nassert testing.expect_equal(\"a\", \"a\")"
+                )
+            )
+        )
+        .and(
+            rejects(
+                in_test("assert 3"),
+                "2:12",
+                "`assert` takes a Bool",
+                "compare the value, as in `assert total == 3`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("assert Some(3)"),
+                "2:12",
+                "`assert` takes a Bool",
+                "compare it with `==`, or write `assert Some(3).is_some()`; a `test func` can take its value with `value ?= Some(3)`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("parsed: Result[Int, String] = Ok(1)\nassert parsed"),
+                "3:12",
+                "`assert` takes a Bool",
+                "compare it with `==`, or write `assert parsed.is_ok()`; a `test func` can take its value with `value ?= parsed`"
+            )
+        )
+
+
+-- A literal beside a typed value takes its type, as in any comparison.
+test "each side gives the other its type":
+    assert accepts(
+        in_test(
+            "byte: UInt8 = 7\nassert byte == 7\nassert 7 == byte\nnames: List[String] = []\nassert names == []\nassert [] == names"
+        )
+    )
+
+
+test "a message is a String":
+    assert rejects(
+        in_test("assert 1 == 1, 3"),
+        "2:20",
+        "expression does not match the expected type",
+        "use an expression of type String here"
+    )
+
+
+test "an assert may stand in a block that the test opens":
+    assert accepts(
+        (
+            "func send() -> Int:\n    1\n\n"
+            + in_test(
+                "mock send = pure func() -> Int: 2:\n    assert send() == 2\nallow Console:\n    assert send() == 1"
+            )
+        )
+    )
+
+
+test "an assert may stand in any nested statement":
+    assert accepts(in_test("for x in [1]:\n    assert x == 1"))
+        .and(accepts(in_test("var n = 0\nwhile n < 3:\n    n = n + 1\n    assert n > 0")))
+        .and(
+            accepts(
+                in_test(
+                    "if True:\n    assert True\nelse if False:\n    void\nelse:\n    assert True"
+                )
+            )
+        )
+        .and(accepts(in_test("if False:\n    void\nelse if True:\n    assert True")))
+        .and(accepts(in_test("if False:\n    void\nelse:\n    assert True")))
+        .and(accepts(in_test("match Some(1):\n    Some(x): assert x == 1\n    None: void")))
+        .and(
+            accepts(
+                in_test(
+                    "for x in [1]:\n    allow Console:\n        for y in [x]:\n            assert y == x"
+                )
+            )
+        )
+        .and(
+            accepts(
+                in_test(
+                    "seen = allow Console:\n    for x in [1]:\n        assert x == 1\n\n    2\nassert seen == 2"
+                )
+            )
+        )
+
+
+test "an assert cannot end the test from a block that gives a value":
+    assert cannot_end("x = if True:\n    assert True\n    1\nelse:\n    2\nassert x == 1", "3:9")
+        .and(
+            cannot_end(
+                "x = match Some(1):\n    Some(n):\n        for m in [n]:\n            assert m == 1\n\n        n\n    None: 2\nassert x == 1",
+                "5:17"
+            )
+        )
+        .and(
+            cannot_end(
+                "for n in [1]:\n    assert n == 1\n\n    x = allow Console:\n        assert True\n        1\n\n    assert x == n",
+                "6:13"
+            )
+        )
+        .and(cannot_end("assert if True:\n    assert True\n    True\nelse:\n    False", "3:9"))
+        .and(
+            cannot_end(
+                "for n in [1]:\n    assert n == 1\n\n    while if True:\n        assert True\n        False\n    else:\n        False\n    :\n        void",
+                "6:13"
+            )
+        )
+        .and(
+            cannot_end(
+                "for n in [1]:\n    assert n == 2, if True:\n        assert n == 3\n        \"a\"\n    else:\n        \"b\"",
+                "4:13"
+            )
+        )
+
+
+test "an assert cannot end the test from a task":
+    assert cannot_end(
+        "for n in [1]:\n    assert n == 1\n\n    concurrent:\n        if n == 1:\n            assert True\n\n        m = n + 1\n\n    assert m == 2",
+        "7:17"
+    ).and(
+        rejects(
+            (
+                "import:\n    first: First(Finished, Timeout)\n\nfunc one() -> Int:\n    1\n\n"
+                + in_test(
+                    "for n in [1]:\n    assert n == 1\n\n    won = first:\n        one()\n        if True:\n            assert True\n            one()\n        else:\n            one()\n\n    assert won == Finished(n)"
+                )
+            ),
+            "14:17",
+            CANNOT_END,
+            CANNOT_END_HELP
+        )
+    )
+
+
+test "an assert cannot end the test from a function value":
+    assert cannot_end(
+        "xs = [1].map(pure func(x: Int) -> Int:\n    assert x == 1\n    x\n)\nassert xs == [1]",
+        "3:9"
+    )
+        .and(
+            cannot_end(
+                "for n in [1]:\n    assert n == 1\n\n    xs = [n].map(pure func(x: Int) -> Int:\n        for y in [x]:\n            assert y == 1\n\n        x\n    )\n\n    assert xs == [1]",
+                "7:17"
+            )
+        )
+        .and(
+            rejects(
+                (
+                    "func one() -> Int:\n    1\n\n"
+                    + in_test(
+                        "for n in [1]:\n    mock (\n        one = pure func() -> Int:\n            assert n == 1\n            n\n    ):\n        assert one() == n"
+                    )
+                ),
+                "8:17",
+                CANNOT_END,
+                CANNOT_END_HELP
+            )
+        )
+
+
+test "an assert outside a test says where it belongs":
+    assert rejects(
+        (
+            "pure func checked(n: Int) -> Int:\n    assert n == 1\n    n\n\n"
+            + in_test("assert checked(1) == 1")
+        ),
+        "2:5",
+        OUTSIDE,
+        OUTSIDE_HELP
+    )
+        .and(
+            rejects(
+                (
+                    "ONE: Int = if True:\n    assert True\n    1\nelse:\n    2\n\n"
+                    + in_test("assert ONE == 1")
+                ),
+                "2:5",
+                OUTSIDE,
+                OUTSIDE_HELP
+            )
+        )
+        .and(
+            rejects(
+                (
+                    "func checked(n: Int) -> Int:\n    allow Console:\n        for m in [n]:\n            assert m == 1\n\n    n\n\n"
+                    + in_test("assert checked(1) == 1")
+                ),
+                "4:13",
+                OUTSIDE,
+                OUTSIDE_HELP
+            )
+        )
+
+
+test "a dropped Bool is an error":
+    assert rejects(in_test("1 == 2\nassert True"), "2:5", UNUSED_BOOL, WRITE_ASSERT)
+        .and(rejects(in_test("assert True\n1 == 2"), "3:5", UNUSED_BOOL, WRITE_ASSERT))
+        .and(rejects(in_test("if True:\n    1 == 2"), "3:9", UNUSED_BOOL, WRITE_ASSERT))
+        .and(
+            rejects(
+                in_test("match Some(1):\n    Some(x): x == 2\n    None: void"),
+                "3:18",
+                UNUSED_BOOL,
+                WRITE_ASSERT
+            )
+        )
+
+
+-- Outside a test a Void function value may end in a value that nobody reads.
+test "a Bool dropped by a function value is an error":
+    one_line = "each([1], pure func(x): x == 2)"
+    block = "each([1], pure func(x):\n    y = x\n    y == 2\n)"
+
+    assert rejects(EACH + in_test(one_line), "8:29", UNUSED_BOOL, WRITE_ASSERT)
+        .and(rejects(EACH + in_test(block), "10:9", UNUSED_BOOL, WRITE_ASSERT))
+        .and(
+            accepts(
+                "${EACH}pure func outside() -> Void:\n    ${one_line}\n\n" + in_test("outside()")
+            )
+        )
+
+
+test "other dropped values have their own messages":
+    assert rejects(
+        in_test("testing.expect_equal(1, 2)"),
+        "2:5",
+        "this Result is not checked",
+        WRITE_ASSERT
+    )
+        .and(
+            rejects(
+                (
+                    "private pure func parsed() -> Result[Int, String]:\n    Ok(1)\n\n"
+                    + in_test("parsed()")
+                ),
+                "5:5",
+                "this Result is not checked",
+                "compare it with `==` in an `assert`, or assert its `.is_ok()`; a `test func` can take its value with `value ?= ...`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("1 + 2"),
+                "2:5",
+                "this value is not used",
+                "write an `assert` about it, or bind it with name = expression"
+            )
+        )
+
+
+test "a dropped debug.log stays legal":
+    assert accepts(
+        EACH + in_test("debug.log(1)\neach([1], pure func(x): debug.log(x))\nassert True")
+    )
+
+
+test "a `test func` takes a value out of any Result or Option":
+    assert accepts(
+        (
+            SOURCES
+            + in_test_func(
+                "first ?= parsed(\"a\")\nsecond: Int ?= found(1)\nthird ?= Some(2)\n_ ?= parsed(\"b\")\n_: Int ?= Some(4)\nassert first + second == third"
+            )
+        )
+    ).and(
+        accepts(
+            (
+                SOURCES
+                + in_test_func(
+                    "allow Console:\n    size ?= parsed(\"a\")\n    assert size == 1\nlast ?= allow Console:\n    found(1)\nassert last == 1"
+                )
+            )
+        )
+    )
+
+
+test "a `test func` takes a value only out of a Result or Option":
+    message = "`?=` takes a value out of a Result or an Option"
+    help = "write `=` to name this value"
+
+    assert rejects(in_test_func("x ?= 3\nassert x == 3"), "2:10", message, help).and(
+        rejects(in_test_func("_ ?= allow Console:\n    [1]"), "2:10", message, help)
+    )
+
+
+-- The payload is checked against the annotation as in an ordinary function, whose
+-- expected type holds the error type too.
+test "an annotation must name the type taken out":
+    assert rejects(
+        SOURCES + in_test_func("size: UInt8 ?= parsed(\"a\")\nassert size == 1"),
+        "8:20",
+        "expression does not match the expected type",
+        "use an expression of type Result[UInt8, String] here"
+    ).and(
+        rejects(
+            in_test_func("size: String ?= [1].get(0)\nassert size == \"1\""),
+            "2:21",
+            "expression does not match the expected type",
+            "use an expression of type Option[String] here"
+        )
+    )
+
+
+test "a type that a value needs is named before a `test func` takes it out":
+    needs_type = func(body: String, place: String) -> Bool:
+        rejects(
+            "import:\n    ./lookup as lookup: empty\n\n" + in_test_func(body),
+            place,
+            "cannot infer the type of this value from its arguments",
+            "name its whole type first, as in `decoded: Result[List[Int], String] = decode(text)`, then write `items ?= decoded`"
+        )
+
+    assert needs_type("items: List[Int] ?= empty(1)\nassert items == []", "5:25")
+        .and(needs_type("items ?= 1.empty()\nassert items == [1]", "5:16"))
+        .and(needs_type("items ?= lookup.empty(1)\nassert items == [1]", "5:21"))
+        .and(
+            accepts(
+                (
+                    EMPTY
+                    + "\n"
+                    + in_test_func(
+                        "whole: Result[List[Int], String] = empty(1)\nitems ?= whole\nassert items == []"
+                    )
+                )
+            )
+        )
+
+
+-- Naming the type of the whole value would not help a call inside it.
+test "a call inside the value keeps its own error":
+    assert rejects(
+        (
+            EMPTY
+            + "\npure func sizes(of: Result[List[t], String]) -> Option[Int]:\n    Some(1)\n\n"
+            + in_test_func("size ?= sizes(empty(1))\nassert size == 1")
+        ),
+        "8:19",
+        "cannot infer the type parameter from the argument",
+        "pass a value whose type determines the declared type parameter; use a concrete helper when no argument can determine it"
+    )
+
+
+-- Only a `test func` takes any Result: its file's functions keep their rule.
+test "an ordinary function in a test file still needs a matching error type":
+    annotated: String =
+        |pure func twice() -> Result[Int, String]:
+        |    items: List[Int] ?= empty(1)
+        |    Ok(items.length() * 2)
+        |
+        |
+
+    mismatched: String =
+        |pure func twice() -> Result[Int, String]:
+        |    size ?= found(1)
+        |    Ok(size * 2)
+        |
+        |
+
+    assert accepts(EMPTY + "\n" + annotated + in_test_func("assert twice() == Ok(0)")).and(
+        rejects(
+            SOURCES + mismatched + in_test_func("assert twice() == Ok(0)"),
+            "8:13",
+            "expression does not match the expected type",
+            "use an expression of type Result[Int, String] here"
+        )
+    )
+
+
+test "testing is in scope and its name is taken":
+    message = "testing is available in every test file"
+    uses = in_test("assert True")
+
+    assert rejects(
+        "pure func testing() -> Int:\n    1\n\n" + uses,
+        "1:11",
+        message,
+        "give this function another name"
+    )
+        .and(
+            rejects(
+                in_test("testing = 1\nassert testing == 1"),
+                "2:5",
+                "`testing` is available in every test file, so a binding cannot use it",
+                "choose a different name for this binding"
+            )
+        )
+        .and(accepts("import:\n    testing: TestFailure\n\n" + uses))
+
+
+test "a test belongs in a test file, under its own name":
+    moved = "billing.brp".reported(in_test("assert True"))
+    repeated = TEST_FILE.reported(in_test("assert True") + "\n" + in_test("assert True"))
+
+    assert (moved == "billing.brp:1:1: error: a test belongs in a test file\nhelp: move it to billing.test.brp").and(
+        (
+            repeated
+            == "${TEST_FILE}:4:6: error: this file already has a test named \"a\"\nhelp: give each test its own description\n${TEST_FILE}:1:6: note: previous declaration or import here"
+        )
+    )
+
+
+test "a test file needs a test":
+    assert rejects(
+        "pure func one() -> Int:\n    1\n",
+        "3:1",
+        "this test file has no tests",
+        "write one, such as test \"adds two numbers\":"
+    )
+
+
+test "a test starts without permissions":
+    assert rejects(
+        "import:\n    console/output: print\n\n" + in_test("print(\"x\")"),
+        "5:5",
+        "`print` requires permission `Console`, which is not allowed here",
+        "wrap this call in `allow Console:`"
+    )
+
+
+test "a pure test calls only pure functions":
+    assert rejects(
+        "func now() -> Int:\n    1\n\npure test \"a\":\n    assert now() == 1\n",
+        "5:12",
+        "pure functions cannot call impure functions",
+        "mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)"
+    )

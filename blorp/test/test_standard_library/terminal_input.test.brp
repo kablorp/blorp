@@ -1,0 +1,136 @@
+import:
+    bytes: to_list
+    int64: INT_MIN
+    terminal:
+        MouseMode(Clicks, Drags, Motion, Off),
+        PLAIN_SCREEN_MODES,
+        RunError,
+        TerminalError,
+        TerminalInput,
+        decode_input,
+        decode_terminal_error,
+        decode_terminal_size,
+        encode_screen_modes
+
+
+-- Variants are compared by name, independently of the library's own text.
+private pure func error_variant(error: TerminalError) -> String:
+    match error:
+        TerminalError.InputNotATerminal: "InputNotATerminal"
+        TerminalError.OutputNotATerminal: "OutputNotATerminal"
+        TerminalError.InUse: "InUse"
+        TerminalError.ChildRunning: "ChildRunning"
+        TerminalError.OtherOs(number): "OtherOs(${number})"
+
+
+private pure func numbers(data: List[UInt8]) -> String:
+    var text = ""
+
+    for byte in data:
+        text = if text == "":
+            "${byte}"
+        else:
+            "${text} ${byte}"
+
+    text
+
+
+private pure func input_variant(reply: List[UInt8]) -> String:
+    match decode_input(reply):
+        Some(TerminalInput.Typed(data)): "Typed(${data.to_list().numbers()})"
+        Some(TerminalInput.NothingYet): "NothingYet"
+        Some(TerminalInput.Resumed): "Resumed"
+        Some(TerminalInput.Resized): "Resized"
+        Some(TerminalInput.EndOfInput): "EndOfInput"
+        None: "None"
+
+
+-- Literal codes bind the decoder to the native's: its own tags are 1 to 4,
+-- and an errno arrives negated. Any other code stays visible, negated, as
+-- _native_errors keeps an unsupported kind.
+pure test "entry codes keep their variants":
+    assert (decode_terminal_error(1).error_variant() == "InputNotATerminal")
+        .and(decode_terminal_error(2).error_variant() == "InUse")
+        .and(decode_terminal_error(3).error_variant() == "OutputNotATerminal")
+        .and(decode_terminal_error(4).error_variant() == "ChildRunning")
+        .and(decode_terminal_error(-5).error_variant() == "OtherOs(5)")
+        .and(decode_terminal_error(5).error_variant() == "OtherOs(-5)")
+        .and(decode_terminal_error(0).error_variant() == "OtherOs(0)")
+
+
+-- The reply is the bytes typed, then the tag: 0 Typed, 1 NothingYet,
+-- 2 Resumed, 3 EndOfInput and 4 Resized. Only Typed has bytes, at least one.
+pure test "replies decode by their last byte":
+    assert (input_variant([97, 98, 0]) == "Typed(97 98)")
+        .and(input_variant([13, 0]) == "Typed(13)")
+        .and(input_variant([1]) == "NothingYet")
+        .and(input_variant([2]) == "Resumed")
+        .and(input_variant([3]) == "EndOfInput")
+        .and(input_variant([4]) == "Resized")
+
+
+pure test "a reply the native never sends is None":
+    assert (input_variant([]) == "None")
+        .and(input_variant([0]) == "None")
+        .and(input_variant([97, 1]) == "None")
+        .and(input_variant([97, 3]) == "None")
+        .and(input_variant([97, 4]) == "None")
+        .and(input_variant([5]) == "None")
+        .and(input_variant([255]) == "None")
+
+
+-- Literal bits bind encode_screen_modes to runtime/terminal.brp's enum:
+-- 2 Clicks, 4 Drags, 8 Motion, 16 paste, 32 focus.
+pure test "screen modes encode as runtime mask bits":
+    assert (PLAIN_SCREEN_MODES == { mouse = Off, bracketed_paste = False, focus = False })
+        .and(encode_screen_modes(PLAIN_SCREEN_MODES) == 0)
+        .and(encode_screen_modes({ PLAIN_SCREEN_MODES | mouse = Clicks }) == 2)
+        .and(encode_screen_modes({ PLAIN_SCREEN_MODES | mouse = Drags }) == 4)
+        .and(encode_screen_modes({ PLAIN_SCREEN_MODES | mouse = Motion }) == 8)
+        .and(encode_screen_modes({ PLAIN_SCREEN_MODES | bracketed_paste = True }) == 16)
+        .and(encode_screen_modes({ PLAIN_SCREEN_MODES | focus = True }) == 32)
+        .and(encode_screen_modes({ mouse = Motion, bracketed_paste = True, focus = True }) == 56)
+
+
+pure test "each error reads as text":
+    assert ("${TerminalError.InputNotATerminal}" == "standard input is not a terminal; run the program directly in a terminal, not with a pipe or a file as its input")
+        .and(
+            (
+                "${TerminalError.InUse}"
+                == "a terminal scope already holds the terminal; use one terminal scope, since one cannot start inside another"
+            )
+        )
+        .and(
+            (
+                "${TerminalError.OutputNotATerminal}"
+                == "standard output is not a terminal; run the program without redirecting its output"
+            )
+        )
+        .and(
+            (
+                "${TerminalError.ChildRunning}"
+                == "a child started with terminal.run is using the terminal; wait for it to finish before entering a terminal scope"
+            )
+        )
+        .and("${TerminalError.OtherOs(5)}" == "operating system error 5 while taking the terminal")
+        .and(
+            (
+                "${RunError.TerminalHeld}"
+                == "a terminal scope holds the terminal; leave with_raw_mode, with_alternate_screen or with_screen_modes before run"
+            )
+        )
+
+
+-- The native sends columns times 65,536 plus rows.
+pure test "a size is columns then rows":
+    assert (decode_terminal_size(80 * 65536 + 24) == Some({ columns = 80, rows = 24 })).and(
+        decode_terminal_size(65535 * 65536 + 65535) == Some({ columns = 65535, rows = 65535 })
+    )
+
+
+pure test "a zero or negative size is None":
+    assert (decode_terminal_size(0) == None)
+        .and(decode_terminal_size(80 * 65536) == None)
+        .and(decode_terminal_size(24) == None)
+        .and(decode_terminal_size(-1) == None)
+        .and(decode_terminal_size(INT_MIN) == None)

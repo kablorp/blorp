@@ -1,0 +1,225 @@
+---
+Tests for how the words of `blorp test` are read.
+---
+import:
+    bool: and
+    path: Path
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
+    ../../src/test/test_command: parse_test
+
+
+-- What `blorp test` asks for, as `parse_test` reads it, with `roots` and `excluded` as
+-- they are written.
+private record Expected {
+    roots: List[String],
+    excluded: List[String],
+    filter: Option[String],
+    list_only: Bool,
+    limit_seconds: Int,
+    verbose: Bool,
+    keeps_programs: Bool,
+    c_compiler: Option[String],
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+}
+
+
+private DEFAULTS: Expected = {
+    roots = ["."],
+    excluded = [],
+    filter = None,
+    list_only = False,
+    limit_seconds = 60,
+    verbose = False,
+    keeps_programs = True,
+    c_compiler = None,
+    library = EmbeddedLibrary,
+    packages = EmbeddedPackages,
+    release = False
+}
+
+
+private pure func written(paths: List[Path]) -> List[String]:
+    paths.map(pure func(path) -> String: "${path}")
+
+
+private pure func reads_as(words: List[String], expected: Expected) -> Bool:
+    match words.parse_test():
+        Ok(request):
+            (
+                {
+                    roots = request.roots.written(),
+                    excluded = request.excluded.written(),
+                    filter = request.filter,
+                    list_only = request.list_only,
+                    limit_seconds = request.limit_seconds,
+                    verbose = request.verbose,
+                    keeps_programs = request.keeps_programs,
+                    c_compiler = request.c_compiler.map(pure func(path) -> String: "${path}"),
+                    library = request.library,
+                    packages = request.packages,
+                    release = request.release
+                }
+                == expected
+            )
+        Err(_):
+            False
+
+
+private pure func rejected(words: List[String], message: String, help: String) -> Bool:
+    words.parse_test() == Err("blorp: error: ${message}\nhelp: ${help}")
+
+
+pure test "no path searches the current directory":
+    assert [].reads_as(DEFAULTS)
+
+
+pure test "paths keep their order and are normalized":
+    assert ["c.test.brp", "./src/", "a/../b"].reads_as(
+        { DEFAULTS | roots = ["c.test.brp", "src", "b"] }
+    )
+
+
+pure test "options may stand before, between and after the paths":
+    words = [
+        "--cc",
+        "gcc",
+        "src",
+        "--library-root",
+        "lib",
+        "--exclude",
+        "src/slow",
+        "--filter",
+        "adds",
+        "other",
+        "--timeout",
+        "0",
+        "--release",
+        "--verbose",
+        "--list",
+        "--no-cache",
+        "--exclude",
+        "./other/a.test.brp",
+        "--packages-root",
+        "pkgs"
+    ]
+
+    assert words.reads_as({
+        roots = ["src", "other"],
+        excluded = ["src/slow", "other/a.test.brp"],
+        filter = Some("adds"),
+        list_only = True,
+        limit_seconds = 0,
+        verbose = True,
+        keeps_programs = False,
+        c_compiler = Some("gcc"),
+        library = LibraryDirectory("lib"),
+        packages = PackagesDirectory("pkgs"),
+        release = True
+    })
+
+
+pure test "a library root alone leaves no packages":
+    assert ["--library-root", "lib"].reads_as(
+        { DEFAULTS | library = LibraryDirectory("lib"), packages = NoPackages }
+    )
+
+
+pure test "a value after an equals sign is explained":
+    assert rejected(
+        ["--filter=adds"],
+        "unknown option `--filter=adds` for blorp test",
+        "write a space, not `=`, before an option's value, or run blorp help test to list its options"
+    )
+
+
+pure test "an unknown option is named":
+    assert rejected(
+        ["src", "--quiet"],
+        "unknown option `--quiet` for blorp test",
+        "run blorp help test to list its options"
+    )
+
+
+pure test "each option is given once and with its value":
+    assert rejected(["--cc"], "`--cc` needs a value", "write --cc PATH")
+        .and(rejected(["--cc", "", "a.brp"], "a path cannot be empty", "write a nonempty path"))
+        .and(
+            rejected(
+                ["--cc", "gcc", "a.brp", "--cc", "clang"],
+                "`--cc` was given twice",
+                "give `--cc` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--library-root", "a", "--library-root", "b"],
+                "`--library-root` was given twice",
+                "give `--library-root` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--packages-root", "a", "--packages-root", "b"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+        .and(rejected(["--filter"], "`--filter` needs a value", "write --filter TEXT"))
+        .and(rejected(["--exclude"], "`--exclude` needs a value", "write --exclude PATH"))
+        .and(rejected(["--exclude", ""], "a path cannot be empty", "write a nonempty path"))
+        .and(
+            rejected(
+                ["--filter", "a", "--filter", "b"],
+                "`--filter` was given twice",
+                "give `--filter` once"
+            )
+        )
+        .and(rejected(["--list", "--list"], "`--list` was given twice", "give `--list` once"))
+        .and(
+            rejected(
+                ["--no-cache", "--no-cache"],
+                "`--no-cache` was given twice",
+                "give `--no-cache` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--verbose", "--verbose"],
+                "`--verbose` was given twice",
+                "give `--verbose` once"
+            )
+        )
+        .and(rejected(["--timeout"], "`--timeout` needs a value", "write --timeout SECONDS"))
+        .and(
+            rejected(
+                ["--timeout", "1", "--timeout", "2"],
+                "`--timeout` was given twice",
+                "give `--timeout` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--release", "--release"],
+                "`--release` was given twice",
+                "give `--release` once"
+            )
+        )
+
+
+-- A day is the longest limit.
+pure test "a time limit is a whole number of seconds":
+    assert ["--timeout", "86400"]
+        .reads_as({ DEFAULTS | limit_seconds = 86400 })
+        .and(
+            ["86401", "1.5", "10s", ""].all(pure func(text: String) -> Bool:
+                rejected(
+                    ["--timeout", text],
+                    "`--timeout` takes whole seconds, not `${text}`",
+                    "write 0 for no limit, or at most 86400"
+                )
+            )
+        )

@@ -1,0 +1,1026 @@
+---
+A `concurrent:` block checks each task as the body of a lambda, pure in a
+pure body, places it by the purity it publishes, and binds each task's result
+after the block, in the enclosing scope. Every rule a task breaks, impure or
+pure, is worded for the task, never the lambda. A ParallelList
+`map` callback must be pure, and its rejection names the map, as `filter`'s
+names the filter. Programs load the library on disk, as `make test`
+does; each rejection marks the span of its one diagnostic with `[[` and `]]`.
+---
+import:
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/model as checked
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax:
+        Diagnostics,
+        Purity(Pure, Impure),
+        COMPILER_SPAN,
+        diagnostic
+    ../../../support/marked_rejection: rejects_marked
+    ../../../support/module_input: parse_modules
+
+
+private ROOT: String = "build/concurrent-blocks/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+private POOLED: String = "blorp/standard_library/pooled.brp"
+
+
+-- Loading and checking `source`, with `library` standing in for files of the
+-- library on disk.
+private func diagnose(source: String, library: List[SourceFile]) -> Result[Void, Diagnostics]:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }].concat(library)
+
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private func accepts(source: String) -> Bool:
+    diagnose(source, []).is_ok()
+
+
+private func rejects(marked: String, message: String, help: String) -> Bool:
+    rejects_marked(
+        marked,
+        message,
+        help,
+        func(source: String) -> Result[Void, Diagnostics]: diagnose(source, [])
+    )
+
+
+private UNUSED_VALUE: String = "this concurrent task's value is unused"
+
+
+private UNUSED_VALUE_HELP: String = "bind it with name = expression; a concurrent block has no value"
+
+
+-- One task is called in place and two run through the join, each call's
+-- target holding its task's lambda and what the lambda captures. The test
+-- foundation has no concurrency module, and a block needs none.
+pure func test_a_block_calls_its_task_lambdas() -> Bool:
+    source: String =
+        |func main() -> Int:
+        |    amount = 2
+        |    concurrent:
+        |        only = amount
+        |    concurrent:
+        |        left = only
+        |        right = 1
+        |    right
+        |
+
+    var statements: List[checked.CheckedStatement] = []
+
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(program)):
+            match (
+                checked_functions(program).functions
+                    .get(0)
+                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
+            ):
+                Some(checked.ElaboratedBody(body)): statements = body.statements
+                _: void
+        _:
+            void
+
+    var targets: List[checked.CallTarget] = []
+
+    for statement in statements:
+        match statement:
+            checked.InitializeBinding(_, value):
+                match value.form:
+                    checked.InvokeFunction(call): targets = targets.append(call.target)
+                    _: void
+            _:
+                void
+
+    match targets:
+        [checked.RunTask(only), checked.JoinTasks(left, right)]:
+            [only.captures.length(), left.captures.length(), right.captures.length()] == [1, 1, 0]
+        _:
+            False
+
+
+-- A block places its tasks by the purity each publishes: pure tasks join, a
+-- single impure task runs in place, and otherwise the impure tasks are fibers
+-- and the pure ones run beside them, one in place or the rest joined.
+pure func test_a_block_places_its_tasks_by_purity() -> Bool:
+    source: String =
+        |func fetch() -> Int:
+        |    1
+        |
+        |func main() -> Int:
+        |    concurrent:
+        |        a = 1
+        |        b = 2
+        |    concurrent:
+        |        c = fetch()
+        |    concurrent:
+        |        d = fetch()
+        |        e = 3
+        |    concurrent:
+        |        f = fetch()
+        |        g = 4
+        |        h = fetch()
+        |        i = 5
+        |        j = 6
+        |    j
+        |
+
+    none: List[checked.CheckedLambda] = []
+    var lambdas = none
+    var targets: List[checked.CallTarget] = []
+
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(program)):
+            functions = checked_functions(program)
+            lambdas = functions.lambdas
+
+            -- The program's functions come first: `fetch`, then `main`.
+            match (
+                functions.functions
+                    .get(1)
+                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
+            ):
+                Some(checked.ElaboratedBody(body)):
+                    for statement in body.statements:
+                        match statement:
+                            checked.InitializeBinding(_, value):
+                                match value.form:
+                                    checked.InvokeFunction(call):
+                                        targets = targets.append(call.target)
+                                    _:
+                                        void
+                            _:
+                                void
+                _:
+                    void
+        _:
+            void
+
+    published_lambdas = lambdas
+
+    -- Each task's lambda: its purity and whether a block made it of a task or
+    -- of the tasks after one.
+    published = pure func(task: checked.BlockTask) -> Option[(Purity, checked.LambdaOrigin)]:
+        published_lambdas
+            .get(checked.lambda_number(task.lambda))
+            .map(
+                pure func(lambda) -> (Purity, checked.LambdaOrigin): (lambda.purity, lambda.origin)
+            )
+
+    pure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Pure, checked.BlockTask))
+    impure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Impure, checked.BlockTask))
+
+    match targets:
+        [checked.JoinTasks(a, b), checked.RunTask(c), checked.StartFibers(one), checked.StartFibers(two)]:
+            match (one.more, one.beside, two.more, two.beside):
+                ([], Some(checked.OnePureTask(e)), [f], Some(checked.JoinedPureTasks(g, rest))):
+                    [
+                        [published(a), published(b), published(e), published(g)].all(
+                            pure func(found) -> Bool: found == pure_task
+                        ),
+                        [published(c), published(one.first), published(two.first), published(f)].all(
+                            pure func(found) -> Bool: found == impure_task
+                        ),
+                        published(rest) == Some((Pure, checked.BlockRest))
+                    ].all(pure func(held: Bool) -> Bool: held)
+                _:
+                    False
+        _:
+            False
+
+
+private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
+
+
+private PARALLEL_MAP_DECLARATION: String =
+    |pure func mapped(values: List[a], transform: pure (a) -> b) -> List[b]:
+    |    builtin("concurrency.parallel_map")
+    |
+
+
+private PARALLEL_FILTER_DECLARATION: String =
+    |pure func kept(values: List[a], keep: pure (a) -> Bool) -> List[a]:
+    |    builtin("concurrency.parallel_filter")
+    |
+
+
+-- No declaration can name the join, not even a library module's: its
+-- label gets the error any unknown label gets, at the label.
+func test_the_join_label_is_unknown() -> Bool:
+    allow FileRead, Environment:
+        root = "import:\n    pooled as tasks\n\nfunc main() -> Int:\n    0\n"
+        header = "private pure func join(left: pure () -> a, right: pure () -> b) -> (a, b):\n    builtin("
+        label = "\"concurrency.join\""
+
+        match (
+            diagnose(root, [{ path = POOLED, contents = "${header}${label})\n" }]),
+            diagnose(root, [{ path = POOLED, contents = "${header}\"concurrency.never\")\n" }])
+        ):
+            (Err(found), Err(ordinary)):
+                [
+                    found.first.message == "unknown builtin operation",
+                    found.first.help == ordinary.first.help,
+                    found.first.span.start == header.byte_length(),
+                    found.first.span.end == header.byte_length() + label.byte_length()
+                ].all(pure func(held: Bool) -> Bool: held)
+            _:
+                False
+
+
+-- The removed kernel's labels are unknown to every module, a user module and a
+-- library module alike, and get the error any unknown label gets, at the label.
+func test_the_kernel_labels_are_unknown() -> Bool:
+    allow FileRead, Environment:
+        header = "private pure func take(cell: t) -> t:\n    builtin("
+        label = "\"kernel.take\""
+        declared = "${header}${label})\n"
+        never = "${header}\"kernel.never\")\n"
+
+        in_user = diagnose("${declared}\nfunc main() -> Int:\n    0\n", [])
+        ordinary_user = diagnose("${never}\nfunc main() -> Int:\n    0\n", [])
+        root = "import:\n    pooled: take\n\nfunc main() -> Int:\n    0\n"
+
+        in_library = diagnose(root, [{ path = POOLED, contents = declared }])
+
+        ordinary_library = diagnose(root, [{ path = POOLED, contents = never }])
+
+        match (in_user, ordinary_user, in_library, ordinary_library):
+            (Err(user), Err(user_ordinary), Err(library), Err(library_ordinary)):
+                [
+                    user.first.message == "unknown builtin operation",
+                    user.first.help == user_ordinary.first.help,
+                    user.first.span.start == header.byte_length(),
+                    user.first.span.end == header.byte_length() + label.byte_length(),
+                    library.first.message == "unknown builtin operation",
+                    library.first.help == library_ordinary.first.help,
+                    library.first.span.start == header.byte_length(),
+                    library.first.span.end == header.byte_length() + label.byte_length()
+                ].all(pure func(held: Bool) -> Bool: held)
+            _:
+                False
+
+
+-- The callback returns Bool and the result holds the input's elements.
+func test_a_parallel_filter_native_of_another_shape_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        header = "import:\n    _base: List, Int\n\npure func kept(values: List[a], keep: pure (a) -> Int) -> List[a]:\n    builtin("
+        library = header + "\"concurrency.parallel_filter\")\n"
+
+        root = "import:\n    pooled: kept\n\nfunc main() -> Int:\n    0\n"
+
+        match diagnose(root, [{ path = POOLED, contents = library }]):
+            Err(found):
+                (found.first.message == "builtin declaration does not match its runtime contract")
+                    .and(
+                        (
+                            found.first.help
+                            == "declare parallel_filter as a pure function with List[a] and pure (a) -> Bool parameters returning List[a]"
+                        )
+                    )
+                    .and(found.first.span.start == header.byte_length())
+            Ok(_):
+                False
+
+
+-- simulate's body is an impure callable of no parameters: a pure one is
+-- another shape.
+func test_a_simulate_native_of_another_shape_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        header = "import:\n    _base: Int\n\nfunc ran(seed: Int, body: pure () -> t) -> t:\n    builtin("
+        label = "\"concurrency.simulate\""
+        library = header + label + ", scheduler)\n"
+
+        root = "import:\n    pooled: ran\n\nfunc main() -> Int:\n    0\n"
+
+        match diagnose(root, [{ path = POOLED, contents = library }]):
+            Err(found):
+                [
+                    (
+                        found.first.message
+                        == "builtin declaration does not match its runtime contract"
+                    ),
+                    (
+                        found.first.help
+                        == "declare native_simulate as an impure function with Int and () -> t parameters returning t"
+                    ),
+                    found.first.span.start == header.byte_length(),
+                    found.first.span.end == header.byte_length() + label.byte_length()
+                ].all(pure func(held: Bool) -> Bool: held)
+            Ok(_):
+                False
+
+
+-- tcp.accept_each runs its handler on each connection's fiber, so the handler
+-- is an impure callable of the connection's descriptor: a pure one is another
+-- shape.
+func test_an_accept_each_native_of_another_shape_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        header = "import:\n    _base: Int, Void\n\nfunc each(listener: Int, limit: Int, handle: pure (Int) -> Void) -> Void:\n    builtin("
+        label = "\"tcp.accept_each\""
+        library = header + label + ", scheduler)\n"
+
+        root = "import:\n    pooled: each\n\nfunc main() -> Int:\n    0\n"
+
+        match diagnose(root, [{ path = POOLED, contents = library }]):
+            Err(found):
+                [
+                    (
+                        found.first.message
+                        == "builtin declaration does not match its runtime contract"
+                    ),
+                    (
+                        found.first.help
+                        == "declare native_accept_each as an impure nongeneric function with Int, Int and (Int) -> Void parameters returning Void"
+                    ),
+                    found.first.span.start == header.byte_length(),
+                    found.first.span.end == header.byte_length() + label.byte_length()
+                ].all(pure func(held: Bool) -> Bool: held)
+            Ok(_):
+                False
+
+
+test "bindings join the scope after the block":
+    allow FileRead, Environment:
+        source: String =
+            |pure func summary(values: List[Int]) -> Int:
+            |    concurrent:
+            |        first: Int = values.length()
+            |        var second = values.length() + 1
+            |        (low, high) = (1, 2)
+            |    second = second + low
+            |    first + second + high
+            |
+            |func main() -> Int:
+            |    [1, 2].summary()
+            |
+
+        assert accepts(source)
+
+
+test "a block in a pure function is accepted":
+    allow FileRead, Environment:
+        source: String =
+            |pure func both(values: List[Int]) -> Int:
+            |    concurrent:
+            |        a = values.length()
+            |        b = values.length()
+            |    a + b
+            |
+            |func main() -> Int:
+            |    [1].both()
+            |
+
+        assert accepts(source)
+
+
+-- One task runs in place, and its pattern binds as any task's does.
+test "one task runs in place":
+    allow FileRead, Environment:
+        source: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        (low, high) = (3, 4)
+            |    low + high
+            |
+
+        assert accepts(source)
+
+
+-- A pure function's tasks are pure, so the block names the impure call.
+test "an impure call in a pure function's task is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func fetch() -> Int:
+            |    1
+            |
+            |pure func both() -> Int:
+            |    concurrent:
+            |        a = 1
+            |        b = [[fetch]]()
+            |    a + b
+            |
+            |func main() -> Int:
+            |    both()
+            |
+
+        assert rejects(
+            marked,
+            "`fetch` is impure, so this concurrent block cannot be in a pure function",
+            "remove pure from the function, or keep only pure tasks in the block"
+        )
+
+
+-- Each rule a task breaks is refused in an impure task as in a pure one: the
+-- task calls `fetch`, which is impure, beside the use the rule refuses.
+test "every task rule holds in an impure task":
+    allow Console, FileRead, Environment:
+        header = "func fetch() -> Int:\n    1\n\npure func keep(callback: (Int) -> Void) -> Int:\n    0\n\n"
+
+        sibling: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        orders = fetch()
+            |        total = [[orders]] + fetch()
+            |    total
+            |
+
+        assigned: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        [[total]] = fetch()
+            |        other = 1
+            |    total + other
+            |
+
+        var_read: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        doubled = [[total]] * fetch()
+            |        other = 1
+            |    doubled + other
+            |
+
+        writer: String =
+            |resource union Writer:
+            |    private Underlying(Int)
+            |
+            |func report(writer: Writer) -> Int:
+            |    concurrent:
+            |        a = 1
+            |        b = [ [[writer]] ].length() + fetch()
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        terminal: String =
+            |import:
+            |    terminal: Terminal, read_input
+            |    time: seconds
+            |
+            |func next_key(terminal: Terminal) -> Int:
+            |    concurrent:
+            |        key = [[terminal]].read_input(seconds(60))
+            |        count = fetch()
+            |    count
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        scoped_callable: String =
+            |func each(on_line: scoped (Int) -> Void) -> Int:
+            |    concurrent:
+            |        a = fetch()
+            |        b = keep([[on_line]])
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        unused: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        a = 1
+            |        [[fetch()]]
+            |    a
+            |
+
+        cases: List[(String, String, String)] = [
+            (
+                sibling,
+                "orders is bound by this concurrent block, so the other tasks cannot use it",
+                "if a line needs orders, put it after the block"
+            ),
+            (
+                assigned,
+                "a concurrent task cannot assign total",
+                "bind the result to a new name in the task, and use that name after the block"
+            ),
+            (
+                var_read,
+                "a concurrent task cannot read var total",
+                "copy total to an immutable binding before the block"
+            ),
+            (
+                writer,
+                "writer is a resource, so a concurrent task cannot use it",
+                "use the resource before or after the block"
+            ),
+            (
+                terminal,
+                "terminal is a resource, so a concurrent task cannot use it",
+                "use the resource before or after the block"
+            ),
+            (
+                scoped_callable,
+                "on_line is scoped, so a concurrent task cannot use it",
+                "call it before or after the block"
+            ),
+            (unused, UNUSED_VALUE, UNUSED_VALUE_HELP)
+        ]
+
+        var held: Bool = True
+
+        for (marked, message, help) in cases:
+            source = if marked.starts_with("import:"):
+                marked + "\n" + header
+            else:
+                header + marked
+
+            if rejects(source, message, help).not():
+                held = False
+
+        assert held
+
+
+-- A task that names another task's binding hears why, not "unknown value".
+test "another task's binding is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        orders = 3
+            |        total = [[orders]] + 1
+            |    total
+            |
+
+        assert rejects(
+            marked,
+            "orders is bound by this concurrent block, so the other tasks cannot use it",
+            "if a line needs orders, put it after the block"
+        )
+
+
+-- A task's own binding is not yet bound inside it, as in any binding.
+test "a task's own binding is unknown inside it":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        count = [[count]] + 1
+            |        other = 1
+            |    count + other
+            |
+
+        assert rejects(
+            marked,
+            "unknown value",
+            "use this function's parameter name, a declared variant, or a call"
+        )
+
+
+test "a resource in a task is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |resource union Writer:
+            |    private Underlying(Int)
+            |
+            |func report(writer: Writer) -> Int:
+            |    concurrent:
+            |        a = 1
+            |        b = [ [[writer]] ].length()
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        assert rejects(
+            marked,
+            "writer is a resource, so a concurrent task cannot use it",
+            "use the resource before or after the block"
+        )
+
+
+test "assigning an outer var is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        [[total]] = 5
+            |        other = 1
+            |    total + other
+            |
+
+        assert rejects(
+            marked,
+            "a concurrent task cannot assign total",
+            "bind the result to a new name in the task, and use that name after the block"
+        )
+
+
+-- Inside a task's own loop, assigning an outer var is the same rule.
+test "assigning an outer var from a loop is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        for value in [1, 2]:
+            |            [[total]] = value
+            |        other = 1
+            |    total + other
+            |
+
+        assert rejects(
+            marked,
+            "a concurrent task cannot assign total",
+            "bind the result to a new name in the task, and use that name after the block"
+        )
+
+
+test "reading an outer var is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        doubled = [[total]] * 2
+            |        other = 1
+            |    doubled + other
+            |
+
+        assert rejects(
+            marked,
+            "a concurrent task cannot read var total",
+            "copy total to an immutable binding before the block"
+        )
+
+
+-- A block of one task is refused as a block of two is.
+test "a scoped callable in a task is rejected":
+    allow Console, FileRead, Environment:
+        one_task: String =
+            |pure func keep(callback: (Int) -> Void) -> Int:
+            |    0
+            |
+            |func each(on_line: scoped (Int) -> Void) -> Int:
+            |    concurrent:
+            |        b = keep([[on_line]])
+            |    b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        two_tasks: String =
+            |pure func keep(callback: (Int) -> Void) -> Int:
+            |    0
+            |
+            |func each(on_line: scoped (Int) -> Void) -> Int:
+            |    concurrent:
+            |        a = 1
+            |        b = keep([[on_line]])
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        message = "on_line is scoped, so a concurrent task cannot use it"
+        help = "call it before or after the block"
+        assert rejects(one_task, message, help).and(rejects(two_tasks, message, help))
+
+
+-- The block has no value, so a task that is an expression keeps none, nor
+-- does an `if` or `match` branch of one.
+test "a task with an unused value is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |pure func ready(values: List[Int]) -> Bool:
+            |    True
+            |
+            |func main() -> Int:
+            |    concurrent:
+            |        a = 1
+            |        [[[1].ready()]]
+            |    a
+            |
+
+        assert rejects(marked, UNUSED_VALUE, UNUSED_VALUE_HELP)
+
+
+test "an if task with an unused value is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    flag = 1 > 0
+            |
+            |    concurrent:
+            |        a = 1
+            |        if flag:
+            |            [[2]]
+            |        else:
+            |            3
+            |    a
+            |
+
+        assert rejects(marked, UNUSED_VALUE, UNUSED_VALUE_HELP)
+
+
+test "a match task with an unused value is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    flag = 1 > 0
+            |
+            |    concurrent:
+            |        a = 1
+            |        match flag:
+            |            True: [[2]]
+            |            False: 3
+            |    a
+            |
+
+        assert rejects(marked, UNUSED_VALUE, UNUSED_VALUE_HELP)
+
+
+-- Statement branches of an `if` or `match` task keep no value, so they stand.
+test "statement branches of a task are accepted":
+    allow FileRead, Environment:
+        source: String =
+            |pure func noop() -> Void:
+            |    void
+            |
+            |func main() -> Int:
+            |    flag = 1 > 0
+            |
+            |    concurrent:
+            |        a = 1
+            |        if flag:
+            |            noop()
+            |        else:
+            |            b = 2
+            |        match flag:
+            |            True: noop()
+            |            False: c = 3
+            |    a
+            |
+
+        assert accepts(source)
+
+
+-- A block written as a task binds what its tasks bind, so its names, like
+-- every other task's, join the scope after the outer block.
+test "a nested block's bindings follow the outer block":
+    allow FileRead, Environment:
+        source: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        a = 1
+            |        concurrent:
+            |            b = 2
+            |            c = 3
+            |    a + b + c
+            |
+
+        assert accepts(source)
+
+
+-- Any binding outside a task is the block's to assign, not the task's.
+test "assigning an outer binding is rejected":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Int:
+            |    total = 0
+            |
+            |    concurrent:
+            |        [[total]] = 5
+            |        other = 1
+            |    total + other
+            |
+
+        assert rejects(
+            marked,
+            "a concurrent task cannot assign total",
+            "bind the result to a new name in the task, and use that name after the block"
+        )
+
+
+-- A default walked with its Self read as a resource names the task too.
+test "an inherited default names the task":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |resource union Writer:
+            |    private Underlying(Int)
+            |
+            |pure func keep(value: t) -> Int:
+            |    0
+            |
+            |trait Describe:
+            |    func describe(self: Self) -> Int:
+            |        concurrent:
+            |            a = keep(self)
+            |            b = 2
+            |        a + b
+            |
+            |[[implements Describe for Writer]]
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        assert rejects(
+            marked,
+            "the resource type Writer cannot use Describe's default describe",
+            "write describe in this implementation without a concurrent task that uses the Writer, or do not implement Describe for Writer"
+        )
+
+
+pure test "a block calls its task lambdas":
+    assert test_a_block_calls_its_task_lambdas()
+
+
+pure test "a block places its tasks by purity":
+    assert test_a_block_places_its_tasks_by_purity()
+
+
+test "the join label is unknown":
+    assert test_the_join_label_is_unknown()
+
+
+test "the kernel labels are unknown":
+    assert test_the_kernel_labels_are_unknown()
+
+
+test "an impure function given to ParallelList.map names the map":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func shout(word: String) -> Int:
+            |    print(word)
+            |    0
+            |
+            |func main() -> Int:
+            |    result: List[Int] = ["a"].parallel(pure func(items): items.map([[shout]]))
+            |    result.length()
+            |
+
+        assert rejects(marked, "map needs a pure function: shout is impure", PARALLEL_CALLBACK_HELP)
+
+
+test "an impure method given to ParallelList.map names the map":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |trait Shouter:
+            |    func shout(self: Self) -> Int
+            |
+            |implements Shouter for String:
+            |    func shout(self: String) -> Int:
+            |        print(self)
+            |        0
+            |
+            |func main() -> Int:
+            |    result: List[Int] = ["a"].parallel(pure func(items): items.map([[shout]]))
+            |    result.length()
+            |
+
+        assert rejects(
+            marked,
+            "map needs a pure function: Shouter.shout is impure",
+            PARALLEL_CALLBACK_HELP
+        )
+
+
+test "a user module cannot declare parallel_map":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |pure func each(values: List[a], transform: pure (a) -> b) -> List[b]:
+            |    builtin([["concurrency.parallel_map"]])
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        assert rejects(
+            marked,
+            "concurrency.parallel_map is private to the standard library",
+            "call map on the ParallelList inside parallel(values, pipeline)"
+        )
+
+
+-- `map` takes a ParallelList, so the help cannot name it as a way to build one.
+test "building a ParallelList says only parallel_list builds it":
+    allow Console, FileRead, Environment:
+        source: String =
+            |func main() -> Int:
+            |    items = ParallelList.[[Underlying]]([1, 2])
+            |    0
+            |
+
+        assert rejects(
+            source,
+            "ParallelList.Underlying is private to module parallel_list",
+            "only parallel_list creates ParallelList values, and it exports no function that returns one"
+        )
+
+
+-- Any library module may declare the native, as `parallel` does.
+test "library modules declare parallel_map":
+    allow FileRead, Environment:
+        root =
+            |import:
+            |    pooled: mapped
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        library = "import:\n    _base: List\n\n" + PARALLEL_MAP_DECLARATION
+
+        assert diagnose(root, [{ path = POOLED, contents = library }]).is_ok()
+
+
+test "an impure function given to a parallel filter names the filter":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func shout(word: String) -> Bool:
+            |    print(word)
+            |    True
+            |
+            |func main() -> Int:
+            |    result: List[String] = ["a"].parallel(pure func(items): items.filter([[shout]]))
+            |    result.length()
+            |
+
+        assert rejects(
+            marked,
+            "filter needs a pure function: shout is impure",
+            PARALLEL_CALLBACK_HELP
+        )
+
+
+test "a user module cannot declare parallel_filter":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |pure func kept(values: List[a], keep: pure (a) -> Bool) -> List[a]:
+            |    builtin([["concurrency.parallel_filter"]])
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        assert rejects(
+            marked,
+            "concurrency.parallel_filter is private to the standard library",
+            "call filter on the ParallelList inside parallel(values, pipeline)"
+        )
+
+
+-- Any library module may declare the native, as `parallel` does.
+test "library modules declare parallel_filter":
+    allow FileRead, Environment:
+        root =
+            |import:
+            |    pooled: kept
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        library = "import:\n    _base: List, Bool\n\n" + PARALLEL_FILTER_DECLARATION
+
+        assert diagnose(root, [{ path = POOLED, contents = library }]).is_ok()
+
+
+test "a parallel_filter native of another shape is rejected":
+    assert test_a_parallel_filter_native_of_another_shape_is_rejected()
+
+
+test "a simulate native of another shape is rejected":
+    assert test_a_simulate_native_of_another_shape_is_rejected()
+
+
+test "a tcp.accept_each native whose handler is pure is rejected":
+    assert test_an_accept_each_native_of_another_shape_is_rejected()

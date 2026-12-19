@@ -1,0 +1,398 @@
+---
+Parsing of `test`, `pure test`, `test func` and `assert`: their shapes, `test` as
+an ordinary name, and each rejection with its message, help and span.
+---
+import:
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(AssertStatement),
+        ParsedTest,
+        Purity(Impure, Pure),
+        Span,
+        Visibility(Private, Public)
+    ./parse_rejection: parse_rejects, parsed
+
+
+private pure func parsed_tests(source: String) -> List[ParsedTest]:
+    match parsed(source):
+        Ok(module): module.module_contents().tests
+        Err(_): []
+
+
+private pure func spelled(source: String, span: Span) -> Option[String]:
+    source.byte_slice(span.start, span.end)
+
+
+-- Whether each assert of `test` has a message, in order.
+private pure func messages(test: ParsedTest) -> List[Bool]:
+    var found: List[Bool] = []
+
+    for statement in test.body.statements:
+        match statement:
+            AssertStatement(asserted): found = found.append(asserted.message.is_some())
+            _: void
+
+    found
+
+
+private pure func test_tests_keep_their_purity_description_and_asserts() -> Bool:
+    source: String =
+        |test "adds \"two\" numbers":
+        |    x = 1
+        |    assert x == 1, "why"
+        |    assert x == 1
+        |
+        |pure test "subtracts":
+        |    assert True
+        |
+
+    match parsed_tests(source):
+        [first, second]:
+            (first.description == "adds \"two\" numbers")
+                .and(first.purity == Impure)
+                .and(first.messages() == [True, False])
+                .and(source.spelled(first.test_keyword) == Some("test"))
+                .and(second.description == "subtracts")
+                .and(second.purity == Pure)
+                .and(second.messages() == [False])
+                .and(source.spelled(second.test_keyword) == Some("test"))
+        _:
+            False
+
+
+private pure func test_test_is_an_ordinary_name_elsewhere() -> Bool:
+    source: String =
+        |import:
+        |    test: TestSuite
+        |
+        |pure func test(test: Int) -> Int:
+        |    test
+        |
+        |pure func total(tests: List[Int]) -> Int:
+        |    var sum = 0
+        |    for test in tests:
+        |        sum = sum + test.test()
+        |    sum
+        |
+
+    match parsed(source):
+        Ok(module):
+            module
+                .module_contents().tests
+                .is_empty()
+        Err(_):
+            False
+
+
+private pure func rejects_description(marked: String, help: String) -> Bool:
+    parse_rejects(marked, "a test is named by a string", help)
+
+
+private pure func rejects_assert(marked: String, message: String, help: String) -> Bool:
+    parse_rejects("test \"a\":\n    ${marked}\n", message, help)
+
+
+private LINE_HELP: String = "write `assert condition` or `assert condition, message` on a line of its own"
+
+
+-- `marked` is the body of a test.
+private pure func rejects_propagation(marked: String, help: String) -> Bool:
+    parse_rejects("test \"a\":\n${marked}", "a test cannot use `?=`", help)
+
+
+-- What a function's header says before its name. `test_word` is the text at the
+-- span of its `test`.
+private record Marks {
+    private_function: Bool,
+    purity: Purity,
+    test_word: Option[String],
+    tail_recursive: Bool
+}
+
+
+private pure func marks(source: String) -> List[Marks]:
+    var found: List[Marks] = []
+
+    groups = match parsed(source):
+        Ok(module): module.module_contents().functions
+        Err(_): []
+
+    for group in groups:
+        match group:
+            FreeFunction(function):
+                private_function = match function.visibility:
+                    Private(_): True
+                    Public: False
+
+                found = found.append({
+                    private_function = private_function,
+                    purity = function.purity,
+                    test_word = function.test_keyword.and_then(
+                        pure func(word: Span) -> Option[String]: source.spelled(word)
+                    ),
+                    tail_recursive = function.tail_annotation.is_some()
+                })
+            _:
+                void
+
+    found
+
+
+pure test "tests keep their purity, description and asserts":
+    assert test_tests_keep_their_purity_description_and_asserts()
+
+
+-- An assert's span runs from the keyword to the end of what it was given.
+pure test "an assert ends with its message or condition":
+    source = "test \"a\":\n    assert True, \"why\"\n    assert (True)\n"
+
+    written = match parsed_tests(source):
+        [only]:
+            only.body.statements.map(pure func(statement: ParsedStatement) -> Option[String]:
+                match statement:
+                    AssertStatement(asserted):
+                        source.byte_slice(asserted.span.start, asserted.span.end)
+                    _:
+                        None
+            )
+        _:
+            []
+
+    assert written == [Some("assert True, \"why\""), Some("assert (True)")]
+
+
+pure test "test is an ordinary name elsewhere":
+    assert test_test_is_an_ordinary_name_elsewhere()
+
+
+pure test "a constant called test keeps the naming error":
+    assert parse_rejects(
+        "[[test]]: Int = 5\n",
+        "a constant is written in UPPER_SNAKE_CASE",
+        "write `TEST`"
+    )
+
+
+pure test "a test needs a string as its name":
+    assert rejects_description("test [[adds]]:\n    assert True\n", "write test \"adds\":")
+        .and(rejects_description("test[[(]]adds):\n    assert True\n", "write test \"adds\":"))
+        .and(rejects_description("test[[(]]\"adds\"):\n    assert True\n", "write test \"adds\":"))
+        .and(
+            rejects_description("test[[:]]\n    assert True\n", "write test \"adds two numbers\":")
+        )
+        .and(
+            rejects_description("pure test [[3]]:\n    void\n", "write test \"adds two numbers\":")
+        )
+
+
+pure test "a description is plain text":
+    message = "a test needs a description"
+    help = "say what it shows"
+
+    assert parse_rejects("test [[\"\"]]:\n    assert True\n", message, help).and(
+        parse_rejects("test [[\"  \"]]:\n    assert True\n", message, help)
+    )
+
+
+pure test "a test cannot be private":
+    message = "a test cannot be `private`"
+    help = "remove `private`: nothing can call a test"
+
+    assert parse_rejects("[[private]] test \"a\":\n    assert True\n", message, help).and(
+        parse_rejects("[[private]] pure test \"a\":\n    assert True\n", message, help)
+    )
+
+
+pure test "a mistake from another language is named":
+    assert rejects_assert(
+        "assert x [[=]] 3",
+        "`=` gives a name to a value",
+        "write `==` to compare"
+    )
+        .and(rejects_assert("assert a [[and]] b", "`and` is a method", "write two asserts"))
+        .and(rejects_assert("assert a [[or]] b", "`or` is a method", "write `assert (a).or(b)`"))
+        .and(
+            rejects_assert(
+                "assert [[(a, \"why\")]]",
+                "`assert` takes a Bool, not a tuple",
+                "write `assert condition, message`, without parentheses"
+            )
+        )
+
+
+pure test "an assert stands on a line of its own":
+    assert rejects_assert("assert a [[\"why\"]]", "expected a newline after the assert", LINE_HELP).and(
+        rejects_assert(
+            "x = [[assert]] a",
+            "`assert` is a statement and has no value",
+            "write it on a line of its own"
+        )
+    )
+
+
+pure test "an unfinished assert names what is missing":
+    assert parse_rejects(
+        "test \"a\":\n    assert[[\n]]",
+        "expected a condition after `assert`",
+        LINE_HELP
+    ).and(
+        parse_rejects(
+            "test \"a\":\n    assert b,[[\n]]",
+            "expected a message after the comma",
+            LINE_HELP
+        )
+    )
+
+
+-- A test returns nothing, so it has nowhere to pass a failure on to.
+pure test "a test cannot use ?=":
+    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
+    check = "write `assert` in place of `_ ?=`"
+
+    assert rejects_propagation("    x [[?=]] y\n    assert x\n", read)
+        .and(rejects_propagation("    x: Int [[?=]] y\n    assert x == 1\n", read))
+        .and(rejects_propagation("    _ [[?=]] y\n", check))
+        .and(rejects_propagation("    allow Console:\n        x [[?=]] y\n        x\n", read))
+        .and(rejects_propagation("    mock f = g:\n        x [[?=]] y\n        assert x\n", read))
+        .and(rejects_propagation("    z = allow Console:\n        x [[?=]] y\n        x\n", read))
+
+
+-- What to write instead is the same at any depth, so the message is too.
+pure test "a test cannot use ?= in a branch or a loop":
+    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
+    check = "write `assert` in place of `_ ?=`"
+
+    assert rejects_propagation("    if a:\n        x [[?=]] y\n        assert x\n", read)
+        .and(rejects_propagation("    match a:\n        _:\n            _ [[?=]] y\n", check))
+        .and(rejects_propagation("    for a in b:\n        x [[?=]] y\n        assert x\n", read))
+        .and(rejects_propagation("    while a:\n        _ [[?=]] y\n", check))
+        .and(
+            rejects_propagation(
+                "    for a in b:\n        if a:\n            for c in d:\n                x [[?=]] y\n",
+                read
+            )
+        )
+
+
+-- A lambda and a task refuse it anywhere, so in a test too.
+pure test "a lambda or a task in a test refuses ?=":
+    assert parse_rejects(
+        "test \"a\":\n    f = func() -> Int:\n        x [[?=]] y\n        x\n",
+        "`?=` cannot be used inside a lambda body",
+        "match on the Result or Option inside the lambda, or bind the value before the lambda"
+    ).and(
+        parse_rejects(
+            "test \"a\":\n    concurrent:\n        _ [[?=]] y\n",
+            "`?=` cannot leave a concurrent task",
+            "match the result inside the task, or use ?= after the block"
+        )
+    )
+
+
+-- A loop in a test keeps its own `break` and `continue`, and what follows a test
+-- is parsed as before.
+pure test "only the test itself refuses ?=":
+    source: String =
+        |test "a":
+        |    for n in [1, 2]:
+        |        if n == 1:
+        |            continue
+        |        for m in [n]:
+        |            break
+        |        assert n == 2
+        |
+        |func after() -> Option[Int]:
+        |    x ?= Some(1)
+        |    Some(x)
+        |
+
+    assert parsed(source)
+        .is_ok()
+        .and(
+            parse_rejects(
+                "test \"a\":\n    [[break]]\n",
+                "`break` can only be used inside a loop",
+                "move `break` into a `while` or `for` body, or remove it"
+            )
+        )
+
+
+pure test "a test file cannot be imported":
+    assert parse_rejects(
+        "import:\n    ./billing[[.]]test: total\n",
+        "a test file cannot be imported",
+        "move what you share to an ordinary .brp file, as a `test func` if only tests use it"
+    )
+
+
+pure test "a test func keeps its marks":
+    source: String =
+        |test func a() -> Int:
+        |    1
+        |
+        |pure test func b() -> Int:
+        |    1
+        |
+        |private pure test func c() -> Int:
+        |    1
+        |
+        |@tail_recursive
+        |private test func d() -> Int:
+        |    d()
+        |
+        |func test() -> Int:
+        |    1
+        |
+
+    plain: Marks = {
+        private_function = False,
+        purity = Impure,
+        test_word = Some("test"),
+        tail_recursive = False
+    }
+
+    expected = [
+        plain,
+        { plain | purity = Pure },
+        { plain | purity = Pure, private_function = True },
+        { plain | private_function = True, tail_recursive = True },
+        { plain | test_word = None }
+    ]
+
+    assert marks(source) == expected
+
+
+pure test "pure comes before test":
+    message = "`pure` comes before `test`"
+    help = "write `pure test func`, or `pure test \"adds two numbers\":`"
+
+    assert parse_rejects("test [[pure]] func a() -> Int:\n    1\n", message, help).and(
+        parse_rejects("test [[pure]] \"a\":\n    assert True\n", message, help)
+    )
+
+
+pure test "a method cannot be a test func":
+    message = "a method cannot be a `test func`"
+    help = "declare it on its own, as a function that takes the value"
+
+    assert parse_rejects(
+        "trait Shape:\n    [[test]] func area(shape: Self) -> Int\n",
+        message,
+        help
+    ).and(
+        parse_rejects(
+            "implements Shape for Square:\n    [[pure]] test func area(shape: Square) -> Int:\n        1\n",
+            message,
+            help
+        )
+    )
+
+
+-- The likeliest first mistake: a check that ends with its last assert.
+pure test "a test func that ends with an assert is told what to return":
+    assert parse_rejects(
+        "test func check(n: Int) -> Result[Void, testing.TestFailure]:\n    [[assert n > 0]]\n",
+        "expected the function's value after the last assert",
+        "return `Result[Void, TestFailure]` and end it with `Ok(void)`, or with `Ok` of the value that it returns"
+    )

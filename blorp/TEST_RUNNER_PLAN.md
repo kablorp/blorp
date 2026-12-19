@@ -3,8 +3,8 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is in three
-parts; 13a is done and 13b is next.
+([Decisions](#decisions)). Landings 1 to 12 are done. Landing 13 is in four
+parts; 13a and 13b are done and 13c is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -1043,16 +1043,22 @@ is written when its turn comes, from the sources of that day.
   as it was, when another file imports it, `TestSuite` is used beyond `TESTS`, or
   a kept function holds a `mock` block. `test_utils/` and `test_doc/` were the
   pilot: 50 cases before and after, a broken case failing both ways, and a crash
-  naming its test. Over the other suites the converter writes 3,107 of 3,861
-  cases inline. The review found no blocker; its fixes made each file
+  naming its test. Over the other suites the converter writes four cases in
+  five inline. The review found no blocker; its fixes made each file
   all-or-nothing, taught the scanner Char literals, kept trailing comments with
   their case and updated the docs that named only `test_*.brp`. No `src/` file
   changed, so there is no cost to measure.
-- **Landing 13b** converts the remaining suites with the script, after the lexer
-  and emit suites' shared helpers move into plain modules (`traces.brp`,
-  `emission.brp`), since a test file cannot be imported. **Landing 13c**
-  converts the rest by hand, makes `mock_fs.brp` a `test func`, removes `TESTS`
-  suites and the converter, and moves `test.brp`'s runner to `test/driver/`.
+- **Landing 13b** (done) converted 347 suites with the script, 3,919 cases, of
+  which 3,129 are written inline. First the lexer and emit suites' shared helpers
+  moved into plain modules, `test_lex/traces.brp` and `test_emit/emission.brp`,
+  since a test file cannot be imported. Each file's case count before equals its
+  passing tests after, and the component run passes all 4,054 cases, with
+  no failure and no leak. The script refused six suites, which 13c and 13d
+  convert by hand: three use `TestSuite` beyond `TESTS` and three keep a
+  function with a `mock` block. **Landing 13c** lets only a `test` or a
+  `test func` hold `mock`, in every build, and makes `mock_fs.brp`'s loaders
+  `test func`s. **Landing 13d** removes `TESTS` suites and the converter, and
+  moves `test.brp`'s runner to `test/driver/`.
 
 **Landing 13 in more detail.**
 

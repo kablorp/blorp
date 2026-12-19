@@ -1,0 +1,207 @@
+---
+Tests for modules in folders, loaded from a library directory: nested, aliased
+and relative imports load, and a module file beside a folder of the same name is
+refused wherever an import passes through that name. The embedded layout's half
+of the rule is in test_embedded_library.brp.
+---
+import:
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages)
+    ../../../../src/common/syntax/source: ModuleSource
+    ../../../../src/common/syntax/syntax: Diagnostic
+    ../../../support/mock_fs: VirtualFs, empty_fs, load_program_in_fs, virtual_path, with_files
+
+
+private INPUTS: String = "library_inputs/"
+
+
+-- Each fixture's import block is "import:" and a line feed, then the row indented four spaces.
+private IMPORT_ROW_START: Int = 12
+
+
+private AMBIGUITY_HELP: String = "rename one of them; a module that belongs with the folder can move into it"
+
+
+private REDUCED_BASE: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |fixed union Bool:
+    |    True
+    |    False
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |union Result[value, error]:
+    |    Ok(value)
+    |    Err(error)
+    |trait Equatable:
+    |    pure func equals(self: Self, other: Self) -> Bool
+    |
+
+
+private REDUCED_PRELUDE: String =
+    |import:
+    |    _base:
+    |        Int,
+    |        Float,
+    |        String,
+    |        Void,
+    |        List,
+    |        Bool(True, False),
+    |        Option(Some, None),
+    |        Result(Ok, Err),
+    |        Equatable
+    |
+
+
+private pure func nested_fs() -> VirtualFs:
+    empty_fs().with_files([
+        ("${INPUTS}library/_base.brp", REDUCED_BASE),
+        ("${INPUTS}library/_methods.brp", ""),
+        ("${INPUTS}library/prelude.brp", REDUCED_PRELUDE),
+        ("${INPUTS}library/io/status.brp", "pure func code() -> Int:\n    7\n"),
+        (
+            "${INPUTS}library/io/console.brp",
+            "import:\n    ./status: code\n\npure func console_code() -> Int:\n    code()\n"
+        ),
+        ("${INPUTS}library/shadow.brp", "pure func shadow_code() -> Int:\n    1\n"),
+        ("${INPUTS}library/shadow/inner.brp", "pure func inner_code() -> Int:\n    2\n"),
+        (
+            "${INPUTS}nested.brp",
+            "import:\n    io/status: code\n\nfunc main() -> Int:\n    code()\n"
+        ),
+        (
+            "${INPUTS}aliased.brp",
+            "import:\n    io/status as status\n\nfunc main() -> Int:\n    status.code()\n"
+        ),
+        (
+            "${INPUTS}relative_inside_folder.brp",
+            "import:\n    io/console: console_code\n\nfunc main() -> Int:\n    console_code()\n"
+        ),
+        (
+            "${INPUTS}module_beside_folder.brp",
+            "import:\n    shadow: shadow_code\n\nfunc main() -> Int:\n    shadow_code()\n"
+        ),
+        (
+            "${INPUTS}path_through_module_name.brp",
+            "import:\n    shadow/inner: inner_code\n\nfunc main() -> Int:\n    inner_code()\n"
+        ),
+        ("${INPUTS}user/helper.brp", "pure func helper_code() -> Int:\n    3\n"),
+        ("${INPUTS}user/helper/deep.brp", "pure func deep_code() -> Int:\n    4\n"),
+        ("${INPUTS}user/neighbor.brp", "pure func neighbor_code() -> Int:\n    8\n"),
+        ("${INPUTS}user/unrelated.brp", "pure func unrelated_code() -> Int:\n    5\n"),
+        ("${INPUTS}user/unrelated/leaf.brp", "pure func leaf_code() -> Int:\n    6\n"),
+        (
+            "${INPUTS}user/accepted.brp",
+            "import:\n    ./neighbor: neighbor_code\n\nfunc main() -> Int:\n    neighbor_code()\n"
+        ),
+        (
+            "${INPUTS}user/module_beside_folder.brp",
+            "import:\n    ./helper: helper_code\n\nfunc main() -> Int:\n    helper_code()\n"
+        ),
+        (
+            "${INPUTS}user/path_through_module_name.brp",
+            "import:\n    ./helper/deep: deep_code\n\nfunc main() -> Int:\n    deep_code()\n"
+        )
+    ])
+
+
+private func load(fs: VirtualFs, name: String) -> Result[List[ModuleSource], Diagnostic]:
+    match load_program_in_fs(
+        fs,
+        "${INPUTS}${name}.brp",
+        LibraryDirectory("${INPUTS}library"),
+        NoPackages
+    ):
+        Ok(loaded): Ok(loaded.sources.modules)
+        Err(failure): Err(failure.diagnostic)
+
+
+private func loads_with(name: String, module: String) -> Bool:
+    fs = nested_fs()
+    expected = fs.virtual_path("${INPUTS}${module}")
+
+    match load(fs, name):
+        Ok(rows): rows.any(pure func(row): row.path == expected)
+        Err(_): False
+
+
+-- The refusal of the import row `row`, which starts at `start` bytes into the
+-- importing file, for the module or folder named `stem`.
+private func refused(name: String, stem: String, start: Int, row: String) -> Bool:
+    fs = nested_fs()
+    path = fs.virtual_path("${INPUTS}${stem}")
+
+    match load(fs, name):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == "${path}.brp sits beside the folder ${path}/, so the import path names both a module and a folder")
+                .and(error.help == AMBIGUITY_HELP)
+                .and(error.span.start == start)
+                .and(error.span.end == start + row.byte_length())
+
+
+test "a nested library module loads":
+    assert loads_with("nested", "library/io/status.brp")
+
+
+test "an aliased nested library module loads":
+    assert loads_with("aliased", "library/io/status.brp")
+
+
+-- io/console.brp imports ./status, which resolves inside the folder.
+test "a relative import inside a folder loads":
+    assert loads_with("relative_inside_folder", "library/io/console.brp").and(
+        loads_with("relative_inside_folder", "library/io/status.brp")
+    )
+
+
+-- `import: shadow` with shadow.brp beside shadow/.
+test "a module beside its folder is refused":
+    assert refused(
+        "module_beside_folder",
+        "library/shadow",
+        IMPORT_ROW_START,
+        "shadow: shadow_code"
+    )
+
+
+-- `import: shadow/inner` passes through the name shadow.brp also owns.
+test "a path through a module name is refused":
+    assert refused(
+        "path_through_module_name",
+        "library/shadow",
+        IMPORT_ROW_START,
+        "shadow/inner: inner_code"
+    )
+
+
+test "a user module beside its folder is refused":
+    assert refused(
+        "user/module_beside_folder",
+        "user/helper",
+        IMPORT_ROW_START,
+        "./helper: helper_code"
+    )
+
+
+test "a user path through a module name is refused":
+    assert refused(
+        "user/path_through_module_name",
+        "user/helper",
+        IMPORT_ROW_START,
+        "./helper/deep: deep_code"
+    )
+
+
+-- user/unrelated.brp and user/unrelated/ coexist, and nothing imports either.
+test "a same-named pair that nothing imports is accepted":
+    assert loads_with("user/accepted", "user/neighbor.brp")

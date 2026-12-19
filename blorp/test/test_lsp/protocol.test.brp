@@ -1,0 +1,362 @@
+---
+The base protocol: header blocks, outgoing frames, JSON-RPC messages to and
+from Json, and file URIs.
+---
+import:
+    bool: and
+    bytes: Bytes, String methods
+    json: Json(Null, Number, Text, Object), integer, parse, render
+    path: Path, to_path
+    ../../src/lsp/protocol:
+        ClientMessage(Request, Notification, ClientResponse, InvalidMessage),
+        ErrorCode(ParseError, InvalidRequest, MethodNotFound, InvalidParams, ServerNotInitialized),
+        FramingError(MissingContentLength, RepeatedContentLength, BadContentLength),
+        RequestId(NumberId, TextId),
+        client_message,
+        content_length,
+        error_response,
+        library_uri,
+        library_uri_file,
+        package_uri,
+        package_uri_file,
+        file_uri,
+        framed,
+        notification,
+        response,
+        uri_path
+
+
+private pure func header(lines: List[String]) -> Result[Int, FramingError]:
+    content_length(lines.map(pure func(line: String) -> Bytes: line.to_bytes()))
+
+
+-- The JSON a test writes as text; text that does not parse is Null, which no
+-- test expects.
+private pure func json(text: String) -> Json:
+    match parse(text):
+        Ok(value): value
+        Err(_): Null
+
+
+-- header blocks
+
+
+-- frames
+
+
+-- messages from the client
+
+
+-- messages to the client
+
+
+-- file URIs
+
+private pure func path(text: String) -> Option[Path]:
+    match text.to_path():
+        Ok(present): Some(present)
+        Err(_): None
+
+
+pure func test_a_space_and_a_non_ascii_character_are_percent_encoded() -> Bool:
+    match path("/tmp/a b/é~_.-x.brp"):
+        Some(present): present.file_uri() == "file:///tmp/a%20b/%C3%A9~_.-x.brp"
+        None: False
+
+
+-- `%`, `#`, `?` and `+` mean something in a URI, so they must be escaped and
+-- must decode back to themselves.
+pure func test_uri_syntax_characters_round_trip() -> Bool:
+    match path("/a%b#c?d+e.brp"):
+        Some(present):
+            and(
+                present.file_uri() == "file:///a%25b%23c%3Fd%2Be.brp",
+                uri_path(present.file_uri()) == Some(present)
+            )
+        None:
+            False
+
+
+pure func test_a_library_uri_is_the_percent_encoded_path_under_the_scheme() -> Bool:
+    match path("io/a b/é.brp"):
+        Some(relative):
+            and(
+                relative.library_uri() == "blorp-library:///io/a%20b/%C3%A9.brp",
+                library_uri_file(relative.library_uri()) == Some(relative.to_string())
+            )
+        None:
+            False
+
+
+pure func test_a_package_uri_is_the_percent_encoded_path_under_the_scheme() -> Bool:
+    match path("audio/src/a b/é.brp"):
+        Some(relative):
+            and(
+                relative.package_uri() == "blorp-package:///audio/src/a%20b/%C3%A9.brp",
+                package_uri_file(relative.package_uri()) == Some(relative.to_string())
+            )
+        None:
+            False
+
+
+pure test "Content-Length header names ignore ASCII case":
+    assert ["Content-Length", "content-length", "cOnTeNt-LeNgTh", "CONTENT-LENGTH"].all(
+        pure func(name: String): header(["${name}: 52"]) == Ok(52)
+    )
+
+
+pure test "duplicate header names ignore case even when counts agree":
+    names = ["Content-Length", "content-length", "cOnTeNt-LeNgTh", "CONTENT-LENGTH"]
+
+    assert names.all(pure func(first: String) -> Bool:
+        names.all(pure func(second: String) -> Bool:
+            [2, 3].all(pure func(count: Int) -> Bool:
+                header(["${first}: 2", "${second}: ${count}"]) == Err(RepeatedContentLength)
+            )
+        )
+    )
+
+
+pure test "truncated or extended header names are not Content-Length":
+    assert [
+        "",
+        "Content-Lengt",
+        "content-lengt",
+        "Content-Length",
+        "Content-Length-Extra: 2",
+        "content-length-extra: 2"
+    ].all(pure func(line: String): header([line]) == Err(MissingContentLength))
+
+
+pure test "case folding preserves invalid count bytes":
+    assert ["Content-Length", "content-length", "cOnTeNt-LeNgTh", "CONTENT-LENGTH"].all(
+        pure func(name: String) -> Bool:
+            header(["${name}: \t aBé  "]) == Err(BadContentLength("aBé".to_bytes()))
+    )
+
+
+pure test "Content-Length may come before or after other headers":
+    assert and(
+        (
+            header([
+                "Content-Length: 52",
+                "Content-Type: application/vscode-jsonrpc; charset=utf-8"
+            ])
+            == Ok(52)
+        ),
+        (
+            header([
+                "Content-Type: application/vscode-jsonrpc; charset=utf-8",
+                "Content-Length: 52"
+            ])
+            == Ok(52)
+        )
+    )
+
+
+pure test "spaces and tabs around the count are allowed":
+    assert and(header(["Content-Length:\t 7  "]) == Ok(7), header(["Content-Length:0"]) == Ok(0))
+
+
+pure test "a header without Content-Length is rejected":
+    assert and(
+        header([]) == Err(MissingContentLength),
+        header(["Content-Type: x"]) == Err(MissingContentLength)
+    )
+
+
+pure test "a second Content-Length is rejected":
+    assert header(["Content-Length: 2", "Content-Length: 2"]) == Err(RepeatedContentLength)
+
+
+pure test "a count that is not digits is rejected":
+    assert and(
+        and(
+            header(["Content-Length: 12a"]) == Err(BadContentLength("12a".to_bytes())),
+            header(["Content-Length: -5"]) == Err(BadContentLength("-5".to_bytes()))
+        ),
+        and(
+            header(["Content-Length: +5"]) == Err(BadContentLength("+5".to_bytes())),
+            header(["Content-Length:  "]) == Err(BadContentLength("".to_bytes()))
+        )
+    )
+
+
+pure test "a count too large for an Int is rejected":
+    assert (
+        header(["Content-Length: 99999999999999999999"])
+        == Err(BadContentLength("99999999999999999999".to_bytes()))
+    )
+
+
+pure test "a frame counts the body in UTF-8 bytes":
+    assert and(
+        framed(Object({ "a" => Null })) == "Content-Length: 10\r\n\r\n{\"a\":null}".to_bytes(),
+        framed(Text("é")) == "Content-Length: 4\r\n\r\n\"é\"".to_bytes()
+    )
+
+
+pure test "a request keeps its id, method and params":
+    assert and(
+        (
+            client_message(json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}"))
+            == Request(NumberId(7), { method = "shutdown", params = None })
+        ),
+        (
+            client_message(json("{\"id\":\"seven\",\"method\":\"m\",\"params\":{\"a\":1}}"))
+            == Request(TextId("seven"), { method = "m", params = Some(json("{\"a\":1}")) })
+        )
+    )
+
+
+pure test "a message without an id is a notification":
+    assert (
+        client_message(json("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":[]}"))
+        == Notification({ method = "exit", params = Some(json("[]")) })
+    )
+
+
+pure test "a result or an error is a response":
+    assert and(
+        client_message(json("{\"id\":1,\"result\":null}")) == ClientResponse,
+        client_message(json("{\"id\":1,\"error\":{\"code\":1}}")) == ClientResponse
+    )
+
+
+pure test "an id that is not an integer or a string is invalid":
+    assert and(
+        client_message(json("{\"id\":1.5,\"method\":\"m\"}")) == InvalidMessage(None),
+        client_message(json("{\"id\":[1],\"method\":\"m\"}")) == InvalidMessage(None)
+    )
+
+
+pure test "other JSON is an invalid message, with its id":
+    assert and(
+        and(
+            client_message(json("[1]")) == InvalidMessage(None),
+            client_message(json("{\"id\":3,\"method\":4}")) == InvalidMessage(Some(NumberId(3)))
+        ),
+        and(
+            client_message(json("{\"id\":null,\"method\":\"m\"}")) == InvalidMessage(None),
+            client_message(json("{\"id\":\"x\"}")) == InvalidMessage(Some(TextId("x")))
+        )
+    )
+
+
+pure test "responses repeat the id":
+    assert and(
+        render(response(NumberId(1), Null)) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}",
+        (
+            render(response(TextId("a"), Text("b")))
+            == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":\"b\"}"
+        )
+    )
+
+
+pure test "each error has its protocol code":
+    expected = [
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"m\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"m\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"r\",\"error\":{\"code\":-32601,\"message\":\"m\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"m\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"m\"}}"
+    ]
+
+    actual = [
+        error_response(None, ParseError, "m"),
+        error_response(Some(NumberId(1)), InvalidRequest, "m"),
+        error_response(Some(TextId("r")), MethodNotFound, "m"),
+        error_response(Some(NumberId(3)), InvalidParams, "m"),
+        error_response(Some(NumberId(2)), ServerNotInitialized, "m")
+    ]
+
+    assert actual.map(render) == expected
+
+
+pure test "a notification has no id":
+    assert (
+        render(notification("m", json("{\"a\":[]}")))
+        == "{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"a\":[]}}"
+    )
+
+
+pure test "a space and a non-ASCII character are percent-encoded":
+    assert test_a_space_and_a_non_ascii_character_are_percent_encoded()
+
+
+pure test "a file URI decodes to its normalized path":
+    assert and(
+        and(
+            uri_path("file:///tmp/a%20b/%c3%A9.brp") == path("/tmp/a b/é.brp"),
+            uri_path("file://localhost/x/./y/../z.brp") == path("/x/z.brp")
+        ),
+        uri_path("file:///tmp/plain.brp") == path("/tmp/plain.brp")
+    )
+
+
+pure test "URI syntax characters round-trip":
+    assert test_uri_syntax_characters_round_trip()
+
+
+pure test "a library URI is the percent-encoded path under the scheme":
+    assert test_a_library_uri_is_the_percent_encoded_path_under_the_scheme()
+
+
+-- VS Code writes a URI with an empty authority in its shortest form, so it
+-- sends back `blorp-library:/io/...` for the `blorp-library:///io/...` it was
+-- given.
+pure test "a library URI may leave out its empty authority":
+    assert library_uri_file("blorp-library:/io/a%20b/%C3%A9.brp") == Some("io/a b/é.brp")
+
+
+pure test "a URI that is not a library URI names no library path":
+    uris = [
+        "file:///io/list.brp",
+        "blorp-library:list.brp",
+        "blorp-library://host/list.brp",
+        "blorp-library://list.brp",
+        "blorp-library:///list%2.brp",
+        "blorp-library:///list%zz.brp",
+        "blorp-library:///list%FF.brp"
+    ]
+
+    assert uris.all(pure func(uri: String) -> Bool: library_uri_file(uri) == None)
+
+
+pure test "a package URI is the percent-encoded path under the scheme":
+    assert test_a_package_uri_is_the_percent_encoded_path_under_the_scheme()
+
+
+pure test "a package URI may leave out its empty authority":
+    assert (
+        package_uri_file("blorp-package:/audio/src/a%20b/%C3%A9.brp")
+        == Some("audio/src/a b/é.brp")
+    )
+
+
+pure test "a URI that is not a package URI names no package path":
+    uris = [
+        "file:///audio/src/audio.brp",
+        "blorp-library:///audio/src/audio.brp",
+        "blorp-package:audio/src/audio.brp",
+        "blorp-package://host/audio/src/audio.brp",
+        "blorp-package://audio/src/audio.brp",
+        "blorp-package:///audio/src/audio%2.brp",
+        "blorp-package:///audio/src/audio%zz.brp",
+        "blorp-package:///audio/src/audio%FF.brp"
+    ]
+
+    assert uris.all(pure func(uri: String) -> Bool: package_uri_file(uri) == None)
+
+
+pure test "other URIs name no path":
+    assert and(
+        and(
+            and(uri_path("untitled:Untitled-1") == None, uri_path("file://host/x.brp") == None),
+            and(uri_path("file:///x%2") == None, uri_path("file:///x%zz") == None)
+        ),
+        and(
+            and(uri_path("file:///x%FF.brp") == None, uri_path("file://") == None),
+            uri_path("file:///x%00.brp") == None
+        )
+    )

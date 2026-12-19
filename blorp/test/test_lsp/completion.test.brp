@@ -1,0 +1,984 @@
+---
+Completion: the site each text puts the cursor at, read from the lexer's
+tokens, and the items each site offers, from real analyses. The site tests
+mark the cursor with `¦`, which they remove before lexing.
+---
+import:
+    bool: and, not
+    json: Json(Null, Number, Object, Text), number_text
+    ../../src/common/analysis/check/check: Analysis, analyze
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        PackagesSource(EmbeddedPackages)
+    ../../src/common/syntax/lex: lex, lex_with_completion_hole
+    ../../src/common/syntax/names: PROGRAM_NAMES, contextual_words
+    ../../src/common/syntax/source: SourceFile, module_source, ROOT_MODULE_ID
+    ../../src/common/syntax/syntax:
+        DiagnosticKind(CompilerFault),
+        Span,
+        TokenKind(IdentifierToken, KeywordToken)
+    ../../src/lsp/completion:
+        CompletionPlan(Answered, Probing),
+        ProbedSite(ProbedName, ProbedMember),
+        CompletionSite(NoCompletion, NameSite, MemberSite, PermissionSite),
+        Completion,
+        Offered,
+        completion_plan,
+        completion_site,
+        offered_json,
+        ProbeOutcome(Faulted, Reached, Stopped),
+        probe_hole,
+        probe_outcome,
+        probed_completion
+    ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
+    ../support/text_search: find_text, replace_first
+
+
+private CURSOR: String = "¦"
+
+
+-- The offset of the cursor mark in `marked`, and the text without it.
+private pure func without_cursor(marked: String) -> (String, Int):
+    (
+        marked.replace_first(CURSOR, ""),
+        marked
+            .find_text(CURSOR, 0)
+            .get_or(0)
+    )
+
+
+private pure func spelled(text: String, span: Span) -> String:
+    text
+        .byte_slice(span.start, span.end)
+        .get_or("outside the text")
+
+
+-- The site the cursor mark of `marked` is at: `none`, `name:` and the prefix,
+-- or `member`, the qualifier and the prefix.
+private pure func site_of(marked: String) -> String:
+    (text, offset) = marked.without_cursor()
+
+    match text.completion_site(PROGRAM_NAMES.names, offset):
+        NoCompletion:
+            "none"
+        NameSite(prefix):
+            "name:${text.spelled(prefix.span)}"
+        MemberSite(member):
+            qualifier = match member.qualifier:
+                Some(written): text.spelled(written.span)
+                None: "-"
+
+            "member ${qualifier}:${text.spelled(member.prefix.span)}"
+        PermissionSite(permission):
+            "permission:${text.spelled(permission.prefix.span)}"
+
+
+private pure func site_is(marked: String, expected: String) -> Bool:
+    marked.site_of() == expected
+
+
+-- The sites
+
+
+-- What a probe of the site at the cursor mark replaces: the whole word at the
+-- cursor, and `called` when an argument list follows it.
+private pure func probed_word(marked: String) -> String:
+    (text, offset) = marked.without_cursor()
+
+    match text.completion_plan(offset, None):
+        Probing(site):
+            hole = site.probe_hole()
+
+            word = text.spelled({
+                source = module_source(ROOT_MODULE_ID),
+                start = hole.start,
+                end = hole.end
+            })
+
+            called: Bool = match site:
+                ProbedMember(member): member.called
+                ProbedName(_): False
+
+            if called:
+                "${word} called"
+            else:
+                word
+        Answered(_):
+            "answered"
+
+
+-- A probe's hole covers the word the cursor is in, ends or starts, so no rest
+-- of it is left to parse.
+-- Each kind of line and token, for the scan below.
+private SITE_SAMPLE: String =
+    raw
+        |---
+        |A doc block.
+        |---
+        |import:
+        |    list: join
+        |
+        |
+        |record Point {
+        |    x: Int
+        |}
+        |
+        |
+        |-- A comment.
+        |pure func area(p: Point, words: List[String]) -> Int:
+        |    total = p.x + 1 -- trailing
+        |    label = "a ${words.join(", ")} b"
+        |    block =
+        |        |line one
+        |        |line ${total}
+        |    if (total >= 2) and not(total == 3):
+        |        allow Console:
+        |            print(label)
+        |    sizes = words.map(
+        |        pure func(word: String) -> Int: word.length()
+        |    )
+        |    
+        |    match total:
+        |        0: 1
+        |        _: total.max(2)
+        |
+
+
+-- What the probe of `text`, with an empty hole at `hole`, found.
+private func outcome_of(text: String, hole: Int) -> String:
+    loaded = load_program_with_sources_in_fs(
+        empty_fs(),
+        ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [source(ROOT, text)],
+        Some({ start = hole, end = hole })
+    )
+
+    match loaded.probe_outcome():
+        Reached(_, _): "reached"
+        Stopped: "stopped"
+        Faulted(fault): fault.message
+
+
+-- What the plan at the cursor mark of `marked` is: `none` where nothing
+-- completes, `probe` where a probe answers, else `answered`.
+private pure func plan_is(marked: String, expected: String) -> Bool:
+    (text, offset) = marked.without_cursor()
+
+    found = match text.completion_plan(offset, None):
+        Answered(None): "none"
+        Answered(Some(_)): "answered"
+        Probing(_): "probe"
+
+    found == expected
+
+
+-- The items
+
+private ROOT: String = "/work/shapes.brp"
+
+private HELPERS: String = "/work/helpers.brp"
+
+
+private HELPERS_TEXT: String =
+    |import:
+    |    list: repeat
+    |
+    |
+    |pure func one() -> Int:
+    |    1
+    |
+    |
+    |pure func two() -> Int:
+    |    2
+    |
+    |
+    |private pure func secret() -> Int:
+    |    3
+    |
+    |
+    |record Pair {
+    |    left: Int
+    |}
+    |
+    |
+    |trait Named:
+    |    pure func label(value: Self) -> String
+    |
+    |
+    |union Email:
+    |    private Checked(String)
+    |    Unchecked(String)
+    |
+    |
+    |NINE: Int = 9
+
+
+private ROOT_TEXT: String =
+    |import:
+    |    ./helpers as helpers: one, Email
+    |
+    |
+    |record Point {
+    |    x: Int
+    |}
+    |
+    |
+    |union Shape:
+    |    Dot
+    |    Circle(Int)
+    |
+    |
+    |union Box:
+    |    private Underlying(Int)
+    |
+    |
+    |union Crate:
+    |    Box(Int)
+    |
+    |
+    |trait Sized:
+    |    pure func size(value: Self) -> Int
+    |
+    |
+    |LIMIT: Int = 10
+    |
+    |
+    |private pure func hidden() -> Int:
+    |    1
+    |
+    |
+    |pure func area(shape: Shape) -> Int:
+    |    match shape:
+    |        Dot: 0
+    |        Circle(radius): radius
+    |
+    |
+    |func main() -> Int:
+    |    allow Console:
+    |        print("hi")
+    |    0
+
+
+-- A root whose unions share `Underlying`: Box's is private, Crate's public.
+private SHARED_ROOT_TEXT: String =
+    |union Box:
+    |    private Underlying(Int)
+    |
+    |
+    |union Crate:
+    |    Underlying(Int)
+    |
+    |
+    |func main() -> Int:
+    |    0
+
+
+private pure func source(path: String, contents: String) -> SourceFile:
+    { path = path, contents = contents }
+
+
+-- The analysis of `root_text` as the root, beside HELPERS and the embedded library.
+private func analysed_root(root_text: String) -> Option[Analysis]:
+    sources = [source(ROOT, root_text), source(HELPERS, HELPERS_TEXT)]
+
+    match load_program_with_sources_in_fs(
+        empty_fs(),
+        ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        sources,
+        None
+    ):
+        Ok(loaded):
+            match analyze(loaded.program):
+                Ok(analysis): Some(analysis)
+                Err(_): None
+        Err(_):
+            None
+
+
+private pure func shown(field: Option[Json]) -> String:
+    match field:
+        Some(Text(text)): text
+        Some(Number(value)): value.number_text()
+        _: "missing"
+
+
+-- An item as a client reads its JSON: its label, kind and sortText.
+private pure func fields(item: Offered) -> (String, String, String):
+    match item.offered_json(Null, False):
+        Object(sent):
+            (shown(sent.get("label")), shown(sent.get("kind")), shown(sent.get("sortText")))
+        _:
+            ("not an object", "", "")
+
+
+private pure func row(item: Offered) -> String:
+    (label, kind, sort) = item.fields()
+    "${label} ${kind} ${sort}"
+
+
+-- The completion at the cursor mark of `marked`, the editor's text, from the
+-- root's analysis of `root_text` and, where the site needs one, a probe of
+-- the editor's text. None where nothing completes.
+private func completed_in(marked: String, root_text: String) -> Option[Completion]:
+    analysis = analysed_root(root_text)
+    (text, offset) = marked.without_cursor()
+
+    match text.completion_plan(offset, analysis):
+        Answered(offering):
+            offering
+        Probing(site):
+            sources = [source(ROOT, text), source(HELPERS, HELPERS_TEXT)]
+
+            loaded = load_program_with_sources_in_fs(
+                empty_fs(),
+                ROOT,
+                EmbeddedLibrary,
+                EmbeddedPackages,
+                sources,
+                Some(site.probe_hole())
+            )
+
+            Some(site.probed_completion(loaded.probe_outcome(), analysis))
+
+
+private func completed(marked: String) -> Option[Completion]:
+    marked.completed_in(ROOT_TEXT)
+
+
+-- The items' rows from the analysis of `root_text`, or `none` where nothing
+-- completes.
+private func rows_in(marked: String, root_text: String) -> List[String]:
+    match marked.completed_in(root_text):
+        Some(offering): offering.items.map(row)
+        None: ["none"]
+
+
+private func rows_at(marked: String) -> List[String]:
+    marked.rows_in(ROOT_TEXT)
+
+
+-- Whether `rows` holds exactly `expected`, in any order.
+private pure func holds_exactly(rows: List[String], expected: List[String]) -> Bool:
+    and(
+        rows.length() == expected.length(),
+        expected.all(pure func(wanted: String) -> Bool: rows.contains(wanted))
+    )
+
+
+private pure func labelled(rows: List[String], label: String) -> List[String]:
+    rows.filter(pure func(shown_row: String) -> Bool: shown_row.starts_with("${label} "))
+
+
+-- The labels of the keyword items at the cursor mark of `marked`.
+private func keywords_at(marked: String) -> List[String]:
+    match marked.completed():
+        Some(offering):
+            offering.items
+                .map(fields)
+                .filter(pure func(item: (String, String, String)) -> Bool: item[1] == KEYWORD_KIND)
+                .map(pure func(item: (String, String, String)) -> String: item[0])
+        None:
+            []
+
+
+-- LSP 3.17's CompletionItemKind.Keyword.
+private KEYWORD_KIND: String = "14"
+
+
+private pure func lexes_as_a_keyword(word: String) -> Bool:
+    match lex(module_source(ROOT_MODULE_ID), word, PROGRAM_NAMES.names):
+        Ok(lexed):
+            match lexed.tokens.get(0):
+                Some(first):
+                    match first.kind:
+                        KeywordToken(_): True
+                        _: False
+                None:
+                    False
+        Err(_):
+            False
+
+
+-- Whether `word` lexes as the name the parser knows a test by.
+private pure func lexes_as_the_test_word(word: String) -> Bool:
+    names = PROGRAM_NAMES.names
+
+    match lex(module_source(ROOT_MODULE_ID), word, names):
+        Ok(lexed):
+            match lexed.tokens.get(0):
+                Some(first):
+                    match first.kind:
+                        IdentifierToken(id, _): id == names.contextual_words().test_word
+                        _: False
+                None:
+                    False
+        Err(_):
+            False
+
+
+-- The items after `qualifier.`, on a line in the middle of a body of ROOT_TEXT.
+private func rows_after(qualifier: String) -> List[String]:
+    (ROOT_TEXT + "\n\nfunc f() -> Int:\n    x = ${qualifier}.¦\n    0\n").rows_at()
+
+
+-- The items replace the word before the cursor.
+func test_the_items_replace_the_word_before_the_cursor() -> Bool:
+    marked = "func f() -> Int:\n    pr¦int(1)\n"
+    (text, _) = marked.without_cursor()
+
+    match marked.completed():
+        Some(offering): text.spelled(offering.prefix) == "pr"
+        None: False
+
+
+pure test "a blank spot and a partial name are name sites":
+    assert and(
+        and("¦".site_is("name:"), "func f() -> Int:\n    ¦\n".site_is("name:")),
+        and(
+            "func f() -> Int:\n    pri¦\n".site_is("name:pri"),
+            "func f() -> Int:\n    print¦\n".site_is("name:print")
+        )
+    )
+
+
+-- The prefix is the part before the cursor, so a cursor inside a word does
+-- not replace the rest.
+pure test "a cursor inside a name takes the part before it":
+    assert "func f() -> Int:\n    pr¦int(1)\n".site_is("name:pr")
+
+
+pure test "a keyword is a prefix too":
+    assert "func f() -> Int:\n    ma¦\n".site_is("name:ma")
+
+
+pure test "a comment offers nothing up to its line end":
+    assert and(
+        and("-- note¦\n".site_is("none"), "-- no¦te\n".site_is("none")),
+        and("-- note\n¦".site_is("name:"), "x = 1 -- note¦\n".site_is("none"))
+    )
+
+
+pure test "a quoted string offers nothing inside and a name after":
+    assert and(
+        and("x = \"ab¦c\"\n".site_is("none"), "x = \"¦abc\"\n".site_is("none")),
+        and("x = \"abc\"¦\n".site_is("name:"), "x = 'a¦'\n".site_is("none"))
+    )
+
+
+-- A hole's closing brace holds the cursor in its string; a name inside the
+-- hole is a name site.
+pure test "a hole in a string is a name site and its closing brace is in the string":
+    assert and(
+        and("x = \"a$\{b}¦c\"\n".site_is("none"), "x = \"a$\{pr¦}\"\n".site_is("name:pr")),
+        "x = \"a$\{b}c\"¦\n".site_is("name:")
+    )
+
+
+pure test "a number offers nothing at or inside it":
+    assert and(
+        and("x = 12¦\n".site_is("none"), "x = 1¦2\n".site_is("none")),
+        and("x = 1.5¦\n".site_is("none"), "x = 12 ¦\n".site_is("name:"))
+    )
+
+
+pure test "an import block offers nothing and the line after it does":
+    block = "import:\n    ./helpers as helpers: one\n"
+
+    assert and(
+        and(
+            "import:\n    ./helpers as ¦helpers: one\n".site_is("none"),
+            "import:\n    ./helpers as helpers: one¦\n".site_is("none")
+        ),
+        and(
+            and(
+                "${block}\n\n¦func main() -> Int:\n    0\n".site_is("name:"),
+                "${block}\n¦\nfunc main() -> Int:\n    0\n".site_is("name:")
+            ),
+            and(
+                "${block}\n\nfunc main() -> Int:\n    pr¦\n".site_is("name:pr"),
+                "import:\n    ./helpers as helpers: one¦\nfunc main() -> Int:\n    0\n".site_is(
+                    "none"
+                )
+            )
+        )
+    )
+
+
+-- A row group written over several lines closes with one Dedent per level, so
+-- a cursor past its last line break is outside however deep it nested.
+pure test "a nested import block is closed after its last row":
+    block = "import:\n    list: repeat\n    ./helpers:\n        one,\n        two\n"
+
+    assert and(
+        and(
+            "${block}\n¦\nfunc main() -> Int:\n    0\n".site_is("name:"),
+            "${block}\n\n¦func main() -> Int:\n    0\n".site_is("name:")
+        ),
+        and(
+            "import:\n    ./helpers:\n        one,\n        tw¦o\n".site_is("none"),
+            "import:\n    ./helpers:\n        one,\n        two¦\nfunc main() -> Int:\n    0\n".site_is(
+                "none"
+            )
+        )
+    )
+
+
+-- `for` also starts an implementation's type, which gets nothing too.
+pure test "a word that declares a name is followed by nothing":
+    assert and(
+        and("func ¦".site_is("none"), "func f() -> Int:\n    var ¦\n".site_is("none")),
+        and(
+            "func f() -> Int:\n    for ¦\n".site_is("none"),
+            "implements Sized for ¦\n".site_is("none")
+        )
+    )
+
+
+pure test "the other declaring words are followed by nothing":
+    assert and(
+        and("record ¦".site_is("none"), "union ¦".site_is("none")),
+        and(
+            and("trait ¦".site_is("none"), "type ¦".site_is("none")),
+            "import:\n    a as ¦\n".site_is("none")
+        )
+    )
+
+
+-- `in` does not declare the name that follows it.
+pure test "a word that does not declare is followed by a name site":
+    assert "func f() -> Int:\n    for x in ¦\n".site_is("name:")
+
+
+-- The first error is at the `$` of line 2. Before it the tokens are read as
+-- usual; at it and past it nothing is offered.
+pure test "a text that stops lexing offers nothing at or past the error":
+    assert and(
+        and("x = pr¦\ny = $\n".site_is("name:pr"), "x = 1\ny = ¦$\n".site_is("none")),
+        and("x = 1\ny = $\nz = ¦\n".site_is("none"), "x = 1\ny = $¦\n".site_is("none"))
+    )
+
+
+pure test "a dot after a non-name is a member with no qualifier":
+    assert and("x = \"abc\".¦\n".site_is("member -:"), "x = (1).¦\n".site_is("member -:"))
+
+
+pure test "a dot against a name is a member with it as qualifier":
+    assert and(
+        and(
+            "x = helpers.¦\n".site_is("member helpers:"),
+            "x = Shape.Do¦\n".site_is("member Shape:Do")
+        ),
+        "x = helpers. ¦\n".site_is("member helpers:")
+    )
+
+
+-- Newline and Indent are tokens: a dot that starts an indented line is a
+-- member, and a dot that ends the line above is not right before the cursor.
+pure test "a chain dot at a line start is a member and one ending a line is not":
+    assert and(
+        "func f() -> Int:\n    x\n        .ma¦\n".site_is("member -:ma"),
+        "x = y.\n¦".site_is("name:")
+    )
+
+
+-- The lexer reads a line's indentation, a symbol and a pipe String whole, so
+-- it places no hole inside them, and nothing completes there.
+pure test "nothing completes where the lexer places no hole":
+    assert and(
+        and(
+            "func main() -> Void:\n    x = 1\n  ¦  print(x)\n".plan_is("none"),
+            "func main() -> Void:\n    ¦print(1)\n".plan_is("probe")
+        ),
+        and("x = a >¦= b\n".plan_is("none"), "x =\n    ¦|text\n".plan_is("none"))
+    )
+
+
+-- The lexer refuses a hole only as a fault in blorp, so the server, which
+-- probes only the sites it reads, must never send it one: at every offset of
+-- the sample, with and without its last line feed.
+test "every probed site is a hole the lexer places":
+    unfinished = SITE_SAMPLE
+        .byte_slice(0, SITE_SAMPLE.byte_length() - 1)
+        .get_or("")
+
+    var placed: Bool = True
+
+    for text in [SITE_SAMPLE, unfinished]:
+        for offset in 0..(text.byte_length() + 1):
+            match text.completion_plan(offset, None):
+                Answered(_):
+                    void
+                Probing(site):
+                    hole = site.probe_hole()
+
+                    match lex_with_completion_hole(
+                        module_source(ROOT_MODULE_ID),
+                        text,
+                        PROGRAM_NAMES.names,
+                        hole
+                    ):
+                        Ok(_):
+                            void
+                        Err(error):
+                            match error.kind:
+                                CompilerFault: placed = False
+                                _: void
+
+    assert placed
+
+
+-- `..` and `...` are symbols of their own, not a dot.
+pure test "a range is not a member":
+    assert and(
+        "func f() -> Int:\n    for i in 0..¦\n".site_is("name:"),
+        "func f() -> Int:\n    for i in 0...¦\n".site_is("name:")
+    )
+
+
+-- A probe that reaches its hole has its facts, one that stops at the
+-- program's error has none, and a fault in blorp, such as a hole the lexer
+-- cannot place, is told apart so that the transport reports it.
+test "a probe tells a stop from a fault":
+    assert and(
+        and(
+            outcome_of("func main() -> Void:\n    x = \"a\"\n    x.\n", 39) == "reached",
+            outcome_of("func main() -> Void:\n    missing()\n    x.\n", 41) == "stopped"
+        ),
+        (
+            outcome_of("func main() -> Void:\n    print(1)\n", 23)
+            == "internal compiler error: the completion hole is not where a token can start"
+        )
+    )
+
+
+pure test "a probe covers the whole word at the cursor":
+    assert and(
+        and(
+            "x = name.le¦ngth()\n".probed_word() == "length called",
+            "x = name.¦length\n".probed_word() == "length"
+        ),
+        and(
+            "func f() -> Void:\n    pr¦int(1)\n".probed_word() == "print",
+            "x = name.¦\n".probed_word() == ""
+        )
+    )
+
+
+-- The probe reaches its hole, so the names are those of the text as it is:
+-- `fresh`, which the last analysis did not have, among them.
+test "a name site lists each name the module can write with its kind and rank":
+    rows = (ROOT_TEXT.replace_first("        print(\"hi\")\n", "        ¦\n        print(\"hi\")\n") + "\n\npure func fresh() -> Int:\n    1\n").rows_at()
+
+    expected = [
+        "fresh 3 1fresh",
+        "area 3 1area",
+        "hidden 3 1hidden",
+        "main 3 1main",
+        "LIMIT 21 1LIMIT",
+        "Point 22 1Point",
+        "Shape 13 1Shape",
+        "Circle 20 1Circle",
+        "Dot 20 1Dot",
+        "Sized 8 1Sized",
+        "size 2 1size",
+        "one 3 2one",
+        "helpers 9 2helpers",
+        "print 3 3print",
+        "Option 13 3Option",
+        "None 20 3None",
+        "Int 7 3Int",
+        "match 14 4match",
+        "func 14 4func"
+    ]
+
+    assert expected.all(pure func(wanted: String) -> Bool: rows.contains(wanted))
+
+
+-- The alias claims its spelling in both spaces, and is listed once. `Box` is a
+-- type and Crate's constructor, two entities.
+test "an alias is listed once and a type and its constructor both":
+    rows = "¦".rows_at()
+
+    assert and(
+        rows.labelled("helpers") == ["helpers 9 2helpers"],
+        rows
+            .labelled("Box")
+            .holds_exactly(["Box 13 1Box", "Box 20 1Box"])
+    )
+
+
+-- An item for each entity: no row repeats.
+test "no item repeats":
+    rows = "¦".rows_at()
+
+    assert rows.all(
+        pure func(shown_row: String) -> Bool: (
+            rows
+                .filter(pure func(other: String) -> Bool: other == shown_row)
+                .length()
+            == 1
+        )
+    )
+
+
+-- `detach` is reserved for a form the compiler does not read, `type` declares
+-- only foundation builtins, and `fixed`, `methods` and `tail_recursive` are
+-- names the parser knows by id. So is `test`, which is offered: the one word
+-- offered that does not lex as a keyword is the seeded word that starts a test.
+test "each offered keyword lexes as one and the rest are not offered":
+    words = "¦".keywords_at()
+    withheld = ["detach", "builtin", "type", "fixed", "methods", "tail_recursive"]
+    contextual = words.filter(pure func(word: String) -> Bool: not(word.lexes_as_a_keyword()))
+
+    assert and(
+        and(
+            not(words.is_empty()),
+            and(contextual == ["test"], contextual.all(lexes_as_the_test_word))
+        ),
+        and(
+            withheld.all(pure func(word: String) -> Bool: not(words.contains(word))),
+            words.contains("match")
+        )
+    )
+
+
+test "an alias offers the modules public names each once":
+    rows = "x = helpers.¦\n".rows_at()
+
+    assert rows.holds_exactly([
+        "one 3 1one",
+        "two 3 1two",
+        "Pair 22 1Pair",
+        "Named 8 1Named",
+        "label 2 1label",
+        "Email 13 1Email",
+        "Unchecked 20 1Unchecked",
+        "NINE 21 1NINE"
+    ])
+
+
+-- `secret` is private and `repeat` is imported there: neither is offered.
+test "an alias does not offer private names or the modules imports":
+    rows = "x = helpers.¦\n".rows_at()
+
+    assert and(
+        rows
+            .labelled("secret")
+            .is_empty(),
+        rows
+            .labelled("repeat")
+            .is_empty()
+    )
+
+
+test "a union offers its variants":
+    assert and(
+        "x = Option.¦\n"
+            .rows_at()
+            .holds_exactly(["None 20 1None", "Some 20 1Some"]),
+        "x = Shape.Ci¦\n"
+            .rows_at()
+            .holds_exactly(["Dot 20 1Dot", "Circle 20 1Circle"])
+    )
+
+
+-- The module's own private variant is offered: it may name it.
+test "a module's own private variant is offered after its union":
+    assert "x = Box.¦\n".rows_at() == ["Underlying 20 1Underlying"]
+
+
+-- Box's private `Underlying` and Crate's public one share a spelling, listed once;
+-- a bare use of it reports the ambiguity.
+test "a spelling the module's own variants share is listed once":
+    rows = "¦".rows_in(SHARED_ROOT_TEXT)
+    assert rows.labelled("Underlying") == ["Underlying 20 1Underlying"]
+
+
+-- A probe that reaches its hole names what the text may name: its own
+-- private variant, and not another module's; a type and a constructor that
+-- share a spelling, each once.
+test "a probe names the module's own private variant and not another module's":
+    marked = ROOT_TEXT.replace_first("func main() -> Int:\n", "func main() -> Int:\n    ¦\n")
+    rows = marked.rows_at()
+
+    assert and(
+        and(
+            rows.labelled("Underlying") == ["Underlying 20 1Underlying"],
+            rows
+                .labelled("Checked")
+                .is_empty()
+        ),
+        rows
+            .labelled("Box")
+            .holds_exactly(["Box 13 1Box", "Box 20 1Box"])
+    )
+
+
+-- The module's own variants that share `Underlying` are listed once by a probe too.
+test "a probe lists a spelling the module's own variants share once":
+    marked = SHARED_ROOT_TEXT.replace_first("func main() -> Int:\n", "func main() -> Int:\n    ¦\n")
+
+    rows = marked.rows_in(SHARED_ROOT_TEXT)
+    assert rows.labelled("Underlying") == ["Underlying 20 1Underlying"]
+
+
+test "another module's private variant is not offered after its union":
+    assert "x = Email.¦\n".rows_at() == ["Unchecked 20 1Unchecked"]
+
+
+test "another module's private variant is not offered after its alias":
+    assert "x = helpers.¦\n"
+        .rows_at()
+        .labelled("Checked")
+        .is_empty()
+
+
+-- A type other than a union, a function and an unknown name have no members;
+-- a constant and a literal are values, with their type's.
+test "other members offer nothing when no value is known":
+    var empty: Bool = True
+
+    for qualifier in ["Int", "Point", "print", "nothing"]:
+        if (
+            qualifier
+                .rows_after()
+                .is_empty()
+                .not()
+        ):
+            empty = False
+
+    assert and(
+        empty,
+        and(
+            "LIMIT"
+                .rows_after()
+                .contains("max 2 1max"),
+            "\"abc\""
+                .rows_after()
+                .contains("length 2 1length")
+        )
+    )
+
+
+test "nowhere to complete gives none":
+    assert and(
+        "-- note¦\n"
+            .completed()
+            .is_none(),
+        "x = \"a¦b\"\n"
+            .completed()
+            .is_none()
+    )
+
+
+pure test "permission headers classify permission and non-completion sites":
+    assert and(
+        and(
+            and(
+                "func f() -> Int:\n    allow ¦\n".site_is("permission:"),
+                "func f() -> Int:\n    allow Co¦\n".site_is("permission:Co")
+            ),
+            and(
+                "func f() -> Int:\n    disallow ¦\n".site_is("permission:"),
+                "func f() -> Int:\n    allow Console, ¦\n".site_is("permission:")
+            )
+        ),
+        and(
+            and(
+                "func f() -> Int:\n    allow Console, Fi¦\n".site_is("permission:Fi"),
+                "func f() -> Int:\n    allow Console ¦\n".site_is("none")
+            ),
+            and(
+                "func f() -> Int:\n    allow Console:¦\n".site_is("none"),
+                "func f() -> Int:\n    allow Console:\n        ¦\n".site_is("name:")
+            )
+        )
+    )
+
+
+test "permission header completions offer and deduplicate permissions":
+    all_twelve = [
+        "Console 20 3Console",
+        "Terminal 20 3Terminal",
+        "FileRead 20 3FileRead",
+        "FileWrite 20 3FileWrite",
+        "Network 20 3Network",
+        "Process 20 3Process",
+        "Environment 20 3Environment",
+        "Clock 20 3Clock",
+        "Random 20 3Random",
+        "AudioOutput 20 3AudioOutput",
+        "AudioInput 20 3AudioInput",
+        "Foreign 20 3Foreign"
+    ]
+
+    fresh_allow = "func main() -> Int:\n    allow ¦\n".rows_at()
+    second_allow = "func main() -> Int:\n    allow Console, ¦\n".rows_at()
+    editing_first = "func main() -> Int:\n    allow Co¦nsole, FileRead:\n".rows_at()
+
+    fresh_disallow = ("func main() -> Int:\n" + "    allow Console, FileRead:\n" + "        disallow ¦\n").rows_at()
+
+    second_disallow = ("func main() -> Int:\n" + "    allow Console, FileRead:\n" + "        disallow Console, ¦\n").rows_at()
+
+    assert and(
+        and(
+            fresh_allow.holds_exactly(all_twelve),
+            and(second_allow.length() == 11, not(second_allow.contains("Console 20 3Console")))
+        ),
+        and(
+            and(
+                editing_first.contains("Console 20 3Console"),
+                not(editing_first.contains("FileRead 20 3FileRead"))
+            ),
+            and(
+                fresh_disallow.holds_exactly(all_twelve),
+                and(
+                    second_disallow.length() == 11,
+                    not(second_disallow.contains("Console 20 3Console"))
+                )
+            )
+        )
+    )
+
+
+test "allow and disallow keywords follow enclosing permission scope":
+    unscoped_words = ROOT_TEXT
+        .replace_first("func main() -> Int:\n", "func main() -> Int:\n    ¦\n")
+        .keywords_at()
+
+    in_allow_words = ROOT_TEXT
+        .replace_first("        print(\"hi\")\n", "        ¦\n        print(\"hi\")\n")
+        .keywords_at()
+
+    in_empty_disallow_words = ROOT_TEXT
+        .replace_first(
+            "        print(\"hi\")\n",
+            "        disallow Console:\n            ¦\n        print(\"hi\")\n"
+        )
+        .keywords_at()
+
+    in_pure_words = ROOT_TEXT
+        .replace_first("    match shape:\n", "    ¦\n    match shape:\n")
+        .keywords_at()
+
+    assert and(
+        and(
+            and(unscoped_words.contains("allow"), not(unscoped_words.contains("disallow"))),
+            and(in_allow_words.contains("disallow"), not(in_allow_words.contains("allow")))
+        ),
+        and(
+            and(
+                not(in_empty_disallow_words.contains("allow")),
+                not(in_empty_disallow_words.contains("disallow"))
+            ),
+            and(not(in_pure_words.contains("allow")), not(in_pure_words.contains("disallow")))
+        )
+    )
+
+
+test "the items replace the word before the cursor":
+    assert test_the_items_replace_the_word_before_the_cursor()

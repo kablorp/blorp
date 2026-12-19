@@ -1,0 +1,226 @@
+import:
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/runtime/console: CONSOLE_FLUSH_RUNTIME, CONSOLE_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/fs_native_inputs: library_program
+    ../../../support/text_search: occurrences
+    ./without_constants: emit_without_constants
+
+
+private CAPTURE_DECLARATION: String = "func query(program: String, arguments: List[String], directory: List[String], environment: List[String], stdin: List[String]) -> Result[List[String], Int]:\n    builtin(\"process.capture_command\", Process)\n"
+
+
+-- run and exit_interrupted flush stdout through the console's guarded flush.
+private TERMINAL_DECLARATIONS: String =
+    |func start(program: String, arguments: List[String], directory: List[String], environment: List[String]) -> Result[Int, Int]:
+    |    builtin("process.run", Process)
+    |func interrupt() -> Result[Void, Int]:
+    |    builtin("process.exit_interrupted", Process)
+    |
+
+
+private RUN_CALL: String =
+    |    nothing: List[String] = []
+    |    started = start("/program", nothing, nothing, nothing)
+    |
+
+
+private INTERRUPT_CALL: String =
+    |    interrupted = interrupt()
+    |
+
+
+private CONSOLE_DECLARATIONS: String =
+    |func put(data: List[UInt8]) -> Result[Void, Int]:
+    |    builtin("console.write", Console)
+    |func put_error(data: List[UInt8]) -> Result[Void, Int]:
+    |    builtin("console.write_error", Console)
+    |func flush() -> Result[Void, Int]:
+    |    builtin("console.flush", Console)
+    |func line() -> Result[List[UInt8], Int]:
+    |    builtin("console.read_line", Console)
+    |func exact(count: Int) -> Result[List[UInt8], Int]:
+    |    builtin("console.read_exact", Console)
+    |
+
+
+private CONSOLE_CALLS: String =
+    |    bytes: List[UInt8] = []
+    |    first = put(bytes)
+    |    second = put_error(bytes)
+    |    third = flush()
+    |    fourth = line()
+    |    fifth = exact(3)
+    |
+
+
+private CAPTURE_CALL: String =
+    |    none: List[String] = []
+    |    captured = query("/program", none, none, none, none)
+    |
+
+
+private pure func emitted(source: String) -> Result[String, Int]:
+    match library_program(source):
+        Err(_):
+            Err(1)
+        Ok(parsed):
+            match check(parsed):
+                Err(_):
+                    Err(2)
+                Ok(checked):
+                    match (
+                        specialize(checked)
+                            .and_then(lower)
+                            .and_then(own)
+                            .and_then(verify)
+                            .and_then(emit_without_constants)
+                    ):
+                        Err(_): Err(3)
+                        Ok(code): Ok(code)
+
+
+private PRINT_DECLARATIONS: String =
+    |func print(value: String) -> Void:
+    |    builtin("string.print", Console)
+    |func print_error(value: String) -> Void:
+    |    builtin("string.print_error", Console)
+    |
+
+
+private PRINT_CALLS: String =
+    |    print("out")
+    |    print_error("err")
+    |
+
+
+-- The guard is the one fragment capture, run, exit_interrupted, print,
+-- print_error and the console share, and stdout exit is emitted once beside
+-- print and the console helpers, so a program using them all gets each once.
+pure func test_the_guard_is_emitted_once_for_the_process_natives_and_the_console() -> Bool:
+    source = "${CAPTURE_DECLARATION}${TERMINAL_DECLARATIONS}${CONSOLE_DECLARATIONS}${PRINT_DECLARATIONS}func main() -> Int:\n${CAPTURE_CALL}${RUN_CALL}${INTERRUPT_CALL}${CONSOLE_CALLS}${PRINT_CALLS}    0\n"
+
+    match emitted(source):
+        Err(_):
+            False
+        Ok(code):
+            occurrences(code, SIGPIPE_GUARD_RUNTIME)
+                .equals(1)
+                .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(1))
+                .and(occurrences(code, PROCESS_HELPERS_RUNTIME).equals(1))
+                .and(occurrences(code, CONSOLE_HELPERS_RUNTIME).equals(1))
+                .and(occurrences(code, "uint8_t blorp_process_capture_command(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_process_run(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_process_exit_interrupted(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_console_write(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_console_write_error(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_console_flush(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_console_read_line(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_console_read_exact(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_string_print(").equals(1))
+                .and(occurrences(code, "uint8_t blorp_string_print_error(").equals(1))
+
+
+-- print alone selects the guard and stdout exit without the console or fs helpers.
+pure func test_print_alone_selects_guard_and_stdout_exit_without_console_helpers() -> Bool:
+    source = "${PRINT_DECLARATIONS}func main() -> Int:\n    print(\"out\")\n    0\n"
+
+    match emitted(source):
+        Err(_):
+            False
+        Ok(code):
+            occurrences(code, SIGPIPE_GUARD_RUNTIME)
+                .equals(1)
+                .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(1))
+                .and(occurrences(code, CONSOLE_HELPERS_RUNTIME).equals(0))
+                .and(occurrences(code, FS_HELPERS_RUNTIME).equals(0))
+                .and(occurrences(code, "uint8_t blorp_string_print(").equals(1))
+
+
+-- print_error alone selects the guard without stdout exit or the console or fs helpers.
+pure func test_print_error_alone_selects_guard_without_stdout_exit() -> Bool:
+    source = "${PRINT_DECLARATIONS}func main() -> Int:\n    print_error(\"err\")\n    0\n"
+
+    match emitted(source):
+        Err(_):
+            False
+        Ok(code):
+            occurrences(code, SIGPIPE_GUARD_RUNTIME)
+                .equals(1)
+                .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(0))
+                .and(occurrences(code, CONSOLE_HELPERS_RUNTIME).equals(0))
+                .and(occurrences(code, FS_HELPERS_RUNTIME).equals(0))
+                .and(occurrences(code, "uint8_t blorp_string_print_error(").equals(1))
+
+
+-- Flush alone takes the guard, stdout exit and the helpers it calls, and nothing of process.
+pure func test_flush_alone_selects_the_guard_and_no_process_fragment() -> Bool:
+    source = "${CONSOLE_DECLARATIONS}func main() -> Int:\n    done = flush()\n    0\n"
+
+    match emitted(source):
+        Err(_):
+            False
+        Ok(code):
+            occurrences(code, SIGPIPE_GUARD_RUNTIME)
+                .equals(1)
+                .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(1))
+                .and(occurrences(code, CONSOLE_HELPERS_RUNTIME).equals(1))
+                .and(occurrences(code, CONSOLE_FLUSH_RUNTIME).equals(1))
+                .and(occurrences(code, PROCESS_HELPERS_RUNTIME).equals(0))
+                .and(occurrences(code, "uint8_t blorp_console_read_line(").equals(0))
+
+
+-- Declared and never called, the natives select no fragment.
+pure func test_an_uncalled_console_declaration_selects_no_fragment() -> Bool:
+    source = "${CONSOLE_DECLARATIONS}func main() -> Int:\n    0\n"
+
+    match emitted(source):
+        Err(_):
+            False
+        Ok(code):
+            occurrences(code, "blorp_console_")
+                .equals(0)
+                .and(occurrences(code, SIGPIPE_GUARD_RUNTIME).equals(0))
+                .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(0))
+
+
+pure test "the guard, stdout exit, the helpers and each console native are emitted once beside capture, run, exit_interrupted, print and print_error":
+    assert test_the_guard_is_emitted_once_for_the_process_natives_and_the_console()
+
+
+pure test "print alone selects the guard and stdout exit without the console helpers":
+    assert test_print_alone_selects_guard_and_stdout_exit_without_console_helpers()
+
+
+pure test "print_error alone selects the guard without stdout exit or the console helpers":
+    assert test_print_error_alone_selects_guard_without_stdout_exit()
+
+
+-- Alone, run and exit_interrupted each take the guard, stdout exit and the
+-- console helpers their flush calls, and no console native.
+pure test "run or exit_interrupted alone selects the guard and the console helpers but no console native":
+    assert [RUN_CALL, INTERRUPT_CALL].all(pure func(call: String) -> Bool:
+        match emitted("${TERMINAL_DECLARATIONS}func main() -> Int:\n${call}    0\n"):
+            Err(_):
+                False
+            Ok(code):
+                occurrences(code, SIGPIPE_GUARD_RUNTIME)
+                    .equals(1)
+                    .and(occurrences(code, STDOUT_EXIT_RUNTIME).equals(1))
+                    .and(occurrences(code, CONSOLE_HELPERS_RUNTIME).equals(1))
+                    .and(occurrences(code, "uint8_t blorp_console_").equals(0))
+    )
+
+
+pure test "flush alone selects the guard and the helpers but no process fragment":
+    assert test_flush_alone_selects_the_guard_and_no_process_fragment()
+
+
+pure test "an uncalled console declaration selects no fragment":
+    assert test_an_uncalled_console_declaration_selects_no_fragment()

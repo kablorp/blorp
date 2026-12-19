@@ -1,0 +1,444 @@
+import:
+    ../../../../src/common/analysis/check/check: CheckedProgram, check
+    ../../../../src/common/syntax/source: module_id, module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax: Diagnostic
+    ../../../support/input: setup_diagnostic
+    ../../../support/module_input:
+        FOUNDATION_TYPES,
+        TestFoundation,
+        parse_modules,
+        parse_modules_with_base
+
+
+-- A trait method is pure only when its trait says `pure`. The test base has no
+-- print, so `touch` stands for an impure effect.
+private TOUCH: String =
+    |func touch() -> Void:
+    |    void
+    |
+
+
+private LOGGER: String =
+    |trait Logger:
+    |    func log(self: Self, text: String) -> Void
+    |record Console { prefix: String }
+    |implements Logger for Console:
+    |    func log(self: Self, text: String) -> Void:
+    |        touch()
+    |
+
+
+private MAIN: String =
+    |func main() -> Int:
+    |    0
+    |
+
+
+private MISMATCH: String = "implementation signature does not match the trait requirement"
+
+
+private MISMATCH_HELP: String = "match the requirement's purity, parameter types and return type, replacing Self with the receiver"
+
+
+private IMPURE_METHOD: String = "pure functions cannot call the impure method Logger.log"
+
+
+private IMPURE_METHOD_HELP: String = "remove pure from the caller (and from the trait method it implements, if the trait is yours), or call a pure method instead"
+
+
+private PURE_METHOD_REQUIRED: String = "a pure callable type requires a pure method, and Logger.log is impure"
+
+
+private PURE_CALLABLE_HELP: String = "pass a pure function, or make the expected callable type impure"
+
+
+private pure func checked_source(source: String) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= parse_modules([{ source = source, targets = [] }])
+    check(parsed).map_err(setup_diagnostic)
+
+
+-- The single rejection, compared exactly: `marked` is the text its span covers.
+private pure func rejects_at(
+    before: String,
+    marked: String,
+    after: String,
+    message: String,
+    help: String
+) -> Bool:
+    match checked_source(before + marked + after):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == message)
+                .and(error.help == help)
+                .and(error.span.source == module_source(ROOT_MODULE_ID))
+                .and(error.span.start == before.byte_length())
+                .and(error.span.end == before.byte_length() + marked.byte_length())
+                .and(error.note.is_none())
+
+
+-- A pure function written after `touch` and `Logger`, ending in `main`.
+private pure func rejects_pure_call(prefix: String, marked: String, suffix: String) -> Bool:
+    rejects_at(TOUCH + LOGGER + prefix, marked, suffix + MAIN, IMPURE_METHOD, IMPURE_METHOD_HELP)
+
+
+-- A call qualified by a module alias reaches the same contract.
+pure func test_pure_call_through_alias() -> Bool:
+    root: String = "import:\n    ./sinks as sinks\npure func quiet(console: sinks.Console) -> Void:\n    sinks."
+    provider: String = TOUCH + LOGGER
+    suffix: String = "(console, \"x\")\n" + MAIN
+
+    match parse_modules([
+        { source = root + "log" + suffix, targets = [1] },
+        { source = provider, targets = [] }
+    ]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed).map_err(setup_diagnostic):
+                Ok(_):
+                    False
+                Err(error):
+                    (error.message == IMPURE_METHOD)
+                        .and(error.help == IMPURE_METHOD_HELP)
+                        .and(error.span.source == module_source(ROOT_MODULE_ID))
+                        .and(error.span.start == root.byte_length())
+                        .and(error.span.end == root.byte_length() + 3)
+                        .and(error.note.is_none())
+
+
+private PURE_MARKER: String =
+    |trait Marker:
+    |    pure func run(self: Self) -> Int
+    |implements Marker for Console:
+    |    pure func run(self: Self) -> Int:
+    |
+
+
+private pure func base_with(traits: String, selections: String) -> TestFoundation:
+    {
+        types = FOUNDATION_TYPES + traits,
+        prelude_selections = (
+            "Int, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err), "
+            + selections
+        )
+    }
+
+
+-- Operators and interpolation call canonical members from pure code
+-- unchecked, so the trait is rejected at the base, at `marked`.
+private pure func canonical_rejected(
+    traits: String,
+    selections: String,
+    before: String,
+    marked: String,
+    message: String,
+    help: String
+) -> Bool:
+    match module_id(1):
+        None:
+            False
+        Some(base):
+            match parse_modules_with_base(
+                [{ source = MAIN, targets = [] }],
+                base_with(traits, selections)
+            ):
+                Err(_):
+                    False
+                Ok(parsed):
+                    match check(parsed).map_err(setup_diagnostic):
+                        Ok(_):
+                            False
+                        Err(error):
+                            start = FOUNDATION_TYPES.byte_length() + before.byte_length()
+
+                            (error.message == message)
+                                .and(error.help == help)
+                                .and(error.span.source == module_source(base))
+                                .and(error.span.start == start)
+                                .and(error.span.end == start + marked.byte_length())
+                                .and(error.note.is_none())
+
+
+-- Impure requirements, defaults and implementations, and each call route to
+-- them from impure code. A resource may be an impure method's parameter: D35
+-- forbids it only for a pure one.
+pure test "impure methods are accepted":
+    source: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |trait Logger:
+        |    func log(self: Self, text: String) -> Void
+        |    func log_twice(self: Self, text: String) -> Void:
+        |        self.log(text)
+        |        self.log(text)
+        |    func log_to(self: Self, token: Token) -> Void
+        |record Console { prefix: String }
+        |implements Logger for Console:
+        |    func log(self: Self, text: String) -> Void:
+        |        touch()
+        |    func log_to(self: Self, token: Token) -> Void:
+        |        touch()
+        |func touch() -> Void:
+        |    void
+        |func through_bound[t: Logger](logger: t) -> Void:
+        |    logger.log("x")
+        |func through_name(console: Console) -> Void:
+        |    log(console, "x")
+        |func through_receiver(console: Console) -> Void:
+        |    console.log_twice("x")
+        |func main() -> Int:
+        |    0
+        |
+
+    assert checked_source(source).is_ok()
+
+
+-- An impure callable expectation takes a method of either purity.
+pure test "an impure callback takes either purity":
+    source: String =
+        |trait Mixed:
+        |    func log(self: Self, text: String) -> Void
+        |    pure func name(self: Self, text: String) -> Void
+        |record Console { prefix: String }
+        |implements Mixed for Console:
+        |    func log(self: Self, text: String) -> Void:
+        |        void
+        |    pure func name(self: Self, text: String) -> Void:
+        |        void
+        |func each(callback: (Console, String) -> Void) -> Void:
+        |    void
+        |func main() -> Int:
+        |    each(log)
+        |    each(name)
+        |    0
+        |
+
+    assert checked_source(source).is_ok()
+
+
+pure test "impure implementation of a pure method":
+    before = "trait Logger:\n    pure func log(self: Self, text: String) -> Void\nrecord Console { prefix: String }\nimplements Logger for Console:\n    func "
+
+    assert rejects_at(
+        before,
+        "log",
+        "(self: Self, text: String) -> Void:\n        void\n" + MAIN,
+        MISMATCH,
+        MISMATCH_HELP
+    )
+
+
+pure test "pure implementation of an impure method":
+    before = "trait Logger:\n    func log(self: Self, text: String) -> Void\nrecord Console { prefix: String }\nimplements Logger for Console:\n    pure func "
+
+    assert rejects_at(
+        before,
+        "log",
+        "(self: Self, text: String) -> Void:\n        void\n" + MAIN,
+        MISMATCH,
+        MISMATCH_HELP
+    )
+
+
+pure test "pure call through a bound":
+    assert rejects_pure_call(
+        "pure func quiet[t: Logger](logger: t) -> Int:\n    logger.",
+        "log",
+        "(\"x\")\n    0\n"
+    )
+
+
+pure test "pure call on a receiver":
+    assert rejects_pure_call(
+        "pure func quiet(console: Console) -> Int:\n    console.",
+        "log",
+        "(\"x\")\n    0\n"
+    )
+
+
+pure test "pure call by name":
+    assert rejects_pure_call(
+        "pure func quiet(console: Console) -> Int:\n    ",
+        "log",
+        "(console, \"x\")\n    0\n"
+    )
+
+
+pure test "pure call through an alias":
+    assert test_pure_call_through_alias()
+
+
+-- A default is pure when its trait says so, even beside an impure method.
+pure test "pure default call":
+    assert rejects_at(
+        "trait Logger:\n    func log(self: Self, text: String) -> Void\n    pure func quiet(self: Self, text: String) -> Int:\n        self.",
+        "log",
+        "(text)\n        0\n" + MAIN,
+        IMPURE_METHOD,
+        IMPURE_METHOD_HELP
+    )
+
+
+-- A lambda written pure is pure, whatever function holds it.
+pure test "pure lambda call":
+    assert rejects_pure_call(
+        "func hold(console: Console) -> Int:\n    callback = pure func() -> Void: console.",
+        "log",
+        "(\"x\")\n    0\n"
+    )
+
+
+pure test "pure callback given a method":
+    assert rejects_at(
+        (
+            TOUCH
+            + LOGGER
+            + "func each(callback: pure (Console, String) -> Void) -> Void:\n    void\nfunc pass() -> Void:\n    each("
+        ),
+        "log",
+        ")\n" + MAIN,
+        PURE_METHOD_REQUIRED,
+        PURE_CALLABLE_HELP
+    )
+
+
+-- The error carries no position, so the wording fits a constant, a return and
+-- a field as well as an argument.
+pure test "pure callable constant given a method":
+    assert rejects_at(
+        TOUCH + LOGGER + "PICK: pure (Console, String) -> Void = ",
+        "log",
+        "\n" + MAIN,
+        PURE_METHOD_REQUIRED,
+        PURE_CALLABLE_HELP
+    )
+
+
+pure test "pure callable return given a method":
+    assert rejects_at(
+        TOUCH + LOGGER + "func pick() -> pure (Console, String) -> Void:\n    ",
+        "log",
+        "\n" + MAIN,
+        PURE_METHOD_REQUIRED,
+        PURE_CALLABLE_HELP
+    )
+
+
+pure test "pure callable field given a function":
+    assert rejects_at(
+        (
+            TOUCH
+            + "record Holder { callback: pure () -> Void }\nfunc hold() -> Holder:\n    { callback = "
+        ),
+        "touch",
+        " }\n" + MAIN,
+        "a pure callable type requires a pure function",
+        PURE_CALLABLE_HELP
+    )
+
+
+pure test "pure implementation member calls a function":
+    assert rejects_at(
+        TOUCH + LOGGER + PURE_MARKER + "        ",
+        "touch",
+        "()\n        1\n" + MAIN,
+        "pure functions cannot call impure functions",
+        "mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)"
+    )
+
+
+pure test "pure implementation member calls a method":
+    assert rejects_at(
+        TOUCH + LOGGER + PURE_MARKER + "        self.",
+        "log",
+        "(\"x\")\n        1\n" + MAIN,
+        IMPURE_METHOD,
+        IMPURE_METHOD_HELP
+    )
+
+
+-- Stored first, the method is a plain callable of its own purity, so the
+-- mismatch is the ordinary argument type error.
+pure test "stored method is an impure callable":
+    prefix: String =
+        |func each(console: Console, callback: pure (Console, String) -> Void) -> Void:
+        |    void
+        |func store(console: Console) -> Void:
+        |    callback: (Console, String) -> Void = log
+        |
+
+    assert rejects_at(
+        TOUCH + LOGGER + prefix + "    each(console, ",
+        "callback",
+        ")\n" + MAIN,
+        "argument type does not match the parameter type",
+        "use an expression of type pure (Console, String) -> Void here"
+    )
+
+
+-- A trait may mix purities with its supertraits: a bound gives each method its
+-- own purity.
+pure test "a bound keeps each purity":
+    traits: String =
+        |trait Named:
+        |    pure func name(self: Self) -> Int
+        |trait Sink: Named:
+        |    func send(self: Self) -> Void
+        |
+
+    accepted = traits + "pure func reach[t: Sink](sink: t) -> Int:\n    sink.name()\n" + MAIN
+
+    assert checked_source(accepted)
+        .is_ok()
+        .and(
+            rejects_at(
+                traits + "pure func reach[t: Sink](sink: t) -> Void:\n    sink.",
+                "send",
+                "()\n" + MAIN,
+                "pure functions cannot call the impure method Sink.send",
+                IMPURE_METHOD_HELP
+            )
+        )
+
+
+pure test "impure canonical abstract member":
+    assert canonical_rejected(
+        "trait Equatable:\n    func equals(left: Self, right: Self) -> Bool\n",
+        "Equatable",
+        "trait ",
+        "Equatable",
+        "canonical Equatable requires pure equals(Self, Self) -> Bool as its sole abstract method",
+        "write pure func equals without a body; every other method needs a default body"
+    )
+
+
+pure test "impure canonical default":
+    equals = "trait Equatable:\n    pure func equals(left: Self, right: Self) -> Bool\n"
+
+    assert canonical_rejected(
+        equals + "    func not_equals(left: Self, right: Self) -> Bool:\n        False\n",
+        "Equatable",
+        equals + "    func ",
+        "not_equals",
+        "canonical Equatable.not_equals requires pure (Self, Self) -> Bool with a default body",
+        "use that signature and provide a default body, or rename this helper"
+    )
+
+
+pure test "impure Orderable default":
+    less = "trait Orderable:\n    pure func less_than(left: Self, right: Self) -> Bool\n"
+
+    assert canonical_rejected(
+        (
+            less
+            + "    func greater_than(left: Self, right: Self) -> Bool:\n        False\n"
+            + "    pure func less_than_or_equal(left: Self, right: Self) -> Bool:\n        False\n"
+            + "    pure func greater_than_or_equal(left: Self, right: Self) -> Bool:\n        False\n"
+        ),
+        "Orderable",
+        less + "    func ",
+        "greater_than",
+        "canonical Orderable.greater_than requires pure (Self, Self) -> Bool with a default body",
+        "use that signature and provide a default body"
+    )

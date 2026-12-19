@@ -1,0 +1,2267 @@
+import:
+    ../../../../src/common/analysis/check/check: CheckedProgram, analyze, check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program,
+        load_program_with_sources
+    ../../../../src/common/syntax/source:
+        SourceInputs,
+        module_number,
+        module_source,
+        ROOT_MODULE_ID,
+        source_module
+    ../../../../src/common/syntax/syntax:
+        COMPILER_SPAN,
+        Diagnostic,
+        DiagnosticNote(NoteLines),
+        Diagnostics,
+        NoteLine,
+        Span,
+        diagnostic
+    ../../../support/input: setup_diagnostic
+    ../../../support/marked_rejection: rejects_marked
+    ../../../support/module_input: parse_modules
+
+
+private LIBRARY_ROOT: String = "build/resource-scopes/root.brp"
+
+
+-- A program that imports the real library, whose `serve` keeps its handler.
+private func diagnose_against_library(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources(
+        LIBRARY_ROOT,
+        LibraryDirectory("blorp/standard_library"),
+        NoPackages,
+        [{ path = LIBRARY_ROOT, contents = source }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "test sources failed to load",
+                    "list each source once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze(loaded.program)
+                .map(pure func(_): void)
+                .map_err(render_failure)
+
+
+private pure func rejects_at(
+    before: String,
+    marked: String,
+    after: String,
+    message: String,
+    help: String
+) -> Bool:
+    source = before + marked + after
+
+    match checked_source(source):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == message)
+                .and(error.help == help)
+                .and(error.span.source == module_source(ROOT_MODULE_ID))
+                .and(error.span.start == before.byte_length())
+                .and(error.span.end == before.byte_length() + marked.byte_length())
+                .and(error.note.is_none())
+
+
+private pure func checked_source(source: String) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= parse_modules([{ source = source, targets = [] }])
+    check(parsed).map_err(setup_diagnostic)
+
+
+private RESOURCE: String =
+    |resource union Token:
+    |    private Underlying(Int)
+    |func consume(token: Token) -> Int:
+    |    match token:
+    |        Token.Underlying(value): value
+    |
+
+
+private MAIN: String =
+    |func main() -> Int:
+    |    0
+    |
+
+
+private pure func rejects_loan(
+    before: String,
+    marked: String,
+    after: String,
+    message: String,
+    help: String
+) -> Bool:
+    rejects_at(RESOURCE + before, marked, after + MAIN, message, help)
+
+
+private pure func checked_with_owner(
+    source: String,
+    owner: String
+) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= parse_modules([{ source = source, targets = [1] }, { source = owner, targets = [] }])
+    check(parsed).map_err(setup_diagnostic)
+
+
+private pure func rejects_with_owner(
+    before: String,
+    marked: String,
+    after: String,
+    owner: String,
+    message: String,
+    help: String
+) -> Bool:
+    match checked_with_owner(before + marked + after, owner):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == message)
+                .and(error.help == help)
+                .and(error.span.source == module_source(ROOT_MODULE_ID))
+                .and(error.span.start == before.byte_length())
+                .and(error.span.end == before.byte_length() + marked.byte_length())
+                .and(error.note.is_none())
+
+
+private OWNER: String =
+    |resource union Token:
+    |    private Underlying(Int)
+    |func consume(token: Token) -> Int:
+    |    match token:
+    |        Token.Underlying(value): value
+    |func invoke(body: scoped () -> Int) -> Int:
+    |    body()
+    |
+
+
+-- What a rejection with one note says: its message, its help and the note.
+private record NotedRejection {
+    message: String,
+    help: String,
+    note: String
+}
+
+
+-- The single rejection, at `marked`, with one note at `noted`, which the
+-- source writes first: `before + noted + between + marked + after`.
+private pure func rejects_noted(
+    before: String,
+    noted: String,
+    between: String,
+    marked: String,
+    after: String,
+    expected: NotedRejection
+) -> Bool:
+    root = module_source(ROOT_MODULE_ID)
+    start = before.byte_length() + noted.byte_length() + between.byte_length()
+    span: Span = { source = root, start = start, end = start + marked.byte_length() }
+
+    note: NoteLine = {
+        span = {
+            source = root,
+            start = before.byte_length(),
+            end = before.byte_length() + noted.byte_length()
+        },
+        text = expected.note
+    }
+
+    match checked_source(before + noted + between + marked + after):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == expected.message)
+                .and(error.help == expected.help)
+                .and(error.span == span)
+                .and(error.note == Some(NoteLines([note])))
+
+
+-- Token implements Marked, whose `head + noted + between` declares the
+-- rejected method; the rejection is at Token and the note at `noted`.
+private pure func rejects_contract(
+    head: String,
+    noted: String,
+    between: String,
+    help: String,
+    note: String
+) -> Bool:
+    rejects_noted(
+        RESOURCE + "trait Marked:\n" + head,
+        noted,
+        between + "\nimplements Marked for ",
+        "Token",
+        "\n" + MAIN,
+        { message = "the resource type Token cannot implement Marked", help = help, note = note }
+    )
+
+
+private INSTEAD: String = ", or write an impure function that takes the Token instead"
+
+
+private PURE_PARAMETER: String = "pure functions cannot take the resource type Token"
+
+
+-- Marked's default `mark`, which Token inherits, is written by each test
+-- after these declarations.
+private MARKED: String =
+    |pure func measure(value: t) -> Int:
+    |    0
+    |func run(body: () -> Int) -> Int:
+    |    body()
+    |trait Marked:
+    |    func size(self: Self) -> Int
+    |
+
+
+-- Token inherits `mark`, written `head + noted + tail`, which misuses Self
+-- at `noted` once Self is read as Token.
+private pure func rejects_default(
+    head: String,
+    noted: String,
+    tail: String,
+    misuse: String,
+    fix: String
+) -> Bool:
+    implemented: String =
+        |
+        |    func size(self: Self) -> Int:
+        |        consume(self)
+        |
+
+    rejects_noted(
+        RESOURCE + MARKED + head,
+        noted,
+        tail + "\n",
+        "implements Marked for Token:",
+        implemented + MAIN,
+        {
+            message = "the resource type Token cannot use Marked's default mark",
+            help = "write mark in this implementation ${fix}, or do not implement Marked for Token",
+            note = "in Marked's default, with Self as Token: ${misuse}"
+        }
+    )
+
+
+private VOID_MARK: String = "    func mark(self: Self) -> Void:\n        "
+
+
+private STORED: String = "without returning or storing the Token"
+
+
+private CAPTURED: String = "without a closure that captures the Token"
+
+
+private PASSED: String = "and pass the Token only to functions that take a Token"
+
+
+private MENTIONED: String = "generic parameters and containers cannot mention the resource type Token"
+
+
+private CLOSURE: String = "func() -> Int: self.size()"
+
+
+-- Each trait below is called on a Token that does not implement it. Where the
+-- trait declares a pure method, D35 means no implementation could exist.
+private MISSING_IMPLEMENTATION_HELP: String = "declare a matching implementation; generic functions must declare their required trait bounds"
+
+
+private PURE_MARKED: String =
+    |trait Marked:
+    |    pure func mark(self: Self) -> Int
+    |func during(token: Token) -> Int:
+    |    token.
+
+
+private FIXTURES: String = "blorp/test/test_common/test_analysis/test_check/fixtures/resource_scopes/"
+
+
+func test_temporary_directory_body_may_capture_a_reader() -> Bool:
+    allow FileRead, Environment:
+        fixture = FIXTURES + "temporary_directory_reader.brp"
+
+        match load_program(fixture, LibraryDirectory("blorp/standard_library"), NoPackages):
+            Err(_): False
+            Ok(loaded): check(loaded.program).is_ok()
+
+
+-- The matched handle is plain data, so a closure that captures it may escape,
+-- and the resource itself still reaches only a scoped callback.
+func test_matched_handle_keeps_the_unscoped_fact() -> Bool:
+    allow FileRead, Environment:
+        match load_program(
+            FIXTURES + "matched_reader.brp",
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages
+        ):
+            Err(_): False
+            Ok(loaded): check(loaded.program).is_ok()
+
+
+-- The library's Writer implements an impure trait, inheriting a default.
+func test_writer_implements_an_impure_trait() -> Bool:
+    allow FileRead, Environment:
+        match load_program(
+            FIXTURES + "writer_sink.brp",
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages
+        ):
+            Err(_): False
+            Ok(loaded): check(loaded.program).is_ok()
+
+
+-- The text `span` covers in its module, with `before` bytes ahead of it.
+private pure func spanned(sources: SourceInputs, span: Span, before: Int) -> Option[String]:
+    match span.source.source_module():
+        Some(module):
+            match sources.modules.get(module.module_number()):
+                Some(file): file.contents.byte_slice(span.start - before, span.end)
+                None: None
+        None:
+            None
+
+
+-- A library trait cannot drop pure, so the help offers only an impure
+-- function; the note is at Self in the library's Stringable.
+func test_resource_cannot_implement_a_library_trait() -> Bool:
+    allow FileRead, Environment:
+        before = "resource union Token:\n    private Underlying(Int)\n\n\nimplements Stringable for "
+        signature = "pure func to_string(value: "
+
+        match load_program(
+            FIXTURES + "stringable_token.brp",
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_):
+                        False
+                    Err(failure):
+                        error = setup_diagnostic(failure)
+
+                        match error.note:
+                            Some(NoteLines([note])):
+                                (error.message == "the resource type Token cannot implement Stringable")
+                                    .and(
+                                        (
+                                            error.help
+                                            == "write an impure function that takes the Token instead"
+                                        )
+                                    )
+                                    .and(error.span.source == module_source(ROOT_MODULE_ID))
+                                    .and(error.span.start == before.byte_length())
+                                    .and(
+                                        (
+                                            error.span.end
+                                            == before.byte_length() + "Token".byte_length()
+                                        )
+                                    )
+                                    .and(note.text == "in Stringable.to_string: " + PURE_PARAMETER)
+                                    .and(
+                                        (
+                                            loaded.sources.spanned(
+                                                note.span,
+                                                signature.byte_length()
+                                            )
+                                            == Some(signature + "Self")
+                                        )
+                                    )
+                            _:
+                                False
+
+
+-- Interpolation needs the library's Stringable, so this loads a fixture.
+func test_interpolating_a_resource_names_pure_to_string() -> Bool:
+    allow FileRead, Environment:
+        before = (
+            "resource union Token:\n    private Underlying(Int)\n\n\nfunc show(token: Token) -> String:\n    \""
+            + "$"
+            + "{"
+        )
+
+        match load_program(
+            FIXTURES + "interpolated_token.brp",
+            LibraryDirectory("blorp/standard_library"),
+            NoPackages
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_):
+                        False
+                    Err(failure):
+                        error = setup_diagnostic(failure)
+
+                        (error.message == "interpolation hole has type Token, which does not implement Stringable")
+                            .and(
+                                (
+                                    error.help
+                                    == "Stringable.to_string is pure, so a Token cannot implement Stringable; interpolate a value read from the Token instead"
+                                )
+                            )
+                            .and(error.span.source == module_source(ROOT_MODULE_ID))
+                            .and(error.span.start == before.byte_length())
+                            .and(error.span.end == before.byte_length() + "token".byte_length())
+                            .and(error.note.is_none())
+
+
+-- A library callee keeps an unscoped parameter's argument, so the user cannot fix it by
+-- changing the callee: the message names what the closure holds, and the help says
+-- to open it inside or pass plain values.
+test "a library callee that keeps its handler names the captured resource":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, upstream: Connection) -> Void:
+            |    listener.serve(4, [[func(connection: Connection) -> Void: upstream.finish_sending()]])
+            |
+
+        assert rejects_marked(
+            marked,
+            "this handler captures upstream, a resource, but serve may keep the handler past this call or run it on another fiber",
+            "open what the handler needs inside it, or pass it plain values",
+            diagnose_against_library
+        )
+
+
+test "a library callee that may keep a stored closure names the argument":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, upstream: Connection) -> Void:
+            |    handler = func(connection: Connection) -> Void: upstream.finish_sending()
+            |    listener.serve(4, [[handler]])
+            |
+
+        assert rejects_marked(
+            marked,
+            "the argument is scoped, but serve may keep the handler past this call or run it on another fiber",
+            "pass a handler that captures only plain values",
+            diagnose_against_library
+        )
+
+
+test "a library callee that may keep a forwarded scoped parameter names it":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, notify: scoped (Connection) -> Void) -> Void:
+            |    listener.serve(4, [[notify]])
+            |
+
+        assert rejects_marked(
+            marked,
+            "notify is scoped, but serve may keep the handler past this call or run it on another fiber",
+            "pass a handler that captures only plain values",
+            diagnose_against_library
+        )
+
+
+test "a library callee that keeps its handler names the captured scoped callable":
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    network/tcp: Connection, Listener, serve
+            |func relay(listener: Listener, notify: scoped () -> Void) -> Void:
+            |    listener.serve(4, [[func(connection: Connection) -> Void: notify()]])
+            |
+
+        assert rejects_marked(
+            marked,
+            "this handler captures notify, a scoped callable, but serve may keep the handler past this call or run it on another fiber",
+            "open what the handler needs inside it, or pass it plain values",
+            diagnose_against_library
+        )
+
+
+pure test "a scoped promise belongs to its own parameter":
+    opening: String =
+        |func run(count: Int, first: scoped () -> Int, second: () -> Int) -> Int:
+        |    first()
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |
+
+    before = opening + "    run(1, body, "
+
+    after: String =
+        |)
+        |
+
+    assert rejects_loan(
+        before,
+        "body",
+        after,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "a scoped promise follows UFCS and discarded positions":
+    source: String =
+        |func run(count: Int, first: () -> Int, _: () -> Int, second: scoped () -> Int) -> Int:
+        |    second()
+        |func ordinary() -> Int:
+        |    0
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    3.run(ordinary, ordinary, body)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+test "a temporary directory body may capture a reader":
+    assert test_temporary_directory_body_may_capture_a_reader()
+
+
+test "a matched handle keeps the unscoped fact":
+    assert test_matched_handle_keeps_the_unscoped_fact()
+
+
+pure test "a resource is used in while and for loops":
+    source: String =
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    var latest = 0
+        |    var running: Bool = True
+        |    while running:
+        |        latest = consume(token)
+        |        latest = body()
+        |        running = False
+        |    for _ in [1, 2]:
+        |        latest = consume(token)
+        |        latest = body()
+        |    latest
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "a scoped closure cannot leave a while body":
+    opening: String =
+        |func during(loan: scoped pure () -> Int) -> Int:
+        |    var latest = pure func() -> Int: 0
+        |    var running: Bool = True
+        |    while running:
+        |
+
+    before = opening + "        latest = "
+
+    after: String =
+        |
+        |        running = False
+        |    latest()
+        |
+
+    assert rejects_loan(
+        before,
+        "pure func() -> Int: loan()",
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "a scoped closure cannot leave a for body":
+    opening: String =
+        |func during(loan: scoped pure () -> Int) -> Int:
+        |    var latest = pure func() -> Int: 0
+        |    for _ in [1, 2]:
+        |
+
+    before = opening + "        latest = "
+
+    after: String =
+        |
+        |    latest()
+        |
+
+    assert rejects_loan(
+        before,
+        "pure func() -> Int: loan()",
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "a lambda cannot return a resource":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    keep = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    assert rejects_loan(
+        before,
+        "func(value: Token) -> Token: value",
+        after,
+        "the resource type Token cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+
+pure test "a record update cannot store a scoped closure":
+    opening: String =
+        |record Stored { body: () -> Int }
+        |func during(token: Token) -> Int:
+        |    stored: Stored = { body = func() -> Int: 0 }
+        |
+
+    before = opening + "    updated = { stored | body = "
+
+    after: String =
+        | }
+        |    0
+        |
+
+    assert rejects_loan(
+        before,
+        "func() -> Int: consume(token)",
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+-- The two interim tests: each trait has a pure method that Token would be
+-- Self of, the first authored and the second inherited.
+pure test "a resource cannot be Self of a pure method":
+    after: String =
+        |
+        |    pure func describe(self: Self) -> String:
+        |        "token"
+        |
+
+    assert rejects_noted(
+        RESOURCE + "trait Described:\n    pure func describe(self: ",
+        "Self",
+        ") -> String\nimplements Described for ",
+        "Token",
+        ":" + after + MAIN,
+        {
+            message = "the resource type Token cannot implement Described",
+            help = "declare describe without pure in Described, or write an impure function that takes the Token instead",
+            note = "in Described.describe: " + PURE_PARAMETER
+        }
+    )
+
+
+pure test "a resource cannot inherit a pure default":
+    assert rejects_contract(
+        "    pure func mark(self: ",
+        "Self",
+        ") -> Int:\n        0",
+        "declare mark without pure in Marked, or write an impure function that takes the Token instead",
+        "in Marked.mark: " + PURE_PARAMETER
+    )
+
+
+pure test "a resource cannot implement a trait above a pure method":
+    assert rejects_noted(
+        RESOURCE + "trait Described:\n    pure func describe(self: ",
+        "Self",
+        ") -> String\ntrait Marked: Described:\n    func mark(self: Self) -> Int\nimplements Marked for ",
+        "Token",
+        ":\n    func mark(self: Self) -> Int:\n        0\n" + MAIN,
+        {
+            message = "the resource type Token cannot implement Marked",
+            help = "declare describe without pure in Described, or write an impure function that takes the Token instead",
+            note = "in describe, inherited from Described via Marked: " + PURE_PARAMETER
+        }
+    )
+
+
+test "a resource cannot implement a library trait":
+    assert test_resource_cannot_implement_a_library_trait()
+
+
+pure test "a resource cannot be returned by its method":
+    assert rejects_contract(
+        "    func copy(self: Self) -> ",
+        "Self",
+        "",
+        "change copy in Marked so that the Token is not its result" + INSTEAD,
+        "in Marked.copy: the resource type Token cannot be returned"
+    )
+
+
+-- The method is impure, so the help does not suggest dropping pure from it.
+pure test "a resource cannot be taken by a pure callable result":
+    assert rejects_contract(
+        "    func handler(self: Self) -> ",
+        "pure (Self) -> Int",
+        "",
+        (
+            "change handler in Marked so that no pure callable in its signature takes or captures the Token"
+            + INSTEAD
+        ),
+        "in Marked.handler: " + PURE_PARAMETER
+    )
+
+
+pure test "a resource cannot be held by its method's result":
+    assert rejects_contract(
+        "    func all(self: Self) -> ",
+        "List[Self]",
+        "",
+        (
+            "change all in Marked so that the Token is not part of a List, tuple, record or generic type"
+            + INSTEAD
+        ),
+        "in Marked.all: the resource type Token cannot be a type argument"
+    )
+
+
+-- A receiver that is a whole resource is Self of a body walked with it in
+-- view: an authored method, a default walked again, or a defaults-only
+-- implementation. A method value takes the receiver the same way.
+pure test "a resource receives impure trait methods":
+    source: String =
+        |trait Sized:
+        |    func size(self: Self) -> Int
+        |trait Marked: Sized:
+        |    func mark(self: Self) -> Int
+        |    func doubled(self: Self) -> Int:
+        |        marked = self.mark()
+        |        self.size()
+        |trait Counted:
+        |    func count(self: Self) -> Int:
+        |        0
+        |implements Sized for Token:
+        |    func size(self: Self) -> Int:
+        |        consume(self)
+        |implements Marked for Token:
+        |    func mark(self: Self) -> Int:
+        |        self.size()
+        |implements Counted for Token
+        |func apply(token: Token, measure: (Token) -> Int) -> Int:
+        |    measure(token)
+        |func during(token: Token) -> Int:
+        |    twice = token.doubled()
+        |    none = token.count()
+        |    apply(token, mark)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+test "a writer implements an impure trait":
+    assert test_writer_implements_an_impure_trait()
+
+
+-- A generic function still never takes a resource, bounded or not.
+pure test "a bounded generic cannot take a resource":
+    opening: String =
+        |trait Marked:
+        |    func mark(self: Self) -> Int
+        |implements Marked for Token:
+        |    func mark(self: Self) -> Int:
+        |        consume(self)
+        |func announce[t: Marked](value: t) -> Int:
+        |    value.mark()
+        |func during(token: Token) -> Int:
+        |
+
+    assert rejects_loan(
+        opening + "    ",
+        "announce",
+        "(token)\n",
+        MENTIONED,
+        "the inferred type here is Token; call functions that take a Token directly instead"
+    )
+
+
+-- The walk again views only the default's own Self: nested lambdas, a method
+-- value and a generic call at another type each read every type it tests.
+pure test "an inherited default views only its own Self":
+    source: String =
+        |    func mark(self: Self) -> Int:
+        |        outer = func(count: Int) -> Int:
+        |            inner = func() -> Int: self.size()
+        |            measured = measure(count)
+        |            inner()
+        |        sized: (Self) -> Int = size
+        |        text = measure("text")
+        |        outer(sized(self))
+        |implements Marked for Token:
+        |    func size(self: Self) -> Int:
+        |        consume(self)
+        |
+
+    assert checked_source(RESOURCE + MARKED + source + MAIN).is_ok()
+
+
+-- One default, inherited by two resources, is walked once for each.
+pure test "an inherited default is walked for each resource":
+    source: String =
+        |    func mark(self: Self) -> Int:
+        |        self.size()
+        |implements Marked for Token:
+        |    func size(self: Self) -> Int:
+        |        consume(self)
+        |resource union Ticket:
+        |    private Underlying(Int)
+        |implements Marked for Ticket:
+        |    func size(self: Self) -> Int:
+        |        match self:
+        |            Ticket.Underlying(value): value
+        |
+
+    assert checked_source(RESOURCE + MARKED + source + MAIN).is_ok()
+
+
+-- A default declared in another module is walked again for Token.
+pure test "an inherited default from another module":
+    owner: String =
+        |trait Marked:
+        |    func size(self: Self) -> Int
+        |    func mark(self: Self) -> Int:
+        |        self.size()
+        |
+
+    source: String =
+        |import:
+        |    ./owner: Marked
+        |implements Marked for Token:
+        |    func size(self: Self) -> Int:
+        |        consume(self)
+        |
+
+    assert checked_with_owner(source + RESOURCE + MAIN, owner).is_ok()
+
+
+pure test "an inherited default cannot bind Self":
+    assert rejects_default(
+        VOID_MARK + "kept = ",
+        "self",
+        "\n        void",
+        "the resource type Token cannot be stored",
+        STORED
+    )
+
+
+pure test "an inherited default cannot put Self in a List":
+    assert rejects_default(VOID_MARK, "[self]", "", MENTIONED, PASSED)
+
+
+pure test "an inherited default cannot give Self to a generic function":
+    assert rejects_default(VOID_MARK, "measure", "(self)", MENTIONED, PASSED)
+
+
+pure test "an inherited default cannot take a generic function value":
+    assert rejects_default(
+        VOID_MARK + "measured: (Self) -> Int = ",
+        "measure",
+        "\n        void",
+        MENTIONED,
+        PASSED
+    )
+
+
+pure test "an inherited default cannot return a capturing closure":
+    assert rejects_default(
+        "    func mark(self: Self) -> () -> Int:\n        ",
+        CLOSURE,
+        "",
+        "scoped callables cannot be returned",
+        CAPTURED
+    )
+
+
+pure test "an inherited default cannot return a capturing closure from a match":
+    assert rejects_default(
+        "    func mark(self: Self) -> () -> Int:\n        ",
+        "match self.size():\n            0: " + CLOSURE + "\n            _: func() -> Int: 0",
+        "",
+        "scoped callables cannot be returned",
+        CAPTURED
+    )
+
+
+pure test "an inherited default cannot store a capturing closure":
+    assert rejects_default(
+        VOID_MARK + "later = [",
+        CLOSURE,
+        "]\n        void",
+        "scoped callables cannot be stored here",
+        CAPTURED
+    )
+
+
+pure test "an inherited default cannot pass a capturing closure unscoped":
+    assert rejects_default(
+        VOID_MARK + "run(",
+        CLOSURE,
+        ")",
+        "scoped callables require a scoped parameter",
+        CAPTURED
+    )
+
+
+pure test "an inherited default cannot capture Self in a pure closure":
+    assert rejects_default(
+        VOID_MARK,
+        "pure func() -> Int: measure(self)",
+        "",
+        "pure closures cannot capture the resource type Token",
+        CAPTURED
+    )
+
+
+pure test "an inherited default cannot return Self from a lambda":
+    assert rejects_default(
+        VOID_MARK,
+        "func() -> Self: self",
+        "",
+        "the resource type Token cannot be returned",
+        STORED
+    )
+
+
+pure test "an inherited default cannot propagate Self through a generic function":
+    assert rejects_default(
+        "    func mark(self: Self) -> Result[Int, String]:\n        count: Int ?= Ok(",
+        "measure",
+        "(self))\n        Ok(count)",
+        MENTIONED,
+        PASSED
+    )
+
+
+-- Elaboration admits written types and a pure lambda's parameters with Self
+-- rigid; read as Token, each binding type, lambda result and pure lambda
+-- parameter is admitted again.
+pure test "an inherited default's binding type is admitted as written":
+    assert rejects_default(
+        VOID_MARK,
+        "kept",
+        ": pure (Self) -> Int = pure func(value: Self) -> Int: 0\n        void",
+        PURE_PARAMETER,
+        "without a pure lambda that takes the Token"
+    )
+
+
+pure test "an inherited default's lambda binding type is admitted as written":
+    assert rejects_default(
+        VOID_MARK + "func() -> Int:\n            ",
+        "kept",
+        ": List[Self] = []\n            0",
+        "the resource type Token cannot be a type argument",
+        PASSED
+    )
+
+
+pure test "an inherited default's lambda result is admitted as written":
+    assert rejects_default(
+        VOID_MARK,
+        "func() -> Option[Self]: None",
+        "",
+        "the resource type Token cannot be a type argument",
+        PASSED
+    )
+
+
+pure test "an inherited default's pure lambda cannot take Self":
+    assert rejects_default(
+        VOID_MARK + "pure func(",
+        "value",
+        ": Self) -> Int: 0",
+        PURE_PARAMETER,
+        "without a pure lambda that takes the Token"
+    )
+
+
+pure test "inferred containers reject resource-taking callables":
+    prefix: String =
+        |func during() -> Int:
+        |
+
+    before = prefix + "    bodies = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    assert rejects_loan(
+        before,
+        "[consume]",
+        after,
+        "generic parameters and containers cannot mention the resource type Token",
+        "the inferred type here is List[(Token) -> Int]; call functions that take a Token directly instead"
+    )
+
+
+pure test "match joins preserve later scoped arms":
+    prefix: String =
+        |func ordinary(body: () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |    body = match 0:
+        |        0: func() -> Int: 0
+        |        _: func() -> Int: consume(token)
+        |
+
+    before = prefix + "    ordinary("
+
+    after: String =
+        |)
+        |
+
+    assert rejects_loan(
+        before,
+        "body",
+        after,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "another module cannot build a resource union":
+    prefix: String =
+        |import:
+        |    ./owner as owner: Token
+        |func main() -> Int:
+        |
+
+    before = prefix + "    owner.consume(Token."
+
+    after: String =
+        |(7))
+        |
+
+    assert rejects_with_owner(
+        before,
+        "Underlying",
+        after,
+        OWNER,
+        "Token.Underlying is private to module ./owner",
+        "only ./owner creates Token values, and it exports no function that returns one"
+    )
+
+
+pure test "another module cannot match a resource union's private variant":
+    prefix: String =
+        |import:
+        |    ./owner: Token
+        |func during(token: Token) -> Int:
+        |
+
+    before = prefix + "    match "
+
+    after: String =
+        |:
+        |        Token.Underlying(value): value
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_with_owner(
+        before,
+        "token",
+        after,
+        OWNER,
+        "Token can be matched only in module ./owner",
+        "use the functions ./owner exports"
+    )
+
+
+pure test "qualified direct call preserves scoped promise":
+    source: String =
+        |import:
+        |    ./owner as owner: Token
+        |func during(token: Token) -> Int:
+        |    owner.invoke(func() -> Int: owner.consume(token))
+        |func main() -> Int:
+        |    0
+        |
+
+    assert checked_with_owner(source, OWNER).is_ok()
+
+
+pure test "qualified ordinary call rejects scoped actual":
+    owner: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |func consume(token: Token) -> Int:
+        |    match token:
+        |        Token.Underlying(value): value
+        |func invoke(body: () -> Int) -> Int:
+        |    body()
+        |
+
+    prefix: String =
+        |import:
+        |    ./owner as owner: Token
+        |func during(token: Token) -> Int:
+        |
+
+    before = prefix + "    owner.invoke("
+
+    after: String =
+        |)
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_with_owner(
+        before,
+        "func() -> Int: owner.consume(token)",
+        after,
+        owner,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "trait default rejects resource parameter before body":
+    prefix: String =
+        |trait Uses:
+        |
+
+    before = prefix + "    pure func use(self: Self, token: "
+
+    after: String =
+        |) -> Int:
+        |        0
+        |
+
+    assert rejects_loan(
+        before,
+        "Token",
+        after,
+        "pure functions cannot take the resource type Token",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "trait default rejects resource result before body":
+    prefix: String =
+        |trait Uses:
+        |
+
+    before = prefix + "    pure func use(self: Self) -> "
+
+    after: String =
+        |:
+        |        0
+        |
+
+    assert rejects_loan(
+        before,
+        "Token",
+        after,
+        "the resource type Token cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+
+pure test "a resource result is rejected at its annotation":
+    declaration: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |
+
+    before = declaration + "func escape(token: Token) -> "
+
+    after: String =
+        |:
+        |    token
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_at(
+        before,
+        "Token",
+        after,
+        "the resource type Token cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+
+pure test "a closure result cannot hide a resource capture":
+    declaration: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |func consume(token: Token) -> Void:
+        |    void
+        |func escape(token: Token) -> () -> Void:
+        |
+
+    before = declaration + "    "
+
+    after: String =
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects_at(
+        before,
+        "func(): consume(token)",
+        after,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+pure test "a resource keeps its representation owner-only":
+    source: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |func consume(token: Token) -> Int:
+        |    match token:
+        |        Token.Underlying(value): value
+        |func main() -> Int:
+        |    consume(Token.Underlying(7))
+        |
+
+    assert checked_source(source).is_ok()
+
+
+pure test "an immutable scoped closure forwards synchronously":
+    source: String =
+        |resource union Token:
+        |    private Underlying(Int)
+        |func with_token(body: scoped (Token) -> t) -> t:
+        |    body(Token.Underlying(7))
+        |func consume(token: Token) -> Int:
+        |    match token:
+        |        Token.Underlying(value): value
+        |func invoke(body: scoped () -> Int) -> Int:
+        |    body()
+        |func forward(body: scoped () -> Int) -> Int:
+        |    invoke(body)
+        |func during(token: Token) -> Int:
+        |    read_more = func() -> Int: consume(token)
+        |    forward(read_more)
+        |func main() -> Int:
+        |    with_token(during)
+        |
+
+    assert checked_source(source).is_ok()
+
+
+pure test "resource local alias":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    copy = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    marked: String = "token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "resource record field":
+    opening: String =
+        |
+        |
+
+    before = opening + "record Stored { token: "
+
+    after: String =
+        | }
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "resource union payload":
+    opening: String =
+        |union Stored:
+        |
+
+    before = opening + "    StoredToken("
+
+    after: String =
+        |)
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "resource list type":
+    opening: String =
+        |
+        |
+
+    before = opening + "func during(values: "
+
+    after: String =
+        |) -> Void:
+        |    void
+        |
+
+    marked: String = "List[Token]"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be a type argument",
+        "use a whole Token parameter on an impure function instead"
+    )
+
+
+pure test "resource tuple type":
+    opening: String =
+        |
+        |
+
+    before = opening + "func during(values: "
+
+    after: String =
+        |) -> Void:
+        |    void
+        |
+
+    marked: String = "(Token, Int)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "resource callable in aggregate":
+    opening: String =
+        |
+        |
+
+    before = opening + "record Stored { body: "
+
+    after: String =
+        | }
+        |
+
+    marked: String = "(Token) -> Void"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "resource callable type argument":
+    opening: String =
+        |
+        |
+
+    before = opening + "func during(values: "
+
+    after: String =
+        |) -> Void:
+        |    void
+        |
+
+    marked: String = "List[(Token) -> Void]"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be a type argument",
+        "use a whole Token parameter on an impure function instead"
+    )
+
+
+pure test "resource pure parameter":
+    opening: String =
+        |
+        |
+
+    before = opening + "pure func during(token: "
+
+    after: String =
+        |) -> Int:
+        |    0
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "pure functions cannot take the resource type Token",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "scoped non callable":
+    opening: String =
+        |
+        |
+
+    before = opening + "func during(value: "
+
+    after: String =
+        | Int) -> Void:
+        |    void
+        |
+
+    marked: String = "scoped"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped parameters must be callable",
+        "write name: scoped (Argument) -> Result for a synchronous callback"
+    )
+
+
+pure test "scoped parameter result":
+    opening: String =
+        |func escape(body: scoped () -> Int) -> () -> Int:
+        |
+
+    before = opening + "    "
+
+    after: String =
+        |
+        |
+
+    marked: String = "body"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+pure test "scoped closure mutable binding":
+    opening: String =
+        |func during(loan: scoped pure () -> Int) -> Int:
+        |
+
+    before = opening + "    var body = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    marked: String = "pure func() -> Int: loan()"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped closure reassignment":
+    opening: String =
+        |func during(loan: scoped pure () -> Int) -> Int:
+        |    var body = pure func() -> Int: 0
+        |
+
+    before = opening + "    body = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    marked: String = "pure func() -> Int: loan()"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped closure list":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    bodies = ["
+
+    after: String =
+        |]
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped closure tuple":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    bodies = ("
+
+    after: String =
+        |, 0)
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped closure record":
+    opening: String =
+        |record Stored { body: () -> Int }
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    stored: Stored = { body = "
+
+    after: String =
+        | }
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped closure union":
+    opening: String =
+        |union Stored:
+        |    Body(() -> Int)
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    stored: Stored = Body("
+
+    after: String =
+        |)
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped ordinary direct argument":
+    opening: String =
+        |func invoke(body: () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    invoke("
+
+    after: String =
+        |)
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "scoped indirect erasure":
+    opening: String =
+        |func invoke(body: scoped () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |    saved = invoke
+        |
+
+    before = opening + "    saved("
+
+    after: String =
+        |)
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "scoped ufcs ordinary argument":
+    opening: String =
+        |func invoke(body: () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |
+
+    before = opening + "    "
+
+    after: String =
+        |.invoke()
+        |
+
+    marked: String = "body"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+pure test "scoped transitive capture":
+    opening: String =
+        |func escape(token: Token) -> () -> Int:
+        |    body = func() -> Int: consume(token)
+        |
+
+    before = opening + "    "
+
+    after: String =
+        |
+        |
+
+    marked: String = "func() -> Int: body()"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+pure test "callable match rejects binding a scoped value":
+    opening: String =
+        |func escape(token: Token) -> () -> Int:
+        |    body = func() -> Int: consume(token)
+        |
+
+    before = opening + "    match "
+
+    after: String =
+        |:
+        |        bound:
+        |            bound
+        |
+
+    marked: String = "body"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "match requires a union, List, String, Int or tuple value",
+        "match one of those; use if for a Boolean condition"
+    )
+
+
+pure test "scoped if join":
+    opening: String =
+        |func escape(token: Token) -> () -> Int:
+        |
+
+    before = opening + "    "
+
+    after: String =
+        |
+        |
+
+    marked: String = "if True:\n        func() -> Int: 0\n    else:\n        func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+pure test "resource inferred generic identity":
+    opening: String =
+        |func identity(value: t) -> t:
+        |    value
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    consume("
+
+    after: String =
+        |(token))
+        |
+
+    marked: String = "identity"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "generic parameters and containers cannot mention the resource type Token",
+        "the inferred type here is Token; call functions that take a Token directly instead"
+    )
+
+
+pure test "resource pure capture":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    body = "
+
+    after: String =
+        |
+        |    0
+        |
+
+    marked: String = "pure func() -> Int:\n        match token:\n            Token.Underlying(value): value"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "pure closures cannot capture the resource type Token",
+        "remove pure and invoke the closure inside the resource scope"
+    )
+
+
+pure test "resource constant":
+    opening: String =
+        |
+        |
+
+    before = opening + "VALUE: "
+
+    after: String =
+        | = Token.Underlying(7)
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be stored",
+        "pass the resource directly to an impure function instead of binding or wrapping it"
+    )
+
+
+pure test "pure written resource lambda":
+    opening: String =
+        |func during() -> Int:
+        |
+
+    before = opening + "    body = pure func("
+
+    after: String =
+        |: Token) -> Int: 0
+        |    0
+        |
+
+    marked: String = "value"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "pure functions cannot take the resource type Token",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "pure inferred resource lambda":
+    opening: String =
+        |func during() -> Int:
+        |
+
+    before = opening + "    body: (Token) -> Int = pure func("
+
+    after: String =
+        |) -> Int: 0
+        |    0
+        |
+
+    marked: String = "value"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "pure functions cannot take the resource type Token",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "trait resource parameter":
+    opening: String =
+        |trait Uses:
+        |
+
+    before = opening + "    pure func use(self: Self, token: "
+
+    after: String =
+        |) -> Int
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "pure functions cannot take the resource type Token",
+        "remove pure and consume the resource synchronously"
+    )
+
+
+pure test "trait resource result":
+    opening: String =
+        |trait Uses:
+        |
+
+    before = opening + "    pure func use(self: Self) -> "
+
+    after: String =
+        |
+        |
+
+    marked: String = "Token"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "the resource type Token cannot be returned",
+        "consume the resource inside its scope and return an ordinary value instead"
+    )
+
+
+pure test "trait scoped parameter":
+    opening: String =
+        |trait Uses:
+        |
+
+    before = opening + "    pure func use(self: Self, body: "
+
+    after: String =
+        | () -> Int) -> Int
+        |
+
+    marked: String = "scoped"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "trait requirements cannot declare scoped parameters",
+        "declare the scoped callback on an ordinary function instead"
+    )
+
+
+pure test "scoped some payload":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    body: Option[() -> Int] = Some("
+
+    after: String =
+        |)
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped ok payload":
+    opening: String =
+        |func during(token: Token) -> Int:
+        |
+
+    before = opening + "    body: Result[() -> Int, String] = Ok("
+
+    after: String =
+        |)
+        |    0
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "scoped propagation payload":
+    opening: String =
+        |func during(token: Token) -> Result[Int, String]:
+        |
+
+    before = opening + "    body: () -> Int ?= Ok("
+
+    after: String =
+        |)
+        |    Ok(body())
+        |
+
+    marked: String = "func() -> Int: consume(token)"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "scoped callables cannot be stored here",
+        "keep the callable in an immutable local binding and invoke or forward it synchronously"
+    )
+
+
+pure test "resource generic callable actual":
+    opening: String =
+        |func retain(body: t) -> Void:
+        |    void
+        |func during() -> Void:
+        |
+
+    before = opening + "    "
+
+    after: String =
+        |(consume)
+        |
+
+    marked: String = "retain"
+
+    assert rejects_loan(
+        before,
+        marked,
+        after,
+        "generic parameters and containers cannot mention the resource type Token",
+        "the inferred type here is (Token) -> Int; call functions that take a Token directly instead"
+    )
+
+
+pure test "scoped parameter forward alias":
+    source: String =
+        |func invoke(body: scoped () -> Int) -> Int:
+        |    body()
+        |func forward(body: scoped () -> Int) -> Int:
+        |    copy = body
+        |    invoke(copy)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped void tail discard":
+    source: String =
+        |func during(token: Token) -> Void:
+        |    func() -> Int: consume(token)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped discard then invoke":
+    source: String =
+        |func discard(body: scoped () -> Int) -> Void:
+        |    body
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    discard(body)
+        |    body()
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped calls in match branches":
+    source: String =
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    match 0:
+        |        0:
+        |            body()
+        |        _:
+        |            body()
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped nested capture forward":
+    source: String =
+        |func invoke(body: scoped () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    outer = func() -> Int: invoke(func() -> Int: body())
+        |    invoke(outer)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped ufcs direct":
+    source: String =
+        |func invoke(body: scoped () -> Int) -> Int:
+        |    body()
+        |func during(token: Token) -> Int:
+        |    body = func() -> Int: consume(token)
+        |    body.invoke()
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "sequential resource alias arguments":
+    source: String =
+        |func together(left: Token, right: Token) -> Int:
+        |    first = consume(left)
+        |    consume(right)
+        |func during(token: Token) -> Int:
+        |    together(token, token)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "pure scoped callback capture":
+    source: String =
+        |pure func invoke(body: scoped pure () -> Int) -> Int:
+        |    body()
+        |pure func forward(body: scoped pure () -> Int) -> Int:
+        |    relay = pure func() -> Int: body()
+        |    invoke(relay)
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "scoped if alias invoke":
+    source: String =
+        |func during(token: Token) -> Int:
+        |    body = if True:
+        |        func() -> Int: 0
+        |    else:
+        |        func() -> Int: consume(token)
+        |    body()
+        |
+
+    assert checked_source(RESOURCE + source + MAIN).is_ok()
+
+
+pure test "missing pure trait for a resource":
+    assert rejects_loan(
+        PURE_MARKED,
+        "mark",
+        "()\n",
+        "receiver does not implement Marked",
+        "Marked.mark is pure, so a Token cannot implement Marked; call a function that takes the Token instead"
+    )
+
+
+pure test "missing pure trait for an ordinary type":
+    source: String =
+        |trait Marked:
+        |    pure func mark(self: Self) -> Int
+        |record Point { x: Int }
+        |func during(point: Point) -> Int:
+        |    point.
+
+    assert rejects_at(
+        source,
+        "mark",
+        "()\n" + MAIN,
+        "receiver does not implement Marked",
+        MISSING_IMPLEMENTATION_HELP
+    )
+
+
+pure test "missing impure trait for a resource":
+    source: String =
+        |trait Marked:
+        |    func mark(self: Self) -> Int
+        |func during(token: Token) -> Int:
+        |    token.
+
+    assert rejects_loan(
+        source,
+        "mark",
+        "()\n",
+        "receiver does not implement Marked",
+        MISSING_IMPLEMENTATION_HELP
+    )
+
+
+-- RenderContext holds no accepted traits, so a pure method that is only in a
+-- supertrait is not named; implementing Marked reports `ResourceContract`
+-- (test_resource_cannot_implement_a_trait_above_a_pure_method).
+pure test "missing trait with a supertrait pure method":
+    source: String =
+        |trait Described:
+        |    pure func describe(self: Self) -> String
+        |trait Marked: Described:
+        |    func mark(self: Self) -> Int
+        |func during(token: Token) -> Int:
+        |    token.
+
+    assert rejects_loan(
+        source,
+        "mark",
+        "()\n",
+        "receiver does not implement Marked",
+        MISSING_IMPLEMENTATION_HELP
+    )
+
+
+test "interpolating a resource":
+    assert test_interpolating_a_resource_names_pure_to_string()
+
+
+pure test "generic bound given a resource":
+    source: String =
+        |trait Marked:
+        |    func mark(self: Self) -> Int
+        |func announce[t: Marked](value: t) -> Int:
+        |    value.mark()
+        |func during(token: Token) -> Int:
+        |
+
+    assert rejects_loan(
+        source + "    ",
+        "announce",
+        "(token)\n",
+        "type does not satisfy the required trait bound",
+        "generic functions cannot take a Token; call functions or methods on the Token directly instead"
+    )
+
+
+pure test "generic bound given an ordinary type":
+    source: String =
+        |trait Marked:
+        |    func mark(self: Self) -> Int
+        |record Point { x: Int }
+        |func announce[t: Marked](value: t) -> Int:
+        |    value.mark()
+        |func during(point: Point) -> Int:
+        |
+
+    assert rejects_at(
+        source + "    ",
+        "announce",
+        "(point)\n" + MAIN,
+        "type does not satisfy the required trait bound",
+        "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
+    )
