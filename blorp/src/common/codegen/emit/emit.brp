@@ -1144,6 +1144,7 @@ private pure func append_union(
     declaration: ConcreteUnion,
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     reused: Bool
 ) -> Result[String, Diagnostic]:
     variants = declaration.union_variants()
@@ -1204,8 +1205,16 @@ private pure func append_union(
             position = position + 1
 
         match failure:
-            Some(error): Err(error)
-            None: "${result}}payload;};".append_union_ownership(declaration, index, unions, reused)
+            Some(error):
+                Err(error)
+            None:
+                "${result}}payload;};".append_union_ownership(
+                    declaration,
+                    index,
+                    unions,
+                    records,
+                    reused
+                )
     else:
         Ok(result)
 
@@ -1237,6 +1246,7 @@ private pure func append_aggregate_definitions(
                             layout,
                             index,
                             checked.unions,
+                            checked.records,
                             reused_unions.get(index) == Some(True)
                         )
                     None:
@@ -1265,11 +1275,12 @@ private pure func append_value_record_ownership(
     prefix: String,
     fields: List[TypeRef],
     index: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
     duplicated ?= prefix
         .concat("(void)value;")
-        .append_value_field_actions(fields, index, unions, DuplicateValue)
+        .append_value_field_actions(fields, index, unions, records, DuplicateValue)
 
     destroyed ?= duplicated
         .concat("}void blorp_record_drop_at_")
@@ -1277,7 +1288,7 @@ private pure func append_value_record_ownership(
         .concat("(blorp_r_")
         .append_int(index)
         .concat(" value,unsigned depth){(void)value;(void)depth;")
-        .append_value_field_actions(fields, index, unions, DestroyNested)
+        .append_value_field_actions(fields, index, unions, records, DestroyNested)
 
     drop = top_level_drop(
         "void blorp_record_drop_${index}(blorp_r_${index} value)",
@@ -1293,6 +1304,7 @@ private pure func append_value_field_actions(
     fields: List[TypeRef],
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     action: OwnershipAction
 ) -> Result[String, Diagnostic]:
     var result: Result[String, Diagnostic] = Ok(output)
@@ -1306,7 +1318,14 @@ private pure func append_value_field_actions(
 
         result = match result:
             Ok(written):
-                written.append_storage_operation(field, action, selector, unions, COMPILER_SPAN)
+                written.append_storage_operation(
+                    field,
+                    action,
+                    selector,
+                    unions,
+                    records,
+                    COMPILER_SPAN
+                )
             Err(error):
                 Err(error)
 
@@ -1329,20 +1348,22 @@ private pure func append_record_ownership(
     records: List[ConcreteRecord],
     reused: Bool
 ) -> Result[String, Diagnostic]:
-    prefix = "${output}void blorp_record_dup_${index}(blorp_r_${index} value){"
     joins ?= layout.record_joins_release(unions, records)
 
     match layout:
         InlineFields(_):
-            Ok(
-                "${prefix}(void)value;}void blorp_record_drop_${index}(blorp_r_${index} value){".concat(
-                    "(void)value;}void blorp_record_drop_at_${index}(blorp_r_${index} value,unsigned depth){(void)value;(void)depth;}"
-                )
-            )
+            Ok(output)
         ValueFields(fields):
-            prefix.append_value_record_ownership(fields, index, unions)
+            "${output}void blorp_record_dup_${index}(blorp_r_${index} value){".append_value_record_ownership(
+                fields,
+                index,
+                unions,
+                records
+            )
         CountedFields(fields):
-            match prefix.append_counted_release(fields, index, unions, joins):
+            prefix = "${output}void blorp_record_dup_${index}(blorp_r_${index} value){"
+
+            match prefix.append_counted_release(fields, index, unions, records, joins):
                 Err(error):
                     Err(error)
                 Ok(released):
@@ -1358,7 +1379,7 @@ private pure func append_record_ownership(
                     made_value = "${made.append_counted_stores(fields, index)}return value;}"
 
                     if reused:
-                        made_value.append_record_reuse(fields, index, unions, joins)
+                        made_value.append_record_reuse(fields, index, unions, records, joins)
                     else:
                         Ok(made_value)
 
@@ -1393,6 +1414,7 @@ private pure func append_counted_field_drops(
     fields: List[TypeRef],
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     joins: Bool
 ) -> Result[String, Diagnostic]:
     action: OwnershipAction = if joins:
@@ -1410,6 +1432,7 @@ private pure func append_counted_field_drops(
             action,
             "value->blorp_rf_${index}_${position}",
             unions,
+            records,
             COMPILER_SPAN
         )):
             Ok(updated):
@@ -1434,6 +1457,7 @@ private pure func append_record_reuse(
     fields: List[TypeRef],
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     joins: Bool
 ) -> Result[String, Diagnostic]:
     depth = if joins:
@@ -1445,7 +1469,7 @@ private pure func append_record_reuse(
         "if(atomic_load_explicit(&value->references,memory_order_acquire)==UINT64_C(1)){${depth}"
     )
 
-    dropped ?= opened.append_counted_field_drops(fields, index, unions, joins)
+    dropped ?= opened.append_counted_field_drops(fields, index, unions, records, joins)
 
     made = "${dropped}return value;}blorp_record_drop_${index}(value);return NULL;}".concat(
         "blorp_r_${index} blorp_record_make_into_${index}(blorp_r_${index} value,struct blorp_r_${index} fields){"
@@ -1465,6 +1489,7 @@ private pure func append_counted_release(
     fields: List[TypeRef],
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     joins: Bool
 ) -> Result[String, Diagnostic]:
     release = record_release_name(index)
@@ -1478,6 +1503,7 @@ private pure func append_counted_release(
         fields,
         index,
         unions,
+        records,
         joins
     )
 
@@ -2455,7 +2481,8 @@ private pure func append_race_job(
     output: String,
     race: TaskRace,
     functions: List[OwnedFunction],
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
     job = race.race_job_name()
     instances = race.race_instances()
@@ -2477,7 +2504,7 @@ private pure func append_race_job(
         lent = environment
 
         code = code.and_then(pure func(written) -> Result[String, Diagnostic]:
-            written.append_race_trampoline(job, index, instance, function, lent, unions)
+            written.append_race_trampoline(job, index, instance, function, lent, unions, records)
         )
 
         position = position + 1
@@ -2495,7 +2522,8 @@ private pure func append_race_trampoline(
     instance: FunctionInstanceId,
     function: OwnedFunction,
     environment: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
     argument = if function.parameters.is_empty():
         ""
@@ -2510,6 +2538,7 @@ private pure func append_race_trampoline(
         DestroyValue,
         "result",
         unions,
+        records,
         COMPILER_SPAN
     )
 
@@ -3561,6 +3590,7 @@ private pure func append_storage_operation(
     action: OwnershipAction,
     expression: String,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     span: Span
 ) -> Result[String, Diagnostic]:
     -- A nested destroy passes the release depth to the child's helper.
@@ -3579,12 +3609,22 @@ private pure func append_storage_operation(
 
             Ok(Some((prefix.concat(parameters.callable_suffix(result)), depth)))
         RecordType(id):
-            prefix = match action:
-                DuplicateValue: "blorp_record_dup_"
-                DestroyValue: "blorp_record_drop_"
-                DestroyNested: "blorp_record_drop_at_"
+            match records.get(id.record_number()):
+                Some(layout):
+                    record_helper: Option[(String, String)] = match layout:
+                        InlineFields(_):
+                            None
+                        ValueFields(_) | CountedFields(_):
+                            prefix = match action:
+                                DuplicateValue: "blorp_record_dup_"
+                                DestroyValue: "blorp_record_drop_"
+                                DestroyNested: "blorp_record_drop_at_"
 
-            Ok(Some((prefix.append_int(id.record_number()), depth)))
+                            Some((prefix.append_int(id.record_number()), depth))
+
+                    Ok(record_helper)
+                None:
+                    Err(render(span, MissingRecordLayout(id)))
         ListType(element):
             prefix = match action:
                 DuplicateValue: "blorp_list_dup_"
@@ -3636,7 +3676,8 @@ private pure func append_owning_union_ownership(
     output: String,
     layout: ConcreteUnion,
     index: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
     value = "struct blorp_u_${index} value"
 
@@ -3644,6 +3685,7 @@ private pure func append_owning_union_ownership(
         layout,
         index,
         unions,
+        records,
         DuplicateValue,
         "value."
     )
@@ -3652,6 +3694,7 @@ private pure func append_owning_union_ownership(
         layout,
         index,
         unions,
+        records,
         DestroyNested,
         "value."
     )
@@ -3671,6 +3714,7 @@ private pure func append_variant_actions(
     layout: ConcreteUnion,
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     action: OwnershipAction,
     place: String
 ) -> Result[String, Diagnostic]:
@@ -3694,6 +3738,7 @@ private pure func append_variant_actions(
                         action,
                         path,
                         unions,
+                        records,
                         COMPILER_SPAN
                     )
                 Err(error):
@@ -3767,11 +3812,20 @@ private pure func append_boxed_union_release(
     layout: ConcreteUnion,
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     reused: Bool
 ) -> Result[String, Diagnostic]:
     node = "".append_boxed_union_struct(index)
     release = union_release_name(index)
-    payload_drops ?= "".append_variant_actions(layout, index, unions, DestroyNested, "value->")
+
+    payload_drops ?= "".append_variant_actions(
+        layout,
+        index,
+        unions,
+        records,
+        DestroyNested,
+        "value->"
+    )
 
     nested = "void blorp_union_drop_at_${index}(${node}* value,unsigned depth){".concat(
         "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
@@ -3821,19 +3875,20 @@ private pure func append_union_ownership(
     layout: ConcreteUnion,
     index: Int,
     unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
     reused: Bool
 ) -> Result[String, Diagnostic]:
     match layout:
         PlainCases(_):
             Ok(output)
         OwningCases(_):
-            output.append_owning_union_ownership(layout, index, unions)
+            output.append_owning_union_ownership(layout, index, unions, records)
         BoxedCases(_):
             constructed = output.append_boxed_union_constructor(index)
 
             constructed
                 .append_boxed_union_retain(index)
-                .append_boxed_union_release(layout, index, unions, reused)
+                .append_boxed_union_release(layout, index, unions, records, reused)
 
 
 -- Exit destinations are prepared once; nested emission does not need the body.
@@ -3910,6 +3965,7 @@ private pure func append_ownership_operation(
                         DuplicateValue,
                         "".append_local_name(borrowed.value),
                         unions,
+                        records,
                         span
                     )
                 None:
@@ -3922,6 +3978,7 @@ private pure func append_ownership_operation(
                         DestroyValue,
                         "".append_local_name(held.value),
                         unions,
+                        records,
                         span
                     )
                 None:
@@ -5775,16 +5832,43 @@ private pure func terminal_element_fragments(
     needs_owner ?= element.value_needs_ownership(unions, records)
 
     acquire: String ?= match needs_owner:
-        False: Ok("")
-        True: "".append_storage_operation(element, DuplicateValue, "element", unions, COMPILER_SPAN)
+        False:
+            Ok("")
+        True:
+            "".append_storage_operation(
+                element,
+                DuplicateValue,
+                "element",
+                unions,
+                records,
+                COMPILER_SPAN
+            )
 
     destroy: String ?= match needs_owner:
-        False: Ok("")
-        True: "".append_storage_operation(element, DestroyValue, "element", unions, COMPILER_SPAN)
+        False:
+            Ok("")
+        True:
+            "".append_storage_operation(
+                element,
+                DestroyValue,
+                "element",
+                unions,
+                records,
+                COMPILER_SPAN
+            )
 
     nested_destroy: String ?= match needs_owner:
-        False: Ok("")
-        True: "".append_storage_operation(element, DestroyNested, "element", unions, COMPILER_SPAN)
+        False:
+            Ok("")
+        True:
+            "".append_storage_operation(
+                element,
+                DestroyNested,
+                "element",
+                unions,
+                records,
+                COMPILER_SPAN
+            )
 
     Ok({
         type_name = type_name,
@@ -6035,8 +6119,13 @@ private pure func aggregate_runtime_contents(
 
     index = 0
 
-    for _ in checked.records:
-        fragments = fragments.append("${"".append_record_prototypes(index)}\n")
+    for layout in checked.records:
+        match layout:
+            InlineFields(_):
+                void
+            ValueFields(_) | CountedFields(_):
+                fragments = fragments.append("${"".append_record_prototypes(index)}\n")
+
         index = index + 1
 
     fragments = fragments.append("".append_boxed_union_prototypes(checked.unions))
@@ -6046,18 +6135,22 @@ private pure func aggregate_runtime_contents(
     var failure: Option[Diagnostic] = None
 
     for layout in checked.records:
-        match "".append_record_ownership(
-            layout,
-            index,
-            checked.unions,
-            checked.records,
-            reused_records.get(index) == Some(True)
-        ):
-            Ok(ownership):
-                fragments = fragments.append("${ownership}\n")
-            Err(error):
-                failure = Some(error)
-                break
+        match layout:
+            InlineFields(_):
+                void
+            ValueFields(_) | CountedFields(_):
+                match "".append_record_ownership(
+                    layout,
+                    index,
+                    checked.unions,
+                    checked.records,
+                    reused_records.get(index) == Some(True)
+                ):
+                    Ok(ownership):
+                        fragments = fragments.append("${ownership}\n")
+                    Err(error):
+                        failure = Some(error)
+                        break
 
         index = index + 1
 
@@ -6903,7 +6996,7 @@ pure func emit_program(
             if failure.is_some():
                 break
 
-            match "".append_race_job(race, checked.functions, checked.unions):
+            match "".append_race_job(race, checked.functions, checked.unions, checked.records):
                 Ok(code): fragments = fragments.append(code)
                 Err(error): failure = Some(error)
 
