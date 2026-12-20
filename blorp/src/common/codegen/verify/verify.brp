@@ -5907,6 +5907,27 @@ private pure func verify_mock_frames_in_ops(
         None: Ok({ seen = current, stack = stack })
 
 
+-- Each row's type exists, and the row is managed exactly when its type needs
+-- ownership.
+private pure func verify_parameter_row(
+    row: OwnedParameter,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
+) -> Result[Void, Diagnostic]:
+    value_type = row.parameter_type()
+    _ ?= value_type.verify_type_membership(unions, records, COMPILER_SPAN)
+    managed ?= value_type.value_needs_ownership(unions, records)
+
+    agrees: Bool = match row:
+        ManagedParameter(_): managed
+        UnmanagedParameter(_): managed.not()
+
+    if agrees:
+        Ok(void)
+    else:
+        Err(verification_error(COMPILER_SPAN, "parameter row disagrees with its type's ownership"))
+
+
 private pure func verify_function(
     function: OwnedFunction,
     program: OwnershipProgram
@@ -5914,6 +5935,20 @@ private pure func verify_function(
     functions = program.functions
     unions = program.unions
     records = program.records
+    _ ?= function.return_type.verify_type_membership(unions, records, COMPILER_SPAN)
+    var invalid_parameter: Option[Diagnostic] = None
+
+    for row in function.parameters:
+        match row.verify_parameter_row(unions, records):
+            Ok(_):
+                void
+            Err(error):
+                invalid_parameter = Some(error)
+                break
+
+    _: Void ?= match invalid_parameter:
+        Some(error): Err(error)
+        None: Ok(void)
 
     has_mocks = program.mocked_functions
         .is_empty()
@@ -7021,6 +7056,31 @@ private pure func verify_restrict_to_policy(
         None: Ok(void)
 
 
+-- Evaluation calls each constant's initializer with no argument, and its
+-- result is the constant's value.
+private pure func verify_constant(
+    constant: ConcreteConstant,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    functions: List[OwnedFunction]
+) -> Result[Void, Diagnostic]:
+    _ ?= constant.value_type.verify_type_membership(unions, records, COMPILER_SPAN)
+
+    initializer ?= functions
+        .get(constant.initializer.function_number())
+        .or_verification_error(COMPILER_SPAN, "constant has no initializer")
+
+    if (
+        initializer.parameters
+            .is_empty()
+            .not()
+            .or(initializer.return_type != constant.value_type)
+    ):
+        Err(verification_error(COMPILER_SPAN, "constant initializer does not compute its constant"))
+    else:
+        Ok(void)
+
+
 pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnostic]:
     program.verify_with_policy(None, None)
 
@@ -7038,154 +7098,59 @@ pure func verify_with_policy(
         )
         .or_verification_error(COMPILER_SPAN, "entrypoint function is not defined")
 
-    var invalid: Option[Diagnostic] = None
+    _ ?= program.records.first_error(
+        pure func(layout: ConcreteRecord) -> Result[Void, Diagnostic]: layout
+            .valid_record_layout(COMPILER_SPAN)
+            .map(pure func(_) -> Void: void)
+    )
 
-    for layout in program.records:
-        match (layout.valid_record_layout(COMPILER_SPAN)):
-            Ok(_):
-                void
-            Err(error):
-                invalid = Some(error)
-                break
+    _ ?= program.unions.first_error(
+        pure func(layout: ConcreteUnion) -> Result[Void, Diagnostic]: layout.valid_union_layout(
+            program.records,
+            program.unions
+        )
+    )
 
-    for layout in program.unions:
-        if invalid.is_some():
-            break
+    layout_order: List[AggregateDefinition] ?= program.records.verify_layout_graph(program.unions)
 
-        match layout.valid_union_layout(program.records, program.unions):
-            Err(error):
-                invalid = Some(error)
-                break
-            Ok(_):
-                void
-
-    layout_order: List[AggregateDefinition] ?= match invalid:
-        Some(error): Err(error)
-        None: program.records.verify_layout_graph(program.unions)
-
-    -- Evaluation calls each constant's initializer with no argument, and its
-    -- result is the constant's value.
-    for constant in program.constants:
-        match constant.value_type.verify_type_membership(
+    _ ?= program.constants.first_error(
+        pure func(constant: ConcreteConstant) -> Result[Void, Diagnostic]: constant.verify_constant(
             program.unions,
             program.records,
-            COMPILER_SPAN
-        ):
-            Ok(_): void
-            Err(error): invalid = Some(error)
+            program.functions
+        )
+    )
 
-        match program.functions.get(constant.initializer.function_number()):
-            Some(initializer):
-                if (
-                    initializer.parameters
-                        .is_empty()
-                        .not()
-                        .or(initializer.return_type != constant.value_type)
-                ):
-                    invalid = Some(
+    _ ?= program.mocked_functions.first_error(
+        pure func(target: FunctionInstanceId) -> Result[Void, Diagnostic]:
+            match program.functions.get(target.function_number()):
+                None:
+                    Err(
                         verification_error(
                             COMPILER_SPAN,
-                            "constant initializer does not compute its constant"
+                            "mocked_functions names an unknown function"
                         )
                     )
-            None:
-                invalid = Some(verification_error(COMPILER_SPAN, "constant has no initializer"))
+                Some(target_fn):
+                    target_fn.borrowed_contract(COMPILER_SPAN)
+    )
 
-    for target in program.mocked_functions:
-        if invalid.is_some():
-            break
+    extents ?= program.functions.translated_list(
+        pure func(function: OwnedFunction) -> Result[BlockEnd, Diagnostic]: function.verify_function(
+            program
+        )
+    )
 
-        match program.functions.get(target.function_number()):
-            None:
-                invalid = Some(
-                    verification_error(COMPILER_SPAN, "mocked_functions names an unknown function")
-                )
-            Some(target_fn):
-                match target_fn.borrowed_contract(COMPILER_SPAN):
-                    Ok(_): void
-                    Err(error): invalid = Some(error)
+    _ ?= entry.verify_entry(program.entrypoint)
 
-    var extents: List[BlockEnd] = []
+    _: Void ?= match restrict_to:
+        None: Ok(void)
+        Some(ceiling): verify_restrict_to_policy(program, ceiling, test_harness_reporter)
 
-    for function in program.functions:
-        match function.return_type.verify_type_membership(
-            program.unions,
-            program.records,
-            COMPILER_SPAN
-        ):
-            Ok(_): void
-            Err(error): invalid = Some(error)
-
-        -- Each row's type exists, and the row is managed exactly when its type
-        -- needs ownership. The first failure is the one reported.
-        for row in function.parameters:
-            if invalid.is_some():
-                break
-
-            match (
-                row
-                    .parameter_type()
-                    .verify_type_membership(program.unions, program.records, COMPILER_SPAN)
-            ):
-                Err(error):
-                    invalid = Some(error)
-                    break
-                Ok(_):
-                    void
-
-            match (
-                row
-                    .parameter_type()
-                    .value_needs_ownership(program.unions, program.records)
-            ):
-                Err(error):
-                    invalid = Some(error)
-                    break
-                Ok(managed):
-                    agrees: Bool = match row:
-                        ManagedParameter(_): managed
-                        UnmanagedParameter(_): managed.not()
-
-                    if agrees.not():
-                        invalid = Some(
-                            verification_error(
-                                COMPILER_SPAN,
-                                "parameter row disagrees with its type's ownership"
-                            )
-                        )
-
-        if invalid.is_some():
-            break
-
-        match function.verify_function(program):
-            Ok(extent):
-                extents = extents.append(extent)
-            Err(error):
-                invalid = Some(error)
-                break
-
-    match invalid:
-        Some(error):
-            Err(error)
-        None:
-            match entry.verify_entry(program.entrypoint):
-                Ok(valid_entry):
-                    policy_ok: Result[Void, Diagnostic] = match restrict_to:
-                        None:
-                            Ok(void)
-                        Some(ceiling):
-                            verify_restrict_to_policy(program, ceiling, test_harness_reporter)
-
-                    match policy_ok:
-                        Err(error):
-                            Err(error)
-                        Ok(_):
-                            Ok(
-                                VerifiedProgram.Underlying({
-                                    program = program,
-                                    aggregate_order = layout_order,
-                                    extents = extents
-                                })
-                            )
-                Err(error):
-                    Err(error)
+    Ok(
+        VerifiedProgram.Underlying({
+            program = program,
+            aggregate_order = layout_order,
+            extents = extents
+        })
+    )

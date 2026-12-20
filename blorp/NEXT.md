@@ -866,8 +866,6 @@ None of these is planned yet. Each wants its own short design or brief.
 - **A human-facing `Displayable`** with `display`, beside `Stringable`, which
   promises only a conversion to String. Wait for a use that needs the
   distinction.
-- **Verify's function loop** does not `break` after the return-type
-  membership failure (noticed 2026-11-10, not fixed).
 - **The natives' path NUL guards are unreachable,** now that no `Path` holds
   NUL, though they send `PATH_CONTAINS_NUL`, which most error unions lack.
 - **`import: dict` alone gives no qualified access,** so tests alias it as
