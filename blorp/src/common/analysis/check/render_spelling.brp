@@ -1,0 +1,467 @@
+---
+Shared diagnostic spelling and compiler-fault helpers for checking errors
+and permission errors.
+---
+import:
+    ../../syntax/names: NameId, NameTable
+    ../../syntax/source: is_readonly_module, module_number
+    ../../syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(CompilerFault, ProgramProblem),
+        DiagnosticNote,
+        ParsedBuiltinType(FloatBuiltin, IntegerBuiltin, ListBuiltin, StringBuiltin, VoidBuiltin),
+        Purity(Impure, Pure),
+        Span,
+        WrittenName,
+        internal_error
+    ../../utils/results: translated_list
+    ../assemble: ParsedContents
+    ../ids:
+        FunctionId,
+        TraitMethodId,
+        function_number,
+        impl_number,
+        inventory_functions,
+        inventory_records,
+        inventory_traits,
+        inventory_unions,
+        record_number,
+        trait_method_header,
+        trait_method_number,
+        trait_method_owner,
+        trait_number,
+        union_number
+    ../namespace/builtins: builtin_type_name
+    ./check: FailureScope
+    ./errors as errors
+    ./model as check:
+        ImplementationHeader,
+        TypeParameterId,
+        TypeRef,
+        parameter_owner,
+        parameter_position
+    ./signatures: AcceptedFunction
+
+
+record RenderContext {
+    parsed: ParsedContents,
+    functions: List[AcceptedFunction],
+    implementation_headers: List[ImplementationHeader],
+    scope: Option[FailureScope]
+}
+
+
+-- How a diagnostic names a trait method, and what changing it allows: its
+-- written purity, and whether its trait is the user's to edit.
+record MethodSpelling {
+    trait_name: String,
+    method_name: String,
+    purity: Purity,
+    library: Bool,
+    declared_at: Span
+}
+
+
+pure func rendered(span: Span, message: String, help: String) -> Diagnostic:
+    { span = span, note = None, message = message, help = help, kind = ProgramProblem }
+
+
+pure func noted(span: Span, message: String, help: String, note: DiagnosticNote) -> Diagnostic:
+    { rendered(span, message, help) | note = Some(note) }
+
+
+private pure func invariant_message(invariant: errors.CheckerInvariant) -> String:
+    match invariant:
+        errors.InvalidRecordDeclaration(_):
+            "invalid record declaration"
+        errors.InvalidConstantDeclaration(_):
+            "invalid constant declaration"
+        errors.InvalidResolvedFunction(_):
+            "invalid resolved function identity"
+        errors.InvalidUnionDeclaration(_):
+            "invalid union declaration"
+        errors.InvalidResolvedUnion(_):
+            "invalid resolved union identity"
+        errors.InvalidCheckedUnion(_):
+            "invalid checked union identity"
+        errors.InvalidResolvedVariant(_):
+            "invalid resolved variant identity"
+        errors.InvalidParameterDeclaration(_):
+            "invalid parameter declaration"
+        errors.InvalidParameterName(_):
+            "invalid parameter name"
+        errors.ParameterOwnerWithoutParameter(_):
+            "parameter owner has no parameter"
+        errors.InvalidParsedName(_):
+            "invalid parsed name identity"
+        errors.InvalidResolvedParameter(_):
+            "invalid resolved parameter"
+        errors.GenericConstructorContract:
+            "generic constructor contract"
+        errors.InvalidInferenceVariable(_):
+            "invalid inference variable"
+        errors.InvalidInferenceWorklist:
+            "invalid inference worklist"
+        errors.InvalidDeclarationVisit:
+            "invalid declaration visit"
+        errors.InvalidRecordField(_):
+            "invalid record field"
+        errors.MissingCallParameter(_):
+            "missing call parameter"
+        errors.InvalidFunctionContract:
+            "invalid function contract"
+        errors.InvalidReceiverScope:
+            "invalid admitted receiver scope"
+        errors.InvalidDesignatedModule(_):
+            "invalid designated module identity"
+        errors.UnknownModuleRole(_):
+            "a module without a role"
+        errors.LoopControlOutsideLoop:
+            "loop control outside a loop body"
+        errors.NestedPropagation:
+            "`?=` outside a function's top-level statements"
+        errors.MissingGenericParameter(_):
+            "missing generic parameter"
+        errors.InvalidCallName(_):
+            "invalid call name identity"
+        errors.TestFuncInApplication:
+            "the body of a `test func` reached an application"
+        errors.UnsupportedPatternReachedResolution:
+            "unsupported pattern form reached resolution"
+        errors.JoinWithoutArms:
+            "match without arms reached join resolution"
+        errors.LoanInMatchRoot:
+            "a lent value reached a match root"
+        errors.UnlentRejection:
+            "a lent Self check rejected another type"
+        errors.CompletionHoleRendered:
+            "a completion hole reached rendering"
+        errors.CompletionHoleUnreached:
+            "a completion probe ended without reaching its hole"
+        errors.UnerasedPermissionScope:
+            "a permission scope could not be erased"
+        errors.UnreachedBodyInPermissionCheck(_):
+            "permission checking queried an unreached library body"
+        errors.InvalidBlockTask:
+            "a block's task is not the lambda check made of it"
+
+
+pure func render_fault(span: Span, invariant: errors.CheckerInvariant) -> Diagnostic:
+    { rendered(
+        span,
+        invariant.invariant_message(),
+        "report this compiler error with the input program"
+    ) |
+        kind = CompilerFault
+    }
+
+
+-- A fact the checker guarantees. The fault is built only when the fact is
+-- missing, as with `or_checker_invariant`.
+pure func or_render_fault(
+    value: Option[t],
+    span: Span,
+    invariant: errors.CheckerInvariant
+) -> Result[t, Diagnostic]:
+    match value:
+        Some(present): Ok(present)
+        None: Err(render_fault(span, invariant))
+
+
+pure func parsed_spelling(name: NameId, names: NameTable, span: Span) -> Result[String, Diagnostic]:
+    names
+        .name_spelling(name)
+        .or_render_fault(span, errors.InvalidParsedName(name))
+
+
+pure func function_spelling(
+    id: FunctionId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(id.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(id))
+
+    row.declaration.function_name.id.parsed_spelling(context.parsed.names, span)
+
+
+pure func method_spelling(
+    method: TraitMethodId,
+    context: RenderContext,
+    span: Span
+) -> Result[MethodSpelling, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_traits()
+        .get(
+            method
+                .trait_method_owner()
+                .trait_number()
+        )
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    written ?= row.methods
+        .get(method.trait_method_number())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    header ?= written
+        .trait_method_header(context.parsed.declarations)
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    module ?= context.parsed.modules
+        .get(row.module.module_number())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    trait_name ?= row.type_name.id.parsed_spelling(context.parsed.names, span)
+    method_name ?= header.function_name.id.parsed_spelling(context.parsed.names, span)
+
+    Ok({
+        trait_name = trait_name,
+        method_name = method_name,
+        purity = header.purity,
+        library = module.role.is_readonly_module(),
+        declared_at = header.function_name.span
+    })
+
+
+-- The trait and method names a diagnostic cites, as `Logger.log`.
+pure func method_label(
+    method: TraitMethodId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    spelling ?= method.method_spelling(context, span)
+    Ok("${spelling.trait_name}.${spelling.method_name}")
+
+
+pure func builtin_spelling(
+    value: TypeRef,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    var found_name: Option[NameId] = None
+
+    for declaration in context.parsed.builtin_types:
+        selected: Bool = match declaration.declaration:
+            IntegerBuiltin(_, declared):
+                match value:
+                    check.IntegerType(format): format == declared
+                    _: False
+            FloatBuiltin(_, declared):
+                match value:
+                    check.FloatType(format): format == declared
+                    _: False
+            StringBuiltin(_):
+                value == check.StringType
+            VoidBuiltin(_):
+                value == check.VoidType
+            ListBuiltin(_, _):
+                match value:
+                    check.ListType(_): True
+                    _: False
+
+        if selected:
+            found_name = Some(declaration.declaration.builtin_type_name().id)
+            break
+
+    match found_name:
+        Some(name): name.parsed_spelling(context.parsed.names, span)
+        None: Err(internal_error(span, "missing builtin type declaration"))
+
+
+private pure func ordinary_parameter_spelling(
+    id: TypeParameterId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    written: WrittenName ?= match id.parameter_owner():
+        -- A tuple's elements are written nowhere, and a constant declares none.
+        check.TraitDeclaration(_) | check.TupleDeclaration(_) | check.ConstantDeclaration(_):
+            Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.ImplementationDeclaration(owner):
+            match context.implementation_headers.get(owner.impl_number()):
+                Some(header):
+                    match header.parameters.get(id.parameter_position()):
+                        Some(name): Ok(name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.FunctionDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_functions()
+                    .get(owner.function_number())
+            ):
+                Some(row):
+                    match row.declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.UnionDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_unions()
+                    .get(owner.union_number())
+            ):
+                Some(declaration):
+                    match declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.RecordDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_records()
+                    .get(owner.record_number())
+            ):
+                Some(row):
+                    match row.declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+
+    match context.parsed.names.name_spelling(written.id):
+        Some(spelling): Ok(spelling)
+        None: Err(render_fault(span, errors.InvalidParameterName(id)))
+
+
+-- A normalized Self alias spells only its exact bare parameter. Self=Box[T]
+-- must leave the genuine header binder T named T inside other type expressions.
+private pure func accepted_parameter_spelling(
+    id: TypeParameterId,
+    function: AcceptedFunction,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    var written: Option[WrittenName] = None
+
+    for parameter in function.body_types.parameters:
+        if parameter.id == id:
+            written = Some(parameter.name)
+
+    match written:
+        Some(name):
+            name.id.parsed_spelling(context.parsed.names, span)
+        None:
+            match function.body_types.self_binding:
+                Some(binding):
+                    if binding.value_type == check.ParameterType(id):
+                        Ok("Self")
+                    else:
+                        Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+
+
+pure func parameter_spelling(
+    id: TypeParameterId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match id.parameter_owner():
+        check.TraitDeclaration(_):
+            Ok("Self")
+        check.FunctionDeclaration(owner):
+            if context.functions.is_empty():
+                id.ordinary_parameter_spelling(context, span)
+            else:
+                match context.functions.get(owner.function_number()):
+                    Some(function): id.accepted_parameter_spelling(function, context, span)
+                    None: Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        _:
+            id.ordinary_parameter_spelling(context, span)
+
+
+pure func type_spelling(
+    value: TypeRef,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match value:
+        check.CallableType(purity, parameters, result):
+            match parameters.type_spellings(context, span):
+                Err(error):
+                    Err(error)
+                Ok(spelled):
+                    match result.type_spelling(context, span):
+                        Err(error):
+                            Err(error)
+                        Ok(returned):
+                            prefix: String = match purity:
+                                Pure: "pure ("
+                                Impure: "("
+
+                            Ok("${prefix}${spelled.join(", ")}) -> ${returned}")
+        check.NominalType(owner, arguments):
+            declared: Result[String, Diagnostic] = match owner:
+                check.RecordAggregate(id):
+                    match (
+                        context.parsed.declarations
+                            .inventory_records()
+                            .get(id.record_number())
+                    ):
+                        Some(declaration):
+                            declaration.declaration.type_name.id.parsed_spelling(
+                                context.parsed.names,
+                                span
+                            )
+                        None:
+                            Err(render_fault(span, errors.InvalidRecordDeclaration(id)))
+                check.UnionAggregate(id):
+                    match (
+                        context.parsed.declarations
+                            .inventory_unions()
+                            .get(id.union_number())
+                    ):
+                        Some(declaration):
+                            declaration.type_name.id.parsed_spelling(context.parsed.names, span)
+                        None:
+                            Err(render_fault(span, errors.InvalidResolvedUnion(id)))
+
+            match declared:
+                Err(error):
+                    Err(error)
+                Ok(name):
+                    if arguments.is_empty():
+                        Ok(name)
+                    else:
+                        match arguments.type_spellings(context, span):
+                            Ok(spelled): Ok("${name}[${spelled.join(", ")}]")
+                            Err(error): Err(error)
+        -- builtin_spelling selects the declaration by format.
+        check.IntegerType(_) | check.FloatType(_) | check.VoidType | check.StringType:
+            value.builtin_spelling(context, span)
+        check.TupleType(elements):
+            match elements.type_spellings(context, span):
+                Ok(spelled): Ok("(${spelled.join(", ")})")
+                Err(error): Err(error)
+        check.ListType(element):
+            match value.builtin_spelling(context, span):
+                Ok(name):
+                    match element.type_spelling(context, span):
+                        Ok(child): Ok("${name}[${child}]")
+                        Err(error): Err(error)
+                Err(error):
+                    Err(error)
+        check.ParameterType(id):
+            id.parameter_spelling(context, span)
+
+
+pure func type_spellings(
+    values: List[TypeRef],
+    context: RenderContext,
+    span: Span
+) -> Result[List[String], Diagnostic]:
+    values.translated_list(pure func(value: TypeRef) -> Result[String, Diagnostic]:
+        value.type_spelling(context, span)
+    )
+
+
+pure func quoted_permission_names(names: List[String]) -> String:
+    names
+        .map(pure func(name: String) -> String: "`${name}`")
+        .join(", ")
