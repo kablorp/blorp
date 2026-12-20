@@ -1214,6 +1214,11 @@ static int child_case(int argc, char **argv) {
         raise(SIGTERM);
         return 1;
     }
+    if (strcmp(argv[1], "invalid-signal") == 0) {
+        if (write(STDOUT_FILENO, "ok\300", 3) != 3) return 1;
+        raise(SIGTERM);
+        return 1;
+    }
     if (strcmp(argv[1], "cut-off-exit") == 0 && argc == 3) {
         if (write(STDOUT_FILENO, "ok\303", 3) != 3) return 1;
         return (int)strtol(argv[2], NULL, 10);
