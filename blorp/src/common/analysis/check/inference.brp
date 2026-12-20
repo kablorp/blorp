@@ -51,7 +51,6 @@ import:
     ./errors:
         CheckError,
         CheckErrorKind(InternalInvariant),
-        GenericConflict,
         LiteralBinding,
         MethodError(NoApplicableMethod, MethodReceiverNeedsType),
         MissingMethod,
@@ -69,7 +68,6 @@ import:
             InfiniteTypeArgument
         ),
         CheckerInvariant(
-            GenericConstructorContract,
             InvalidInferenceVariable,
             InvalidInferenceWorklist,
             InvalidFunctionContract,
@@ -492,37 +490,22 @@ private pure func validate_complete_argument(
     if expected == value:
         Ok(void)
     else:
-        Err(
-            contract.argument_mismatch(written, position, expected, {
-                value_type = value,
-                span = actual.span
-            })
-        )
+        Err(contract.argument_mismatch(expected, actual.span))
 
 
 -- An argument that is not the parameter's type. A call of one parameter reports
 -- at the call, any other at the argument.
 private pure func argument_mismatch(
     contract: PendingCall,
-    written: TypeUse,
-    position: Int,
     expected: TypeRef,
-    actual: TypeUse
+    actual_span: Span
 ) -> CheckError:
     span = if contract.signature.parameters.length() == 1:
         contract.span
     else:
-        actual.span
+        actual_span
 
-    call_error(
-        span,
-        ArgumentTypeMismatch({
-            expected = expected,
-            actual = actual,
-            argument_position = position,
-            expected_site = SourceAnnotation(written.span)
-        })
-    )
+    call_error(span, ArgumentTypeMismatch(expected))
 
 
 -- These hints choose a constructor's already established nominal head. They are
@@ -1056,17 +1039,9 @@ pure func record_argument_origin(
     slots: List[InferenceSlot]
 ) -> Result[Option[InferenceSlotUpdate], CheckError]:
     match equality.origin:
-        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_):
+        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_) | VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_) | ReceiverOverlapConstraint(_):
             Ok(None)
-        VariantConstraint(_, _):
-            Ok(None)
-        RecordFieldConstraint(_, _, _):
-            Ok(None)
-        ListElementConstraint(_, _):
-            Ok(None)
-        ReceiverOverlapConstraint(_):
-            Ok(None)
-        ArgumentConstraint(_, _, actual, _):
+        ArgumentConstraint(_, actual, _):
             match equality.parameter:
                 Some(_):
                     Ok(None)
@@ -1186,18 +1161,6 @@ pure func next_inference_variable(slots: List[InferenceSlot]) -> InferenceType:
     CallVariable(InferenceVariableId.Underlying(slots.length()))
 
 
--- The parameter a variable names in a published type or a diagnostic. A
--- literal's class publishes as its format before any reader asks.
-private pure func slot_parameter(
-    slot: InferenceSlot,
-    span: Span
-) -> Result[TypeParameterId, CheckError]:
-    match slot.origin:
-        TypeParameterSlot(parameter): Ok(parameter)
-        ConstructorSlot(_, parameter): Ok(parameter)
-        LiteralSlot: Err(checker_invariant(span, InvalidInferenceWorklist))
-
-
 record CallResultContext {
     expected: ExpectedValue,
     span: Span
@@ -1205,13 +1168,13 @@ record CallResultContext {
 
 
 union ConstraintOrigin:
-    ArgumentConstraint(PendingCall, Int, InferenceUse, TypeUse)
-    ResultConstraint(CallResultContext)
+    ArgumentConstraint(PendingCall, InferenceUse, TypeRef)
+    ResultConstraint(Span)
     LambdaConstraint(Span)
     ContextConstraint(Span)
-    VariantConstraint(PendingVariantContract, Int)
-    RecordFieldConstraint(FieldId, InferenceUse, Span)
-    ListElementConstraint(Int, Span)
+    VariantConstraint(Span)
+    RecordFieldConstraint(Span)
+    ListElementConstraint(Span)
     ReceiverOverlapConstraint(Span)
 
 
@@ -1238,7 +1201,6 @@ record InferenceEquality {
 fixed union InferencePublication:
     CompleteInference
     DiagnosticInference
-    OccursInference(InferenceVariableId, TypeParameterId)
 
 
 -- Complete accepted subtrees contain no expression-local variables. Retain them
@@ -1536,11 +1498,6 @@ pure func publish_inference_type(
                                             )
                                         DiagnosticInference:
                                             Ok(ParameterType(parameter))
-                                        OccursInference(root, occurring):
-                                            if root == id:
-                                                Ok(ParameterType(occurring))
-                                            else:
-                                                Ok(ParameterType(parameter))
                                 ConstructorSlot(variant, parameter):
                                     match publication:
                                         CompleteInference:
@@ -1552,11 +1509,6 @@ pure func publish_inference_type(
                                             )
                                         DiagnosticInference:
                                             Ok(ParameterType(parameter))
-                                        OccursInference(root, occurring):
-                                            if root == id:
-                                                Ok(ParameterType(occurring))
-                                            else:
-                                                Ok(ParameterType(parameter))
                         None:
                             Err(checker_invariant(span, InvalidInferenceVariable(number)))
         InferredCallable(purity, parameters, result):
@@ -1596,14 +1548,10 @@ pure func publish_inference_type(
 
 private pure func inference_origin_span(origin: ConstraintOrigin) -> Span:
     match origin:
-        ArgumentConstraint(_, _, actual, _): actual.span
-        ResultConstraint(result): result.span
-        LambdaConstraint(span): span
-        ContextConstraint(span): span
-        VariantConstraint(contract, _): contract.span
-        RecordFieldConstraint(_, _, span): span
-        ListElementConstraint(_, span): span
-        ReceiverOverlapConstraint(span): span
+        ArgumentConstraint(_, actual, _):
+            actual.span
+        ResultConstraint(span) | LambdaConstraint(span) | ContextConstraint(span) | VariantConstraint(span) | RecordFieldConstraint(span) | ListElementConstraint(span) | ReceiverOverlapConstraint(span):
+            span
 
 
 -- A clash of a call's arguments over one generic parameter. A clash of one
@@ -1616,35 +1564,19 @@ private pure func inference_conflict(
     span = equality.origin.inference_origin_span()
 
     match equality.origin:
-        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_):
+        ResultConstraint(_) | LambdaConstraint(_) | ContextConstraint(_) | VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_) | ReceiverOverlapConstraint(_):
             Err(checker_invariant(span, InvalidInferenceWorklist))
-        VariantConstraint(_, _):
-            Err(checker_invariant(span, InvalidInferenceWorklist))
-        RecordFieldConstraint(_, _, _):
-            Err(checker_invariant(span, InvalidInferenceWorklist))
-        ListElementConstraint(_, _):
-            Err(checker_invariant(span, InvalidInferenceWorklist))
-        ReceiverOverlapConstraint(_):
-            Err(checker_invariant(span, InvalidInferenceWorklist))
-        ArgumentConstraint(call, position, occurrence, written):
-            call.generic_argument_conflict(
-                position,
-                occurrence,
-                written,
-                equality.parameter,
-                slots,
-                addition
-            )
+        ArgumentConstraint(call, occurrence, written):
+            call.generic_argument_conflict(occurrence, written, equality.parameter, slots, addition)
 
 
--- A call's arguments gave one generic parameter different types: the error
--- names both and the position that disagreed. At the canonical add, a String
--- against another type is text joined with `+`, which interpolation replaces.
+-- A call's arguments gave one generic parameter different types. At the
+-- canonical add, a String against another type is text joined with `+`, which
+-- interpolation replaces.
 private pure func generic_argument_conflict(
     call: PendingCall,
-    position: Int,
     occurrence: InferenceUse,
-    written: TypeUse,
+    written: TypeRef,
     parameter: Option[InferenceParameterConstraint],
     slots: List[InferenceSlot],
     addition: Option[CanonicalOperation]
@@ -1659,35 +1591,8 @@ private pure func generic_argument_conflict(
         .or_checker_invariant(occurrence.span, InvalidInferenceVariable(variable_position))
 
     previous ?= slot.first_argument.or_checker_invariant(occurrence.span, InvalidInferenceWorklist)
-
-    expected ?= written.value_type
-        .inference_type(call.signature.type_parameters, call.variable_start)
-        .publish_inference_type(slots, DiagnosticInference, occurrence.span)
-
     first ?= previous.value_type.publish_inference_type(slots, DiagnosticInference, previous.span)
     current ?= constraint.actual.publish_inference_type(slots, DiagnosticInference, occurrence.span)
-
-    actual_type ?= occurrence.value_type.publish_inference_type(
-        slots,
-        DiagnosticInference,
-        occurrence.span
-    )
-
-    conflicting ?= slot.slot_parameter(occurrence.span)
-
-    conflict: GenericConflict = {
-        parameter = conflicting,
-        previous = { value_type = first, span = previous.span },
-        current = { value_type = current, span = occurrence.span },
-        previous_literal = previous.literal,
-        current_literal = occurrence.literal,
-        mismatch = {
-            expected = expected,
-            actual = { value_type = actual_type, span = occurrence.span },
-            argument_position = position,
-            expected_site = SourceAnnotation(written.span)
-        }
-    }
 
     joins_text: Bool = match (call.target, addition):
         (PendingMethod(method), Some(canonical)):
@@ -1698,9 +1603,22 @@ private pure func generic_argument_conflict(
             False
 
     if joins_text:
-        Ok(call_error(occurrence.span, TextJoinConflict(conflict)))
+        Ok(call_error(occurrence.span, TextJoinConflict))
     else:
-        Ok(call_error(occurrence.span, GenericArgumentConflict(conflict)))
+        written
+            .inference_type(call.signature.type_parameters, call.variable_start)
+            .publish_inference_type(slots, DiagnosticInference, occurrence.span)
+            .map(pure func(expected: TypeRef) -> CheckError:
+                call_error(
+                    occurrence.span,
+                    GenericArgumentConflict({
+                        expected = expected,
+                        actual = current,
+                        previous_literal = previous.literal,
+                        current_literal = occurrence.literal
+                    })
+                )
+            )
 
 
 private union InferenceAction:
@@ -1907,12 +1825,8 @@ pure func inspect_inference_equality(
 
                                 if occurs:
                                     match current.origin:
-                                        ReceiverOverlapConstraint(_):
-                                            Ok(IncompatibleResult)
-                                        _:
-                                            match current.inference_occurs_error(id, value, slots):
-                                                Ok(occurs_error): Err(occurs_error)
-                                                Err(invariant): Err(invariant)
+                                        ReceiverOverlapConstraint(_): Ok(IncompatibleResult)
+                                        _: Err(call_error(span, InfiniteTypeArgument))
                                 else:
                                     Ok(
                                         UpdateInferenceSlots([
@@ -1958,31 +1872,21 @@ private pure func inference_mismatch(
                 ResultConstraint(_):
                     -- The enclosing expression/field owns this mismatch diagnostic.
                     Ok(IncompatibleResult)
-                VariantConstraint(_, _):
-                    Ok(CompleteEquality)
-                RecordFieldConstraint(_, _, _):
-                    Ok(CompleteEquality)
-                ListElementConstraint(_, _):
+                VariantConstraint(_) | RecordFieldConstraint(_) | ListElementConstraint(_):
                     Ok(CompleteEquality)
                 ReceiverOverlapConstraint(_):
                     Ok(IncompatibleResult)
-                ArgumentConstraint(_, _, _, _):
+                ArgumentConstraint(_, _, _):
                     match current.inference_conflict(slots, addition):
                         Ok(error): Err(error)
                         Err(error): Err(error)
         CollectArguments:
             match current.origin:
-                ArgumentConstraint(call, position, occurrence, written):
+                ArgumentConstraint(call, occurrence, written):
                     -- Reported now, not left to the complete call's check: a
                     -- parameter that only the result holds, which this argument
                     -- would have determined, never lets the call complete.
-                    match current.argument_mismatch_found(
-                        slots,
-                        call,
-                        position,
-                        occurrence,
-                        written
-                    ):
+                    match argument_mismatch_found(slots, call, occurrence.span, written):
                         Ok(error): Err(error)
                         Err(error): Err(error)
                 _:
@@ -1992,29 +1896,16 @@ private pure func inference_mismatch(
 -- A collected argument that is not its parameter's type, reported when found
 -- because a parameter only the result holds may keep the call from completing.
 private pure func argument_mismatch_found(
-    equality: InferenceEquality,
     slots: List[InferenceSlot],
     call: PendingCall,
-    position: Int,
-    occurrence: InferenceUse,
-    written: TypeUse
+    span: Span,
+    written: TypeRef
 ) -> Result[CheckError, CheckError]:
-    expected ?= written.value_type
+    expected ?= written
         .inference_type(call.signature.type_parameters, call.variable_start)
-        .publish_inference_type(slots, DiagnosticInference, occurrence.span)
+        .publish_inference_type(slots, DiagnosticInference, span)
 
-    actual ?= occurrence.value_type.publish_inference_type(
-        slots,
-        DiagnosticInference,
-        occurrence.span
-    )
-
-    Ok(
-        call.argument_mismatch(written, position, expected, {
-            value_type = actual,
-            span = occurrence.span
-        })
-    )
+    Ok(call.argument_mismatch(expected, span))
 
 
 -- Two unbound variables become one: the lower-ranked links to the other.
@@ -2216,67 +2107,6 @@ pure func default_every_literal(slots: List[InferenceSlot]) -> Option[List[Infer
         None
 
 
-private pure func inference_occurs_error(
-    equality: InferenceEquality,
-    root: InferenceVariableId,
-    value: InferenceType,
-    slots: List[InferenceSlot]
-) -> Result[CheckError, CheckError]:
-    span = equality.origin.inference_origin_span()
-
-    origin_id = match equality.parameter:
-        Some(parameter): parameter.variable
-        None: root
-
-    origin_position = match origin_id:
-        InferenceVariableId.Underlying(origin_position): origin_position
-
-    origin ?= slots
-        .get(origin_position)
-        .or_checker_invariant(span, InvalidInferenceVariable(origin_position))
-
-    origin_parameter ?= origin.slot_parameter(span)
-    snapshot ?= value.publish_inference_type(slots, OccursInference(root, origin_parameter), span)
-
-    site_result: Result[ExpectedTypeSite, CheckError] = match equality.origin:
-        ArgumentConstraint(call, _, _, written):
-            Ok(SourceAnnotation(written.span))
-        ResultConstraint(result):
-            Ok(result.expected.site)
-        LambdaConstraint(lambda_span):
-            Ok(SourceAnnotation(lambda_span))
-        ContextConstraint(context_span):
-            Ok(SourceAnnotation(context_span))
-        RecordFieldConstraint(_, expected, _):
-            Ok(SourceAnnotation(expected.span))
-        ListElementConstraint(_, element_span):
-            Ok(SourceAnnotation(element_span))
-        ReceiverOverlapConstraint(_):
-            Err(checker_invariant(span, InvalidInferenceWorklist))
-        VariantConstraint(contract, position):
-            match (
-                contract.fields
-                    .get(position)
-                    .or_checker_invariant(span, GenericConstructorContract)
-            ):
-                Ok(field): Ok(SourceAnnotation(field.span))
-                Err(error): Err(error)
-
-    site ?= site_result
-
-    Ok(
-        call_error(
-            span,
-            InfiniteTypeArgument({
-                parameter = origin_parameter,
-                call_span = origin.call_span,
-                recursive_type = snapshot,
-                expected_site = site
-            })
-        )
-    )
-
-
 pure func inference_child(
     equality: InferenceEquality,
     left_arguments: List[InferenceType],
@@ -2315,7 +2145,7 @@ pure func call_argument_constraint(
             call.variable_start
         ),
         actual = value.value_type,
-        origin = ArgumentConstraint(call, position, value, written),
+        origin = ArgumentConstraint(call, value, written.value_type),
         relation = CollectArguments,
         parameter = None
     })
