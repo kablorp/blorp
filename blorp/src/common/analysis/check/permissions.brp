@@ -19,6 +19,7 @@ import:
         union_permissions
     ../../syntax/source:
         ModuleKind(UserModule),
+        is_dependency_module,
         is_package_module,
         is_readonly_module,
         module_number
@@ -37,7 +38,12 @@ import:
         Span,
         COMPILER_SPAN
     ../../utils/stack: push_at
-    ../assemble: ParsedContents
+    ../assemble:
+        DependencyPolicy,
+        ManifestPolicy,
+        ParsedContents,
+        ParsedModuleRow,
+        module_dependency_alias
     ../ids:
         ConstantId,
         FunctionId,
@@ -152,10 +158,14 @@ import:
             PermissionDisallowed,
             PermissionInLibraryModule,
             PermissionInPackageModule,
+            PermissionInDependencyModule,
             PermissionInPureBody,
             MockInPureBody,
             MockInLibraryModule,
-            MockInPackageModule
+            MockInPackageModule,
+            MockInDependencyModule,
+            AllowExceedsRestrictTo,
+            DependencyPermissionDenied
         ),
         PermissionNote(
             BuiltinCallStepNote,
@@ -433,7 +443,9 @@ private record ProgramEnv {
     -- True iff `active_mocks` contains at least one generic instantiation.
     has_generic_mocks: Bool,
     -- Precomputed static mock-set summaries shared across Pass 1 and Pass 2.
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    -- The compiler-synthesized `<test entry>` function, if present.
+    synthesized_entry: Option[FunctionId]
 }
 
 
@@ -459,6 +471,7 @@ private record BodyContext {
     captures: CaptureReads,
     track_params: Bool,
     is_entrypoint: Bool,
+    is_synthesized_harness: Bool,
     module_role: ModuleKind,
     pure_context: Option[PureScopeContext],
     mode: WalkMode,
@@ -2926,7 +2939,9 @@ private pure func enter_scope(
 ) -> Result[ActiveScope, CheckError]:
     if context.mode == CheckScopeStructure:
         if context.module_role.is_readonly_module():
-            if context.module_role.is_package_module():
+            if context.module_role.is_dependency_module():
+                Err(permission_error(info.span, PermissionInDependencyModule(info.kind)))
+            else if context.module_role.is_package_module():
                 Err(permission_error(info.span, PermissionInPackageModule(info.kind)))
             else:
                 Err(permission_error(info.span, PermissionInLibraryModule(info.kind)))
@@ -2935,7 +2950,34 @@ private pure func enter_scope(
                 Some(pure_ctx):
                     Err(permission_error(info.span, PermissionInPureBody(info.kind, pure_ctx)))
                 None:
-                    enter_scope_nesting(info, outer, True)
+                    policy_err: Option[CheckError] = match (
+                        info.kind,
+                        context.is_synthesized_harness,
+                        context.env.parsed.manifest_policy
+                    ):
+                        (AllowScope, False, Some(policy)):
+                            excess = subtract_permissions(info.permission_set, policy.restrict_to)
+
+                            if excess != EMPTY_PERMISSIONS:
+                                Some(
+                                    permission_error(
+                                        info.span,
+                                        AllowExceedsRestrictTo(
+                                            excess,
+                                            policy.target_name,
+                                            policy.restrict_to,
+                                            policy.target_span
+                                        )
+                                    )
+                                )
+                            else:
+                                None
+                        _:
+                            None
+
+                    match policy_err:
+                        Some(err): Err(err)
+                        None: enter_scope_nesting(info, outer, True)
     else:
         enter_scope_nesting(info, outer, False)
 
@@ -6089,6 +6131,7 @@ private pure func run_body(
     capture_count: Int,
     current_function: Option[FunctionId],
     is_entrypoint: Bool,
+    is_synthesized_harness: Bool,
     module_role: ModuleKind,
     pure_context: Option[PureScopeContext],
     existing: FunctionPermissions,
@@ -6124,6 +6167,7 @@ private pure func run_body(
         captures = CapturePositions(param_count),
         track_params = track_params,
         is_entrypoint = is_entrypoint,
+        is_synthesized_harness = is_synthesized_harness,
         module_role = module_role,
         pure_context = pure_context,
         mode = mode,
@@ -6246,38 +6290,182 @@ private pure func run_body(
                     })
 
 
--- Module role lookups.
+-- Module role lookups and dependency ceiling enforcement.
 
-private pure func function_module_role(parsed: ParsedContents, id: FunctionId) -> ModuleKind:
+private pure func function_module_row(
+    parsed: ParsedContents,
+    id: FunctionId
+) -> Option[ParsedModuleRow]:
     match (
         parsed.declarations
             .inventory_functions()
             .get(id.function_number())
     ):
-        Some(row):
-            match parsed.modules.get(row.declaration.module.module_number()):
-                Some(module): module.role
-                None: UserModule
-        None:
-            UserModule
+        Some(row): parsed.modules.get(row.declaration.module.module_number())
+        None: None
+
+
+private pure func constant_module_row(
+    parsed: ParsedContents,
+    id: ConstantId
+) -> Option[ParsedModuleRow]:
+    match (
+        parsed.declarations
+            .inventory_constants()
+            .get(id.constant_number())
+    ):
+        Some(row): parsed.modules.get(row.declaration.module.module_number())
+        None: None
+
+
+private pure func function_module_role(parsed: ParsedContents, id: FunctionId) -> ModuleKind:
+    match function_module_row(parsed, id):
+        Some(module): module.role
+        None: UserModule
+
+
+private pure func constant_module_role(parsed: ParsedContents, id: ConstantId) -> ModuleKind:
+    match constant_module_row(parsed, id):
+        Some(module): module.role
+        None: UserModule
 
 
 private pure func lambda_module_role(parsed: ParsedContents, root: BodyRoot) -> ModuleKind:
     match root:
-        FunctionRoot(id):
-            function_module_role(parsed, id)
-        InitializerRoot(id):
-            match (
-                parsed.declarations
-                    .inventory_constants()
-                    .get(id.constant_number())
-            ):
-                Some(row):
-                    match parsed.modules.get(row.declaration.module.module_number()):
-                        Some(module): module.role
-                        None: UserModule
+        FunctionRoot(id): function_module_role(parsed, id)
+        InitializerRoot(id): constant_module_role(parsed, id)
+
+
+private pure func dep_policy_for_module(
+    policy: ManifestPolicy,
+    row: Option[ParsedModuleRow]
+) -> Option[DependencyPolicy]:
+    match row:
+        Some(module):
+            match module_dependency_alias(module):
+                Some(dep_name): policy.dependencies.find(pure func(d): d.name == dep_name)
+                None: None
+        None:
+            None
+
+
+private pure func check_dep_ceiling(
+    dep: DependencyPolicy,
+    required: PermissionSet,
+    span: Span,
+    notes: List[PermissionNote]
+) -> Option[CheckError]:
+    excess = subtract_permissions(required, dep.restrict_to)
+
+    if excess == EMPTY_PERMISSIONS:
+        None
+    else:
+        Some(
+            permission_error(
+                span,
+                DependencyPermissionDenied(dep.name, excess, dep.span, dep.restrict_to, notes)
+            )
+        )
+
+
+-- Enforces `blorp.toml` dependency ceilings unconditionally over every
+-- elaborated dependency function, lambda, and constant. `param_flows` are not
+-- charged, so dependencies may still accept and invoke application callbacks.
+private pure func own_required_permissions(perm: FunctionPermissions) -> PermissionSet:
+    union_permissions(
+        perm.direct,
+        union_permissions(perm.returned.invoked.direct, perm.returned.nested.direct)
+    )
+
+
+private pure func verify_dependency_ceilings(
+    parsed: ParsedContents,
+    bodies: CheckedBodies,
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions],
+    policy: ManifestPolicy,
+    env: ProgramEnv
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for function in bodies.functions:
+        match function.elaboration:
+            ElaboratedBody(_):
+                match dep_policy_for_module(policy, function_module_row(parsed, function.id)):
+                    Some(dep):
+                        perm = fn_perms.get_or(
+                            function.id.function_number(),
+                            EMPTY_FUNCTION_PERMISSIONS
+                        )
+
+                        required = own_required_permissions(perm)
+                        excess = subtract_permissions(required, dep.restrict_to)
+
+                        if excess != EMPTY_PERMISSIONS:
+                            span = match (
+                                parsed.declarations
+                                    .inventory_functions()
+                                    .get(function.id.function_number())
+                            ):
+                                Some(row): row.declaration.function_name.span
+                                None: COMPILER_SPAN
+
+                            notes = trace_function_notes(env, function.id, excess, False)
+                            failure = check_dep_ceiling(dep, required, span, notes)
+                            break
+                    None:
+                        void
+            _:
+                void
+
+    if failure.is_none():
+        var lam_index = 0
+
+        for lambda in bodies.lambdas:
+            row = match lambda.root:
+                FunctionRoot(id): function_module_row(parsed, id)
+                InitializerRoot(id): constant_module_row(parsed, id)
+
+            match dep_policy_for_module(policy, row):
+                Some(dep):
+                    perm = lambda_perms.get_or(lam_index, EMPTY_FUNCTION_PERMISSIONS)
+                    required = own_required_permissions(perm)
+
+                    match check_dep_ceiling(dep, required, lambda.return_type.span, []):
+                        Some(err):
+                            failure = Some(err)
+                            break
+                        None:
+                            void
                 None:
-                    UserModule
+                    void
+
+            lam_index = lam_index + 1
+
+    if failure.is_none():
+        var const_index = 0
+
+        for constant in bodies.constants:
+            match dep_policy_for_module(policy, constant_module_row(parsed, constant.id)):
+                Some(dep):
+                    val_perm = const_perms.get_or(const_index, EMPTY_VALUE)
+                    required = union_permissions(val_perm.invoked.direct, val_perm.nested.direct)
+
+                    match check_dep_ceiling(dep, required, constant.value.span, []):
+                        Some(err):
+                            failure = Some(err)
+                            break
+                        None:
+                            void
+                None:
+                    void
+
+            const_index = const_index + 1
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
 
 
 private pure func has_scoped_flows(summaries: List[FunctionPermissions]) -> Bool:
@@ -6310,7 +6498,8 @@ private pure func make_env(
     fn_active: List[Bool],
     lambda_active: List[Bool],
     active_mocks: List[ActiveMock],
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    synthesized_entry: Option[FunctionId]
 ) -> ProgramEnv:
     {
         parsed = parsed,
@@ -6326,7 +6515,8 @@ private pure func make_env(
         lambda_active = lambda_active,
         active_mocks = active_mocks,
         has_generic_mocks = any_generic_mock(active_mocks),
-        mock_cache = mock_cache
+        mock_cache = mock_cache,
+        synthesized_entry = synthesized_entry
     }
 
 
@@ -6577,7 +6767,9 @@ private pure func check_mock_scope_structure(
     if context.mode != CheckScopeStructure:
         Ok(void)
     else if context.module_role.is_readonly_module():
-        if context.module_role.is_package_module():
+        if context.module_role.is_dependency_module():
+            Err(permission_error(span, MockInDependencyModule))
+        else if context.module_role.is_package_module():
             Err(permission_error(span, MockInPackageModule))
         else:
             Err(permission_error(span, MockInLibraryModule))
@@ -6827,6 +7019,7 @@ private pure func run_function(
                 0,
                 Some(function.id),
                 is_entry,
+                env.synthesized_entry == Some(function.id),
                 module_role,
                 pure_ctx,
                 existing,
@@ -6860,6 +7053,10 @@ private pure func run_lambda(
                 (CheckScopeStructure, Pure): Some(PureLambdaScope)
                 _: None
 
+            is_synthesized_harness: Bool = match (env.synthesized_entry, lambda.root):
+                (Some(synth), FunctionRoot(id)): synth == id
+                _: False
+
             run_body(
                 lambda.bindings,
                 lambda.statements,
@@ -6868,6 +7065,7 @@ private pure func run_lambda(
                 lambda.captures.length(),
                 None,
                 False,
+                is_synthesized_harness,
                 module_role,
                 pure_ctx,
                 existing,
@@ -7748,7 +7946,8 @@ private pure func infer_summaries(
     constants: List[CheckedConstant],
     active_mocks: List[ActiveMock],
     plan_filter: Option[MockPlan],
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    synthesized_entry: Option[FunctionId]
 ) -> Result[InferredSummaries, CheckError]:
     trait_callable_returns = compute_trait_callable_returns(traits, callable_facts)
     impure_lambda_owners = collect_impure_lambda_owners(lambdas, functions.length())
@@ -7969,7 +8168,8 @@ private pure func infer_summaries(
                                     fn_active,
                                     lambda_active,
                                     active_mocks,
-                                    mock_cache
+                                    mock_cache,
+                                    synthesized_entry
                                 )
                             )
 
@@ -8045,7 +8245,8 @@ private pure func infer_summaries(
                                 fn_active,
                                 lambda_active,
                                 active_mocks,
-                                mock_cache
+                                mock_cache,
+                                synthesized_entry
                             )
                         )
 
@@ -8134,7 +8335,8 @@ private pure func infer_summaries(
                                 fn_active,
                                 lambda_active,
                                 active_mocks,
-                                mock_cache
+                                mock_cache,
+                                synthesized_entry
                             )
                         )
 
@@ -8146,7 +8348,8 @@ private pure func infer_summaries(
                                 captures = CapturePositions(0),
                                 track_params = False,
                                 is_entrypoint = False,
-                                module_role = UserModule,
+                                is_synthesized_harness = False,
+                                module_role = constant_module_role(parsed, constant.id),
                                 pure_context = None,
                                 mode = InferSummaries,
                                 ignore_mocks = False,
@@ -8233,7 +8436,8 @@ private pure func infer_summaries(
                         fn_active,
                         lambda_active,
                         active_mocks,
-                        mock_cache
+                        mock_cache,
+                        synthesized_entry
                     )
 
             Ok({
@@ -8272,6 +8476,11 @@ pure func check_permissions(
         )
         .or(has_mocks)
 
+    synthesized_entry: Option[FunctionId] = if parsed.synthesized_entry:
+        entrypoint
+    else:
+        None
+
     _: Void ?= if has_scoped:
         scoped_env = make_env(
             parsed,
@@ -8286,7 +8495,8 @@ pure func check_permissions(
             [],
             [],
             [],
-            []
+            [],
+            synthesized_entry
         )
 
         verify_scoped_bodies(bodies, [], CheckScopeStructure, scoped_env)
@@ -8309,7 +8519,8 @@ pure func check_permissions(
                 bodies.constants,
                 plan.mocks,
                 Some(plan),
-                mock_cache
+                mock_cache,
+                synthesized_entry
             ):
                 Err(error):
                     cache_failure = Some(error)
@@ -8336,7 +8547,8 @@ pure func check_permissions(
         bodies.constants,
         [],
         None,
-        mock_cache
+        mock_cache,
+        synthesized_entry
     )
 
     -- A test starts without permissions, as the entrypoint does, and before it, so
@@ -8382,7 +8594,8 @@ pure func check_permissions(
                     captures = CapturePositions(0),
                     track_params = False,
                     is_entrypoint = False,
-                    module_role = UserModule,
+                    is_synthesized_harness = False,
+                    module_role = constant_module_role(parsed, constant.id),
                     pure_context = None,
                     mode = VerifyPermissions,
                     ignore_mocks = False,
@@ -8425,6 +8638,23 @@ pure func check_permissions(
                             RunUnchanged | RunUpdated(_) | RunWithActivations(_): void
                     None:
                         void
+
+    if failure.is_none():
+        match parsed.manifest_policy:
+            Some(policy):
+                match verify_dependency_ceilings(
+                    parsed,
+                    bodies,
+                    outer.fn_perms,
+                    outer.lambda_perms,
+                    outer.const_perms,
+                    policy,
+                    final_env
+                ):
+                    Err(error): failure = Some(error)
+                    Ok(_): void
+            None:
+                void
 
     match failure:
         Some(error):

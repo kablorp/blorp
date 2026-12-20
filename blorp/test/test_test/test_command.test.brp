@@ -7,13 +7,21 @@ import:
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary, LibraryDirectory),
         PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
-    ../../src/test/test_command: parse_test
+    ../../src/test/test_command:
+        TestSelection(DefaultSelection, ManifestTargetSelection, PathSelection),
+        parse_test
 
 
--- What `blorp test` asks for, as `parse_test` reads it, with `roots` and `excluded` as
+private union ExpectedSelection:
+    ExpectDefault
+    ExpectPaths(List[String])
+    ExpectTarget(String)
+
+
+-- What `blorp test` asks for, as `parse_test` reads it, with paths and `excluded` as
 -- they are written.
 private record Expected {
-    roots: List[String],
+    selection: ExpectedSelection,
     excluded: List[String],
     filter: Option[String],
     list_only: Bool,
@@ -28,7 +36,7 @@ private record Expected {
 
 
 private DEFAULTS: Expected = {
-    roots = ["."],
+    selection = ExpectDefault,
     excluded = [],
     filter = None,
     list_only = False,
@@ -46,12 +54,19 @@ private pure func written(paths: List[Path]) -> List[String]:
     paths.map(pure func(path) -> String: "${path}")
 
 
+private pure func selection_expected(selection: TestSelection) -> ExpectedSelection:
+    match selection:
+        DefaultSelection: ExpectDefault
+        PathSelection(roots): ExpectPaths(roots.written())
+        ManifestTargetSelection(name): ExpectTarget(name)
+
+
 private pure func reads_as(words: List[String], expected: Expected) -> Bool:
     match words.parse_test():
         Ok(request):
             (
                 {
-                    roots = request.roots.written(),
+                    selection = request.selection.selection_expected(),
                     excluded = request.excluded.written(),
                     filter = request.filter,
                     list_only = request.list_only,
@@ -79,8 +94,28 @@ pure test "no path searches the current directory":
 
 pure test "paths keep their order and are normalized":
     assert ["c.test.brp", "./src/", "a/../b"].reads_as(
-        { DEFAULTS | roots = ["c.test.brp", "src", "b"] }
+        { DEFAULTS | selection = ExpectPaths(["c.test.brp", "src", "b"]) }
     )
+
+
+pure test "manifest target parses --target and rejects combining with paths":
+    assert ["--target", "unit", "--verbose"]
+        .reads_as({ DEFAULTS | selection = ExpectTarget("unit"), verbose = True })
+        .and(rejected(["--target"], "`--target` needs a value", "write --target NAME"))
+        .and(
+            rejected(
+                ["--target", "a", "--target", "b"],
+                "`--target` was given twice",
+                "give `--target` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--target", "unit", "tests/a.test.brp"],
+                "cannot combine `--target unit` with positional test paths",
+                "pass either `--target unit` to use paths from blorp.toml, or explicit PATH arguments"
+            )
+        )
 
 
 pure test "options may stand before, between and after the paths":
@@ -108,7 +143,7 @@ pure test "options may stand before, between and after the paths":
     ]
 
     assert words.reads_as({
-        roots = ["src", "other"],
+        selection = ExpectPaths(["src", "other"]),
         excluded = ["src/slow", "other/a.test.brp"],
         filter = Some("adds"),
         list_only = True,

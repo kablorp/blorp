@@ -1,0 +1,924 @@
+---
+Tests for `blorp.toml` manifest parsing, permission-ceiling validation, SHA-256
+verification, aliased multi-version coexistence, target import isolation,
+`[tests.*].paths` resolution, and third-party dependency trust-tier boundaries.
+---
+import:
+    bool: and
+    files/create_directory: create_directories
+    files/temporary_directory: with_temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    process: Exit(Exited), capture, command, find_program
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(PackagesDirectory, NoPackages),
+        load_manifest_program_at,
+        resolve_all_manifest_tests_at,
+        resolve_manifest_test_at
+    ../../../../src/common/analysis/load/manifest: directory_sha256, parse_manifest
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Console, FileRead, Network),
+        has_permission
+    ../../../../src/common/syntax/source: SourceInputs
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private PACKAGES_ROOT: String = "blorp/packages"
+
+
+private pure func render_manifest_error(text: String) -> Option[String]:
+    match parse_manifest(text):
+        Ok(_):
+            None
+        Err(diag):
+            inputs: SourceInputs = {
+                modules = [],
+                manifest = Some({ path = "blorp.toml", contents = text })
+            }
+
+            Some(inputs.render_diagnostics(diag.singleton_diagnostic()))
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func with_temp_case(body: (Path) -> Bool) -> Bool:
+    allow Console, FileRead, FileWrite, Environment, Process:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match with_temporary_directory(
+                    parent,
+                    "blorp-manifest-test-",
+                    func(dir: Path) -> Result[Bool, String]: Ok(body(dir)),
+                    pure func(_): "temp dir failed"
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+pure test "valid manifest parses multi-version aliases, programs, and test paths":
+    text =
+        |[dependencies]
+        |stripe_v1 = { from = "vendor/stripe-1", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", restrict_to = ["Network"] }
+        |stripe_v2 = { from = "vendor/stripe-2", hash = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", restrict_to = ["Network"] }
+        |json_utils = { path = "vendor/json_utils" }
+        |
+        |[programs.billing]
+        |entry = "src/billing/main.brp"
+        |restrict_to = ["Console", "Network"]
+        |dependencies = ["stripe_v1", "stripe_v2", "json_utils"]
+        |
+        |[tests.unit]
+        |paths = ["tests/unit", "tests/extra.test.brp"]
+        |dependencies = ["json_utils"]
+        |
+
+    match parse_manifest(text):
+        Err(diag):
+            assert False, "expected valid manifest, got: ${diag.message}"
+        Ok(manifest):
+            assert manifest.dependencies.length() == 3
+
+            match manifest.programs:
+                [prog]:
+                    assert prog.name == "billing"
+                    assert prog.entry == "src/billing/main.brp"
+                    assert prog.restrict_to.has_permission(Console)
+                    assert prog.restrict_to.has_permission(Network)
+                    assert prog.dependencies == ["stripe_v1", "stripe_v2", "json_utils"]
+                _:
+                    assert False, "expected one program"
+
+            match manifest.tests:
+                [t]:
+                    assert t.name == "unit"
+                    assert t.paths == ["tests/unit", "tests/extra.test.brp"]
+                    assert t.restrict_to == EMPTY_PERMISSIONS
+                    assert t.dependencies == ["json_utils"]
+                _:
+                    assert False, "expected one test target"
+
+
+pure test "rejects unknown keys, inline spans, bad hashes, bad target names, and invalid test paths":
+    unknown_top = match render_manifest_error("extra = 1\n"):
+        Some(msg):
+            and(
+                msg.contains("blorp.toml:1:1: error: unknown key `extra` in blorp.toml"),
+                msg.contains("help: allowed keys here are: dependencies, programs, tests")
+            )
+        None:
+            False
+
+    -- Inline-table unknown key falls back to `foo`'s declaration line (2:1), never 1:1.
+    unknown_dep_key = match render_manifest_error(
+        "[dependencies]\nfoo = { path = \"a\", bogus = true }\n"
+    ):
+        Some(msg):
+            and(
+                msg.contains("blorp.toml:2:1: error: unknown key `bogus` in dependency `foo`"),
+                msg.contains("help: allowed keys here are: from, path, hash, restrict_to")
+            )
+        None:
+            False
+
+    from_no_hash = match render_manifest_error("[dependencies]\nfoo = { from = \"vendor/foo\" }\n"):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:2:1: error: dependency `foo` uses `from` without a `hash`"
+                ),
+                msg.contains("help: add `hash = \"sha256:<64 lowercase hex digits>\"`")
+            )
+        None:
+            False
+
+    bad_hash = match render_manifest_error(
+        "[dependencies]\nfoo = { from = \"vendor/foo\", hash = \"md5:1234\" }\n"
+    ):
+        Some(msg):
+            and(
+                msg.contains("blorp.toml:2:1: error: invalid hash `md5:1234` in blorp.toml"),
+                msg.contains("help: prefix dependency hashes with `sha256:`")
+            )
+        None:
+            False
+
+    both_origin = match render_manifest_error(
+        "[dependencies]\nfoo = { from = \"a\", path = \"b\", hash = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }\n"
+    ):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:2:1: error: dependency `foo` cannot specify both `from` and `path`"
+                ),
+                msg.contains("help: specify either `from` (with `hash`) or local `path`")
+            )
+        None:
+            False
+
+    bad_prog_name = match render_manifest_error(
+        "[programs.\"../escape\"]\nentry = \"src/main.brp\"\n"
+    ):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:1:1: error: invalid program target name `../escape` in blorp.toml"
+                ),
+                msg.contains("help: use ASCII letters, digits, underscores, or hyphens")
+            )
+        None:
+            False
+
+    bad_test_name = match render_manifest_error("[tests.\"a/b\"]\npaths = [\"tests\"]\n"):
+        Some(msg):
+            and(
+                msg.contains("blorp.toml:1:1: error: invalid test target name `a/b` in blorp.toml"),
+                msg.contains("help: use ASCII letters, digits, underscores, or hyphens")
+            )
+        None:
+            False
+
+    test_with_entry = match render_manifest_error(
+        "[tests.unit]\nentry = \"tests/unit.test.brp\"\n"
+    ):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:2:1: error: `[tests.unit]` uses `paths = [...]`, not `entry`"
+                ),
+                msg.contains("help: replace `entry = \"...\"` with `paths = [\"path/to/tests\"]`")
+            )
+        None:
+            False
+
+    test_missing_paths = match render_manifest_error("[tests.unit]\nrestrict_to = []\n"):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:1:1: error: `[tests.unit]` is missing required field `paths`"
+                ),
+                msg.contains("help: add `paths = [\"tests\"]`")
+            )
+        None:
+            False
+
+    test_empty_paths = match render_manifest_error("[tests.unit]\npaths = []\n"):
+        Some(msg):
+            and(
+                msg.contains(
+                    "blorp.toml:2:1: error: `[tests.unit].paths` must contain at least one file or directory path"
+                ),
+                msg.contains("help: list at least one `.test.brp` file or test directory")
+            )
+        None:
+            False
+
+    test_empty_path_item = match render_manifest_error("[tests.unit]\npaths = [\"\"]\n"):
+        Some(msg): msg.contains("blorp.toml:2:1: error: invalid path `` in `[tests.unit].paths`")
+        None: False
+
+    assert unknown_top
+    assert unknown_dep_key
+    assert from_no_hash
+    assert bad_hash
+    assert both_origin
+    assert bad_prog_name
+    assert bad_test_name
+    assert test_with_entry
+    assert test_missing_paths
+    assert test_empty_paths
+    assert test_empty_path_item
+
+
+pure test "rejects dependency ceiling exceeding target restrict_to with note":
+    prog_text =
+        |[dependencies]
+        |net_dep = { path = "vendor/net", restrict_to = ["Network"] }
+        |
+        |[programs.cli]
+        |entry = "src/main.brp"
+        |restrict_to = ["Console"]
+        |dependencies = ["net_dep"]
+        |
+
+    match render_manifest_error(prog_text):
+        Some(msg):
+            assert msg.contains(
+                "blorp.toml:7:1: error: dependency `net_dep` requires `Network`, which exceeds `[programs.cli].restrict_to`"
+            )
+
+            assert msg.contains(
+                "blorp.toml:2:1: note: dependency `net_dep` is restricted to `Network`"
+            )
+        None:
+            assert False, "expected ceiling error on [programs.cli]"
+
+    test_text =
+        |[dependencies]
+        |net_dep = { path = "vendor/net", restrict_to = ["Network"] }
+        |
+        |[tests.unit]
+        |paths = ["tests/unit"]
+        |dependencies = ["net_dep"]
+        |
+
+    match render_manifest_error(test_text):
+        Some(msg):
+            assert msg.contains(
+                "blorp.toml:6:1: error: dependency `net_dep` requires `Network`, which exceeds `[tests.unit].restrict_to`"
+            )
+
+            assert msg.contains(
+                "blorp.toml:2:1: note: dependency `net_dep` is restricted to `Network`"
+            )
+        None:
+            assert False, "expected ceiling error on [tests.unit]"
+
+
+pure test "rejects duplicate and unknown dependencies and permissions":
+    dup_dep = match render_manifest_error(
+        "[dependencies]\na = { path = \"a\" }\n[programs.p]\nentry = \"m.brp\"\ndependencies = [\"a\", \"a\"]\n"
+    ):
+        Some(msg): msg.contains("duplicate dependency `a` in `[programs.p].dependencies`")
+        None: False
+
+    unknown_dep = match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\ndependencies = [\"missing\"]\n"
+    ):
+        Some(msg): msg.contains("unknown dependency `missing` in `[programs.p].dependencies`")
+        None: False
+
+    unknown_perm = match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Magic\"]\n"
+    ):
+        Some(msg): msg.contains("unknown permission `Magic` in `restrict_to`")
+        None: False
+
+    dup_perm = match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Console\", \"Console\"]\n"
+    ):
+        Some(msg): msg.contains("duplicate permission `Console` in `restrict_to`")
+        None: False
+
+    assert dup_dep
+    assert unknown_dep
+    assert unknown_perm
+    assert dup_perm
+
+
+test "loads pinned from and path multi-version dependencies and checks SHA-256":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        ok1 = write_fixture(
+            dir,
+            "vendor/stripe-1/src/stripe.brp",
+            "pure func version() -> Int:\n    1\n"
+        )
+
+        ok2 = write_fixture(
+            dir,
+            "vendor/stripe-2/src/stripe.brp",
+            "import:\n    ./_internal: helper\npure func version() -> Int:\n    helper()\n"
+        )
+
+        ok3 = write_fixture(
+            dir,
+            "vendor/stripe-2/src/_internal.brp",
+            "pure func helper() -> Int:\n    2\n"
+        )
+
+        ok_root_dep = write_fixture(
+            dir,
+            "vendor/json_utils/src/json_utils.brp",
+            "pure func tag() -> Int:\n    10\n"
+        )
+
+        ok4 = write_fixture(
+            dir,
+            "src/main.brp",
+            "import:\n    stripe_v1/stripe as v1\n    stripe_v2/stripe as v2\n    json_utils: tag\nfunc main() -> Int:\n    v1.version() + v2.version() + tag()\n"
+        )
+
+        v1_dir = dir.join(
+            "vendor/stripe-1"
+                .to_path()
+                .get_or(dir)
+        )
+
+        v2_dir = dir.join(
+            "vendor/stripe-2"
+                .to_path()
+                .get_or(dir)
+        )
+
+        match (directory_sha256(v1_dir), directory_sha256(v2_dir)):
+            (Ok(h1), Ok(h2)):
+                manifest_ok =
+                    |[dependencies]
+                    |stripe_v1 = { from = "vendor/stripe-1", hash = "sha256:${h1}" }
+                    |stripe_v2 = { path = "vendor/stripe-2", hash = "sha256:${h2}" }
+                    |json_utils = { path = "vendor/json_utils" }
+                    |
+                    |[programs.app]
+                    |entry = "src/main.brp"
+                    |dependencies = ["stripe_v1", "stripe_v2", "json_utils"]
+                    |
+
+                ok5 = write_fixture(dir, "blorp.toml", manifest_ok)
+                manifest_path = "${dir}/blorp.toml"
+
+                loaded_ok = load_manifest_program_at(
+                    manifest_path,
+                    "app",
+                    LibraryDirectory(LIBRARY_ROOT),
+                    NoPackages
+                ).is_ok()
+
+                bad_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+                manifest_bad =
+                    |[dependencies]
+                    |stripe_v1 = { from = "vendor/stripe-1", hash = "sha256:${bad_hash}" }
+                    |
+                    |[programs.app]
+                    |entry = "src/main.brp"
+                    |dependencies = ["stripe_v1"]
+                    |
+
+                ok6 = write_fixture(dir, "blorp.toml", manifest_bad)
+
+                mismatch_rejected = match load_manifest_program_at(
+                    manifest_path,
+                    "app",
+                    LibraryDirectory(LIBRARY_ROOT),
+                    NoPackages
+                ):
+                    Ok(_):
+                        False
+                    Err(failure):
+                        msg = failure.sources.render_diagnostics(
+                            failure.diagnostic.singleton_diagnostic()
+                        )
+
+                        and(
+                            msg.contains("SHA-256 mismatch for dependency `stripe_v1`"),
+                            msg.contains("sha256:${h1}")
+                        )
+
+                and(
+                    and(and(ok1, ok2), and(and(ok3, ok_root_dep), ok4)),
+                    and(and(ok5, ok6), and(loaded_ok, mismatch_rejected))
+                )
+            _:
+                False
+    )
+
+
+test "enforces target isolation, eager shadowing, and dependency import matrix":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(dir, "vendor/dep_a/src/dep_a.brp", "pure func a() -> Int:\n    1\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "vendor/dep_a/src/_secret.brp", "pure func s() -> Int:\n    9\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/dep_b/src/dep_b.brp",
+                "import:\n    dep_a: a\npure func b() -> Int:\n    a()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/bad_base/src/bad_base.brp",
+                "import:\n    _base: Int\npure func x() -> Int:\n    1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/bad_user/src/bad_user.brp",
+                "import:\n    ../../../src/user_helper: u\npure func x() -> Int:\n    u()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "src/user_helper.brp", "pure func u() -> Int:\n    7\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "vendor/string/src/string.brp", "pure func fake() -> Int:\n    0\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/unlisted.brp",
+                "import:\n    dep_a: a\nfunc main() -> Int:\n    a()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/internal_dep.brp",
+                "import:\n    dep_a/_secret: s\nfunc main() -> Int:\n    s()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/dep_to_dep.brp",
+                "import:\n    dep_b: b\nfunc main() -> Int:\n    b()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/dep_base.brp",
+                "import:\n    bad_base: x\nfunc main() -> Int:\n    x()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/dep_user.brp",
+                "import:\n    bad_user: x\nfunc main() -> Int:\n    x()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/shadow_std.brp",
+                "import:\n    string: fake\nfunc main() -> Int:\n    fake()\n"
+            )
+        )
+
+        manifest_text =
+            |[dependencies]
+            |dep_a = { path = "vendor/dep_a" }
+            |dep_b = { path = "vendor/dep_b" }
+            |bad_base = { path = "vendor/bad_base" }
+            |bad_user = { path = "vendor/bad_user" }
+            |
+            |[programs.unlisted]
+            |entry = "src/unlisted.brp"
+            |
+            |[programs.internal_dep]
+            |entry = "src/internal_dep.brp"
+            |dependencies = ["dep_a"]
+            |
+            |[programs.dep_to_dep]
+            |entry = "src/dep_to_dep.brp"
+            |dependencies = ["dep_a", "dep_b"]
+            |
+            |[programs.dep_base]
+            |entry = "src/dep_base.brp"
+            |dependencies = ["bad_base"]
+            |
+            |[programs.dep_user]
+            |entry = "src/dep_user.brp"
+            |dependencies = ["bad_user"]
+            |
+
+        shadow_manifest_text =
+            |[dependencies]
+            |string = { path = "vendor/string" }
+            |
+            |[programs.unused_shadow]
+            |entry = "src/user_helper.brp"
+            |
+            |[programs.shadow_std]
+            |entry = "src/shadow_std.brp"
+            |dependencies = ["string"]
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+        written = and(written, write_fixture(dir, "blorp_shadow.toml", shadow_manifest_text))
+        manifest_path = "${dir}/blorp.toml"
+        shadow_manifest_path = "${dir}/blorp_shadow.toml"
+
+        check_rejected_at = func(
+            mpath: String,
+            target: String,
+            expected_err: String,
+            expected_help: String
+        ) -> Bool:
+            match load_manifest_program_at(
+                mpath,
+                target,
+                LibraryDirectory(LIBRARY_ROOT),
+                PackagesDirectory(PACKAGES_ROOT)
+            ):
+                Ok(_):
+                    False
+                Err(failure):
+                    rendered = failure.sources.render_diagnostics(
+                        failure.diagnostic.singleton_diagnostic()
+                    )
+
+                    and(rendered.contains(expected_err), rendered.contains(expected_help))
+
+        r1 = check_rejected_at(
+            manifest_path,
+            "unlisted",
+            "src/unlisted.brp:2:5: error: dependency `dep_a` is not listed in this target's `dependencies` in blorp.toml",
+            "help: add \"dep_a\" to this program or test's `dependencies` list in blorp.toml"
+        )
+
+        r2 = check_rejected_at(
+            manifest_path,
+            "internal_dep",
+            "src/internal_dep.brp:2:5: error: internal dependency modules cannot be imported",
+            "help: use a public module of dependency `dep_a` instead"
+        )
+
+        r3 = check_rejected_at(
+            manifest_path,
+            "dep_to_dep",
+            "<dep:dep_b>/src/dep_b.brp:2:5: error: dependency `dep_b` cannot import another dependency `dep_a`",
+            "help: third-party dependencies may import only standard library and first-party package modules"
+        )
+
+        r4 = check_rejected_at(
+            manifest_path,
+            "dep_base",
+            "<dep:bad_base>/src/bad_base.brp:2:5: error: dependency modules cannot import _base",
+            "help:"
+        )
+
+        r5 = check_rejected_at(
+            manifest_path,
+            "dep_user",
+            "<dep:bad_user>/src/bad_user.brp:2:5: error: dependency modules cannot import user modules",
+            "help:"
+        )
+
+        -- Eager shadowing check rejects at `blorp_shadow.toml:2:1` even when `string` is unused.
+        r6 = check_rejected_at(
+            shadow_manifest_path,
+            "unused_shadow",
+            "blorp_shadow.toml:2:1: error: dependency alias `string` shadows a standard library or package module",
+            "help: rename the dependency alias in blorp.toml so bare imports are unambiguous"
+        )
+
+        and(written, and(and(r1, r2), and(and(r3, r4), and(r5, r6))))
+    )
+
+
+private func make_symlink(target: String, link: String) -> Bool:
+    match find_program("ln"):
+        Err(_):
+            False
+        Ok(ln):
+            match capture(command(ln, ["-s", target, link])):
+                Ok(cap):
+                    match cap.exit:
+                        Exited(0): True
+                        _: False
+                Err(_):
+                    False
+
+
+test "rejects root/child symlinks and overlapping dependency roots":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/real_dep/src/real_dep.brp",
+                "pure func ok() -> Int:\n    1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/nested_sym/src/nested_sym.brp",
+                "pure func ok() -> Int:\n    1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(dir, "vendor/parent/src/parent.brp", "pure func ok() -> Int:\n    1\n")
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "vendor/parent/child/src/child.brp",
+                "pure func ok() -> Int:\n    2\n"
+            )
+        )
+
+        written = and(written, write_fixture(dir, "src/main.brp", "func main() -> Int:\n    0\n"))
+
+        root_link_ok = make_symlink("${dir}/vendor/real_dep", "${dir}/vendor/sym_root")
+
+        child_link_ok = make_symlink(
+            "${dir}/src/main.brp",
+            "${dir}/vendor/nested_sym/src/escape.brp"
+        )
+
+        sym_root_path = dir.join(
+            "vendor/sym_root"
+                .to_path()
+                .get_or(dir)
+        )
+
+        nested_sym_path = dir.join(
+            "vendor/nested_sym"
+                .to_path()
+                .get_or(dir)
+        )
+
+        sha_rejects_root_sym = match directory_sha256(sym_root_path):
+            Ok(_): False
+            Err(err): err.contains("cannot be a symbolic link")
+
+        sha_rejects_child_sym = match directory_sha256(nested_sym_path):
+            Ok(_): False
+            Err(err): err.contains("unsupported non-file entry")
+
+        manifest_text =
+            |[dependencies]
+            |sym_root = { path = "vendor/sym_root" }
+            |nested_sym = { path = "vendor/nested_sym" }
+            |real_dep = { path = "vendor/real_dep" }
+            |parent_dep = { path = "vendor/parent" }
+            |child_dep = { path = "vendor/parent/child" }
+            |
+            |[programs.use_sym]
+            |entry = "src/main.brp"
+            |dependencies = ["sym_root"]
+            |
+            |[programs.use_nested_sym]
+            |entry = "src/main.brp"
+            |dependencies = ["nested_sym"]
+            |
+            |[programs.dep_as_entry]
+            |entry = "vendor/real_dep/src/lib.brp"
+            |dependencies = ["real_dep"]
+            |
+            |[programs.use_overlap]
+            |entry = "src/main.brp"
+            |dependencies = ["parent_dep", "child_dep"]
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+        manifest_path = "${dir}/blorp.toml"
+
+        loader_rejects_root_sym = match load_manifest_program_at(
+            manifest_path,
+            "use_sym",
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages
+        ):
+            Ok(_):
+                False
+            Err(failure):
+                msg = failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+
+                and(
+                    msg.contains("blorp.toml:2:1: error: dependency `sym_root` path"),
+                    and(
+                        msg.contains("cannot be a symbolic link"),
+                        msg.contains(
+                            "help: point `sym_root` to a real directory instead of a symlink"
+                        )
+                    )
+                )
+
+        loader_rejects_nested_sym = match load_manifest_program_at(
+            manifest_path,
+            "use_nested_sym",
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages
+        ):
+            Ok(_):
+                False
+            Err(failure):
+                msg = failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+
+                and(
+                    msg.contains("blorp.toml:3:1: error: invalid file in dependency `nested_sym`"),
+                    msg.contains("unsupported non-file entry")
+                )
+
+        loader_rejects_dep_entry = match load_manifest_program_at(
+            manifest_path,
+            "dep_as_entry",
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages
+        ):
+            Ok(_):
+                False
+            Err(failure):
+                msg = failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+                msg.contains("dependency modules cannot be manifest entry or test roots")
+
+        keyword_alias_rejected = match parse_manifest(
+            "[dependencies]\nmatch = { path = \"vendor/real_dep\" }\n"
+        ):
+            Ok(_): False
+            Err(diag): diag.message.contains("invalid dependency alias `match` in blorp.toml")
+
+        loader_rejects_overlap = match load_manifest_program_at(
+            manifest_path,
+            "use_overlap",
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages
+        ):
+            Ok(_):
+                False
+            Err(failure):
+                msg = failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+
+                and(
+                    msg.contains("blorp.toml:6:1: error: dependency `child_dep` root"),
+                    and(
+                        msg.contains("overlaps dependency `parent_dep` root"),
+                        msg.contains(
+                            "help: give each dependency its own non-overlapping directory"
+                        )
+                    )
+                )
+
+        and(
+            and(written, and(root_link_ok, child_link_ok)),
+            and(
+                and(sha_rejects_root_sym, sha_rejects_child_sym),
+                and(
+                    and(loader_rejects_root_sym, loader_rejects_nested_sym),
+                    and(
+                        and(loader_rejects_dep_entry, keyword_alias_rejected),
+                        loader_rejects_overlap
+                    )
+                )
+            )
+        )
+    )
+
+
+test "resolves single and all manifest test targets in declaration order":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(dir, "vendor/util/src/util.brp", "pure func ok() -> Int:\n    1\n")
+        )
+
+        manifest_text =
+            |[dependencies]
+            |util = { path = "vendor/util" }
+            |
+            |[tests.unit]
+            |paths = ["tests/unit"]
+            |dependencies = ["util"]
+            |
+            |[tests.integration]
+            |paths = ["tests/int", "tests/extra.test.brp"]
+            |restrict_to = ["FileRead"]
+            |
+
+        no_tests_manifest =
+            |[programs.app]
+            |entry = "src/main.brp"
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+        written = and(written, write_fixture(dir, "no_tests.toml", no_tests_manifest))
+
+        one_ok = match resolve_manifest_test_at("${dir}/blorp.toml", "unit"):
+            Err(_):
+                False
+            Ok(target):
+                and(
+                    target.target_name == "unit",
+                    target.paths.map(pure func(p: Path) -> String: "${p}") == ["${dir}/tests/unit"]
+                )
+
+        missing_rejected = match resolve_manifest_test_at("${dir}/blorp.toml", "nope"):
+            Ok(_):
+                False
+            Err(failure):
+                msg = failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+                msg.contains("unknown test target `nope`")
+
+        all_ok = match resolve_all_manifest_tests_at("${dir}/blorp.toml"):
+            Err(_):
+                False
+            Ok(targets):
+                targets.map(pure func(t) -> String: t.target_name) == ["unit", "integration"]
+
+        empty_ok = match resolve_all_manifest_tests_at("${dir}/no_tests.toml"):
+            Ok(targets): targets.is_empty()
+            Err(_): False
+
+        and(written, and(and(one_ok, missing_rejected), and(all_ok, empty_ok)))
+    )

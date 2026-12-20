@@ -9,7 +9,7 @@ import:
         ModulePath,
         ParsedModule,
         ParsedModuleContents
-    ../syntax/permissions: Permission(Console, FileWrite)
+    ../syntax/permissions: Permission(Console, FileWrite), PermissionSet
     ../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
     ../syntax/source:
         ModuleId,
@@ -21,12 +21,15 @@ import:
             InternalLibraryModule,
             PackageModule,
             InternalPackageModule,
+            DependencyModule,
+            InternalDependencyModule,
             UserModule,
             TestModule
         ),
         ModuleStem,
         TEST_FILE_SUFFIX,
         file_stem,
+        is_dependency_module,
         is_package_module,
         is_user_code,
         ROOT_MODULE_ID
@@ -201,6 +204,28 @@ fixed union CompilationMode:
     TestSuiteBuild
 
 
+fixed union ManifestTargetKind:
+    ProgramTarget
+    TestTarget
+
+
+-- Sealed policy published on `ParsedContents` for permission checking and verify.
+record DependencyPolicy {
+    name: String,
+    restrict_to: PermissionSet,
+    span: Span
+}
+
+
+record ManifestPolicy {
+    target_name: String,
+    target_kind: ManifestTargetKind,
+    restrict_to: PermissionSet,
+    target_span: Span,
+    dependencies: List[DependencyPolicy]
+}
+
+
 record ParsedContents {
     names: NameTable,
     entrypoint: NameId,
@@ -208,6 +233,8 @@ record ParsedContents {
     -- Whether assembly wrote the entry function itself, as the test-suite
     -- runner: no source spells its names, so checking records none of them.
     synthesized_entry: Bool,
+    -- `_test_runner.report_event`, when `synthesized_entry` is True.
+    test_harness_reporter: Option[FunctionId],
     foundation: FoundationModules,
     -- The exact configured first.brp, when ordinary imports loaded it.
     first_home: Option[ModuleId],
@@ -216,6 +243,8 @@ record ParsedContents {
     terminal_home: Option[ModuleId],
     keys_home: Option[ModuleId],
     tcp_home: Option[ModuleId],
+    -- Present only for manifest-driven builds (`--program` / `blorp test` targets).
+    manifest_policy: Option[ManifestPolicy],
     builtin_types: List[ParsedBuiltinDeclaration],
     modules: List[ParsedModuleRow],
     -- The rows of `modules` again, each once, after the modules it imports
@@ -237,6 +266,7 @@ private record ProgramBuilder {
     entrypoint: NameId,
     compilation_mode: CompilationMode,
     synthesized_entry: Bool,
+    test_runner_reporter: Option[(ModuleId, NameId)],
     first_home: Option[ModuleId],
     -- The exact configured testing.brp, when loaded.
     testing_home: Option[ModuleId],
@@ -244,6 +274,7 @@ private record ProgramBuilder {
     terminal_home: Option[ModuleId],
     keys_home: Option[ModuleId],
     tcp_home: Option[ModuleId],
+    manifest_policy: Option[ManifestPolicy],
     builtin_types: List[ParsedBuiltinDeclaration],
     modules: List[ParsedModuleRow],
     functions: List[ParsedFunctionGroup],
@@ -276,12 +307,14 @@ EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
     entrypoint = PROGRAM_NAMES.main,
     compilation_mode = ApplicationBuild,
     synthesized_entry = False,
+    test_runner_reporter = None,
     first_home = None,
     testing_home = None,
     test_sources = [],
     terminal_home = None,
     keys_home = None,
     tcp_home = None,
+    manifest_policy = None,
     builtin_types = [],
     modules = [],
     functions = [],
@@ -296,6 +329,23 @@ EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
 pure func assembly_names(assembly: ParsedAssembly) -> NameTable:
     match assembly:
         ParsedAssembly.Underlying(contents): contents.names
+
+
+pure func module_dependency_alias(row: ParsedModuleRow) -> Option[String]:
+    if row.role.is_dependency_module():
+        row.package_name
+    else:
+        None
+
+
+pure func designate_manifest_policy(
+    assembly: ParsedAssembly,
+    policy: ManifestPolicy
+) -> ParsedAssembly:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    ParsedAssembly.Underlying({ builder | manifest_policy = Some(policy) })
 
 
 private pure func library_module_id(
@@ -435,10 +485,15 @@ private pure func refuse_library_test_func(
 ) -> Result[Void, Diagnostic]:
     match (role.is_user_code(), functions.find(is_test_func)):
         (False, Some(FreeFunction(function))):
+            noun = if role.is_dependency_module():
+                "a dependency"
+            else:
+                "a library"
+
             Err(
                 diagnostic(
                     function.start,
-                    "a library cannot declare a `test func`",
+                    "${noun} cannot declare a `test func`",
                     "declare it in the module of the program whose tests use it"
                 )
             )
@@ -897,6 +952,7 @@ pure func prepare_test_entry(
                                 entrypoint = entry_id,
                                 compilation_mode = TestSuiteBuild,
                                 synthesized_entry = True,
+                                test_runner_reporter = Some((library, report_event_id)),
                                 modules = builder.modules.set(0, { root | imports = imports }),
                                 functions = functions
                             }
@@ -979,6 +1035,10 @@ pure func append_module(
 
     contents = parsed.module_contents()
 
+    needs_package_name = role
+        .is_package_module()
+        .or(role.is_dependency_module())
+
     _: Void ?= if (
         builder.names
             .same_name_table(contents.base_names)
@@ -991,10 +1051,10 @@ pure func append_module(
         )
     else if contents.module.module_number() != builder.modules.length():
         Err(source_bundle_error("parsed module does not have the next source bundle identity"))
-    else if role.is_package_module() != package_name.is_some():
+    else if needs_package_name != package_name.is_some():
         Err(
             source_bundle_error(
-                "package name must be present if and only if module role is a package module"
+                "package or dependency name must be present if and only if module role is a package or dependency module"
             )
         )
     else:
@@ -1029,12 +1089,14 @@ pure func append_module(
             entrypoint = builder.entrypoint,
             compilation_mode = builder.compilation_mode,
             synthesized_entry = builder.synthesized_entry,
+            test_runner_reporter = builder.test_runner_reporter,
             first_home = builder.first_home,
             testing_home = builder.testing_home,
             test_sources = builder.test_sources,
             terminal_home = builder.terminal_home,
             keys_home = builder.keys_home,
             tcp_home = builder.tcp_home,
+            manifest_policy = builder.manifest_policy,
             builtin_types = builtin_types,
             modules = builder.modules.append({
                 module = contents.module,
@@ -1177,7 +1239,7 @@ private pure func implicit_sources(
 
     for row in rows:
         source: ImplicitSource = match row.role:
-            UserModule | TestModule | PackageModule | InternalPackageModule:
+            UserModule | TestModule | PackageModule | InternalPackageModule | DependencyModule | InternalDependencyModule:
                 PreludeSource
             LibraryModule | InternalLibraryModule:
                 if members.contains(row.module):
@@ -1352,17 +1414,32 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
                 })
             )
 
+    test_harness_reporter: Option[FunctionId] = match builder.test_runner_reporter:
+        None:
+            None
+        Some((runner_module, reporter_name)):
+            declarations
+                .inventory_functions()
+                .find(
+                    pure func(row: FunctionRow) -> Bool: (row.declaration.module == runner_module).and(
+                        row.declaration.function_name.id == reporter_name
+                    )
+                )
+                .map(pure func(row: FunctionRow) -> FunctionId: row.id)
+
     Ok(
         ParsedProgram.Underlying({
             names = builder.names,
             entrypoint = builder.entrypoint,
             compilation_mode = builder.compilation_mode,
             synthesized_entry = builder.synthesized_entry,
+            test_harness_reporter = test_harness_reporter,
             foundation = foundation,
             first_home = builder.first_home,
             terminal_home = builder.terminal_home,
             keys_home = builder.keys_home,
             tcp_home = builder.tcp_home,
+            manifest_policy = builder.manifest_policy,
             builtin_types = builder.builtin_types,
             modules = builder.modules,
             dependency_order = ordered,

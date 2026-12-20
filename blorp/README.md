@@ -46,8 +46,12 @@ accepts `-fstack-check` and ignores it. A compiler that predates these flags
 cannot protect a large frame, and Intel macOS is untested.
 Without `-o` the C goes to the input's name with `.c` in the current directory.
 Pass `--release` to elide `debug.log` calls.
+`blorp compile --program NAME [-o OUTPUT.c]` builds `[programs.NAME]` declared
+in `blorp.toml` in the current directory (defaulting `-o` to `NAME.c`),
+enforcing the program's `restrict_to` ceiling and its pinned dependency ceilings.
 
 `blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
+(or `--program NAME [ARGUMENT ...]`)
 compiles the program, links it at `-O0` (or `-O2` with `--release`, which also
 elides `debug.log` calls), with its platform's stack-probing flag, using `cc`
 (found on `PATH`, or `--cc`) in a temporary directory under `/tmp`, runs it on the
@@ -59,9 +63,13 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
-`blorp test [--filter TEXT] [--list] [--verbose] [--timeout SECONDS] [--exclude PATH]... [--no-cache] [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
-runs the tests of the `.test.brp` files that it is given or finds
-([Choosing tests](#choosing-tests)). The test files of one directory become one
+`blorp test [--target NAME] [--filter TEXT] [--list] [--verbose] [--timeout SECONDS] [--exclude PATH]... [--no-cache] [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
+runs the tests of the `.test.brp` files that it is given, finds, or resolves from
+`blorp.toml` ([Choosing tests](#choosing-tests)). With `--target NAME`, it runs
+`[tests.NAME]` from `./blorp.toml` with its declared `paths`, `dependencies`, and
+`restrict_to` ceiling; with neither `--target` nor `PATH`, it runs every
+`[tests.*]` target in `./blorp.toml` when present, or searches `.` otherwise. The
+test files of one directory become one
 program, linked as `blorp run` links one but with memory diagnostics, and kept for
 the next run ([Kept programs](#kept-programs)). A directory
 that does not compile is reported, and the others still run. The status is 0 when
@@ -2342,6 +2350,31 @@ use `allow` or `disallow`, nor declare standard-library OS builtins. Any file
 outside `<pkg>/src/` (such as `<pkg>/examples/*.brp`) is an ordinary user
 module and is excluded from compiler embedding.
 
+Third-party dependencies are pinned once in `blorp.toml` under `[dependencies]`
+(`from` + required `hash = "sha256:..."`, or local `path` + optional `hash`, plus
+`restrict_to` defaulting to `[]`) and enabled per target via `dependencies = [...]`
+under `[programs.<name>]` or `[tests.<name>]`. Each dependency resolves under
+`<dep>/src/` with the same bare-import convention as packages (multi-version
+aliases import `<alias>/<module>`), receives the prelude automatically, and cannot
+shadow standard-library or first-party package names, import `_base`, internal
+modules of other roots, user modules, or other third-party dependencies, declare
+any `builtin(...)`, declare a `test func`, or use `allow`, `disallow`, or `mock`:
+
+```toml
+[dependencies]
+json_utils = { path = "vendor/json_utils" }
+sdk_v1 = { from = "vendor/sdk-1", hash = "sha256:...", restrict_to = ["Network"] }
+
+[programs.app]
+entry = "src/main.brp"
+restrict_to = ["Console", "Network"]
+dependencies = ["json_utils", "sdk_v1"]
+
+[tests.unit]
+paths = ["tests/unit"]
+dependencies = ["json_utils"]
+```
+
 ### Dict
 
 ```blorp
@@ -2406,8 +2439,8 @@ reserved for future operations).
   enclosing `allow` block cannot be escalated by calling a helper whose own body
   uses `allow` for permissions the enclosing `allow` does not grant or has
   `disallow`ed.
-- **Placement rules**: `allow` and `disallow` are rejected in standard library
-  and first-party package modules, in `pure` functions and `pure` lambdas, in
+- **Placement rules**: `allow` and `disallow` are rejected in standard library,
+  first-party package, and third-party dependency modules, in `pure` functions and `pure` lambdas, in
   constant initializers, and inside pure `concurrent:` tasks (an `allow` block may
   wrap a `concurrent:` block, or a pure task needs none). An impure task's
   `allow` and `disallow` follow these rules as any line of its block does.
@@ -2426,6 +2459,15 @@ reserved for future operations).
   when acquiring the resource; operations on the lent handle (`read_chunk`,
   `write_all`, `read_input`, `read_events`) require no ambient permission of their
   own.
+- **Manifest ceilings (`blorp.toml`)**: targets declared under `[programs.<name>]`
+  and `[tests.<name>]` declare `restrict_to` (default `[]`). Every user `allow`
+  must stay within `restrict_to`, every listed dependency must satisfy
+  `dep.restrict_to ⊆ target.restrict_to`, every elaborated dependency function,
+  lambda, and constant is checked against its `dep.restrict_to` (while still
+  allowing app callback delegation), and `verify` independently asserts that
+  every reached OS runtime primitive lies within `restrict_to` (exempting only
+  the compiler-synthesized test harness event reporter so unit tests run cleanly
+  with `restrict_to = []`).
 - **Zero runtime cost**: permission scopes are verified during type checking and
   erased before specialization and C emission.
 
@@ -2985,7 +3027,8 @@ while it links may leave a file behind, which no later run removes. Deleting
 #### Choosing tests
 
 ```sh
-blorp test                           # every test file below the current directory
+blorp test                           # all [tests.*] in ./blorp.toml if present, else search .
+blorp test --target unit             # [tests.unit] from ./blorp.toml with its policy & deps
 blorp test src --exclude src/slow    # below src, but not below src/slow
 blorp test --filter "nearest cent"   # only the tests that match
 blorp test --list                    # show the tests, and run none
@@ -3049,7 +3092,7 @@ those modules do: it imports a private function, constant, type or trait by name
 reaches it through an alias, names, builds and matches private variants, so a
 `match` needs no `_` for them, and builds `private_create` variants and records. Its
 public declarations may mention the private types it imports, since nothing imports
-a test file. The standard library and packages stay closed, as do a `resource
+a test file. The standard library, packages and dependencies stay closed, as do a `resource
 union`'s variants and the rules for who may implement a trait. Only the test file
 opens them: a `test func` in a module of your program sees what that module sees.
 

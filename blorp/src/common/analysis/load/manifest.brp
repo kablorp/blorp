@@ -1,0 +1,1579 @@
+---
+Program and dependency manifest (`blorp.toml`): strict TOML v1.0 schema parsing,
+source-location lookup, coarse permission-ceiling validation, and content-addressed
+SHA-256 directory verification.
+---
+import:
+    bytes: String methods
+    dict: Dict
+    files/entry: EntryKind(File, Directory, Symlink, Other), entry_kind
+    files/list: list_directory
+    files/read: read_bytes, read_text
+    path as path_ops: Path, is_absolute, join, normalize, parent, to_path
+    sha256: Sha256Digest, sha256
+    toml as toml_ops: ParseError, Toml, get_array, get_table, get_text
+    uint8: to_int
+    ../../syntax/lex: word_kind
+    ../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission,
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_from_name,
+        permission_set_names,
+        subtract_permissions
+    ../../syntax/source: MANIFEST_SOURCE, SourceFile
+    ../../syntax/syntax:
+        COMPILER_SPAN,
+        Diagnostic,
+        DiagnosticNote(NoteLines),
+        Span,
+        UTF8_CONTINUATION_END,
+        UTF8_CONTINUATION_START,
+        diagnostic,
+        path_error
+    ../../utils/text: is_package_identifier
+    ../assemble: DependencyPolicy, ManifestPolicy, ManifestTargetKind(ProgramTarget, TestTarget)
+
+
+MANIFEST_FILENAME: String = "blorp.toml"
+
+private HASH_PREFIX: String = "sha256:"
+
+private SHA256_HEX_LENGTH: Int = 64
+
+private DEP_SRC_SEGMENT: String = "src"
+
+private BRP_SUFFIX: String = ".brp"
+
+private LF_BYTE: Int = 10
+private HASH_BYTE: Int = 35
+private QUOTE_BYTE: Int = 34
+private SINGLE_QUOTE_BYTE: Int = 39
+private BACKSLASH_BYTE: Int = 92
+private HYPHEN_BYTE: Int = 45
+private ZERO_BYTE: Int = 48
+private NINE_BYTE: Int = 57
+private UPPER_A_BYTE: Int = 65
+private UPPER_Z_BYTE: Int = 90
+private UNDERSCORE_BYTE: Int = 95
+private LOWER_A_BYTE: Int = 97
+private LOWER_F_BYTE: Int = 102
+private LOWER_Z_BYTE: Int = 122
+
+
+union DependencyOrigin:
+    FromDirectory(String, String)
+    LocalPath(String, Option[String])
+
+
+record DependencySpec {
+    name: String,
+    origin: DependencyOrigin,
+    restrict_to: PermissionSet,
+    span: Span
+}
+
+
+record ProgramTargetSpec {
+    name: String,
+    entry: String,
+    restrict_to: PermissionSet,
+    dependencies: List[String],
+    span: Span
+}
+
+
+record TestTargetSpec {
+    name: String,
+    paths: List[String],
+    restrict_to: PermissionSet,
+    dependencies: List[String],
+    span: Span
+}
+
+
+record Manifest {
+    dependencies: List[DependencySpec],
+    programs: List[ProgramTargetSpec],
+    tests: List[TestTargetSpec]
+}
+
+
+record DependencyRoot {
+    name: String,
+    root: Path,
+    src_dir: Path,
+    prefix: String,
+    restrict_to: PermissionSet,
+    span: Span
+}
+
+
+record DeclaredDependency {
+    name: String,
+    span: Span
+}
+
+
+record ManifestLoadContext {
+    manifest_file: SourceFile,
+    dependencies: List[DependencyRoot],
+    all_declared_dependencies: List[DeclaredDependency],
+    policy: ManifestPolicy
+}
+
+
+record ResolvedManifestProgram {
+    context: ManifestLoadContext,
+    entry_path: Path,
+    entry_display: String
+}
+
+
+record ResolvedManifestTest {
+    context: ManifestLoadContext,
+    target_name: String,
+    paths: List[Path]
+}
+
+
+pure func manifest_span_at(offset: Int) -> Span:
+    { source = MANIFEST_SOURCE, start = offset, end = offset }
+
+
+private pure func codepoint_to_byte_offset(text: String, target_codepoints: Int) -> Int:
+    var cursor: Int = 0
+    var seen: Int = 0
+    limit = text.byte_length()
+
+    while (cursor < limit).and(seen < target_codepoints):
+        match text.byte_at(cursor):
+            Some(byte):
+                if (byte < UTF8_CONTINUATION_START).or(byte > UTF8_CONTINUATION_END):
+                    seen = seen + 1
+            None:
+                break
+
+        cursor = cursor + 1
+
+    while cursor < limit:
+        match text.byte_at(cursor):
+            Some(byte):
+                if (byte >= UTF8_CONTINUATION_START).and(byte <= UTF8_CONTINUATION_END):
+                    cursor = cursor + 1
+                else:
+                    break
+            None:
+                break
+
+    cursor
+
+
+private pure func strip_toml_comment(line: String) -> String:
+    var in_double: Bool = False
+    var in_single: Bool = False
+    var escaped: Bool = False
+    var cut: Int = line.byte_length()
+
+    for index in 0..line.byte_length():
+        match line.byte_at(index):
+            Some(byte):
+                code = byte.to_int()
+
+                if in_double:
+                    if escaped:
+                        escaped = False
+                    else if code == BACKSLASH_BYTE:
+                        escaped = True
+                    else if code == QUOTE_BYTE:
+                        in_double = False
+                else if in_single:
+                    if code == SINGLE_QUOTE_BYTE:
+                        in_single = False
+                else if code == QUOTE_BYTE:
+                    in_double = True
+                else if code == SINGLE_QUOTE_BYTE:
+                    in_single = True
+                else if code == HASH_BYTE:
+                    cut = index
+                    break
+            None:
+                break
+
+    line
+        .byte_slice(0, cut)
+        .get_or(line)
+        .trim()
+
+
+private pure func line_key_matches(trimmed: String, key: String) -> Bool:
+    match trimmed.split_once("="):
+        Some((lhs, _)):
+            k = lhs.trim()
+
+            (k == key)
+                .or(k == "\"${key}\"")
+                .or(k == "'${key}'")
+        None:
+            False
+
+
+-- Locates the byte offset of `[section]` or `key =` within `[section]` in raw
+-- `blorp.toml` text so diagnostics report exact `blorp.toml:line:col` spans
+-- without adding spans to `standard_library/toml.brp`. Returns `None` when a
+-- key lives inside an inline table (`foo = { ... }`) or is absent, so callers
+-- fall back to the enclosing entry's span instead of byte 0. This is a best-effort
+-- line-oriented scan (it does not track multiline `"""`/`'''` strings); `toml.parse`
+-- owns authoritative TOML v1.0 parsing.
+pure func find_manifest_key_span(
+    text: String,
+    section: String,
+    key: Option[String]
+) -> Option[Span]:
+    var current_section: String = ""
+    var line_start: Int = 0
+    var cursor: Int = 0
+    var found: Option[Int] = None
+    limit = text.byte_length()
+
+    while cursor <= limit:
+        at_end = cursor == limit
+
+        is_nl = if at_end:
+            True
+        else:
+            match text.byte_at(cursor):
+                Some(b): b.to_int() == LF_BYTE
+                None: True
+
+        if is_nl:
+            line = text
+                .byte_slice(line_start, cursor)
+                .get_or("")
+
+            trimmed = strip_toml_comment(line)
+
+            if (
+                trimmed
+                    .starts_with("[")
+                    .and(trimmed.ends_with("]"))
+            ):
+                header = trimmed
+                    .byte_slice(1, trimmed.byte_length() - 1)
+                    .get_or("")
+                    .trim()
+
+                current_section = header
+
+                match key:
+                    None:
+                        if header == section:
+                            found = Some(line_start)
+                            break
+                    Some(k):
+                        matches_header = if section.is_empty():
+                            (header == k)
+                                .or(header == "\"${k}\"")
+                                .or(header == "'${k}'")
+                        else:
+                            (header == "${section}.${k}")
+                                .or(header == "${section}.\"${k}\"")
+                                .or(header == "${section}.'${k}'")
+
+                        if matches_header:
+                            found = Some(line_start)
+                            break
+            else:
+                match key:
+                    Some(k):
+                        if (current_section == section).and(line_key_matches(trimmed, k)):
+                            found = Some(line_start)
+                            break
+                    None:
+                        void
+
+            line_start = cursor + 1
+
+        cursor = cursor + 1
+
+    found.map(manifest_span_at)
+
+
+pure func manifest_key_span_or(
+    text: String,
+    section: String,
+    key: Option[String],
+    fallback: Span
+) -> Span:
+    find_manifest_key_span(text, section, key).get_or(fallback)
+
+
+private pure func is_target_name(name: String) -> Bool:
+    if name.is_empty():
+        False
+    else:
+        var valid: Bool = True
+
+        for index in 0..name.byte_length():
+            match name.byte_at(index):
+                Some(b):
+                    c = b.to_int()
+                    is_digit = (c >= ZERO_BYTE).and(c <= NINE_BYTE)
+                    is_lower = (c >= LOWER_A_BYTE).and(c <= LOWER_Z_BYTE)
+                    is_upper = (c >= UPPER_A_BYTE).and(c <= UPPER_Z_BYTE)
+
+                    is_alnum = is_digit
+                        .or(is_lower)
+                        .or(is_upper)
+
+                    is_sep = (c == UNDERSCORE_BYTE).or(c == HYPHEN_BYTE)
+
+                    allowed = if index == 0:
+                        is_alnum
+                    else:
+                        is_alnum.or(is_sep)
+
+                    if allowed.not():
+                        valid = False
+                        break
+                None:
+                    valid = False
+                    break
+
+        valid
+
+
+private pure func is_lower_hex_64(text: String) -> Bool:
+    if text.byte_length() != SHA256_HEX_LENGTH:
+        False
+    else:
+        var valid: Bool = True
+
+        for index in 0..SHA256_HEX_LENGTH:
+            match text.byte_at(index):
+                Some(b):
+                    c = b.to_int()
+                    is_digit = (c >= ZERO_BYTE).and(c <= NINE_BYTE)
+                    is_hex = (c >= LOWER_A_BYTE).and(c <= LOWER_F_BYTE)
+
+                    if (
+                        is_digit
+                            .or(is_hex)
+                            .not()
+                    ):
+                        valid = False
+                        break
+                None:
+                    valid = False
+                    break
+
+        valid
+
+
+private pure func parse_hash_value(value: String, span: Span) -> Result[String, Diagnostic]:
+    match value.strip_prefix(HASH_PREFIX):
+        Some(hex):
+            if is_lower_hex_64(hex):
+                Ok(hex)
+            else:
+                Err(
+                    diagnostic(
+                        span,
+                        "invalid SHA-256 hash `${value}` in blorp.toml",
+                        "write `sha256:` followed by 64 lowercase hexadecimal digits"
+                    )
+                )
+        None:
+            Err(
+                diagnostic(
+                    span,
+                    "invalid hash `${value}` in blorp.toml",
+                    "prefix dependency hashes with `sha256:` followed by 64 lowercase hexadecimal digits"
+                )
+            )
+
+
+private pure func reject_unknown_keys(
+    table: Dict[String, Toml],
+    allowed: List[String],
+    section: String,
+    context: String,
+    text: String,
+    fallback: Span
+) -> Result[Void, Diagnostic]:
+    var failure: Option[Diagnostic] = None
+
+    for (key, _) in table.entries():
+        if (
+            allowed
+                .contains(key)
+                .not()
+        ):
+            span = manifest_key_span_or(text, section, Some(key), fallback)
+            valid_list = allowed.join(", ")
+
+            failure = Some(
+                diagnostic(
+                    span,
+                    "unknown key `${key}` in ${context}",
+                    "allowed keys here are: ${valid_list}"
+                )
+            )
+
+            break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
+private pure func parse_permission_array(
+    table: Dict[String, Toml],
+    section: String,
+    text: String,
+    fallback: Span
+) -> Result[PermissionSet, Diagnostic]:
+    match table.get("restrict_to"):
+        None:
+            Ok(EMPTY_PERMISSIONS)
+        Some(raw):
+            span = manifest_key_span_or(text, section, Some("restrict_to"), fallback)
+
+            match raw.get_array():
+                None:
+                    Err(
+                        diagnostic(
+                            span,
+                            "`restrict_to` must be an array of permission names",
+                            "write `restrict_to = [\"Console\", \"FileRead\"]` or `restrict_to = []`"
+                        )
+                    )
+                Some(items):
+                    var result = EMPTY_PERMISSIONS
+                    var failure: Option[Diagnostic] = None
+
+                    for item in items:
+                        match item.get_text():
+                            None:
+                                failure = Some(
+                                    diagnostic(
+                                        span,
+                                        "each entry in `restrict_to` must be a permission name string",
+                                        "use coarse permission names such as \"Console\", \"FileRead\", or \"Network\""
+                                    )
+                                )
+
+                                break
+                            Some(name):
+                                match permission_from_name(name):
+                                    None:
+                                        failure = Some(
+                                            diagnostic(
+                                                span,
+                                                "unknown permission `${name}` in `restrict_to`",
+                                                "use a valid Blorp permission name such as Console, FileRead, FileWrite, Network, Process, Environment, Clock, Random, Terminal, AudioOutput, AudioInput, or Foreign"
+                                            )
+                                        )
+
+                                        break
+                                    Some(perm):
+                                        if result.has_permission(perm):
+                                            failure = Some(
+                                                diagnostic(
+                                                    span,
+                                                    "duplicate permission `${name}` in `restrict_to`",
+                                                    "list each permission once in `restrict_to`"
+                                                )
+                                            )
+
+                                            break
+                                        else:
+                                            result = result.add_permission(perm)
+
+                    match failure:
+                        Some(err): Err(err)
+                        None: Ok(result)
+
+
+private pure func optional_string_field(
+    table: Dict[String, Toml],
+    key: String,
+    dep_name: String,
+    span: Span,
+    help: String
+) -> Result[Option[String], Diagnostic]:
+    match table.get(key):
+        None:
+            Ok(None)
+        Some(v):
+            v
+                .get_text()
+                .map(pure func(s: String) -> Option[String]: Some(s))
+                .to_result(
+                    diagnostic(
+                        span,
+                        "dependency `${dep_name}` field `${key}` must be a string",
+                        help
+                    )
+                )
+
+
+private pure func parse_dependency_entry(
+    dep_name: String,
+    raw: Toml,
+    text: String
+) -> Result[DependencySpec, Diagnostic]:
+    span = manifest_key_span_or(text, "dependencies", Some(dep_name), manifest_span_at(0))
+
+    _: Void ?= if is_package_identifier(dep_name).and(word_kind(dep_name).is_none()):
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                span,
+                "invalid dependency alias `${dep_name}` in blorp.toml",
+                "use a lowercase identifier starting with a letter (letters, digits, underscores; not a keyword)"
+            )
+        )
+
+    table ?= raw
+        .get_table()
+        .to_result(
+            diagnostic(
+                span,
+                "dependency `${dep_name}` must be a table",
+                "write `${dep_name} = { path = \"...\" }` or `${dep_name} = { from = \"...\", hash = \"sha256:...\" }`"
+            )
+        )
+
+    _ ?= reject_unknown_keys(
+        table,
+        ["from", "path", "hash", "restrict_to"],
+        "dependencies.${dep_name}",
+        "dependency `${dep_name}`",
+        text,
+        span
+    )
+
+    from_opt ?= optional_string_field(
+        table,
+        "from",
+        dep_name,
+        span,
+        "provide a non-empty directory or source string for `from`"
+    )
+
+    path_opt ?= optional_string_field(
+        table,
+        "path",
+        dep_name,
+        span,
+        "provide a directory path string for `path`"
+    )
+
+    raw_hash ?= optional_string_field(
+        table,
+        "hash",
+        dep_name,
+        span,
+        "write `hash = \"sha256:<64 lowercase hex digits>\"`"
+    )
+
+    hash_opt: Option[String] ?= match raw_hash:
+        None:
+            Ok(None)
+        Some(text_val):
+            parse_hash_value(text_val, span).map(
+                pure func(hex: String) -> Option[String]: Some(hex)
+            )
+
+    origin: DependencyOrigin ?= match (from_opt, path_opt):
+        (Some(_), Some(_)):
+            Err(
+                diagnostic(
+                    span,
+                    "dependency `${dep_name}` cannot specify both `from` and `path`",
+                    "specify either `from` (with `hash`) or local `path`"
+                )
+            )
+        (None, None):
+            Err(
+                diagnostic(
+                    span,
+                    "dependency `${dep_name}` must specify either `from` or `path`",
+                    "add `path = \"...\"` or `from = \"...\", hash = \"sha256:...\"`"
+                )
+            )
+        (Some(from_loc), None):
+            if from_loc.is_empty():
+                Err(
+                    diagnostic(
+                        span,
+                        "dependency `${dep_name}` has an empty `from` location",
+                        "provide a non-empty source path for `from`"
+                    )
+                )
+            else:
+                match hash_opt:
+                    Some(hex):
+                        Ok(FromDirectory(from_loc, hex))
+                    None:
+                        Err(
+                            diagnostic(
+                                span,
+                                "dependency `${dep_name}` uses `from` without a `hash`",
+                                "add `hash = \"sha256:<64 lowercase hex digits>\"` to pin its contents"
+                            )
+                        )
+        (None, Some(local_path)):
+            if local_path.is_empty():
+                Err(
+                    diagnostic(
+                        span,
+                        "dependency `${dep_name}` has an empty `path`",
+                        "provide a non-empty directory path for `path`"
+                    )
+                )
+            else:
+                Ok(LocalPath(local_path, hash_opt))
+
+    restrict_to ?= parse_permission_array(table, "dependencies.${dep_name}", text, span)
+    Ok({ name = dep_name, origin = origin, restrict_to = restrict_to, span = span })
+
+
+private pure func find_dependency(
+    deps: List[DependencySpec],
+    dep_name: String
+) -> Option[DependencySpec]:
+    deps.find(pure func(d: DependencySpec): d.name == dep_name)
+
+
+private pure func validate_target_dependency(
+    item: Toml,
+    aliases: List[String],
+    deps: List[DependencySpec],
+    restrict_to: PermissionSet,
+    section: String,
+    dep_span: Span
+) -> Result[String, Diagnostic]:
+    dep_name ?= item
+        .get_text()
+        .to_result(
+            diagnostic(
+                dep_span,
+                "each entry in `[${section}].dependencies` must be a dependency alias string",
+                "list dependency names declared under `[dependencies]`"
+            )
+        )
+
+    _: Void ?= if aliases.contains(dep_name):
+        Err(
+            diagnostic(
+                dep_span,
+                "duplicate dependency `${dep_name}` in `[${section}].dependencies`",
+                "list each dependency alias once"
+            )
+        )
+    else:
+        Ok(void)
+
+    dep ?= find_dependency(deps, dep_name).to_result(
+        diagnostic(
+            dep_span,
+            "unknown dependency `${dep_name}` in `[${section}].dependencies`",
+            "declare `${dep_name}` under top-level `[dependencies]` in blorp.toml"
+        )
+    )
+
+    excess = subtract_permissions(dep.restrict_to, restrict_to)
+
+    if excess == EMPTY_PERMISSIONS:
+        Ok(dep_name)
+    else:
+        missing_text = permission_set_names(excess).join(", ")
+        dep_perm_text = permission_set_names(dep.restrict_to).join(", ")
+
+        Err(
+            { diagnostic(
+                dep_span,
+                "dependency `${dep_name}` requires `${missing_text}`, which exceeds `[${section}].restrict_to`",
+                "add `${missing_text}` to `[${section}].restrict_to` or remove it from `[dependencies].${dep_name}.restrict_to`"
+            ) |
+                note = Some(
+                    NoteLines([
+                        {
+                            span = dep.span,
+                            text = "dependency `${dep_name}` is restricted to `${dep_perm_text}`"
+                        }
+                    ])
+                )
+            }
+        )
+
+
+private pure func parse_target_dependencies(
+    table: Dict[String, Toml],
+    deps: List[DependencySpec],
+    restrict_to: PermissionSet,
+    section: String,
+    text: String,
+    fallback: Span
+) -> Result[List[String], Diagnostic]:
+    match table.get("dependencies"):
+        None:
+            Ok([])
+        Some(raw_deps):
+            dep_span = manifest_key_span_or(text, section, Some("dependencies"), fallback)
+
+            match raw_deps.get_array():
+                None:
+                    Err(
+                        diagnostic(
+                            dep_span,
+                            "`[${section}].dependencies` must be an array of dependency alias strings",
+                            "write `dependencies = [\"alias_a\", \"alias_b\"]`"
+                        )
+                    )
+                Some(arr):
+                    var aliases: List[String] = []
+                    var failure: Option[Diagnostic] = None
+
+                    for item in arr:
+                        match validate_target_dependency(
+                            item,
+                            aliases,
+                            deps,
+                            restrict_to,
+                            section,
+                            dep_span
+                        ):
+                            Ok(dep_name):
+                                aliases = aliases.append(dep_name)
+                            Err(err):
+                                failure = Some(err)
+                                break
+
+                    match failure:
+                        Some(err): Err(err)
+                        None: Ok(aliases)
+
+
+private pure func open_target_table(
+    group: String,
+    kind_label: String,
+    required_hint: String,
+    name: String,
+    raw: Toml,
+    text: String
+) -> Result[(String, Span, Dict[String, Toml]), Diagnostic]:
+    section = "${group}.${name}"
+    span = manifest_key_span_or(text, group, Some(name), manifest_span_at(0))
+
+    _: Void ?= if is_target_name(name):
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                span,
+                "invalid ${kind_label} target name `${name}` in blorp.toml",
+                "use ASCII letters, digits, underscores, or hyphens starting with a letter or digit"
+            )
+        )
+
+    table ?= raw
+        .get_table()
+        .to_result(
+            diagnostic(
+                span,
+                "`[${section}]` must be a table",
+                "declare `[${section}]` with ${required_hint}"
+            )
+        )
+
+    Ok((section, span, table))
+
+
+private pure func parse_program_entry(
+    name: String,
+    raw: Toml,
+    deps: List[DependencySpec],
+    text: String
+) -> Result[ProgramTargetSpec, Diagnostic]:
+    opened ?= open_target_table(
+        "programs",
+        "program",
+        "an `entry = \"...\"` field",
+        name,
+        raw,
+        text
+    )
+
+    (section, span, table) = opened
+
+    _ ?= reject_unknown_keys(
+        table,
+        ["entry", "restrict_to", "dependencies"],
+        section,
+        "`[${section}]`",
+        text,
+        span
+    )
+
+    entry_raw ?= table
+        .get("entry")
+        .to_result(
+            diagnostic(
+                span,
+                "`[${section}]` is missing required field `entry`",
+                "add `entry = \"path/to/main.brp\"` under `[${section}]`"
+            )
+        )
+
+    entry_span = manifest_key_span_or(text, section, Some("entry"), span)
+
+    entry ?= entry_raw
+        .get_text()
+        .to_result(
+            diagnostic(
+                entry_span,
+                "`[${section}].entry` must be a `.brp` path string",
+                "write `entry = \"src/main.brp\"`"
+            )
+        )
+
+    _: Void ?= if (
+        entry
+            .ends_with(BRP_SUFFIX)
+            .and(entry.byte_length() > BRP_SUFFIX.byte_length())
+    ):
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                entry_span,
+                "`[${section}].entry` (`${entry}`) must name a `.brp` file",
+                "write a `.brp` source file path such as `entry = \"src/main.brp\"`"
+            )
+        )
+
+    restrict_to ?= parse_permission_array(table, section, text, span)
+    dep_aliases ?= parse_target_dependencies(table, deps, restrict_to, section, text, span)
+
+    Ok({
+        name = name,
+        entry = entry,
+        restrict_to = restrict_to,
+        dependencies = dep_aliases,
+        span = span
+    })
+
+
+private pure func parse_test_paths(
+    table: Dict[String, Toml],
+    section: String,
+    text: String,
+    fallback: Span
+) -> Result[List[String], Diagnostic]:
+    paths_raw ?= table
+        .get("paths")
+        .to_result(
+            diagnostic(
+                fallback,
+                "`[${section}]` is missing required field `paths`",
+                "add `paths = [\"tests\"]` naming `.test.brp` files or directories under `[${section}]`"
+            )
+        )
+
+    paths_span = manifest_key_span_or(text, section, Some("paths"), fallback)
+
+    items ?= paths_raw
+        .get_array()
+        .to_result(
+            diagnostic(
+                paths_span,
+                "`[${section}].paths` must be an array of file or directory path strings",
+                "write `paths = [\"tests\"]` or `paths = [\"tests/unit.test.brp\"]`"
+            )
+        )
+
+    _: Void ?= if items.is_empty():
+        Err(
+            diagnostic(
+                paths_span,
+                "`[${section}].paths` must contain at least one file or directory path",
+                "list at least one `.test.brp` file or test directory, such as `paths = [\"tests\"]`"
+            )
+        )
+    else:
+        Ok(void)
+
+    var paths: List[String] = []
+    var failure: Option[Diagnostic] = None
+
+    for item in items:
+        match item.get_text():
+            None:
+                failure = Some(
+                    diagnostic(
+                        paths_span,
+                        "each entry in `[${section}].paths` must be a path string",
+                        "write `.test.brp` file or directory paths such as `paths = [\"tests\"]`"
+                    )
+                )
+
+                break
+            Some(raw_path):
+                match raw_path.to_path():
+                    Err(err):
+                        failure = Some(
+                            diagnostic(
+                                paths_span,
+                                "invalid path `${raw_path}` in `[${section}].paths`: ${err}",
+                                "provide non-empty file or directory paths without NUL bytes"
+                            )
+                        )
+
+                        break
+                    Ok(_):
+                        paths = paths.append(raw_path)
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(paths)
+
+
+private pure func parse_test_entry(
+    name: String,
+    raw: Toml,
+    deps: List[DependencySpec],
+    text: String
+) -> Result[TestTargetSpec, Diagnostic]:
+    opened ?= open_target_table("tests", "test", "a `paths = [...]` field", name, raw, text)
+    (section, span, table) = opened
+
+    _: Void ?= match table.get("entry"):
+        Some(_):
+            entry_span = manifest_key_span_or(text, section, Some("entry"), span)
+
+            Err(
+                diagnostic(
+                    entry_span,
+                    "`[${section}]` uses `paths = [...]`, not `entry`",
+                    "replace `entry = \"...\"` with `paths = [\"path/to/tests\"]` naming `.test.brp` files or directories"
+                )
+            )
+        None:
+            Ok(void)
+
+    _ ?= reject_unknown_keys(
+        table,
+        ["paths", "restrict_to", "dependencies"],
+        section,
+        "`[${section}]`",
+        text,
+        span
+    )
+
+    paths ?= parse_test_paths(table, section, text, span)
+    restrict_to ?= parse_permission_array(table, section, text, span)
+    dep_aliases ?= parse_target_dependencies(table, deps, restrict_to, section, text, span)
+
+    Ok({
+        name = name,
+        paths = paths,
+        restrict_to = restrict_to,
+        dependencies = dep_aliases,
+        span = span
+    })
+
+
+private pure func parse_table_group(
+    root: Dict[String, Toml],
+    key: String,
+    example: String,
+    text: String,
+    parse_entry: pure (String, Toml) -> Result[t, Diagnostic]
+) -> Result[List[t], Diagnostic]:
+    match root.get(key):
+        None:
+            Ok([])
+        Some(raw_group):
+            match raw_group.get_table():
+                None:
+                    Err(
+                        diagnostic(
+                            manifest_key_span_or(text, key, None, manifest_span_at(0)),
+                            "`[${key}]` must be a table of named targets",
+                            "declare targets such as `[${key}.${example}]`"
+                        )
+                    )
+                Some(table):
+                    var targets: List[t] = []
+                    var failure: Option[Diagnostic] = None
+
+                    for (name, raw_target) in table.entries():
+                        match parse_entry(name, raw_target):
+                            Ok(spec):
+                                targets = targets.append(spec)
+                            Err(err):
+                                failure = Some(err)
+                                break
+
+                    match failure:
+                        Some(err): Err(err)
+                        None: Ok(targets)
+
+
+pure func parse_manifest(text: String) -> Result[Manifest, Diagnostic]:
+    root ?= toml_ops
+        .parse(text)
+        .map_err(pure func(error: ParseError) -> Diagnostic:
+            offset = codepoint_to_byte_offset(text, error.offset)
+
+            diagnostic(
+                manifest_span_at(offset),
+                "invalid blorp.toml: ${error.kind}",
+                "fix the TOML syntax in blorp.toml"
+            )
+        )
+
+    _ ?= reject_unknown_keys(
+        root,
+        ["dependencies", "programs", "tests"],
+        "",
+        "blorp.toml",
+        text,
+        manifest_span_at(0)
+    )
+
+    var deps: List[DependencySpec] = []
+    var failure: Option[Diagnostic] = None
+
+    match root.get("dependencies"):
+        None:
+            void
+        Some(raw_deps):
+            match raw_deps.get_table():
+                None:
+                    failure = Some(
+                        diagnostic(
+                            manifest_key_span_or(text, "dependencies", None, manifest_span_at(0)),
+                            "`[dependencies]` must be a table",
+                            "declare dependencies under `[dependencies]`"
+                        )
+                    )
+                Some(dep_table):
+                    for (dep_name, raw_dep) in dep_table.entries():
+                        match parse_dependency_entry(dep_name, raw_dep, text):
+                            Ok(spec):
+                                deps = deps.append(spec)
+                            Err(err):
+                                failure = Some(err)
+                                break
+
+    _: Void ?= match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+    declared_deps = deps
+
+    programs ?= parse_table_group(
+        root,
+        "programs",
+        "app",
+        text,
+        pure func(name: String, raw: Toml) -> Result[ProgramTargetSpec, Diagnostic]:
+            parse_program_entry(name, raw, declared_deps, text)
+    )
+
+    tests ?= parse_table_group(
+        root,
+        "tests",
+        "unit",
+        text,
+        pure func(name: String, raw: Toml) -> Result[TestTargetSpec, Diagnostic]:
+            parse_test_entry(name, raw, declared_deps, text)
+    )
+
+    Ok({ dependencies = declared_deps, programs = programs, tests = tests })
+
+
+-- Computes a deterministic SHA-256 over a directory tree by hashing each file's
+-- bytes in per-directory sorted UTF-8 entry-name DFS order and hashing the
+-- resulting manifest. Rejects symlinks (including at `root`) and special files
+-- so a pinned tree cannot escape its root.
+private func collect_directory_digests(
+    dir: Path,
+    rel_prefix: String,
+    lines: List[String]
+) -> Result[List[String], String]:
+    entries ?= dir
+        .list_directory()
+        .map_err(pure func(err) -> String: "could not list directory `${dir}`: ${err}")
+
+    var acc = lines
+    var failure: Option[String] = None
+
+    for entry in entries:
+        if entry.name.contains("\n"):
+            failure = Some("directory `${dir}` contains an entry name with a newline")
+            break
+
+        child_rel = if rel_prefix.is_empty():
+            entry.name
+        else:
+            "${rel_prefix}/${entry.name}"
+
+        match entry.name.to_path():
+            Err(err):
+                failure = Some("invalid path segment `${entry.name}`: ${err}")
+                break
+            Ok(seg):
+                child = path_ops.join(dir, seg)
+
+                match entry.kind:
+                    File:
+                        match child.read_bytes():
+                            Err(err):
+                                failure = Some("could not read `${child}`: ${err}")
+                                break
+                            Ok(content):
+                                digest = content
+                                    .sha256()
+                                    .to_hex()
+
+                                acc = acc.append("${child_rel}:${digest}\n")
+                    Directory:
+                        match collect_directory_digests(child, child_rel, acc):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(next):
+                                acc = next
+                    Symlink | Other:
+                        failure = Some(
+                            "pinned dependency contains unsupported non-file entry `${child}`"
+                        )
+
+                        break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(acc)
+
+
+func directory_sha256(root: Path) -> Result[String, String]:
+    _: Void ?= match root.entry_kind():
+        Ok(Some(Directory)): Ok(void)
+        Ok(Some(Symlink)): Err("pinned dependency root `${root}` cannot be a symbolic link")
+        Ok(Some(File | Other)): Err("pinned dependency root `${root}` is not a directory")
+        Ok(None): Err("directory `${root}` does not exist")
+        Err(err): Err("could not inspect directory `${root}`: ${err}")
+
+    lines ?= collect_directory_digests(root, "", [])
+
+    Ok(
+        lines
+            .join("")
+            .to_bytes()
+            .sha256()
+            .to_hex()
+    )
+
+
+pure func directory_prefix(root: Path) -> String:
+    text = root.to_string()
+
+    if text == "/":
+        text
+    else:
+        "${text}/"
+
+
+private pure func resolve_relative(base: Path, raw: String, span: Span) -> Result[Path, Diagnostic]:
+    parsed ?= raw
+        .to_path()
+        .map_err(
+            pure func(err) -> Diagnostic: diagnostic(
+                span,
+                "invalid path `${raw}` in blorp.toml: ${err}",
+                "provide a valid path without NUL bytes"
+            )
+        )
+
+    if parsed.is_absolute():
+        Ok(path_ops.normalize(parsed))
+    else:
+        Ok(path_ops.normalize(path_ops.join(base, parsed)))
+
+
+private func verify_dependency_src_tree(dir: Path) -> Result[Void, String]:
+    entries ?= dir
+        .list_directory()
+        .map_err(pure func(err) -> String: "could not list directory `${dir}`: ${err}")
+
+    var failure: Option[String] = None
+
+    for entry in entries:
+        match entry.name.to_path():
+            Err(err):
+                failure = Some("invalid path segment `${entry.name}`: ${err}")
+                break
+            Ok(seg):
+                child = path_ops.join(dir, seg)
+
+                match entry.kind:
+                    File:
+                        void
+                    Directory:
+                        match verify_dependency_src_tree(child):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok(_):
+                                void
+                    Symlink | Other:
+                        failure = Some("dependency contains unsupported non-file entry `${child}`")
+                        break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
+private func resolve_dependency_root(
+    base_dir: Path,
+    dep: DependencySpec
+) -> Result[DependencyRoot, Diagnostic]:
+    origin_info: (String, Option[String]) = match dep.origin:
+        FromDirectory(loc, hex): (loc, Some(hex))
+        LocalPath(loc, opt_hex): (loc, opt_hex)
+
+    (raw_dir, expected_hash) = origin_info
+
+    _: Void ?= if (
+        raw_dir
+            .starts_with("http://")
+            .or(raw_dir.starts_with("https://"))
+    ):
+        Err(
+            diagnostic(
+                dep.span,
+                "network dependency fetching for `${dep.name}` (`${raw_dir}`) is not yet implemented",
+                "point `from` to a local or cached dependency directory"
+            )
+        )
+    else:
+        Ok(void)
+
+    root ?= resolve_relative(base_dir, raw_dir, dep.span)
+
+    _: Void ?= match root.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        Ok(Some(Symlink)):
+            Err(
+                path_error(
+                    dep.span,
+                    "dependency `${dep.name}` path `${root}` cannot be a symbolic link",
+                    "point `${dep.name}` to a real directory instead of a symlink"
+                )
+            )
+        Ok(Some(File | Other)):
+            Err(
+                path_error(
+                    dep.span,
+                    "dependency `${dep.name}` path `${root}` is not a directory",
+                    "point `${dep.name}` to a dependency directory containing `src/`"
+                )
+            )
+        Ok(None):
+            Err(
+                path_error(
+                    dep.span,
+                    "dependency `${dep.name}` directory `${root}` does not exist",
+                    "check the `path`/`from` location for `${dep.name}` in blorp.toml"
+                )
+            )
+        Err(err):
+            Err(
+                path_error(
+                    dep.span,
+                    "could not inspect dependency `${dep.name}` directory `${root}`: ${err}",
+                    "check filesystem permissions for `${root}`"
+                )
+            )
+
+    src_dir = match DEP_SRC_SEGMENT.to_path():
+        Ok(seg): path_ops.join(root, seg)
+        Err(_): root
+
+    _: Void ?= match src_dir.entry_kind():
+        Ok(Some(Directory)):
+            Ok(void)
+        _:
+            Err(
+                path_error(
+                    dep.span,
+                    "dependency `${dep.name}` is missing its `src/` directory at `${src_dir}`",
+                    "place dependency modules under `${root}/src/`"
+                )
+            )
+
+    _: Void ?= match expected_hash:
+        None:
+            verify_dependency_src_tree(src_dir).map_err(
+                pure func(err) -> Diagnostic: path_error(
+                    dep.span,
+                    "invalid file in dependency `${dep.name}`: ${err}",
+                    "replace symbolic links or special files inside `${src_dir}` with regular files"
+                )
+            )
+        Some(expected):
+            match directory_sha256(root):
+                Err(err):
+                    Err(
+                        path_error(
+                            dep.span,
+                            "could not hash dependency `${dep.name}`: ${err}",
+                            "ensure all files in `${root}` are readable regular files"
+                        )
+                    )
+                Ok(actual):
+                    if actual == expected:
+                        Ok(void)
+                    else:
+                        Err(
+                            diagnostic(
+                                dep.span,
+                                "SHA-256 mismatch for dependency `${dep.name}`: expected `sha256:${expected}`, got `sha256:${actual}`",
+                                "audit changes in `${root}` and update the pinned `hash` in blorp.toml if intended"
+                            )
+                        )
+
+    Ok({
+        name = dep.name,
+        root = root,
+        src_dir = src_dir,
+        prefix = directory_prefix(src_dir),
+        restrict_to = dep.restrict_to,
+        span = dep.span
+    })
+
+
+private func read_and_parse_manifest(
+    manifest_path: Path,
+    manifest_display: String
+) -> Result[(SourceFile, Manifest), (Option[SourceFile], Diagnostic)]:
+    text ?= manifest_path
+        .read_text()
+        .map_err(
+            pure func(err) -> (Option[SourceFile], Diagnostic): (
+                None,
+                path_error(
+                    COMPILER_SPAN,
+                    "could not read ${manifest_display}: ${err}",
+                    "run from a directory containing blorp.toml"
+                )
+            )
+        )
+
+    manifest_file: SourceFile = { path = manifest_display, contents = text }
+
+    manifest ?= parse_manifest(text).map_err(
+        pure func(err: Diagnostic) -> (Option[SourceFile], Diagnostic): (Some(manifest_file), err)
+    )
+
+    Ok((manifest_file, manifest))
+
+
+private func build_load_context(
+    manifest_file: SourceFile,
+    manifest: Manifest,
+    base_dir: Path,
+    target_name: String,
+    target_kind: ManifestTargetKind,
+    restrict_to: PermissionSet,
+    target_span: Span,
+    dependency_aliases: List[String]
+) -> Result[ManifestLoadContext, (Option[SourceFile], Diagnostic)]:
+    var resolved_deps: List[DependencyRoot] = []
+    var dep_policies: List[DependencyPolicy] = []
+    var dep_failure: Option[Diagnostic] = None
+
+    for dep_name in dependency_aliases:
+        match find_dependency(manifest.dependencies, dep_name):
+            Some(spec):
+                match resolve_dependency_root(base_dir, spec):
+                    Err(err):
+                        dep_failure = Some(err)
+                        break
+                    Ok(dep_root):
+                        resolved_deps = resolved_deps.append(dep_root)
+
+                        dep_policies = dep_policies.append({
+                            name = spec.name,
+                            restrict_to = spec.restrict_to,
+                            span = spec.span
+                        })
+            None:
+                void
+
+    _: Void ?= match dep_failure:
+        Some(err): Err((Some(manifest_file), err))
+        None: Ok(void)
+
+    Ok({
+        manifest_file = manifest_file,
+        dependencies = resolved_deps,
+        all_declared_dependencies = manifest.dependencies.map(
+            pure func(d: DependencySpec) -> DeclaredDependency: { name = d.name, span = d.span }
+        ),
+        policy = {
+            target_name = target_name,
+            target_kind = target_kind,
+            restrict_to = restrict_to,
+            target_span = target_span,
+            dependencies = dep_policies
+        }
+    })
+
+
+private func resolve_test_target_spec(
+    manifest_file: SourceFile,
+    manifest: Manifest,
+    base_dir: Path,
+    display_base_dir: Path,
+    target: TestTargetSpec
+) -> Result[ResolvedManifestTest, (Option[SourceFile], Diagnostic)]:
+    var resolved_paths: List[Path] = []
+    var path_failure: Option[Diagnostic] = None
+
+    for raw_path in target.paths:
+        match resolve_relative(display_base_dir, raw_path, target.span):
+            Err(err):
+                path_failure = Some(err)
+                break
+            Ok(path):
+                resolved_paths = resolved_paths.append(path)
+
+    _: Void ?= match path_failure:
+        Some(err): Err((Some(manifest_file), err))
+        None: Ok(void)
+
+    context ?= build_load_context(
+        manifest_file,
+        manifest,
+        base_dir,
+        target.name,
+        TestTarget,
+        target.restrict_to,
+        target.span,
+        target.dependencies
+    )
+
+    Ok({ context = context, target_name = target.name, paths = resolved_paths })
+
+
+func resolve_manifest_program(
+    manifest_path: Path,
+    manifest_display: String,
+    program_name: String
+) -> Result[ResolvedManifestProgram, (Option[SourceFile], Diagnostic)]:
+    parsed ?= read_and_parse_manifest(manifest_path, manifest_display)
+    (manifest_file, manifest) = parsed
+
+    target ?= manifest.programs
+        .find(pure func(t: ProgramTargetSpec): t.name == program_name)
+        .to_result(
+            (
+                Some(manifest_file),
+                diagnostic(
+                    manifest_key_span_or(
+                        manifest_file.contents,
+                        "programs",
+                        None,
+                        manifest_span_at(0)
+                    ),
+                    "unknown program `${program_name}` in ${manifest_display}",
+                    "declare `[programs.${program_name}]` in ${manifest_display}"
+                )
+            )
+        )
+
+    base_dir = path_ops.parent(manifest_path)
+
+    entry_path ?= resolve_relative(base_dir, target.entry, target.span).map_err(
+        pure func(err: Diagnostic) -> (Option[SourceFile], Diagnostic): (Some(manifest_file), err)
+    )
+
+    context ?= build_load_context(
+        manifest_file,
+        manifest,
+        base_dir,
+        target.name,
+        ProgramTarget,
+        target.restrict_to,
+        target.span,
+        target.dependencies
+    )
+
+    Ok({ context = context, entry_path = entry_path, entry_display = target.entry })
+
+
+func resolve_manifest_test(
+    manifest_path: Path,
+    display_base_dir: Path,
+    manifest_display: String,
+    test_name: String
+) -> Result[ResolvedManifestTest, (Option[SourceFile], Diagnostic)]:
+    parsed ?= read_and_parse_manifest(manifest_path, manifest_display)
+    (manifest_file, manifest) = parsed
+
+    target ?= manifest.tests
+        .find(pure func(t: TestTargetSpec): t.name == test_name)
+        .to_result(
+            (
+                Some(manifest_file),
+                diagnostic(
+                    manifest_key_span_or(
+                        manifest_file.contents,
+                        "tests",
+                        None,
+                        manifest_span_at(0)
+                    ),
+                    "unknown test target `${test_name}` in ${manifest_display}",
+                    "declare `[tests.${test_name}]` in ${manifest_display}"
+                )
+            )
+        )
+
+    base_dir = path_ops.parent(manifest_path)
+    resolve_test_target_spec(manifest_file, manifest, base_dir, display_base_dir, target)
+
+
+func resolve_all_manifest_tests(
+    manifest_path: Path,
+    display_base_dir: Path,
+    manifest_display: String
+) -> Result[List[ResolvedManifestTest], (Option[SourceFile], Diagnostic)]:
+    parsed ?= read_and_parse_manifest(manifest_path, manifest_display)
+    (manifest_file, manifest) = parsed
+    base_dir = path_ops.parent(manifest_path)
+
+    var resolved: List[ResolvedManifestTest] = []
+    var failure: Option[(Option[SourceFile], Diagnostic)] = None
+
+    for target in manifest.tests:
+        match resolve_test_target_spec(manifest_file, manifest, base_dir, display_base_dir, target):
+            Ok(item):
+                resolved = resolved.append(item)
+            Err(err):
+                failure = Some(err)
+                break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(resolved)

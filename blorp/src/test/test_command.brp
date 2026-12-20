@@ -13,7 +13,7 @@ import:
     files/entry: entry_kind
     files/read: ReadError(NotFound), read_text
     files/write: write_text
-    path: Path, parent, to_path
+    path: Path, is_within, parent, to_path
     sha256: Sha256Digest, sha256
     terminal: RunExit
     ../common/analysis/assemble: ListedTest, listed_tests
@@ -22,12 +22,17 @@ import:
         LoadedProgram,
         PackagesSource,
         chosen_sources,
-        load_test_program
+        load_manifest_test_directory,
+        load_test_program,
+        resolve_all_manifest_tests_at,
+        resolve_manifest_test_at
+    ../common/analysis/load/manifest: MANIFEST_FILENAME, ResolvedManifestTest
     ../common/cli/source_walk:
+        CURRENT_DIRECTORY,
         SourceWalk,
         normalized_paths,
         report_unreadable,
-        walk_roots,
+        validate_exclusions,
         walk_sources
     ../common/cli/usage:
         EXIT_PATH,
@@ -64,9 +69,19 @@ import:
         summary
 
 
--- `roots` and `excluded` are normalized; `roots` is never empty.
+union TestSelection:
+    -- Explicit PATH ... arguments (always non-empty), normalized: raw walk.
+    PathSelection(List[Path])
+    -- Neither PATH nor --target: runs all `[tests.*]` from ./blorp.toml when
+    -- present, otherwise walks the current directory.
+    DefaultSelection
+    -- `--target NAME`: runs `[tests.NAME]` from ./blorp.toml.
+    ManifestTargetSelection(String)
+
+
+-- `excluded` and any explicit path roots are normalized.
 record TestRequest {
-    roots: List[Path],
+    selection: TestSelection,
     excluded: List[Path],
     -- What a test's file and description must contain for the test to be selected.
     filter: Option[String],
@@ -85,10 +100,14 @@ record TestRequest {
 
 TEST_HELP: String =
     |usage: blorp test [OPTION ...] [PATH ...]
+    |       blorp test --target NAME [OPTION ...]
     |
     |Runs the tests of .test.brp files. Each PATH is a file or a directory, which is
-    |searched recursively; with no PATH it searches the current directory. While
-    |searching, names that begin with a dot and symbolic links are skipped.
+    |searched recursively. With --target NAME, runs `[tests.NAME]` from ./blorp.toml
+    |with its declared paths, dependencies and `restrict_to` ceiling. With no PATH
+    |and no --target, runs every `[tests.*]` target in ./blorp.toml if present, or
+    |searches the current directory otherwise. While searching, names that begin
+    |with a dot and symbolic links are skipped.
     |
     |The test files of one directory and the modules they import become one program,
     |which runs on this terminal. It is kept in .blorp-cache, in the current directory,
@@ -101,6 +120,7 @@ TEST_HELP: String =
     |after it in that directory do not run. The processes that a test started go on.
     |
     |options:
+    |  --target NAME             run `[tests.NAME]` declared in ./blorp.toml
     |  --filter TEXT             run only the tests whose FILE "DESCRIPTION" contains TEXT,
     |                            in the same case, or the one whose --list line is TEXT
     |  --list                    list the tests as FILE:LINE:COLUMN "DESCRIPTION" and
@@ -128,6 +148,7 @@ TEST_HELP: String =
 private record TestOptions {
     launch: LaunchOptions,
     paths: List[String],
+    target: Option[String],
     excluded: List[String],
     filter: Option[String],
     list_only: Bool,
@@ -172,6 +193,12 @@ private pure func read_test_options(
     match following:
         []:
             Ok({ options | launch = launch })
+        ["--target", ...later]:
+            single_option_value("--target", "NAME", options.target, later).and_then(
+                pure func(name: String): later
+                    .drop(1)
+                    .read_test_options({ options | launch = launch, target = Some(name) })
+            )
         ["--exclude", ...later]:
             option_value("--exclude", "PATH", later).and_then(
                 pure func(path: String): later
@@ -224,6 +251,7 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
     options ?= words.read_test_options({
         launch = NO_LAUNCH_OPTIONS,
         paths = [],
+        target = None,
         excluded = [],
         filter = None,
         list_only = False,
@@ -232,13 +260,31 @@ pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
         keeps_programs = True
     })
 
-    roots ?= options.paths.walk_roots()
+    selection: TestSelection ?= match options.target:
+        Some(name):
+            if options.paths.is_empty():
+                Ok(ManifestTargetSelection(name))
+            else:
+                Err(
+                    error_message(
+                        "cannot combine `--target ${name}` with positional test paths",
+                        "pass either `--target ${name}` to use paths from blorp.toml, or explicit PATH arguments"
+                    )
+                )
+        None:
+            if options.paths.is_empty():
+                Ok(DefaultSelection)
+            else:
+                options.paths
+                    .normalized_paths()
+                    .map(pure func(roots: List[Path]): PathSelection(roots))
+
     excluded ?= options.excluded.normalized_paths()
     launch = options.launch
     (library, packages) = chosen_sources(launch.library_root, launch.packages_root)
 
     Ok({
-        roots = roots,
+        selection = selection,
         excluded = excluded,
         filter = options.filter,
         list_only = options.list_only,
@@ -318,10 +364,11 @@ private CACHE_DIRECTORY: String = ".blorp-cache"
 private CACHE_IGNORE: String = "*\n"
 
 
--- Where the program of `directory` is kept: under a digest of its path, which may be
--- long or hold `..`. None when the cache cannot be made, or kept out of git, so that
+-- Where the program of `directory` is kept: under a digest of its path (scoped
+-- by manifest target name when running a `[tests.*]` target), which may be long
+-- or hold `..`. None when the cache cannot be made, or kept out of git, so that
 -- the program is linked in a temporary directory instead.
-private func kept_in(directory: Path) -> Option[Keeping]:
+private func kept_in(directory: Path, target_name: Option[String]) -> Option[Keeping]:
     cache ?= CACHE_DIRECTORY
         .to_path()
         .to_option()
@@ -346,7 +393,11 @@ private func kept_in(directory: Path) -> Option[Keeping]:
                 .write_text(CACHE_IGNORE)
                 .to_option()
 
-    directory_digest = "${directory}"
+    cache_key = match target_name:
+        Some(name): "target:${name}:${directory}"
+        None: "raw:${directory}"
+
+    directory_digest = cache_key
         .to_bytes()
         .sha256()
 
@@ -363,7 +414,8 @@ private func run_directory(
     request: TestRequest,
     tests: DirectoryTests,
     program: LoadedProgram,
-    selected: List[ListedTest]
+    selected: List[ListedTest],
+    target_name: Option[String]
 ) -> (RunOutcome, TestCounts):
     shown = if request.verbose:
         "verbose"
@@ -375,7 +427,7 @@ private func run_directory(
         None: []
 
     keeping = if request.keeps_programs:
-        tests.directory.kept_in()
+        tests.directory.kept_in(target_name)
     else:
         None
 
@@ -422,11 +474,11 @@ private func run_directory(
 
 -- Flushed, so that when both streams go to one file, the errors of the next directory
 -- come after it.
-private func show_directory(directory: Path, counts: TestCounts) -> Void:
+private func show_directory(label: String, counts: TestCounts) -> Void:
     if counts.uncompiled > 0:
-        print("${directory}: did not compile, so its tests did not run")
+        print("${label}: did not compile, so its tests did not run")
     else:
-        print("${directory}: ${counts.summary()}")
+        print("${label}: ${counts.summary()}")
 
     flush()
 
@@ -434,9 +486,25 @@ private func show_directory(directory: Path, counts: TestCounts) -> Void:
 -- None when the filter selects none of the directory's tests.
 private func test_directory(
     request: TestRequest,
-    tests: DirectoryTests
+    tests: DirectoryTests,
+    manifest_test: Option[ResolvedManifestTest]
 ) -> Option[(RunOutcome, TestCounts)]:
-    match tests.first.load_test_program(tests.later, request.library, request.packages):
+    loaded = match manifest_test:
+        Some(resolved):
+            tests.first.load_manifest_test_directory(
+                tests.later,
+                resolved.context,
+                request.library,
+                request.packages
+            )
+        None:
+            tests.first.load_test_program(tests.later, request.library, request.packages)
+
+    target_name: Option[String] = manifest_test.map(
+        pure func(resolved: ResolvedManifestTest): resolved.target_name
+    )
+
+    match loaded:
         Err(failure):
             Some((ExitWith(failure.report_load_failure()), UNCOMPILED))
         Ok(program):
@@ -456,18 +524,22 @@ private func test_directory(
 
                 Some((ExitWith(0), NO_COUNTS))
             else:
-                Some(request.run_directory(tests, program, selected))
+                Some(request.run_directory(tests, program, selected, target_name))
 
 
-private pure func nothing_selected(request: TestRequest, walk: SourceWalk) -> String:
-    match (walk.files, request.filter):
-        ([_, ..._], Some(text)):
+private pure func nothing_selected(
+    request: TestRequest,
+    roots: List[Path],
+    had_files: Bool
+) -> String:
+    match (had_files, request.filter):
+        (True, Some(text)):
             error_message(
                 "no test matches `${text}`",
                 "list the tests with blorp test --list, and give part of a file name or description, in the same case"
             )
         _:
-            searched = request.roots.map(pure func(root) -> String: "${root}")
+            searched = roots.map(pure func(root) -> String: "${root}")
 
             error_message(
                 "found no test files in ${searched.join(", ")}",
@@ -475,50 +547,208 @@ private pure func nothing_selected(request: TestRequest, walk: SourceWalk) -> St
             )
 
 
--- Every directory is tested, whatever happens to the others. The status is the most
--- severe one any of them had.
-func test_request(request: TestRequest) -> Int:
-    match request.roots.walk_sources(request.excluded, is_test_file):
+private record WalkOutcome {
+    status: Int,
+    selected: Bool,
+    had_files: Bool,
+    stopped: Bool,
+    total: TestCounts
+}
+
+
+private func run_single_walk(
+    request: TestRequest,
+    roots: List[Path],
+    excluded: List[Path],
+    manifest_test: Option[ResolvedManifestTest],
+    always_show_directories: Bool
+) -> Result[WalkOutcome, String]:
+    walk ?= roots.walk_sources(excluded, is_test_file)
+    var status: Int = walk.report_unreadable()
+    var selected: Bool = False
+    var stopped: Bool = False
+    var total: TestCounts = NO_COUNTS
+
+    directories = walk.files.by_directory()
+
+    shows_directories = always_show_directories
+        .or(directories.length() > 1)
+        .and(request.list_only.not())
+
+    for tests in directories:
+        match request.test_directory(tests, manifest_test):
+            None:
+                void
+            Some((outcome, counts)):
+                selected = True
+                status = status.max(outcome.command_status())
+                total = total.plus(counts)
+
+                match outcome:
+                    ExitWith(_):
+                        if shows_directories:
+                            label = match manifest_test:
+                                Some(resolved):
+                                    if always_show_directories:
+                                        "[${resolved.target_name}] ${tests.directory}"
+                                    else:
+                                        "${tests.directory}"
+                                None:
+                                    "${tests.directory}"
+
+                            label.show_directory(counts)
+                    StopWith(_) | Interrupted:
+                        stopped = True
+                        break
+
+    Ok({
+        status = status,
+        selected = selected,
+        had_files = walk.files
+            .is_empty()
+            .not(),
+        stopped = stopped,
+        total = total
+    })
+
+
+private func run_walk_group(
+    request: TestRequest,
+    roots: List[Path],
+    manifest_test: Option[ResolvedManifestTest]
+) -> Int:
+    match request.run_single_walk(roots, request.excluded, manifest_test, False):
         Err(usage):
             print_error(usage)
             EXIT_USAGE
-        Ok(walk):
-            var status: Int = walk.report_unreadable()
-            var selected: Bool = False
-            var stopped: Bool = False
-            var total: TestCounts = NO_COUNTS
-
-            directories = walk.files.by_directory()
-
-            -- The total says all there is to say of a single directory.
-            shows_directories = (directories.length() > 1).and(request.list_only.not())
-
-            for tests in directories:
-                match request.test_directory(tests):
-                    None:
-                        void
-                    Some((outcome, counts)):
-                        selected = True
-                        status = status.max(outcome.command_status())
-                        total = total.plus(counts)
-
-                        match outcome:
-                            ExitWith(_):
-                                if shows_directories:
-                                    tests.directory.show_directory(counts)
-                            StopWith(_) | Interrupted:
-                                stopped = True
-                                break
-
+        Ok(result):
             if (
-                selected
-                    .and(stopped.not())
+                result.selected
+                    .and(result.stopped.not())
                     .and(request.list_only.not())
             ):
-                print("total: ${total.summary()}")
+                print("total: ${result.total.summary()}")
 
-            if selected.or(status != 0):
-                status
+            if result.selected.or(result.status != 0):
+                result.status
             else:
-                print_error(request.nothing_selected(walk))
+                print_error(request.nothing_selected(roots, result.had_files))
                 EXIT_REJECTED
+
+
+private func run_manifest_targets(request: TestRequest, targets: List[ResolvedManifestTest]) -> Int:
+    match targets:
+        [single]:
+            request.run_walk_group(single.paths, Some(single))
+        _:
+            var all_roots: List[Path] = []
+
+            for target in targets:
+                all_roots = all_roots.concat(target.paths)
+
+            match validate_exclusions(all_roots, request.excluded):
+                Err(usage):
+                    print_error(usage)
+                    EXIT_USAGE
+                Ok(_):
+                    var status: Int = 0
+                    var selected: Bool = False
+                    var had_files: Bool = False
+                    var stopped: Bool = False
+                    var total: TestCounts = NO_COUNTS
+
+                    for target in targets:
+                        target_excluded = request.excluded.filter(
+                            pure func(ex: Path): target.paths.any(
+                                pure func(root: Path): ex.is_within(root)
+                            )
+                        )
+
+                        match request.run_single_walk(
+                            target.paths,
+                            target_excluded,
+                            Some(target),
+                            True
+                        ):
+                            Err(usage):
+                                print_error(usage)
+                                status = status.max(EXIT_USAGE)
+                                stopped = True
+                                break
+                            Ok(result):
+                                status = status.max(result.status)
+                                selected = selected.or(result.selected)
+                                had_files = had_files.or(result.had_files)
+                                total = total.plus(result.total)
+
+                                if (
+                                    result.had_files
+                                        .not()
+                                        .and(result.status == 0)
+                                        .and(request.filter.is_none())
+                                ):
+                                    print_error(request.nothing_selected(target.paths, False))
+                                    status = status.max(EXIT_REJECTED)
+
+                                if result.stopped:
+                                    stopped = True
+                                    break
+
+                    if (
+                        selected
+                            .and(stopped.not())
+                            .and(request.list_only.not())
+                    ):
+                        print("total: ${total.summary()}")
+
+                    if selected.or(status != 0):
+                        status
+                    else:
+                        print_error(request.nothing_selected(all_roots, had_files))
+                        EXIT_REJECTED
+
+
+private func run_default_selection(request: TestRequest) -> Int:
+    default_roots: List[Path] = match CURRENT_DIRECTORY.to_path():
+        Ok(path): [path]
+        Err(_): []
+
+    match MANIFEST_FILENAME.to_path():
+        Err(_):
+            request.run_walk_group(default_roots, None)
+        Ok(manifest_path):
+            match manifest_path.entry_kind():
+                Ok(None):
+                    request.run_walk_group(default_roots, None)
+                Err(error):
+                    print_error(
+                        error_message(
+                            "could not inspect ${MANIFEST_FILENAME}: ${error}",
+                            "make ${MANIFEST_FILENAME} readable or pass explicit PATH arguments"
+                        )
+                    )
+
+                    EXIT_PATH
+                Ok(Some(_)):
+                    match resolve_all_manifest_tests_at(MANIFEST_FILENAME):
+                        Err(failure):
+                            failure.report_load_failure()
+                        Ok(targets):
+                            if targets.is_empty():
+                                request.run_walk_group(default_roots, None)
+                            else:
+                                request.run_manifest_targets(targets)
+
+
+-- Every directory is tested, whatever happens to the others. The status is the most
+-- severe one any of them had.
+func test_request(request: TestRequest) -> Int:
+    match request.selection:
+        PathSelection(roots):
+            request.run_walk_group(roots, None)
+        DefaultSelection:
+            request.run_default_selection()
+        ManifestTargetSelection(name):
+            match resolve_manifest_test_at(MANIFEST_FILENAME, name):
+                Err(failure): failure.report_load_failure()
+                Ok(resolved): request.run_walk_group(resolved.paths, Some(resolved))

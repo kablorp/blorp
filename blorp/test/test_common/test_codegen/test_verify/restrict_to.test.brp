@@ -1,0 +1,513 @@
+---
+Tests for defense-in-depth coarse `restrict_to` verification in
+`verify_with_policy`, synthesized `_test_runner.report_event` exemption, and
+mock-stack-aware reachability (concrete, generic, trait mocks, and escaped
+closures).
+---
+import:
+    bool: and
+    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_test_program_with_sources
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify_with_policy
+    ../../../../src/common/syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Console, FileRead),
+        single_permission
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ./native_call_inputs: owned_program
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private func owned_test_with_reporter(
+    path: String,
+    source: String
+) -> Result[(own.OwnershipProgram, Option[specialized.FunctionInstanceId]), String]:
+    allow FileRead, Environment:
+        match load_test_program_with_sources(path, [], LibraryDirectory(LIBRARY_ROOT), NoPackages, [
+            { path = path, contents = source }
+        ]):
+            Err(LoadingFailed(failure)):
+                Err(
+                    (
+                        "load: "
+                        + failure.sources.render_diagnostics(
+                            failure.diagnostic.singleton_diagnostic()
+                        )
+                    )
+                )
+            Err(_):
+                Err("source load failure")
+            Ok(loaded):
+                match check(loaded.program):
+                    Err(failure):
+                        Err("check: " + loaded.sources.render_diagnostics(render_failure(failure)))
+                    Ok(checked):
+                        match specialized.specialize(checked):
+                            Err(diag):
+                                Err("specialize: " + diag.message)
+                            Ok(concrete):
+                                reporter: Option[specialized.FunctionInstanceId] = parsed_contents(
+                                    loaded.program
+                                ).test_harness_reporter.and_then(
+                                    pure func(id) -> Option[specialized.FunctionInstanceId]:
+                                        specialized.specialized_function_instance(concrete, id)
+                                )
+
+                                match lower(concrete):
+                                    Err(diag):
+                                        Err("lower: " + diag.message)
+                                    Ok(lowered):
+                                        match own.own(lowered):
+                                            Err(diag): Err("own: " + diag.message)
+                                            Ok(owned): Ok((owned, reporter))
+
+
+test "verify rejects reachable runtime ops outside restrict_to and accepts allowed ops":
+    allow FileRead, Environment:
+        source =
+            |import:
+            |    console/output: print
+            |
+            |func main() -> Int:
+            |    allow Console:
+            |        print("hi")
+            |    0
+            |
+
+        match owned_program("blorp/build/verify_restrict/main.brp", source, own.InferredLabels):
+            None:
+                assert False, "failed to build owned program"
+            Some(program):
+                match verify_with_policy(program, Some(EMPTY_PERMISSIONS), None):
+                    Ok(_):
+                        assert False, "expected rejection under EMPTY_PERMISSIONS"
+                    Err(diag):
+                        assert diag.message.contains(
+                            "reachable runtime operation requires permission(s) [Console] outside manifest restrict_to ceiling"
+                        )
+
+                match verify_with_policy(program, Some(single_permission(FileRead)), None):
+                    Ok(_): assert False, "expected rejection under FileRead"
+                    Err(diag): assert diag.message.contains("[Console]")
+
+                assert verify_with_policy(program, Some(single_permission(Console)), None).is_ok()
+
+
+test "verify exempts synthesized test harness reporter while still checking user tests":
+    pure_test_source =
+        |pure test "adds":
+        |    assert 1 + 1 == 2
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/pure_ok.test.brp",
+        pure_test_source
+    ):
+        Err(msg):
+            assert False, "failed to build pure test program: ${msg}"
+        Ok((owned, reporter)):
+            assert reporter.is_some()
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), None):
+                Ok(_): assert False, "expected rejection when harness reporter is not exempted"
+                Err(diag): assert diag.message.contains("outside manifest restrict_to ceiling")
+
+    effect_test_source =
+        |import:
+        |    console/output: print
+        |
+        |test "prints":
+        |    allow Console:
+        |        print("hi")
+        |    assert True
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/effect.test.brp",
+        effect_test_source
+    ):
+        Err(msg):
+            assert False, "failed to build effect test program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_):
+                    assert False, "expected rejection of user Console print under EMPTY_PERMISSIONS"
+                Err(diag):
+                    assert diag.message.contains("[Console]")
+
+            assert verify_with_policy(owned, Some(single_permission(Console)), reporter).is_ok()
+
+
+test "verify skips mocked concrete, generic, and trait targets while checking escaped closures":
+    mocked_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |func emit_generic(x: t) -> t:
+        |    allow Console:
+        |        print("g")
+        |    x
+        |
+        |trait Greeter:
+        |    func greet(self: Self) -> Int
+        |
+        |record Bot {
+        |    id: Int
+        |}
+        |
+        |implements Greeter for Bot:
+        |    func greet(self: Self) -> Int:
+        |        allow Console:
+        |            print("bot")
+        |        self.id
+        |
+        |test "mocked concrete, generic, and trait calls pass EMPTY_PERMISSIONS":
+        |    bot: Bot = { id = 9 }
+        |
+        |    got = mock emit_log = pure func(_: String) -> Int: 7, emit_generic[Int] = pure func(v: Int) -> Int: v + 1, greet[Bot] = pure func(_: Bot) -> Int: 3:
+        |        emit_log("hi") + emit_generic(10) + bot.greet()
+        |
+        |    assert got == 21
+        |
+
+    match owned_test_with_reporter("blorp/build/verify_restrict/mock_all.test.brp", mocked_source):
+        Err(msg):
+            assert False, "failed to build mocked test program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+    escaped_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |test func build_cb() -> () -> Int:
+        |    mock emit_log = pure func(_: String) -> Int: 7:
+        |        func() -> Int: emit_log("escaped")
+        |
+        |test "escaped closure from mock block is still checked":
+        |    cb = build_cb()
+        |    allow Console:
+        |        assert cb() == 7
+        |
+
+    match owned_test_with_reporter("blorp/build/verify_restrict/escaped.test.brp", escaped_source):
+        Err(msg):
+            assert False, "failed to build escaped closure test program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of escaped closure under EMPTY_PERMISSIONS"
+                Err(diag): assert diag.message.contains("[Console]")
+
+
+test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HOFs, and uninvoked callables":
+    -- (a) Mocked DirectCallback (`concurrently().map`) and DirectBody (`simulate`)
+    direct_mocked_source =
+        |import:
+        |    console/output: print
+        |    concurrent_list: concurrently, map
+        |    first: simulate
+        |
+        |func emit_step(x: Int) -> Int:
+        |    allow Console:
+        |        print("step")
+        |    x + 1
+        |
+        |func emit_sim() -> Int:
+        |    allow Console:
+        |        print("sim")
+        |    42
+        |
+        |test "mocked DirectCallback and DirectBody pass EMPTY_PERMISSIONS":
+        |    got = mock emit_step = pure func(x: Int) -> Int: x * 2, emit_sim = pure func() -> Int: 9:
+        |        ys = [1, 2].concurrently(2).map(emit_step)
+        |        ys.length() + simulate(0, emit_sim)
+        |
+        |    assert got == 11
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/direct_mocked.test.brp",
+        direct_mocked_source
+    ):
+        Err(msg):
+            assert False, "failed to build direct_mocked program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+    -- (b) Non-escaping local closure, nested captured closure, and callable arg to mocked HOF
+    local_and_hof_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |func run_with(cb: () -> Int) -> Int:
+        |    cb()
+        |
+        |test "non-escaping local closures and mocked HOF callable args pass EMPTY_PERMISSIONS":
+        |    got = mock emit_log = pure func(_: String) -> Int: 5:
+        |        inner = func() -> Int: emit_log("inner")
+        |        outer = func() -> Int: inner() + emit_log("outer")
+        |        outer()
+        |
+        |    ignored = mock run_with = pure func(_: () -> Int) -> Int: 99:
+        |        run_with(func() -> Int: emit_log("never runs"))
+        |
+        |    assert got + ignored == 109
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/local_hof.test.brp",
+        local_and_hof_source
+    ):
+        Err(msg):
+            assert False, "failed to build local_hof program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+    -- (b2) Closure escaping PopMocks in the same function is still rejected when invoked outside mock
+    inline_escape_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |test "closure escaping PopMocks and invoked outside mock is rejected":
+        |    cb = mock emit_log = pure func(_: String) -> Int: 5:
+        |        func() -> Int: emit_log("escaped-inline")
+        |
+        |    allow Console:
+        |        assert cb() == 1
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/inline_escape.test.brp",
+        inline_escape_source
+    ):
+        Err(msg):
+            assert False, "failed to build inline_escape program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of inline escaped closure"
+                Err(diag): assert diag.message.contains("[Console]")
+
+    -- (c) Uninvoked impure callable constant and uninvoked local callable pass EMPTY_PERMISSIONS
+    uninvoked_source =
+        |import:
+        |    console/output: print
+        |
+        |private PRINTER: (String) -> Void = print
+        |
+        |test "uninvoked callable constant and local callable pass EMPTY_PERMISSIONS":
+        |    unused: () -> Void = func() -> Void: print("never")
+        |    assert 1 + 1 == 2
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/uninvoked.test.brp",
+        uninvoked_source
+    ):
+        Err(msg):
+            assert False, "failed to build uninvoked program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+    -- (c2) Invoked callable constant is rejected under EMPTY_PERMISSIONS and accepted under mock print
+    invoked_const_source =
+        |import:
+        |    console/output: print
+        |
+        |private PRINTER: (String) -> Void = print
+        |
+        |test "invoked callable constant is checked":
+        |    allow Console:
+        |        PRINTER("boom")
+        |    assert True
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/invoked_const.test.brp",
+        invoked_const_source
+    ):
+        Err(msg):
+            assert False, "failed to build invoked_const program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of invoked PRINTER constant"
+                Err(diag): assert diag.message.contains("[Console]")
+
+    mocked_const_source =
+        |import:
+        |    console/output: print
+        |
+        |private PRINTER: (String) -> Void = print
+        |
+        |test "invoked callable constant passes when target is mocked":
+        |    mock print = pure func(_: String) -> Void: void:
+        |        PRINTER("silenced")
+        |    assert True
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/mocked_const.test.brp",
+        mocked_const_source
+    ):
+        Err(msg):
+            assert False, "failed to build mocked_const program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+
+test "verify propagates callables through InvokeCallable/simulate past PopMocks without tainting non-callable returns":
+    -- (1) InvokeCallableDefinition escapes past PopMocks: id_fn(f) and outer() -> inner
+    invoke_escape_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |test "callable returned from InvokeCallableDefinition past PopMocks is rejected":
+        |    cb = mock emit_log = pure func(_: String) -> Int: 5:
+        |        id_fn: (() -> Int) -> (() -> Int) = pure func(f: () -> Int) -> () -> Int: f
+        |        id_fn(func() -> Int: emit_log("id-escaped"))
+        |
+        |    allow Console:
+        |        assert cb() == 1
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/invoke_escape.test.brp",
+        invoke_escape_source
+    ):
+        Err(msg):
+            assert False, "failed to build invoke_escape program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of InvokeCallable PopMocks escape"
+                Err(diag): assert diag.message.contains("[Console]")
+
+    captured_invoke_escape_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |test "captured inner callable returned from outer() past PopMocks is rejected":
+        |    cb = mock emit_log = pure func(_: String) -> Int: 5:
+        |        inner = func() -> Int: emit_log("cap-escaped")
+        |        outer = pure func() -> () -> Int: inner
+        |        outer()
+        |
+        |    allow Console:
+        |        assert cb() == 1
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/cap_invoke_escape.test.brp",
+        captured_invoke_escape_source
+    ):
+        Err(msg):
+            assert False, "failed to build cap_invoke_escape program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of captured InvokeCallable PopMocks escape"
+                Err(diag): assert diag.message.contains("[Console]")
+
+    -- (2) SimulateBody escapes past PopMocks
+    sim_escape_source =
+        |import:
+        |    console/output: print
+        |    first: simulate
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |test "callable returned from simulate past PopMocks is rejected":
+        |    cb = mock emit_log = pure func(_: String) -> Int: 5:
+        |        inner = func() -> Int: emit_log("sim-escaped")
+        |        simulate(0, func() -> () -> Int: inner)
+        |
+        |    allow Console:
+        |        assert cb() == 1
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/sim_escape.test.brp",
+        sim_escape_source
+    ):
+        Err(msg):
+            assert False, "failed to build sim_escape program: ${msg}"
+        Ok((owned, reporter)):
+            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+                Ok(_): assert False, "expected rejection of simulate PopMocks escape"
+                Err(diag): assert diag.message.contains("[Console]")
+
+    -- (3) Non-callable Int return from unmocked HOF inside mock must NOT be tainted after PopMocks
+    untainted_int_source =
+        |import:
+        |    console/output: print
+        |
+        |func emit_log(msg: String) -> Int:
+        |    allow Console:
+        |        print(msg)
+        |    1
+        |
+        |func run_with(cb: () -> Int) -> Int:
+        |    cb()
+        |
+        |pure func consume_int(x: Int) -> Int:
+        |    x + 1
+        |
+        |test "Int return from unmocked HOF inside mock is not tainted after PopMocks":
+        |    got: Int = mock emit_log = pure func(_: String) -> Int: 5:
+        |        f: () -> Int = func() -> Int: emit_log("scoped")
+        |        run_with(f)
+        |
+        |    assert consume_int(got) == 6
+        |
+
+    match owned_test_with_reporter(
+        "blorp/build/verify_restrict/untainted_int.test.brp",
+        untainted_int_source
+    ):
+        Err(msg):
+            assert False, "failed to build untainted_int program: ${msg}"
+        Ok((owned, reporter)):
+            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()

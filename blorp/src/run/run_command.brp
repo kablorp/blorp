@@ -5,8 +5,13 @@ program, link it and run it on this terminal.
 import:
     path: Path
     terminal: INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled)
-    ../common/analysis/load/load: LibrarySource, PackagesSource, chosen_sources, load_program
-    ../common/cli/usage: error_message, source_argument, unknown_option
+    ../common/analysis/load/load:
+        LibrarySource,
+        PackagesSource,
+        chosen_sources,
+        load_manifest_program,
+        load_program
+    ../common/cli/usage: error_message, option_value, source_argument, unknown_option
     ../common/launch/launch:
         CommandFailure,
         KILL_SIGNAL,
@@ -19,9 +24,14 @@ import:
         signal_status
 
 
--- `input` is a .brp path and `arguments` go to the program as written.
+union RunTarget:
+    SourceFileTarget(String)
+    ManifestProgramTarget(String)
+
+
+-- `target` is a .brp path or manifest program name; `arguments` go to the program as written.
 record RunRequest {
-    input: String,
+    target: RunTarget,
     arguments: List[String],
     c_compiler: Option[Path],
     library: LibrarySource,
@@ -39,13 +49,16 @@ union RunCommand:
 
 RUN_HELP: String =
     |usage: blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] INPUT.brp [ARGUMENT ...]
+    |       blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] --program NAME [ARGUMENT ...]
     |
-    |Compiles INPUT.brp and the modules it imports, links the C with the C compiler
-    |at -O0 (or -O2 with --release) in a temporary directory, runs the program on
-    |this terminal and removes the directory. The program's exit status is blorp's.
-    |Every word after INPUT.brp goes to the program as written, including --help.
+    |Compiles INPUT.brp (or `[programs.NAME]` from blorp.toml) and the modules it
+    |imports, links the C with the C compiler at -O0 (or -O2 with --release) in a
+    |temporary directory, runs the program on this terminal and removes the
+    |directory. The program's exit status is blorp's. Every word after INPUT.brp
+    |or --program NAME goes to the program as written, including --help.
     |
-    |options, before INPUT.brp:
+    |options, before INPUT.brp or --program NAME:
+    |  --program NAME            run `[programs.NAME]` declared in blorp.toml
     |  --cc PATH                 the C compiler to link with (default: cc on PATH)
     |  --release                 elide debug.log calls and link at -O2
     |  --library-root DIRECTORY  use this standard library directory instead of the one
@@ -60,13 +73,13 @@ RUN_HELP: String =
 
 
 private MISSING_INPUT: String = error_message(
-    "blorp run needs an input file",
-    "run blorp run INPUT.brp, or blorp help run; options go before the input"
+    "blorp run needs an input file or `--program NAME`",
+    "run blorp run INPUT.brp, blorp run --program NAME, or blorp help run; options go before the input"
 )
 
 
--- The first word that is not an option is the input, and the words after it are
--- the program's, so none of them is read here.
+-- The first word that is not an option is the input (or `--program NAME`), and
+-- the words after it are the program's, so none of them is read here.
 pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
     read ?= words.read_launch_options(NO_LAUNCH_OPTIONS)
     (options, following) = read
@@ -79,6 +92,17 @@ pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
             Ok(ShowHelp)
         ["--help", ..._]:
             Ok(ShowHelp)
+        ["--program", ...rest]:
+            option_value("--program", "NAME", rest).map(
+                pure func(name: String): Start({
+                    target = ManifestProgramTarget(name),
+                    arguments = rest.drop(1),
+                    c_compiler = options.c_compiler,
+                    library = library,
+                    packages = packages,
+                    release = options.release
+                })
+            )
         [word, ...arguments]:
             if word.starts_with("-"):
                 Err(unknown_option(word, "run"))
@@ -87,7 +111,7 @@ pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
                     .source_argument()
                     .map(
                         pure func(input: String): Start({
-                            input = input,
+                            target = SourceFileTarget(input),
                             arguments = arguments,
                             c_compiler = options.c_compiler,
                             library = library,
@@ -114,7 +138,11 @@ pure func run_status(exit: RunExit) -> RunOutcome:
 
 
 func run_request(request: RunRequest) -> Int:
-    match request.input.load_program(request.library, request.packages):
+    loaded = match request.target:
+        SourceFileTarget(input): input.load_program(request.library, request.packages)
+        ManifestProgramTarget(name): name.load_manifest_program(request.library, request.packages)
+
+    match loaded:
         Err(failure):
             failure.report_load_failure()
         Ok(program):

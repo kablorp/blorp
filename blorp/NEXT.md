@@ -744,24 +744,22 @@ done.
   - **Next:** none planned. L6, hosted CI on GitLab or GitHub, waits
     until it is wanted.
 
-- **Third-party dependencies, manifests, finer-grained permissions, and test
-  mocking:** [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
-  - **Status:** drafted on 2026-12-13 (revision 2, after soundness and
-    ergonomics/parser reviews), awaiting Keith's sign-off on D1 to D3 before
-    L1. Unifies:
-    - `blorp.toml` (parsed via `standard_library/toml.brp`, SHA-256 via
-      `sha256.brp`) with top-level content-addressed `[dependencies]`
-      (supporting aliased multi-version coexistence), per-program `restrict_to`
-      ceilings, deny-by-default per-dependency grants, `DependencyModule` trust
-      tier, and coarse `verify.brp` defense-in-depth;
-    - compact 16-byte bitwise `CapabilitySet` and flat stdlib/package gateways
-      (`check_permission` / `deny =` / `mockable_gateway`) for static narrowing
-      (`allow Network(http.send):`, `disallow Network(tcp.with_connection):`)
-      and runtime `pure (...) -> Bool` checks (`allow Network(http.send(check)):`)
-      returning `Err(PermissionDenied)` on `False`;
-    - test-only stateless `mock` on value-returning gateways (`--test` /
-      `--test-suite` only), executing after production `allow` checks with zero
-      code emitted in application binaries.
+- **Third-party dependencies, manifests, and finer-grained permissions:**
+  [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
+  - **Status:** revision 6 (2026-12-19, aligned with `main` `52cc2d1a0`).
+    **L1** (`blorp.toml` manifests, SHA-256 verification, `DependencyModule`
+    trust tier, `blorp compile/run --program`, `blorp test [--target]` with
+    `[tests.*]` `paths = [...]`, constant and Pass-2 dependency ceiling checks,
+    synthesized `_test_runner` reporter exemption, and mock-/callable-flow-aware
+    `verify_with_policy`) implemented, reviewed, and measured on
+    `feat/manifest-permissions-l1-main` (+3,821 net prod lines, +2,609 net test
+    lines; fixed-input +0.0000% allocs / +0.0142% insns, stage-2 +0.0000%
+    allocs / -0.0158% insns, identical C).
+  - **Next:** land **L1**, then re-port **L2** (`CapabilitySet`, narrowing
+    `allow`, standalone coarse-only `disallow`, flat gateways, and `ActiveMock`
+    integration), followed by **L3** seed rotation, **L4** stdlib gateway
+    annotations (with internal `network/_dns` and `network/_tcp` helpers), and
+    **L5** runtime predicate guards.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

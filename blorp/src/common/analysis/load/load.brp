@@ -3,7 +3,7 @@ import:
     environment: get_current_directory, CurrentDirectoryError
     files/entry: EntryKind(File, Directory), entry_kind
     files/read: ReadError, read_text
-    path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, is_within, to_path
+    path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, is_within, parent, to_path
     uint8: to_int
     -- The one import that leaves src/: the module is generated into the build
     -- directory by Make and never tracked, so a library edit shows once in a diff.
@@ -29,6 +29,8 @@ import:
             InternalLibraryModule,
             PackageModule,
             InternalPackageModule,
+            DependencyModule,
+            InternalDependencyModule,
             FoundationTypesModule,
             FoundationPreludeModule,
             FoundationMethodsModule
@@ -39,6 +41,7 @@ import:
         FOUNDATION_PRELUDE_MODULE_ID,
         FOUNDATION_METHODS_MODULE_ID,
         FOUNDATION_TYPES_MODULE_ID,
+        is_dependency_module,
         is_package_module,
         is_standard_library,
         is_test_file,
@@ -63,7 +66,19 @@ import:
         append_tests,
         designate_first_home,
         designate_homes,
+        designate_manifest_policy,
         holds_test_code
+    ./manifest:
+        DeclaredDependency,
+        DependencyRoot,
+        MANIFEST_FILENAME,
+        ManifestLoadContext,
+        ResolvedManifestProgram,
+        ResolvedManifestTest,
+        directory_prefix,
+        resolve_all_manifest_tests,
+        resolve_manifest_program,
+        resolve_manifest_test
 
 
 -- Every module file ends in this; a name without it is a folder or another file.
@@ -128,7 +143,19 @@ private NO_SOURCE_OVERRIDES: SourceOverrides = SourceOverrides.Underlying(empty(
 
 
 private pure func failure(modules: List[ModuleSource], error: Diagnostic) -> LoadFailure:
-    { sources = { modules = modules }, diagnostic = error }
+    { sources = { modules = modules, manifest = None }, diagnostic = error }
+
+
+private pure func manifest_failure(
+    modules: List[ModuleSource],
+    manifest: Option[SourceFile],
+    error: Diagnostic
+) -> LoadFailure:
+    { sources = { modules = modules, manifest = manifest }, diagnostic = error }
+
+
+pure func manifest_load_failure(manifest: Option[SourceFile], error: Diagnostic) -> LoadFailure:
+    manifest_failure([], manifest, error)
 
 
 -- Where the library comes from, as the command line wrote it.
@@ -246,13 +273,15 @@ private union PackagesChoice:
     PackagesDirectoryLayout(PackagesContents)
 
 
--- The configured library and packages roots are the only authority for module
--- roles. Only library_layout builds one, so roots never overlap and paths agree.
+private union DependenciesChoice:
+    NoDependenciesLayout
+    ManifestDependenciesLayout(List[DependencyRoot], List[String])
+
+
+-- The configured library, packages, and dependency roots are the only authority
+-- for module roles. Only library_layout builds one, so roots never overlap.
 union LibraryLayout:
-    private Underlying(LibraryChoice, PackagesChoice)
-
-
-private ROOT_DIRECTORY: String = "/"
+    private Underlying(LibraryChoice, PackagesChoice, DependenciesChoice)
 
 
 -- A written path lies under the working directory unless it is absolute. Path
@@ -262,15 +291,6 @@ private pure func resolved_path(working_directory: Path, written: Path) -> Path:
         path_ops.normalize(written)
     else:
         path_ops.normalize(path_ops.join(working_directory, written))
-
-
-private pure func directory_prefix(root: Path) -> String:
-    root_text = root.to_string()
-
-    if root_text == ROOT_DIRECTORY:
-        root_text
-    else:
-        root_text + ROOT_DIRECTORY
 
 
 private pure func root_contents(root: Path) -> Result[LibraryContents, PathError]:
@@ -303,13 +323,18 @@ private pure func root_contents(root: Path) -> Result[LibraryContents, PathError
 
 private pure func layout_contents(layout: LibraryLayout) -> LibraryContents:
     match layout:
-        LibraryLayout.Underlying(ReadFromDirectory(contents), _) | LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _, _) | LibraryLayout.Underlying(ReadFromEmbedded(contents), _, _):
             contents
 
 
 private pure func layout_packages(layout: LibraryLayout) -> PackagesChoice:
     match layout:
-        LibraryLayout.Underlying(_, packages): packages
+        LibraryLayout.Underlying(_, packages, _): packages
+
+
+private pure func layout_dependencies(layout: LibraryLayout) -> DependenciesChoice:
+    match layout:
+        LibraryLayout.Underlying(_, _, dependencies): dependencies
 
 
 -- Directory roots are joined to the working directory and normalized here, like
@@ -339,7 +364,7 @@ pure func library_layout(
 
     match packages:
         NoPackages:
-            Ok(LibraryLayout.Underlying(library_choice, NoPackagesLayout))
+            Ok(LibraryLayout.Underlying(library_choice, NoPackagesLayout, NoDependenciesLayout))
         EmbeddedPackages:
             if (contents.root.to_string() == EMBEDDED_PACKAGES_ROOT).or(
                 contents.root
@@ -350,7 +375,13 @@ pure func library_layout(
                     Ok(pkg_root): Err(OverlappingRoots(contents.root, pkg_root))
                     Err(error): Err(InvalidPackagesRoot(error))
             else:
-                Ok(LibraryLayout.Underlying(library_choice, EmbeddedPackagesLayout))
+                Ok(
+                    LibraryLayout.Underlying(
+                        library_choice,
+                        EmbeddedPackagesLayout,
+                        NoDependenciesLayout
+                    )
+                )
         PackagesDirectory(written):
             match written.to_path():
                 Err(error):
@@ -371,9 +402,121 @@ pure func library_layout(
                                 PackagesDirectoryLayout({
                                     root = pkg_root,
                                     prefix = directory_prefix(pkg_root)
-                                })
+                                }),
+                                NoDependenciesLayout
                             )
                         )
+
+
+private func attach_dependencies(
+    layout: LibraryLayout,
+    dependencies: List[DependencyRoot],
+    all_declared: List[DeclaredDependency]
+) -> Result[LibraryLayout, Diagnostic]:
+    contents = layout_contents(layout)
+    packages = layout_packages(layout)
+    var problem: Option[Diagnostic] = None
+
+    -- Reject shadowing eagerly at the manifest declaration so unused shadowing
+    -- aliases cannot hide and shadowing a prelude module blames `blorp.toml`.
+    for declared in all_declared:
+        if (
+            layout
+                .library_has_name(declared.name)
+                .or(
+                    layout
+                        .package_src_directory(declared.name)
+                        .is_some()
+                )
+        ):
+            problem = Some(
+                diagnostic(
+                    declared.span,
+                    "dependency alias `${declared.name}` shadows a standard library or package module",
+                    "rename the dependency alias in blorp.toml so bare imports are unambiguous"
+                )
+            )
+
+            break
+
+    if problem.is_none():
+        for i in 0..dependencies.length():
+            match dependencies.get(i):
+                Some(dep):
+                    if (
+                        dep.root
+                            .is_within(contents.root)
+                            .or(contents.root.is_within(dep.root))
+                    ):
+                        problem = Some(
+                            diagnostic(
+                                dep.span,
+                                "dependency `${dep.name}` root `${dep.root}` overlaps the standard library root",
+                                "place third-party dependencies outside the standard library directory"
+                            )
+                        )
+
+                        break
+
+                    match packages:
+                        PackagesDirectoryLayout(pkg):
+                            if (
+                                dep.root
+                                    .is_within(pkg.root)
+                                    .or(pkg.root.is_within(dep.root))
+                            ):
+                                problem = Some(
+                                    diagnostic(
+                                        dep.span,
+                                        "dependency `${dep.name}` root `${dep.root}` overlaps the packages root",
+                                        "place third-party dependencies outside the first-party packages directory"
+                                    )
+                                )
+
+                                break
+                        NoPackagesLayout | EmbeddedPackagesLayout:
+                            void
+
+                    for j in (i + 1)..dependencies.length():
+                        match dependencies.get(j):
+                            Some(other):
+                                if (
+                                    dep.root
+                                        .is_within(other.root)
+                                        .or(other.root.is_within(dep.root))
+                                ):
+                                    problem = Some(
+                                        diagnostic(
+                                            other.span,
+                                            "dependency `${other.name}` root `${other.root}` overlaps dependency `${dep.name}` root `${dep.root}`",
+                                            "give each dependency its own non-overlapping directory"
+                                        )
+                                    )
+
+                                    break
+                            None:
+                                void
+
+                    if problem.is_some():
+                        break
+                None:
+                    void
+
+    match problem:
+        Some(err):
+            Err(err)
+        None:
+            declared_names = all_declared.map(pure func(d: DeclaredDependency) -> String: d.name)
+
+            match layout:
+                LibraryLayout.Underlying(lib, pkgs, _):
+                    Ok(
+                        LibraryLayout.Underlying(
+                            lib,
+                            pkgs,
+                            ManifestDependenciesLayout(dependencies, declared_names)
+                        )
+                    )
 
 
 private SLASH_BYTE: Int = 47
@@ -472,6 +615,31 @@ private pure func packages_prefix(packages: PackagesChoice) -> Option[String]:
         PackagesDirectoryLayout(contents): Some(contents.prefix)
 
 
+private pure func dependency_for_path(layout: LibraryLayout, path: Path) -> Option[DependencyRoot]:
+    match layout_dependencies(layout):
+        NoDependenciesLayout:
+            None
+        ManifestDependenciesLayout(deps, _):
+            text = path.to_string()
+            deps.find(pure func(dep: DependencyRoot): text.starts_with(dep.prefix))
+
+
+pure func dependency_name(layout: LibraryLayout, path: Path) -> Option[String]:
+    dependency_for_path(layout, path).map(pure func(dep): dep.name)
+
+
+private pure func dependency_display_path(layout: LibraryLayout, path: Path) -> Option[String]:
+    dependency_for_path(layout, path).map(pure func(dep: DependencyRoot) -> String:
+        text = path.to_string()
+
+        rel = text
+            .byte_slice(dep.prefix.byte_length(), text.byte_length())
+            .get_or(text)
+
+        "<dep:${dep.name}>/src/${rel}"
+    )
+
+
 -- Decides the role of a normalized path, whether it was queued by an import or
 -- named on the command line. The application root is the caller's concern: it
 -- is a user module wherever it lives, and only foundation roles are rejected.
@@ -493,17 +661,30 @@ pure func module_role(layout: LibraryLayout, path: Path) -> ModuleKind:
             else:
                 LibraryModule
         else:
-            match packages_prefix(layout_packages(layout)):
+            pkg_role: Option[ModuleKind] = match packages_prefix(layout_packages(layout)):
                 Some(prefix):
                     if text.starts_with(prefix):
                         match package_path_info(text, prefix.byte_length()):
-                            Some((_, True)): InternalPackageModule
-                            Some((_, False)): PackageModule
-                            None: UserModule
+                            Some((_, True)): Some(InternalPackageModule)
+                            Some((_, False)): Some(PackageModule)
+                            None: None
                     else:
-                        UserModule
+                        None
                 None:
-                    UserModule
+                    None
+
+            match pkg_role:
+                Some(role):
+                    role
+                None:
+                    match dependency_for_path(layout, path):
+                        Some(dep):
+                            if has_internal_segment(text, dep.prefix.byte_length()):
+                                InternalDependencyModule
+                            else:
+                                DependencyModule
+                        None:
+                            UserModule
 
 
 -- The owning package name of a normalized path under `<packages_root>/<pkg>/src/`,
@@ -648,9 +829,9 @@ pure func embedded_stem_ambiguity(
     stem: String
 ) -> Option[Bool]:
     match layout:
-        LibraryLayout.Underlying(ReadFromDirectory(_), _):
+        LibraryLayout.Underlying(ReadFromDirectory(_), _, _):
             None
-        LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+        LibraryLayout.Underlying(ReadFromEmbedded(contents), _, _):
             check_embedded_prefix_ambiguity(contents.prefix, paths, stem)
 
 
@@ -702,13 +883,13 @@ private pure func module_file(stem: Path) -> Result[Path, PathError]:
 
 private func library_has_name(layout: LibraryLayout, name: String) -> Bool:
     match layout:
-        LibraryLayout.Underlying(ReadFromEmbedded(_), _):
+        LibraryLayout.Underlying(ReadFromEmbedded(_), _, _):
             folder = "${name}/"
 
             EMBEDDED_LIBRARY_PATHS
                 .contains("${name}${LIBRARY_SUFFIX}")
                 .or(EMBEDDED_LIBRARY_PATHS.any(pure func(path): path.starts_with(folder)))
-        LibraryLayout.Underlying(ReadFromDirectory(contents), _):
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _, _):
             match name.to_path():
                 Err(_):
                     False
@@ -808,6 +989,7 @@ private func package_import_stem(
 
 
 private func bare_import_stem(
+    importer: Path,
     parts: List[NameId],
     names: NameTable,
     layout: LibraryLayout,
@@ -823,7 +1005,15 @@ private func bare_import_stem(
         PackagesDirectoryLayout(_):
             True
 
-    if packages_active.not():
+    deps_active: Bool = match layout_dependencies(layout):
+        NoDependenciesLayout: False
+        ManifestDependenciesLayout(_, _): True
+
+    if (
+        packages_active
+            .not()
+            .and(deps_active.not())
+    ):
         layout_contents(layout).root.join_parts(parts, 0, names, layout, site)
     else:
         match parts.get(0):
@@ -834,33 +1024,90 @@ private func bare_import_stem(
                     Err(error):
                         Err(error)
                     Ok(first):
-                        match layout.package_src_directory(first):
-                            None:
-                                layout_contents(layout).root.join_parts(
+                        dep_hit: Option[DependencyRoot] = match layout_dependencies(layout):
+                            NoDependenciesLayout:
+                                None
+                            ManifestDependenciesLayout(deps, _):
+                                deps.find(pure func(d: DependencyRoot): d.name == first)
+
+                        pkg_hit = layout.package_src_directory(first)
+
+                        match dep_hit:
+                            Some(dep):
+                                dep.src_dir.package_import_stem(
+                                    first_id,
+                                    first,
                                     parts,
-                                    0,
                                     names,
                                     layout,
                                     site
                                 )
-                            Some(src_dir):
-                                if layout.library_has_name(first):
-                                    Err(
-                                        diagnostic(
-                                            site,
-                                            "module name `${first}` exists in both the standard library and packages",
-                                            "rename the package or standard library module so bare imports are unambiguous"
-                                        )
-                                    )
-                                else:
-                                    src_dir.package_import_stem(
-                                        first_id,
-                                        first,
-                                        parts,
-                                        names,
-                                        layout,
-                                        site
-                                    )
+                            None:
+                                match pkg_hit:
+                                    Some(src_dir):
+                                        if layout.library_has_name(first):
+                                            Err(
+                                                diagnostic(
+                                                    site,
+                                                    "module name `${first}` exists in both the standard library and packages",
+                                                    "rename the package or standard library module so bare imports are unambiguous"
+                                                )
+                                            )
+                                        else:
+                                            src_dir.package_import_stem(
+                                                first_id,
+                                                first,
+                                                parts,
+                                                names,
+                                                layout,
+                                                site
+                                            )
+                                    None:
+                                        unlisted_dep: Bool = match layout_dependencies(layout):
+                                            NoDependenciesLayout:
+                                                False
+                                            ManifestDependenciesLayout(_, all_declared):
+                                                all_declared
+                                                    .contains(first)
+                                                    .and(
+                                                        layout
+                                                            .library_has_name(first)
+                                                            .not()
+                                                    )
+
+                                        if unlisted_dep:
+                                            if (
+                                                layout
+                                                    .module_role(importer)
+                                                    .is_dependency_module()
+                                            ):
+                                                imp_name = layout
+                                                    .dependency_name(importer)
+                                                    .get_or("<unknown>")
+
+                                                Err(
+                                                    diagnostic(
+                                                        site,
+                                                        "dependency `${imp_name}` cannot import another dependency `${first}`",
+                                                        "third-party dependencies may import only standard library and first-party package modules"
+                                                    )
+                                                )
+                                            else:
+                                                Err(
+                                                    diagnostic(
+                                                        site,
+                                                        "dependency `${first}` is not listed in this target's `dependencies` in blorp.toml",
+                                                        "add \"${first}\" to this program or test's `dependencies` list in blorp.toml"
+                                                    )
+                                                )
+                                        else:
+                                            layout_contents(layout).root.join_parts(
+                                                parts,
+                                                0,
+                                                names,
+                                                layout,
+                                                site
+                                            )
 
 
 -- This projection belongs to source loading, where filesystem paths are needed.
@@ -873,7 +1120,7 @@ func import_path(
 ) -> Result[Path, Diagnostic]:
     directory ?= match request.path.origin:
         LibraryImport:
-            bare_import_stem(request.path.parts, names, layout, request.span)
+            bare_import_stem(importer, request.path.parts, names, layout, request.span)
         RelativeImport(parents):
             var base = path_ops.parent(importer)
             var remaining = parents
@@ -953,9 +1200,9 @@ private pure func module_store(
 ) -> Result[ModuleStore, Diagnostic]:
     if role.is_standard_library():
         match layout:
-            LibraryLayout.Underlying(ReadFromDirectory(_), _):
+            LibraryLayout.Underlying(ReadFromDirectory(_), _, _):
                 Ok(DiskFile)
-            LibraryLayout.Underlying(ReadFromEmbedded(_), _):
+            LibraryLayout.Underlying(ReadFromEmbedded(_), _, _):
                 match layout.library_relative_path(path):
                     Some(inside):
                         Ok(EmbeddedLibraryFile(inside.to_string()))
@@ -1090,6 +1337,7 @@ private record LoadState {
     overrides: SourceOverrides,
     -- The root's completion hole, when the load is an editor's probe.
     completion_hole: Option[CompletionHole],
+    manifest: Option[SourceFile],
     requests: List[RequestedModule],
     assembly: ParsedAssembly,
     modules: List[ModuleSource]
@@ -1148,6 +1396,14 @@ private pure func import_diagnostic(
                         "remove this import; package modules receive the prelude automatically"
                     )
                 )
+            else if importer.is_dependency_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency modules cannot import _base",
+                        "remove this import; dependency modules receive the prelude automatically"
+                    )
+                )
             else:
                 None
         LibraryModule:
@@ -1200,6 +1456,58 @@ private pure func import_diagnostic(
                         "use a public module of package `${pkg}` instead"
                     )
                 )
+        DependencyModule:
+            if importer.is_standard_library():
+                Some(
+                    diagnostic(
+                        span,
+                        "the standard library cannot import third-party dependencies",
+                        "standard library modules may only import other standard library modules"
+                    )
+                )
+            else if importer.is_package_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "first-party packages cannot import third-party dependencies",
+                        "first-party packages may only import standard library modules or their own package"
+                    )
+                )
+            else if (
+                importer
+                    .is_dependency_module()
+                    .and(importer_package != target_package)
+            ):
+                imp_name = importer_package.get_or("<unknown>")
+                tgt_name = target_package.get_or("<unknown>")
+
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency `${imp_name}` cannot import another dependency `${tgt_name}`",
+                        "third-party dependencies may import only standard library and first-party package modules"
+                    )
+                )
+            else:
+                None
+        InternalDependencyModule:
+            if (
+                importer
+                    .is_dependency_module()
+                    .and(importer_package == target_package)
+                    .and(target_package.is_some())
+            ):
+                None
+            else:
+                dep = target_package.get_or("<unknown>")
+
+                Some(
+                    diagnostic(
+                        span,
+                        "internal dependency modules cannot be imported",
+                        "use a public module of dependency `${dep}` instead"
+                    )
+                )
         UserModule | TestModule:
             if importer.is_standard_library():
                 Some(
@@ -1215,6 +1523,14 @@ private pure func import_diagnostic(
                         span,
                         "package modules cannot import user modules",
                         "move shared code into the package or pass it as a function argument"
+                    )
+                )
+            else if importer.is_dependency_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "dependency modules cannot import user modules",
+                        "move shared code into the dependency or pass it as a function argument"
                     )
                 )
             else:
@@ -1235,11 +1551,15 @@ private pure func import_allowed(
 
     importer_package: Option[String] = if cursor.importer.role.is_package_module():
         cursor.layout.package_name(cursor.importer.path)
+    else if cursor.importer.role.is_dependency_module():
+        cursor.layout.dependency_name(cursor.importer.path)
     else:
         None
 
     target_package: Option[String] = if role.is_package_module():
         cursor.layout.package_name(path)
+    else if role.is_dependency_module():
+        cursor.layout.dependency_name(path)
     else:
         None
 
@@ -1326,6 +1646,8 @@ private func link_module(
 
     owner_package: Option[String] = if current.role.is_package_module():
         state.layout.package_name(current.path)
+    else if current.role.is_dependency_module():
+        state.layout.dependency_name(current.path)
     else:
         None
 
@@ -1353,18 +1675,25 @@ private func load_module(
 ) -> Result[LoadState, LoadFailure]:
     match state.layout.read_module(current, state.overrides):
         Err(error):
-            Err(failure(state.modules, error))
+            Err(manifest_failure(state.modules, state.manifest, error))
         Ok(contents):
+            shown_path = if current.role.is_dependency_module():
+                state.layout
+                    .dependency_display_path(current.path)
+                    .get_or(current.display_path())
+            else:
+                current.display_path()
+
             with_source = { state |
                 modules = state.modules.append({
-                    path = current.display_path(),
+                    path = shown_path,
                     contents = contents,
                     role = current.role
                 })
             }
 
             match with_source.link_module(current, contents):
-                Err(error): Err(failure(with_source.modules, error))
+                Err(error): Err(manifest_failure(with_source.modules, with_source.manifest, error))
                 Ok(linked): Ok(linked)
 
 
@@ -1409,8 +1738,9 @@ private func load_library_file(
                     Ok(present)
                 None:
                     Err(
-                        failure(
+                        manifest_failure(
                             state.modules,
+                            state.manifest,
                             internal_error(
                                 COMPILER_SPAN,
                                 "library module identity exceeds the source inventory"
@@ -1438,7 +1768,7 @@ private func load_test_entry(
         library.id,
         FOUNDATION_TYPES_MODULE_ID
     ):
-        Err(error): Err(failure(loaded.modules, error))
+        Err(error): Err(manifest_failure(loaded.modules, loaded.manifest, error))
         Ok(assembly): Ok({ loaded | assembly = assembly })
 
 
@@ -1509,6 +1839,7 @@ func load_program(
         ApplicationInput,
         directory,
         NO_SOURCE_OVERRIDES,
+        None,
         None
     )
 
@@ -1529,7 +1860,95 @@ func load_test_program(
         TestSuiteInput(grouped_paths),
         directory,
         NO_SOURCE_OVERRIDES,
+        None,
         None
+    )
+
+
+func load_manifest_program_at(
+    manifest_file_path: String,
+    program_name: String,
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+
+    resolved: ResolvedManifestProgram ?= match resolve_manifest_program(
+        manifest_path,
+        manifest_file_path,
+        program_name
+    ):
+        Ok(target): Ok(target)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+    resolved.entry_display.load_input(
+        resolved.entry_path,
+        library,
+        packages,
+        ApplicationInput,
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        Some(resolved.context)
+    )
+
+
+func load_manifest_program(
+    program_name: String,
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    load_manifest_program_at(MANIFEST_FILENAME, program_name, library, packages)
+
+
+func resolve_manifest_test_at(
+    manifest_file_path: String,
+    test_name: String
+) -> Result[ResolvedManifestTest, LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+    display_base_dir = path_ops.parent(written_manifest)
+
+    match resolve_manifest_test(manifest_path, display_base_dir, manifest_file_path, test_name):
+        Ok(target): Ok(target)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+
+func resolve_all_manifest_tests_at(
+    manifest_file_path: String
+) -> Result[List[ResolvedManifestTest], LoadFailure]:
+    directory ?= get_current_directory().working_directory_result()
+    written_manifest ?= usable_root(manifest_file_path)
+    manifest_path = directory.resolved_path(written_manifest)
+    display_base_dir = path_ops.parent(written_manifest)
+
+    match resolve_all_manifest_tests(manifest_path, display_base_dir, manifest_file_path):
+        Ok(targets): Ok(targets)
+        Err((file_opt, err)): Err(manifest_failure([], file_opt, err))
+
+
+func load_manifest_test_directory(
+    root_path: String,
+    grouped_paths: List[String],
+    context: ManifestLoadContext,
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    root ?= usable_root(root_path)
+    directory ?= get_current_directory().working_directory_result()
+
+    root_path.load_input(
+        root,
+        library,
+        packages,
+        TestSuiteInput(grouped_paths),
+        directory,
+        NO_SOURCE_OVERRIDES,
+        None,
+        Some(context)
     )
 
 
@@ -1642,7 +2061,8 @@ func load_program_with_sources(
         ApplicationInput,
         directory,
         overrides,
-        completion_hole
+        completion_hole,
+        None
     ):
         Ok(loaded): Ok(loaded)
         Err(error): Err(LoadingFailed(error))
@@ -1671,6 +2091,7 @@ func load_test_program_with_sources(
         TestSuiteInput(grouped_paths),
         directory,
         overrides,
+        None,
         None
     ):
         Ok(loaded): Ok(loaded)
@@ -1736,12 +2157,12 @@ private pure func layout_failure(error: LayoutError) -> LoadFailure:
 -- repository still ships `_methods.brp` for the pinned seed.
 private func foundation_methods_path(layout: LibraryLayout, overrides: SourceOverrides) -> Path:
     match layout:
-        LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+        LibraryLayout.Underlying(ReadFromEmbedded(contents), _, _):
             if embedded_library_file(FOUNDATION_LIBRARY_PRELUDE_PATH).is_some():
                 contents.methods_path
             else:
                 contents.legacy_methods_path
-        LibraryLayout.Underlying(ReadFromDirectory(contents), _):
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _, _):
             sources = match overrides:
                 SourceOverrides.Underlying(entries): entries
 
@@ -1776,23 +2197,49 @@ private func load_input(
     mode: LoadMode,
     working_directory: Path,
     overrides: SourceOverrides,
-    completion_hole: Option[CompletionHole]
+    completion_hole: Option[CompletionHole],
+    manifest_context: Option[ManifestLoadContext]
 ) -> Result[LoadedProgram, LoadFailure]:
-    layout ?= library_layout(library, packages, working_directory).map_err(layout_failure)
+    manifest_file: Option[SourceFile] = manifest_context.map(
+        pure func(ctx: ManifestLoadContext): ctx.manifest_file
+    )
+
+    base_layout ?= library_layout(library, packages, working_directory).map_err(layout_failure)
+
+    layout: LibraryLayout ?= match manifest_context:
+        None:
+            Ok(base_layout)
+        Some(ctx):
+            base_layout
+                .attach_dependencies(ctx.dependencies, ctx.all_declared_dependencies)
+                .map_err(pure func(err): manifest_failure([], manifest_file, err))
 
     foundation = layout_contents(layout)
     root_file = working_directory.resolved_path(root)
 
-    -- Only the foundation inputs are barred from being the application root.
+    -- Foundation inputs and declared dependency modules cannot be application/test roots.
     _: Void ?= match layout.module_role(root_file):
         FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule:
             Err(
-                failure(
+                manifest_failure(
                     [{ path = root_path, contents = "", role = UserModule }],
+                    manifest_file,
                     diagnostic(
                         { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 },
                         "foundation modules cannot be application roots",
                         "choose an application module; foundation inputs come from the standard library"
+                    )
+                )
+            )
+        DependencyModule | InternalDependencyModule:
+            Err(
+                manifest_failure(
+                    [{ path = root_path, contents = "", role = UserModule }],
+                    manifest_file,
+                    diagnostic(
+                        { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 },
+                        "dependency modules cannot be manifest entry or test roots",
+                        "point the target entry or test path to a user module outside declared dependency `src/` directories"
                     )
                 )
             )
@@ -1818,10 +2265,30 @@ private func load_input(
                 Ok(roots): working_directory.queue_roots(roots, designated_inputs, [])
                 Err(error): Err(error)
 
+    _: Void ?= if later.any(
+        pure func(req): layout
+            .module_role(req.path)
+            .is_dependency_module()
+    ):
+        Err(
+            manifest_failure(
+                [{ path = root_path, contents = "", role = UserModule }],
+                manifest_file,
+                diagnostic(
+                    { source = ROOT_MODULE_ID.module_source(), start = 0, end = 0 },
+                    "dependency modules cannot be manifest entry or test roots",
+                    "point test paths to user test files outside declared dependency `src/` directories"
+                )
+            )
+        )
+    else:
+        Ok(void)
+
     initial ?= load_queue({
         layout = layout,
         overrides = overrides,
         completion_hole = completion_hole,
+        manifest = manifest_file,
         requests = designated_inputs.concat(later),
         assembly = EMPTY_ASSEMBLY,
         modules = []
@@ -1838,7 +2305,7 @@ private func load_input(
         ApplicationInput: Ok(with_testing)
         TestSuiteInput(_): with_testing.load_test_entry(later)
 
-    sources: SourceInputs = { modules = loaded.modules }
+    sources: SourceInputs = { modules = loaded.modules, manifest = manifest_file }
 
     with_first: ParsedAssembly ?= match loaded.requests.known_module(foundation.first_path):
         None:
@@ -1846,31 +2313,36 @@ private func load_input(
         Some(home):
             loaded.assembly
                 .designate_first_home(home.id)
-                .map_err(pure func(error): failure(loaded.modules, error))
+                .map_err(pure func(error): manifest_failure(loaded.modules, manifest_file, error))
 
-    assembly: ParsedAssembly ?= with_first
+    with_policy: ParsedAssembly = match manifest_context:
+        None: with_first
+        Some(ctx): with_first.designate_manifest_policy(ctx.policy)
+
+    assembly: ParsedAssembly ?= with_policy
         .designate_homes(
             loaded.requests.library_home(foundation.terminal_path),
             loaded.requests.library_home(foundation.keys_path),
             loaded.requests.library_home(foundation.tcp_path),
             loaded.requests.library_home(foundation.testing_path)
         )
-        .map_err(pure func(error): failure(loaded.modules, error))
+        .map_err(pure func(error): manifest_failure(loaded.modules, manifest_file, error))
 
     match assembly.seal_program():
         Ok(program):
             Ok({ sources = sources, program = program })
         Err(MalformedBundle(error)):
-            Err(failure(loaded.modules, error))
+            Err(manifest_failure(loaded.modules, manifest_file, error))
         -- Import cycles are banned; sealing reports the first at the import that closes it.
         Err(ImportCycle(cycle, closing)):
             match sources.display_paths(cycle, []):
                 Err(error):
-                    Err(failure(loaded.modules, error))
+                    Err(manifest_failure(loaded.modules, manifest_file, error))
                 Ok(paths):
                     Err(
-                        failure(
+                        manifest_failure(
                             loaded.modules,
+                            manifest_file,
                             diagnostic(
                                 closing,
                                 "import cycle: ${paths.join(" -> ")}",

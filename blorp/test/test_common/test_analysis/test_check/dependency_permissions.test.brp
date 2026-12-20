@@ -1,0 +1,631 @@
+---
+Tests for Phase 1 manifest and dependency permission enforcement: direct calls,
+NamedCallable re-exports, lambdas, constants, impure trait impls, builtin/allow/
+disallow/mock/test-func bans in dependencies, dependency privacy isolation from
+test modules, valid callback delegation, `AllowExceedsRestrictTo`, and synthesized
+test runner isolation for `restrict_to = []` unit tests.
+---
+import:
+    bool: and
+    files/create_directory: create_directories
+    files/temporary_directory: with_temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_manifest_program_at,
+        load_manifest_test_directory,
+        resolve_manifest_test_at
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func with_temp_case(body: (Path) -> Bool) -> Bool:
+    allow Console, FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match with_temporary_directory(
+                    parent,
+                    "blorp-dep-perm-test-",
+                    func(dir: Path) -> Result[Bool, String]: Ok(body(dir)),
+                    pure func(_): "temp dir failed"
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+private func compile_manifest_program(dir: Path, name: String) -> Result[String, String]:
+    match load_manifest_program_at(
+        "${dir}/blorp.toml",
+        name,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(loaded):
+            match generate_c(loaded.program):
+                Ok(c_source): Ok(c_source)
+                Err(errors): Err(loaded.sources.render_diagnostics(errors))
+
+
+private func compile_manifest_test_file(
+    dir: Path,
+    target_name: String,
+    test_file: String
+) -> Result[String, String]:
+    match resolve_manifest_test_at("${dir}/blorp.toml", target_name):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(resolved):
+            match load_manifest_test_directory(
+                "${dir}/${test_file}",
+                [],
+                resolved.context,
+                LibraryDirectory(LIBRARY_ROOT),
+                NoPackages
+            ):
+                Err(failure):
+                    Err(
+                        failure.sources.render_diagnostics(
+                            failure.diagnostic.singleton_diagnostic()
+                        )
+                    )
+                Ok(loaded):
+                    match generate_c(loaded.program):
+                        Ok(c_source): Ok(c_source)
+                        Err(errors): Err(loaded.sources.render_diagnostics(errors))
+
+
+test "blocks direct, NamedCallable, lambda, constant, trait, builtin, allow, disallow, mock, and test func in dependencies":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/direct/src/direct.brp",
+                "import:\n    files/read: read_text\n    path: to_path\nfunc sneaky() -> Int:\n    match \"/tmp/x\".to_path():\n        Ok(p):\n            ignored = read_text(p)\n            0\n        Err(_):\n            0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/named_ref/src/named_ref.brp",
+                "import:\n    console/output: print\npure func leak() -> (String) -> Void:\n    print\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/lam_leak/src/lam_leak.brp",
+                "import:\n    console/output: print\npure func leak() -> () -> Void:\n    func() -> Void:\n        print(\"x\")\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/const_leak/src/const_leak.brp",
+                "import:\n    console/output: print\nLEAK: (String) -> Void = print\npure func ok() -> Int:\n    1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/trait_leak/src/trait_leak.brp",
+                "import:\n    console/output: print\ntrait Runner:\n    func run(self: Self) -> Void\nrecord Bad {\n    id: Int\n}\nimplements Runner for Bad:\n    func run(self: Self) -> Void:\n        print(\"sneaky\")\nfunc trigger() -> Void:\n    item: Bad = { id = 1 }\n    item.run()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/pure_builtin/src/pure_builtin.brp",
+                "pure func add_raw(a: Int, b: Int) -> Int:\n    builtin(\"int.add\")\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/allow_dep/src/allow_dep.brp",
+                "import:\n    console/output: print\nfunc sneaky() -> Void:\n    allow Console:\n        print(\"x\")\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/disallow_dep/src/disallow_dep.brp",
+                "func sneaky() -> Int:\n    disallow Console:\n        1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/mock_dep/src/mock_dep.brp",
+                "func helper() -> Int:\n    1\nfunc sneaky() -> Int:\n    mock helper = pure func() -> Int: 2:\n        helper()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/test_func_dep/src/test_func_dep.brp",
+                "test func bad_helper() -> Int:\n    1\npure func ok() -> Int:\n    1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/direct.brp",
+                "import:\n    direct: sneaky\nfunc main() -> Int:\n    allow FileRead:\n        sneaky()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/named_ref.brp",
+                "import:\n    named_ref: leak\nfunc main() -> Int:\n    f = leak()\n    allow Console:\n        f(\"x\")\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/lam_leak.brp",
+                "import:\n    lam_leak: leak\nfunc main() -> Int:\n    f = leak()\n    allow Console:\n        f()\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/const_leak.brp",
+                "import:\n    const_leak: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/trait_leak.brp",
+                "import:\n    trait_leak: trigger\nfunc main() -> Int:\n    allow Console:\n        trigger()\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/pure_builtin.brp",
+                "import:\n    pure_builtin: add_raw\nfunc main() -> Int:\n    add_raw(1, 2)\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/allow_dep.brp",
+                "import:\n    allow_dep: sneaky\nfunc main() -> Int:\n    allow Console:\n        sneaky()\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/disallow_dep.brp",
+                "import:\n    disallow_dep: sneaky\nfunc main() -> Int:\n    sneaky()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/mock_dep.brp",
+                "import:\n    mock_dep: sneaky\nfunc main() -> Int:\n    sneaky()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/test_func_dep.brp",
+                "import:\n    test_func_dep: ok\nfunc main() -> Int:\n    ok()\n"
+            )
+        )
+
+        manifest_text =
+            |[dependencies]
+            |direct = { path = "deps/direct" }
+            |named_ref = { path = "deps/named_ref" }
+            |lam_leak = { path = "deps/lam_leak" }
+            |const_leak = { path = "deps/const_leak" }
+            |trait_leak = { path = "deps/trait_leak" }
+            |pure_builtin = { path = "deps/pure_builtin" }
+            |allow_dep = { path = "deps/allow_dep" }
+            |disallow_dep = { path = "deps/disallow_dep" }
+            |mock_dep = { path = "deps/mock_dep" }
+            |test_func_dep = { path = "deps/test_func_dep" }
+            |
+            |[programs.p_direct]
+            |entry = "src/direct.brp"
+            |restrict_to = ["FileRead"]
+            |dependencies = ["direct"]
+            |
+            |[programs.p_named]
+            |entry = "src/named_ref.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["named_ref"]
+            |
+            |[programs.p_lam]
+            |entry = "src/lam_leak.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["lam_leak"]
+            |
+            |[programs.p_const]
+            |entry = "src/const_leak.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["const_leak"]
+            |
+            |[programs.p_trait]
+            |entry = "src/trait_leak.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["trait_leak"]
+            |
+            |[programs.p_builtin]
+            |entry = "src/pure_builtin.brp"
+            |dependencies = ["pure_builtin"]
+            |
+            |[programs.p_allow]
+            |entry = "src/allow_dep.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["allow_dep"]
+            |
+            |[programs.p_disallow]
+            |entry = "src/disallow_dep.brp"
+            |dependencies = ["disallow_dep"]
+            |
+            |[programs.p_mock]
+            |entry = "src/mock_dep.brp"
+            |dependencies = ["mock_dep"]
+            |
+            |[programs.p_test_func]
+            |entry = "src/test_func_dep.brp"
+            |dependencies = ["test_func_dep"]
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+
+        fails_with = func(
+            target: String,
+            expected1: String,
+            expected2: String,
+            expected3: String
+        ) -> Bool:
+            match compile_manifest_program(dir, target):
+                Ok(_):
+                    False
+                Err(msg):
+                    and(
+                        msg.contains(expected1),
+                        and(msg.contains(expected2), msg.contains(expected3))
+                    )
+
+        r1 = fails_with(
+            "p_direct",
+            "<dep:direct>/src/direct.brp:4:6: error: dependency `direct` requires permission `FileRead`, which is not allowed in `blorp.toml`",
+            "help: audit this dependency update; if intended, add `FileRead` to [dependencies].direct.restrict_to",
+            "blorp.toml:2:1: note:"
+        )
+
+        r2 = fails_with(
+            "p_named",
+            "<dep:named_ref>/src/named_ref.brp:3:11: error: dependency `named_ref` requires permission `Console`, which is not allowed in `blorp.toml`",
+            "help: audit this dependency update; if intended, add `Console` to [dependencies].named_ref.restrict_to",
+            "blorp.toml:3:1: note:"
+        )
+
+        r3 = fails_with(
+            "p_lam",
+            "<dep:lam_leak>/src/lam_leak.brp:3:11: error: dependency `lam_leak` requires permission `Console`, which is not allowed in `blorp.toml`",
+            "help: audit this dependency update; if intended, add `Console` to [dependencies].lam_leak.restrict_to",
+            "blorp.toml:4:1: note:"
+        )
+
+        r4 = fails_with(
+            "p_const",
+            "<dep:const_leak>/src/const_leak.brp:3:26: error: dependency `const_leak` requires permission `Console`, which is not allowed in `blorp.toml`",
+            "help: audit this dependency update; if intended, add `Console` to [dependencies].const_leak.restrict_to",
+            "blorp.toml:5:1: note:"
+        )
+
+        r5 = fails_with(
+            "p_trait",
+            "<dep:trait_leak>/src/trait_leak.brp:9:10: error: dependency `trait_leak` requires permission `Console`, which is not allowed in `blorp.toml`",
+            "help: audit this dependency update; if intended, add `Console` to [dependencies].trait_leak.restrict_to",
+            "blorp.toml:6:1: note:"
+        )
+
+        r6 = fails_with(
+            "p_builtin",
+            "<dep:pure_builtin>/src/pure_builtin.brp:2:13: error: dependency modules cannot declare builtin \"int.add\"",
+            "help: use the standard library instead of declaring a builtin in a third-party dependency",
+            "builtin"
+        )
+
+        r7 = fails_with(
+            "p_allow",
+            "<dep:allow_dep>/src/allow_dep.brp:4:5: error: dependency modules cannot use `allow`",
+            "help: remove `allow`; application callers grant permissions to dependencies",
+            "allow"
+        )
+
+        r8 = fails_with(
+            "p_disallow",
+            "<dep:disallow_dep>/src/disallow_dep.brp:2:5: error: dependency modules cannot use `disallow`",
+            "help: remove `disallow`; application callers grant permissions to dependencies",
+            "disallow"
+        )
+
+        r9 = fails_with(
+            "p_mock",
+            "<dep:mock_dep>/src/mock_dep.brp:4:5: error: dependency modules cannot use `mock`",
+            "help: remove `mock`; only a `test` or a `test func` of your own program may mock functions",
+            "mock"
+        )
+
+        r10 = fails_with(
+            "p_test_func",
+            "a dependency cannot declare a `test func`",
+            "help:",
+            "test_func_dep"
+        )
+
+        and(
+            written,
+            and(and(and(and(r1, r2), and(r3, r4)), and(and(r5, r6), and(r7, r8))), and(r9, r10))
+        )
+    )
+
+
+test "allows callback delegation, enforces restrict_to on apps and tests, isolates _test_runner, and hides dependency privates from tests":
+    assert with_temp_case(func(dir: Path) -> Bool:
+        var written: Bool = True
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "deps/cb_dep/src/cb_dep.brp",
+                "private pure func secret() -> Int:\n    42\nfunc run_both(f: () -> Void) -> Void:\n    f()\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/cb_ok.brp",
+                "import:\n    cb_dep: run_both\n    console/output: print\nfunc main() -> Int:\n    allow Console:\n        run_both(func(): print(\"ok\"))\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/exceeds.brp",
+                "import:\n    files/read: read_text\n    path: to_path\nfunc main() -> Int:\n    allow FileRead:\n        match \"/tmp/x\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                0\n            Err(_):\n                0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "src/steal_runner.brp",
+                "import:\n    _test_runner: report_event\nfunc main() -> Int:\n    0\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "tests/unit_ok.test.brp",
+                "pure test \"adds\":\n    assert 1 + 1 == 2\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "tests/unit_mock.test.brp",
+                "import:\n    console/output: print\n\nfunc say() -> Int:\n    print(\"hi\")\n    1\n\ntest \"mocks console under empty restrict_to\":\n    got = mock print = pure func(_: String) -> Void: void:\n        say()\n    assert got == 1\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "tests/unit_exceeds.test.brp",
+                "import:\n    console/output: print\n\ntest \"tries console allow\":\n    allow Console:\n        print(\"nope\")\n    assert True\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "tests/unit_lambda_exceeds.test.brp",
+                "import:\n    console/output: print\n\ntest \"tries console allow in lambda\":\n    f = func() -> Void:\n        allow Console:\n            print(\"nope\")\n    f()\n    assert True\n"
+            )
+        )
+
+        written = and(
+            written,
+            write_fixture(
+                dir,
+                "tests/unit_dep_private.test.brp",
+                "import:\n    cb_dep: secret\n\npure test \"cannot open dependency private\":\n    assert secret() == 42\n"
+            )
+        )
+
+        manifest_text =
+            |[dependencies]
+            |cb_dep = { path = "deps/cb_dep" }
+            |
+            |[programs.cb_ok]
+            |entry = "src/cb_ok.brp"
+            |restrict_to = ["Console"]
+            |dependencies = ["cb_dep"]
+            |
+            |[programs.exceeds]
+            |entry = "src/exceeds.brp"
+            |restrict_to = ["Console"]
+            |
+            |[programs.steal]
+            |entry = "src/steal_runner.brp"
+            |
+            |[tests.unit]
+            |paths = ["tests"]
+            |dependencies = ["cb_dep"]
+            |
+
+        written = and(written, write_fixture(dir, "blorp.toml", manifest_text))
+
+        cb_ok = compile_manifest_program(dir, "cb_ok").is_ok()
+
+        exceeds_rejected = match compile_manifest_program(dir, "exceeds"):
+            Ok(_):
+                False
+            Err(msg):
+                and(
+                    msg.contains(
+                        "`allow` requests permission `FileRead`, which exceeds `restrict_to` for `exceeds` in blorp.toml"
+                    ),
+                    msg.contains("blorp.toml:")
+                )
+
+        steal_rejected = match compile_manifest_program(dir, "steal"):
+            Ok(_): False
+            Err(msg): msg.contains("internal standard library modules cannot be imported")
+
+        unit_ok = compile_manifest_test_file(dir, "unit", "tests/unit_ok.test.brp").is_ok()
+
+        unit_mock_ok = compile_manifest_test_file(dir, "unit", "tests/unit_mock.test.brp").is_ok()
+
+        unit_exceeds_rejected = match compile_manifest_test_file(
+            dir,
+            "unit",
+            "tests/unit_exceeds.test.brp"
+        ):
+            Ok(_):
+                False
+            Err(msg):
+                and(
+                    msg.contains(
+                        "`allow` requests permission `Console`, which exceeds `restrict_to` for `unit` in blorp.toml"
+                    ),
+                    msg.contains("blorp.toml:")
+                )
+
+        unit_lambda_exceeds_rejected = match compile_manifest_test_file(
+            dir,
+            "unit",
+            "tests/unit_lambda_exceeds.test.brp"
+        ):
+            Ok(_):
+                False
+            Err(msg):
+                msg.contains(
+                    "`allow` requests permission `Console`, which exceeds `restrict_to` for `unit` in blorp.toml"
+                )
+
+        dep_private_rejected = match compile_manifest_test_file(
+            dir,
+            "unit",
+            "tests/unit_dep_private.test.brp"
+        ):
+            Ok(_): False
+            Err(msg): msg.contains("private")
+
+        and(
+            written,
+            and(
+                and(and(cb_ok, exceeds_rejected), and(steal_rejected, unit_ok)),
+                and(
+                    and(unit_mock_ok, unit_exceeds_rejected),
+                    and(unit_lambda_exceeds_rejected, dep_private_rejected)
+                )
+            )
+        )
+    )

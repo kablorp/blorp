@@ -9,6 +9,7 @@ import:
         LibrarySource,
         PackagesSource,
         chosen_sources,
+        load_manifest_program,
         load_program,
         load_test_program
     ../common/cli/report: report_failure
@@ -39,20 +40,24 @@ record CompileRequest {
 union CompileInputs:
     ProgramInput(String)
     SuiteInputs(String, List[String])
+    ManifestProgramInput(String)
 
 
 COMPILE_HELP: String =
     |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
+    |       blorp compile --program NAME [-o OUTPUT.c] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
     |       blorp compile --test-suite FILE.test.brp [FILE.test.brp ...] -o OUTPUT.c [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
     |
-    |Writes the C for INPUT.brp and the modules it imports. Without -o the C goes
-    |to the input's name with .c, in the current directory: blorp compile
-    |src/main.brp writes ./main.c. Link manually with -lm -lpthread (plus
-    |-framework AudioToolbox on macOS or -ldl on older Linux when using audio, and
-    |-framework Security -framework CoreFoundation on macOS when using
-    |network/http_client; blorp run passes platform link flags automatically).
+    |Writes the C for INPUT.brp (or `[programs.NAME]` from blorp.toml) and the
+    |modules it imports. Without -o the C goes to the input's name (or NAME) with
+    |.c, in the current directory: blorp compile src/main.brp writes ./main.c.
+    |Link manually with -lm -lpthread (plus -framework AudioToolbox on macOS or
+    |-ldl on older Linux when using audio, and -framework Security -framework
+    |CoreFoundation on macOS when using network/http_client; blorp run passes
+    |platform link flags automatically).
     |
     |options:
+    |  --program NAME            compile `[programs.NAME]` declared in blorp.toml
     |  -o OUTPUT.c               where to write the C (required with --test-suite)
     |  --release                 elide debug.log calls
     |  --library-root DIRECTORY  use this standard library directory instead of the one
@@ -66,6 +71,7 @@ COMPILE_HELP: String =
 -- What `blorp compile` read from its words, before the rules that join them.
 private record CompileOptions {
     paths: List[String],
+    program: Option[String],
     output: Option[String],
     library_root: Option[String],
     packages_root: Option[String],
@@ -81,6 +87,12 @@ private pure func read_compile_options(
     match words:
         []:
             Ok(options)
+        ["--program", ...following]:
+            single_option_value("--program", "NAME", options.program, following).and_then(
+                pure func(name: String): following
+                    .drop(1)
+                    .read_compile_options({ options | program = Some(name) })
+            )
         ["-o", ...following]:
             single_option_value("-o", "OUTPUT.c", options.output, following).and_then(
                 pure func(path: String): following
@@ -216,9 +228,53 @@ private pure func program_request(
     })
 
 
+private pure func manifest_program_request(
+    name: String,
+    paths: List[String],
+    test_suite: Bool,
+    output: Option[String],
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+) -> Result[CompileRequest, String]:
+    _: Void ?= if test_suite:
+        Err(
+            error_message(
+                "cannot combine `--program` with `--test-suite`",
+                "use `--program NAME` to compile a program from blorp.toml, or `blorp test --target NAME` to run a manifest test target"
+            )
+        )
+    else:
+        Ok(void)
+
+    _: Void ?= match paths:
+        []:
+            Ok(void)
+        [first, ..._]:
+            Err(
+                error_message(
+                    "`--program ${name}` takes no input files, but `${first}` was given",
+                    "remove `${first}`; `--program ${name}` reads its entry from blorp.toml"
+                )
+            )
+
+    written ?= output
+        .get_or(name + OBJECT_SUFFIX)
+        .path_argument()
+
+    Ok({
+        inputs = ManifestProgramInput(name),
+        output = written,
+        library = library,
+        packages = packages,
+        release = release
+    })
+
+
 pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
     options ?= words.read_compile_options({
         paths = [],
+        program = None,
         output = None,
         library_root = None,
         packages_root = None,
@@ -228,10 +284,22 @@ pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
 
     (library, packages) = chosen_sources(options.library_root, options.packages_root)
 
-    if options.test_suite:
-        suite_request(options.paths, options.output, library, packages, options.release)
-    else:
-        program_request(options.paths, options.output, library, packages, options.release)
+    match options.program:
+        Some(name):
+            manifest_program_request(
+                name,
+                options.paths,
+                options.test_suite,
+                options.output,
+                library,
+                packages,
+                options.release
+            )
+        None:
+            if options.test_suite:
+                suite_request(options.paths, options.output, library, packages, options.release)
+            else:
+                program_request(options.paths, options.output, library, packages, options.release)
 
 
 private OBJECT_SUFFIX: String = ".c"
@@ -258,6 +326,7 @@ func compile_request(request: CompileRequest) -> Int:
     loaded = match request.inputs:
         ProgramInput(input): input.load_program(request.library, request.packages)
         SuiteInputs(first, later): first.load_test_program(later, request.library, request.packages)
+        ManifestProgramInput(name): name.load_manifest_program(request.library, request.packages)
 
     match loaded:
         Err(failure):
