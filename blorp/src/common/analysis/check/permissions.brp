@@ -432,7 +432,6 @@ private record ProgramEnv {
     callable_facts: NominalCallableFacts,
     functions: List[CheckedFunction],
     lambdas: List[CheckedLambda],
-    constants: List[CheckedConstant],
     fn_perms: List[FunctionPermissions],
     lambda_perms: List[FunctionPermissions],
     const_perms: List[ValuePermissions],
@@ -1317,18 +1316,7 @@ private pure func resolve_trait_impl(
             None
 
 
-private record FlowFlags {
-    invoked_ambient: Bool,
-    invoked_in_scope: ScopeBound,
-    result_invoked_ambient: Bool,
-    result_invoked_in_scope: ScopeBound,
-    returned: Bool,
-    result_returned: Bool,
-    wrapped_returned: Bool
-}
-
-
-private pure func summarize_param_flows(flows: List[ParamPermissionFlow]) -> FlowFlags:
+private pure func summarize_param_flows(flows: List[ParamPermissionFlow]) -> ParamPermissionFlow:
     var inv_amb: Bool = False
     var inv_scope: ScopeBound = Unscoped
     var res_inv_amb: Bool = False
@@ -3457,26 +3445,6 @@ private pure func mark_returned_summary(state: BodyState, summary: ExprSummary) 
         current
 
 
-private pure func record_entered_scope(
-    state: BodyState,
-    mode: WalkMode,
-    info: PermissionScopeInfo
-) -> BodyState:
-    if mode != InferSummaries:
-        state
-    else:
-        match info.kind:
-            AllowScope:
-                new_allows = union_permissions(state.internal_allows, info.permission_set)
-
-                if new_allows == state.internal_allows:
-                    state
-                else:
-                    { state | internal_allows = new_allows }
-            DisallowScope:
-                state
-
-
 private pure func begin_allow_scope(
     state: BodyState,
     context: BodyContext,
@@ -3485,7 +3453,14 @@ private pure func begin_allow_scope(
     if (context.mode != InferSummaries).or(info.kind != AllowScope):
         (state, EMPTY_PERMISSIONS)
     else if context.env.active_mocks.is_empty():
-        (state.record_entered_scope(context.mode, info), EMPTY_PERMISSIONS)
+        new_allows = union_permissions(state.internal_allows, info.permission_set)
+
+        next_state = if new_allows == state.internal_allows:
+            state
+        else:
+            { state | internal_allows = new_allows }
+
+        (next_state, EMPTY_PERMISSIONS)
     else:
         ({ state | scoped_used = EMPTY_PERMISSIONS }, state.scoped_used)
 
@@ -6491,7 +6466,6 @@ private pure func make_env(
     callable_facts: NominalCallableFacts,
     functions: List[CheckedFunction],
     lambdas: List[CheckedLambda],
-    constants: List[CheckedConstant],
     fn_perms: List[FunctionPermissions],
     lambda_perms: List[FunctionPermissions],
     const_perms: List[ValuePermissions],
@@ -6507,7 +6481,6 @@ private pure func make_env(
         callable_facts = callable_facts,
         functions = functions,
         lambdas = lambdas,
-        constants = constants,
         fn_perms = fn_perms,
         lambda_perms = lambda_perms,
         const_perms = const_perms,
@@ -7916,14 +7889,6 @@ private pure func build_mock_plans(
     sort_mock_plans_descending(plans)
 
 
-private record InferredSummaries {
-    fn_perms: List[FunctionPermissions],
-    lambda_perms: List[FunctionPermissions],
-    const_perms: List[ValuePermissions],
-    final_env: ProgramEnv
-}
-
-
 private pure func activates_in_env(
     facts: NominalCallableFacts,
     value_type: TypeRef,
@@ -7948,7 +7913,7 @@ private pure func infer_summaries(
     plan_filter: Option[MockPlan],
     mock_cache: List[CachedMockSummary],
     synthesized_entry: Option[FunctionId]
-) -> Result[InferredSummaries, CheckError]:
+) -> Result[ProgramEnv, CheckError]:
     trait_callable_returns = compute_trait_callable_returns(traits, callable_facts)
     impure_lambda_owners = collect_impure_lambda_owners(lambdas, functions.length())
 
@@ -8161,7 +8126,6 @@ private pure func infer_summaries(
                                     callable_facts,
                                     functions,
                                     lambdas,
-                                    constants,
                                     fn_perms,
                                     lambda_perms,
                                     const_perms,
@@ -8238,7 +8202,6 @@ private pure func infer_summaries(
                                 callable_facts,
                                 functions,
                                 lambdas,
-                                constants,
                                 fn_perms,
                                 lambda_perms,
                                 const_perms,
@@ -8328,7 +8291,6 @@ private pure func infer_summaries(
                                 callable_facts,
                                 functions,
                                 lambdas,
-                                constants,
                                 fn_perms,
                                 lambda_perms,
                                 const_perms,
@@ -8429,7 +8391,6 @@ private pure func infer_summaries(
                         callable_facts,
                         functions,
                         lambdas,
-                        constants,
                         fn_perms,
                         lambda_perms,
                         const_perms,
@@ -8440,12 +8401,7 @@ private pure func infer_summaries(
                         synthesized_entry
                     )
 
-            Ok({
-                fn_perms = fn_perms,
-                lambda_perms = lambda_perms,
-                const_perms = const_perms,
-                final_env = final_env
-            })
+            Ok(final_env)
 
 
 pure func check_permissions(
@@ -8488,7 +8444,6 @@ pure func check_permissions(
             callable_facts,
             bodies.functions,
             bodies.lambdas,
-            bodies.constants,
             [],
             [],
             [],
@@ -8538,7 +8493,7 @@ pure func check_permissions(
         None: Ok(void)
 
     -- Pass 1: iterate active functions, lambdas, and constants to fixed point.
-    outer ?= infer_summaries(
+    final_env ?= infer_summaries(
         parsed,
         traits,
         callable_facts,
@@ -8562,9 +8517,12 @@ pure func check_permissions(
         None: entry
 
     -- Pass 2: verify entrypoint, scoped bodies, and (when scoped flows exist) all bodies & constants.
-    final_env = outer.final_env
     var failure: Option[CheckError] = None
-    check_all_bodies = or(has_scoped_flows(outer.fn_perms), has_scoped_flows(outer.lambda_perms))
+
+    check_all_bodies = or(
+        has_scoped_flows(final_env.fn_perms),
+        has_scoped_flows(final_env.lambda_perms)
+    )
 
     if check_all_bodies:
         for function in bodies.functions:
@@ -8645,9 +8603,9 @@ pure func check_permissions(
                 match verify_dependency_ceilings(
                     parsed,
                     bodies,
-                    outer.fn_perms,
-                    outer.lambda_perms,
-                    outer.const_perms,
+                    final_env.fn_perms,
+                    final_env.lambda_perms,
+                    final_env.const_perms,
                     policy,
                     final_env
                 ):
@@ -8662,7 +8620,7 @@ pure func check_permissions(
         None:
             if collect_summaries:
                 Ok(
-                    outer.fn_perms.map(
+                    final_env.fn_perms.map(
                         pure func(s: FunctionPermissions) -> FunctionPermissionSummary: {
                             direct = s.direct,
                             internal_allows = s.internal_allows

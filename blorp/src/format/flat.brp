@@ -110,19 +110,6 @@ fixed union Placement:
     PartValue
 
 
--- Why a construct has no one-line form.
-fixed union NoFlatForm:
-    -- An if, a match or a block lambda, whose blocks need lines of their own.
-    HoldsBlock
-    -- A comment, which only a broken layout keeps in place.
-    HoldsComment
-    -- A pipe or raw String, which must start a line.
-    HoldsPipeString
-    -- A method chain of two or more calls, which always has a line per call
-    -- (Keith, 2026-11-07).
-    HoldsMethodChain
-
-
 -- The fewest method calls in a chain that always breaks, one per line.
 MIN_BROKEN_CHAIN_CALLS: Int = 2
 
@@ -184,10 +171,7 @@ pure func mock_target_text(source: SourceView, target: ParsedMockTarget) -> Stri
         "${base}[${source.types_text(target.type_arguments)}]"
 
 
-pure func mock_binding_text(
-    source: SourceView,
-    binding: ParsedMockBinding
-) -> Result[String, NoFlatForm]:
+pure func mock_binding_text(source: SourceView, binding: ParsedMockBinding) -> Option[String]:
     source
         .value_text(binding.replacement, WholeValue)
         .map(
@@ -410,35 +394,33 @@ private pure func number_text(source: SourceView, span: Span) -> String:
         text
 
 
--- Each text, joined by `separator`, or the first reason one has no flat form.
-pure func joined(
-    texts: List[Result[String, NoFlatForm]],
-    separator: String
-) -> Result[String, NoFlatForm]:
+-- Each text, joined by `separator`, or None when any has no flat form.
+pure func joined(texts: List[Option[String]], separator: String) -> Option[String]:
     var parts: List[String] = []
-    var failure: Option[NoFlatForm] = None
+    var missing: Bool = False
 
     for flat in texts:
         match flat:
-            Ok(part):
+            Some(part):
                 parts = parts.append(part)
-            Err(reason):
-                failure = Some(reason)
+            None:
+                missing = True
                 break
 
-    match failure:
-        Some(reason): Err(reason)
-        None: Ok(parts.join(separator))
+    if missing:
+        None
+    else:
+        Some(parts.join(separator))
 
 
 pure func values_text(
     source: SourceView,
     values: List[ValueExpression],
     placement: Placement
-) -> Result[String, NoFlatForm]:
+) -> Option[String]:
     values
         .map(
-            pure func(value: ValueExpression) -> Result[String, NoFlatForm]: source.value_text(
+            pure func(value: ValueExpression) -> Option[String]: source.value_text(
                 value,
                 placement
             )
@@ -486,14 +468,11 @@ pure func negated_text(operand: String) -> String:
 
 -- The one-line form of a sum or product chain. Its left spine is walked in a
 -- loop: a 2,000-term sum nests 2,000 deep.
-private pure func arithmetic_text_of(
-    source: SourceView,
-    base: ExpressionBase
-) -> Result[String, NoFlatForm]:
-    var rights: List[Result[String, NoFlatForm]] = []
+private pure func arithmetic_text_of(source: SourceView, base: ExpressionBase) -> Option[String]:
+    var rights: List[Option[String]] = []
     var current = base
     -- The loop below always replaces this: `base` is a sum or product.
-    var leftmost: Result[String, NoFlatForm] = Err(HoldsBlock)
+    var leftmost: Option[String] = None
     var walking: Bool = True
 
     while walking:
@@ -532,33 +511,29 @@ pure func continues_chain(left: ValueExpression) -> Bool:
             False
 
 
-pure func base_text(
-    source: SourceView,
-    base: ExpressionBase,
-    span: Span
-) -> Result[String, NoFlatForm]:
+pure func base_text(source: SourceView, base: ExpressionBase, span: Span) -> Option[String]:
     match base:
         VoidExpression:
-            Ok("void")
+            Some("void")
         IntegerExpression(_) | FloatExpression(_):
-            Ok(source.number_text(span))
+            Some(source.number_text(span))
         StringExpression(_) | InterpolatedString(_):
             if source.is_pipe_string(span):
-                Err(HoldsPipeString)
+                None
             else:
-                Ok(source.written(span))
+                Some(source.written(span))
         NameExpression(name):
-            Ok(source.name_text(name))
+            Some(source.name_text(name))
         -- The formatter lexes without a hole, so none reaches it: the arm only
         -- completes the match, as the two below do.
         CompletionNameHole(hole):
-            Ok(source.written(hole))
+            Some(source.written(hole))
         DirectApplication(callee, arguments):
             source
                 .values_text(arguments, WholeValue)
                 .map(pure func(listed: String) -> String: "${source.name_text(callee)}(${listed})")
         QualifiedName(qualified):
-            Ok(source.qualified_text(qualified))
+            Some(source.qualified_text(qualified))
         QualifiedApplication(qualified, arguments):
             source
                 .values_text(arguments, WholeValue)
@@ -566,7 +541,7 @@ pure func base_text(
                     pure func(listed: String) -> String: "${source.qualified_text(qualified)}(${listed})"
                 )
         VariantName(variant):
-            Ok(source.variant_text(variant))
+            Some(source.variant_text(variant))
         VariantApplication(variant, arguments):
             source
                 .values_text(arguments, WholeValue)
@@ -594,7 +569,7 @@ pure func base_text(
                 .value_text(operand, PartValue)
                 .map(negated_text)
         IfExpression(_) | MatchExpression(_) | PermissionExpression(_) | FirstExpression(_) | MockExpression(_):
-            Err(HoldsBlock)
+            None
         LambdaExpression(lambda):
             match lambda.body:
                 InlineBody(value):
@@ -604,22 +579,18 @@ pure func base_text(
                             pure func(body: String) -> String: "${source.lambda_header_text(lambda)} ${body}"
                         )
                 BlockBody(_):
-                    Err(HoldsBlock)
+                    None
         RecordExpression(fields):
             fields
                 .map(
-                    pure func(field: ParsedRecordField) -> Result[String, NoFlatForm]: source.field_text(
-                        field
-                    )
+                    pure func(field: ParsedRecordField) -> Option[String]: source.field_text(field)
                 )
                 .joined(", ")
                 .map(pure func(listed: String) -> String: "{ ${listed} }")
         RecordUpdateExpression(updated, fields):
             replaced = fields
                 .map(
-                    pure func(field: ParsedRecordField) -> Result[String, NoFlatForm]: source.field_text(
-                        field
-                    )
+                    pure func(field: ParsedRecordField) -> Option[String]: source.field_text(field)
                 )
                 .joined(", ")
 
@@ -628,11 +599,11 @@ pure func base_text(
                 .map(pure func(inside: String) -> String: "{ ${inside} }")
         DictExpression(entries):
             if entries.is_empty():
-                Ok("{}")
+                Some("{}")
             else:
                 entries
                     .map(
-                        pure func(entry) -> Result[String, NoFlatForm]: [
+                        pure func(entry) -> Option[String]: [
                             source.value_text(entry.key, PartValue),
                             source.value_text(entry.value, WholeValue)
                         ].joined(" => ")
@@ -641,7 +612,7 @@ pure func base_text(
                     .map(pure func(listed: String) -> String: "{ ${listed} }")
 
 
-pure func field_text(source: SourceView, field: ParsedRecordField) -> Result[String, NoFlatForm]:
+pure func field_text(source: SourceView, field: ParsedRecordField) -> Option[String]:
     source
         .value_text(field.value, WholeValue)
         .map(pure func(value: String) -> String: "${source.name_text(field.name)} = ${value}")
@@ -655,10 +626,7 @@ pure func application_end(application: PostfixOperation) -> Int:
         CompletionMemberHole(hole): hole.end
 
 
-pure func application_text(
-    source: SourceView,
-    application: PostfixOperation
-) -> Result[String, NoFlatForm]:
+pure func application_text(source: SourceView, application: PostfixOperation) -> Option[String]:
     match application:
         ReceiverInvocation(call):
             source
@@ -667,9 +635,9 @@ pure func application_text(
                     pure func(listed: String) -> String: ".${source.name_text(call.callee)}(${listed})"
                 )
         FieldAccess(field):
-            Ok(".${source.name_text(field)}")
+            Some(".${source.name_text(field)}")
         CompletionMemberHole(hole):
-            Ok(".${source.written(hole)}")
+            Some(".${source.written(hole)}")
         TupleIndex(index, _):
             source
                 .value_text(index, PartValue)
@@ -858,17 +826,17 @@ pure func holds_broken_chain(value: ValueExpression, pairs: List[Span]) -> Bool:
     found
 
 
--- `value` on one line where it stands, or why it has none. Comments are the
--- caller's to check: a construct holding one is broken however short.
+-- `value` on one line where it stands, or None when it has none. Comments are
+-- the caller's to check: a construct holding one is broken however short.
 pure func value_text(
     source: SourceView,
     value: ValueExpression,
     placement: Placement
-) -> Result[String, NoFlatForm]:
+) -> Option[String]:
     pairs = value.kept_parentheses(placement)
 
     if value.holds_broken_chain(pairs):
-        Err(HoldsMethodChain)
+        None
     else:
         source.flat_text(value, pairs)
 
@@ -878,9 +846,9 @@ private pure func flat_text(
     source: SourceView,
     value: ValueExpression,
     pairs: List[Span]
-) -> Result[String, NoFlatForm]:
-    var parts: List[Result[String, NoFlatForm]] = [
-        Ok("(".repeated(pairs.length())),
+) -> Option[String]:
+    var parts: List[Option[String]] = [
+        Some("(".repeated(pairs.length())),
         source.base_text(value.base, value.base_span)
     ]
 
@@ -890,13 +858,13 @@ private pure func flat_text(
         closing = closing_count(pairs, open, application.application_end())
 
         parts = parts
-            .append(Ok(")".repeated(closing)))
+            .append(Some(")".repeated(closing)))
             .append(source.application_text(application))
 
         open = open - closing
 
     parts
-        .append(Ok(")".repeated(open)))
+        .append(Some(")".repeated(open)))
         .joined("")
 
 

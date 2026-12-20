@@ -528,22 +528,12 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                     Some("blorp_string_concat")
                 StringAppendInt:
                     Some("blorp_string_append_int")
-                StringParseInt(_):
-                    Some("blorp_string_parse_int")
-                StringParseFloat(_):
-                    Some("blorp_string_parse_float")
-                StringByteAtUInt8(_):
-                    Some("blorp_string_byte_at_uint8")
-                StringFromCodepoint(_):
-                    Some("blorp_string_from_codepoint")
                 StringToBytes:
                     Some("blorp_string_to_bytes")
                 ListRepeat(element):
                     Some("blorp_list_repeat_${element.list_element_key().list_suffix()}")
                 ListLength(element):
                     Some("blorp_list_length_${element.list_element_key().list_suffix()}")
-                ListGet(element, _):
-                    Some("blorp_list_get_${element.list_element_key().list_suffix()}")
                 ListAppend(element):
                     Some(AppendUpdate.list_update_name(element.list_element_key()))
                 ListSet(element):
@@ -554,8 +544,8 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                     Some(SliceUpdate.list_update_name(element.list_element_key()))
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
-                -- append_operation writes a conversion as a C cast.
-                ConcurrencyCancelled(_) | StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
+                -- append_operation writes these inline or via optional/result helpers rather than direct calls.
+                ConcurrencyCancelled(_) | StringEquals(_) | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | ListGet(_, _) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -5009,8 +4999,8 @@ private pure func innermost_element(value_type: TypeRef) -> TypeRef:
 
 -- The scalar helper preludes a program selects, read from its inventory: a
 -- String or Float type selects its ABI prelude, and each runtime operation called
--- selects its own helper. Allocation headers follow from the layouts and the
--- argument vector from the entrypoint, which already own those facts.
+-- selects its own helper. Allocation headers live in MEMORY_RUNTIME, and the
+-- argument vector follows from the entrypoint, which owns that fact.
 private fixed record RuntimeRequirements {
     string_types: Bool,
     float_types: Bool,
@@ -6093,18 +6083,6 @@ private pure func aggregate_runtime_contents(
     Ok(fragments.join(""))
 
 
--- Boxed union nodes need the allocation and atomic headers like managed records.
-private pure func has_boxed_union(unions: List[ConcreteUnion]) -> Bool:
-    var boxed: Bool = False
-
-    for layout in unions:
-        if layout.union_is_boxed():
-            boxed = True
-            break
-
-    boxed
-
-
 -- The static data of a program's constants: each static object, children
 -- before the parents that link to them, then each constant, and the callable
 -- entries their functions need.
@@ -6120,12 +6098,6 @@ private record StaticData {
 private record StaticInitializer {
     data: StaticData,
     initializer: String
-}
-
-
-private record StaticInitializers {
-    data: StaticData,
-    initializers: List[String]
 }
 
 
@@ -6338,7 +6310,7 @@ private pure func static_initializer(
                 -- The part is built apart from the data, so that a failure
                 -- leaves the data untouched and each object grows it in place.
                 assembled: Result[StaticPart, Diagnostic] = match aggregate:
-                    StaticList(element): element.static_list(parts, constant, program)
+                    StaticList(element): element.static_list(parts, program)
                     StaticRecord(id): id.static_record(parts, constant, program)
                     StaticVariant(variant): variant.static_variant(parts, constant, program)
 
@@ -6373,7 +6345,6 @@ private pure func static_initializer(
 private pure func static_list(
     element: TypeRef,
     initializers: List[String],
-    constant: Int,
     program: OwnershipProgram
 ) -> Result[StaticPart, Diagnostic]:
     element_type ?= "".append_type_name(element, program.unions, COMPILER_SPAN)
@@ -6654,25 +6625,6 @@ pure func emit_program(
         .append(MEMORY_RUNTIME)
         .append(prelude)
 
-    needs_allocation_headers: Bool = match (
-        lists
-            .is_empty()
-            .not()
-    ):
-        True:
-            True
-        False:
-            match checked.records.any(pure func(layout):
-                match layout:
-                    CountedFields(_): True
-                    InlineFields(_) | ValueFields(_): False
-            ):
-                True: True
-                False: checked.unions.has_boxed_union()
-
-    if needs_allocation_headers:
-        fragments = fragments.append("#include <stdlib.h>\n#include <stdatomic.h>\n")
-
     -- One stack rule and pause for the pool's threads and the fibers.
     if requirements.thread_pool.or(requirements.fibers):
         fragments = fragments.append(THREAD_RUNTIME)
@@ -6896,8 +6848,6 @@ pure func emit_program(
 
     var index: Int = 0
     var failure: Option[Diagnostic] = None
-
-    index = 0
 
     for function in checked.functions:
         if inventory.initializers.get(index) != Some(True):

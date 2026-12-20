@@ -1825,13 +1825,6 @@ private pure func next_code_line(
     { comments = skipped, line = line }
 
 
--- A pipe scan stops at an interpolation opener; a raw block keeps every byte. In both, a
--- line's text starts after its single marker, so `||` yields one bar.
-private fixed union PipeForm:
-    PipeMarkers
-    RawText
-
-
 -- A pipe String's joined value and where its last line's text ends: at the
 -- LF that is the code line's Newline, or at the end of the source.
 private record PipeBlock {
@@ -1852,12 +1845,13 @@ private pure func pipe_byte_end(
         text.raw_character_end(position, byte)
 
 
--- The end of the pipe line text starting at `start`: its LF or the end of
--- the source, or the first invalid byte.
+-- The end of the pipe line text starting at `start`: its LF, the end of
+-- the source, an interpolation opener when `stop_at_interpolation` is set,
+-- or the first invalid byte.
 private pure func pipe_line_end(
     text: SourceText,
     start: Int,
-    form: PipeForm
+    stop_at_interpolation: Bool
 ) -> Result[Int, Diagnostic]:
     -- One Result carries the scan across the line's text, or the first error.
     var scan: Result[Int, Diagnostic] = Ok(start)
@@ -1872,16 +1866,9 @@ private pure func pipe_line_end(
                         if byte == ASCII_LF:
                             break
 
-                        opens_hole = match form:
-                            PipeMarkers:
-                                (byte == ASCII_DOLLAR).and(
-                                    text.byte_is(cursor + 1, ASCII_LEFT_BRACE)
-                                )
-                            RawText:
-                                False
-
-                        if opens_hole:
-                            break
+                        if stop_at_interpolation.and(byte == ASCII_DOLLAR):
+                            if text.byte_is(cursor + 1, ASCII_LEFT_BRACE):
+                                break
 
                         scan = text.pipe_byte_end(cursor, byte)
             Err(_):
@@ -1932,13 +1919,9 @@ private pure func continuing_marker(
         None
 
 
--- Reads the block whose first marker ends the indentation prefix `first`,
--- joining the lines' text with LF.
-private pure func pipe_block(
-    text: SourceText,
-    first: LinePrefix,
-    form: PipeForm
-) -> Result[PipeBlock, Diagnostic]:
+-- Reads the raw block whose first marker ends the indentation prefix `first`,
+-- keeping every byte and joining the lines' text with LF.
+private pure func pipe_block(text: SourceText, first: LinePrefix) -> Result[PipeBlock, Diagnostic]:
     var value: String = ""
     -- One Result carries the marker of each line to read, or the first error.
     var lines: Result[Int, Diagnostic] = Ok(first.end)
@@ -1949,7 +1932,7 @@ private pure func pipe_block(
             Ok(marker):
                 text_start = marker + 1
 
-                match text.pipe_line_end(text_start, form):
+                match text.pipe_line_end(text_start, False):
                     Err(error):
                         lines = Err(error)
                     Ok(line_end):
@@ -1993,7 +1976,7 @@ private pure func pipe_tokens(
             Err(_):
                 break
             Ok(start):
-                match text.pipe_line_end(start, PipeMarkers):
+                match text.pipe_line_end(start, True):
                     Err(error):
                         scan = Err(error)
                     Ok(stop):
@@ -2124,7 +2107,7 @@ private pure func line_code(
     else:
         match text.raw_block_marker_line(prefix.end):
             Some(marker_line):
-                match text.pipe_block(marker_line, RawText):
+                match text.pipe_block(marker_line):
                     Ok(block):
                         Ok(
                             PipeLine({
