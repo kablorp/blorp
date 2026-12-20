@@ -786,17 +786,29 @@ static void one_judging(int index) {
     }
 }
 /* The counts find any one object. The bytes in use find what a library keeps: the first judgings are not measured, since
- * the system's own caches fill in them. */
+ * the system's own caches fill in them. On macOS, SecTrustEvaluateWithError queues five dispatch continuations per judging
+ * and each libdispatch worker thread caches up to 1,024 of them (64 KiB); 500 warmups fill the usual two workers (~410
+ * judgings), and a second window of PLATEAU_MULTIPLIER * JUDGINGS distinguishes another worker's bounded cache from linear
+ * growth. */
 static void judgings_leave_nothing(void) {
-    enum { FIRST = 150, MOST_BYTES_EACH = 64 };
-    for (int index = 0; index < FIRST; index++) one_judging(index);
+    enum { FIRST = 500, MOST_BYTES_EACH = 64, PLATEAU_MULTIPLIER = 2 };
+    const int first = COUNTS_BYTES ? FIRST : 0;
+    for (int index = 0; index < first; index++) one_judging(index);
     everything_given_back();
     const int64_t before = bytes_in_use();
     for (int index = 0; index < JUDGINGS; index++) one_judging(index);
     everything_given_back();
-    const int64_t grown = bytes_in_use() - before;
-    const int bounded = !COUNTS_BYTES || grown <= (int64_t)JUDGINGS * MOST_BYTES_EACH;
-    if (!bounded) fprintf(stderr, "%d judgings left %lld bytes\n", JUDGINGS, (long long)grown);
+    int measured = JUDGINGS;
+    const int64_t after = bytes_in_use();
+    int64_t grown = after - before;
+    if (COUNTS_BYTES && grown > (int64_t)measured * MOST_BYTES_EACH) {
+        measured = PLATEAU_MULTIPLIER * JUDGINGS;
+        for (int index = 0; index < measured; index++) one_judging(index);
+        everything_given_back();
+        grown = bytes_in_use() - after;
+    }
+    const int bounded = !COUNTS_BYTES || grown <= (int64_t)measured * MOST_BYTES_EACH;
+    if (!bounded) fprintf(stderr, "%d judgings left %lld bytes\n", measured, (long long)grown);
     require(bounded);
 }
 
