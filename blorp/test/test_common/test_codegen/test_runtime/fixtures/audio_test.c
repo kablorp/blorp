@@ -8,6 +8,13 @@
 #endif
 #include <stdio.h>
 
+static uint8_t blorp_audio_register(struct blorp_audio_output *out, int64_t *handle_out) {
+    int slot = blorp_audio_reserve_slot();
+    if (slot < 0) return 0;
+    *handle_out = blorp_audio_publish_slot(slot, out);
+    return 1;
+}
+
 static struct blorp_audio_output *make_output(int64_t rate, int64_t ch, int64_t buf_frames, int64_t *handle_out) {
     uint64_t cap = 0;
     assert(blorp_audio_validate_config(rate, ch, buf_frames, &cap) == 0);

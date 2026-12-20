@@ -545,6 +545,13 @@ static int has(struct blorp_blocking_job *job, enum blorp_job_kind kind, enum bl
     blorp_kernel_unlock(&blorp_blocking_pool.lock);
     return found;
 }
+/* Reaches a job that can see a cancel without withdrawing it; exercises blorp_blocking_signal_locked under the pool lock. */
+static int blorp_blocking_signal(struct blorp_blocking_job *job) {
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    const int signalled = blorp_blocking_signal_locked(job);
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return signalled;
+}
 static void *release_reads(void *argument) {
     (void)argument;
     while (atomic_load(&submitted) <= BLORP_BLOCKING_BOUNDED_CAP || atomic_load(&reads_held) < BLORP_BLOCKING_BOUNDED_CAP) sched_yield();
