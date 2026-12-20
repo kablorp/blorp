@@ -95,6 +95,8 @@ import:
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         ReuseCell,
         StoredPayload(UnmanagedPayload, OwnedPayload),
+        argument_value,
+        may_leave,
         reuse_cell_number
     ../specialize/specialize:
         CallTarget(
@@ -269,57 +271,6 @@ private record ActiveMockFrame {
     frame: Int,
     handlers: List[ValueId]
 }
-
-
-private pure func mock_frame_equals(left: ActiveMockFrame, right: ActiveMockFrame) -> Bool:
-    if (left.frame != right.frame).or(left.handlers.length() != right.handlers.length()):
-        False
-    else:
-        var equal: Bool = True
-        var index = 0
-
-        for handler in left.handlers:
-            match right.handlers.get(index):
-                Some(other):
-                    if handler != other:
-                        equal = False
-                        break
-                None:
-                    equal = False
-                    break
-
-            index = index + 1
-
-        equal
-
-
-private pure func mock_stacks_equal(
-    left: List[ActiveMockFrame],
-    right: List[ActiveMockFrame]
-) -> Bool:
-    if left.length() != right.length():
-        False
-    else:
-        var equal: Bool = True
-        var index = 0
-
-        for frame in left:
-            match right.get(index):
-                Some(other):
-                    if (
-                        frame
-                            .mock_frame_equals(other)
-                            .not()
-                    ):
-                        equal = False
-                        break
-                None:
-                    equal = False
-                    break
-
-            index = index + 1
-
-        equal
 
 
 private record VerificationFacts {
@@ -501,13 +452,6 @@ private pure func validate_next_owner(
                     )
                 else:
                     Ok(void)
-
-
-private pure func argument_value(argument: OwnedArgument) -> ValueId:
-    match argument:
-        UnmanagedArgument(id): id
-        ConsumedArgument(id, _): id
-        BorrowedArgument(borrow): borrow.value
 
 
 private pure func payload_value(payload: StoredPayload) -> ValueId:
@@ -987,7 +931,7 @@ private pure func verify_runtime_signature(
     records: List[ConcreteRecord]
 ) -> Result[FunctionSignature, Diagnostic]:
     contract = operation.runtime_contract()
-    signature ?= contract.contract_signature(span)
+    signature = contract.contract_signature()
 
     _ ?= signature.parameters.first_error(pure func(parameter: TypeRef) -> Result[Void, Diagnostic]:
         parameter.verify_type_membership(unions, records, span)
@@ -997,31 +941,23 @@ private pure func verify_runtime_signature(
         ValueResult(_):
             Ok(void)
         OptionalResult(payload, option):
-            match payload.runtime_type_ref(span):
-                Err(failure):
-                    Err(failure)
-                Ok(payload_type):
-                    option.some.verify_two_variant_union(
-                        [payload_type],
-                        option.none,
-                        [],
-                        unions,
-                        span,
-                        "runtime Option constructors do not cover one result union"
-                    )
+            option.some.verify_two_variant_union(
+                [payload.runtime_type_ref()],
+                option.none,
+                [],
+                unions,
+                span,
+                "runtime Option constructors do not cover one result union"
+            )
         ResultResult(success, error, constructors):
-            match (success.runtime_type_ref(span), error.runtime_type_ref(span)):
-                (Ok(success_type), Ok(error_type)):
-                    constructors.ok.verify_two_variant_union(
-                        [success_type],
-                        constructors.err,
-                        [error_type],
-                        unions,
-                        span,
-                        "runtime Result constructors do not cover one result union"
-                    )
-                (Err(failure), _) | (_, Err(failure)):
-                    Err(failure)
+            constructors.ok.verify_two_variant_union(
+                [success.runtime_type_ref()],
+                constructors.err,
+                [error.runtime_type_ref()],
+                unions,
+                span,
+                "runtime Result constructors do not cover one result union"
+            )
         BooleanResult(boolean):
             boolean.true_variant.verify_two_variant_union(
                 [],
@@ -1271,25 +1207,10 @@ private pure func variant_type(
 
     if shape.length() != expected.length():
         Err(verification_error(span, "variant field count does not match its operation"))
+    else if shape == expected:
+        Ok(UnionType(id.variant_owner()))
     else:
-        var position = 0
-        var valid: Bool = True
-
-        for actual in expected:
-            match shape.get(position):
-                Some(field):
-                    valid = match valid:
-                        True: field == actual
-                        False: False
-                None:
-                    valid = False
-
-            position = position + 1
-
-        if valid:
-            Ok(UnionType(id.variant_owner()))
-        else:
-            Err(verification_error(span, "variant payload does not match its operation"))
+        Err(verification_error(span, "variant payload does not match its operation"))
 
 
 private pure func valid_union_layout(
@@ -2994,23 +2915,6 @@ private pure func filled_cell(
                 Ok(cells.set(position, { held | filled = True }))
 
 
--- Whether running `join` may leave the list it is in: an arm, or a join
--- nested in an arm outside a nested loop, transfers to a loop. A nested
--- loop's transfers target that loop, so they continue the list.
-private pure func may_leave(join: OwnedJoin) -> Bool:
-    join.arms.any(pure func(arm) -> Bool:
-        match arm.exit:
-            TransferLoop(_, _):
-                True
-            Yield(_):
-                arm.operations.any(pure func(operation) -> Bool:
-                    match operation:
-                        ExecuteJoin(nested): nested.may_leave()
-                        _: False
-                )
-    )
-
-
 -- A header initial whose owner is not one of the loop's entry acquisitions
 -- takes that existing obligation. Membership, not origin, decides: a
 -- projection's owner is itself an acquisition made before the loop.
@@ -4159,17 +4063,6 @@ private pure func merge_possible(existing: List[Bool], incoming: List[Bool]) -> 
         merged
 
 
-private pure func has_possible(possible: List[Bool]) -> Bool:
-    var found: Bool = False
-
-    for included in possible:
-        if included:
-            found = True
-            break
-
-    found
-
-
 private record LengthBounds {
     minimum: Int,
     maximum: Option[Int],
@@ -4582,7 +4475,7 @@ private pure func refine_variants(
 
         position = position + 1
 
-    if refined.has_possible():
+    if refined.contains(True):
         Ok(Some(place.put_constraint(VariantPossibilities(refined), facts)))
     else:
         Ok(None)
@@ -5662,7 +5555,7 @@ private pure func verify_mock_frames_in_tail(
                 None:
                     Ok(seen)
                 Some(expected):
-                    if stack.mock_stacks_equal(expected):
+                    if stack == expected:
                         Ok(seen)
                     else:
                         Err(
@@ -5846,11 +5739,7 @@ private pure func verify_mock_frames_in_ops(
 
                             match arm.exit:
                                 Yield(_):
-                                    if (
-                                        after_ops.stack
-                                            .mock_stacks_equal(stack)
-                                            .not()
-                                    ):
+                                    if after_ops.stack != stack:
                                         failure = Some(
                                             verification_error(
                                                 join.result.join_parameter().span,

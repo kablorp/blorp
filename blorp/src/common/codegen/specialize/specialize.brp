@@ -491,61 +491,50 @@ private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
         BuiltinString: StringType
 
 
-pure func runtime_type_ref(
-    value_type: builtins.RuntimeType[VariantInstanceId, TypeRef],
-    span: Span
-) -> Result[TypeRef, Diagnostic]:
+pure func runtime_type_ref(value_type: builtins.RuntimeType[VariantInstanceId, TypeRef]) -> TypeRef:
     match value_type:
         PrimitiveRuntimeType(primitive):
-            Ok(primitive.primitive_ref())
+            primitive.primitive_ref()
         ElementRuntimeType(element):
-            Ok(element)
+            element
         ListRuntimeType(element):
-            Ok(ListType(element))
+            ListType(element)
         StringListRuntimeType:
-            Ok(ListType(StringType))
+            ListType(StringType)
         UInt8ListRuntimeType:
-            Ok(ListType(IntegerType(UInt8Format)))
+            ListType(IntegerType(UInt8Format))
         Float32ListRuntimeType:
-            Ok(ListType(FloatType(Float32Format)))
+            ListType(FloatType(Float32Format))
         CallableRuntimeType(_, callable):
             result = match callable.result:
                 ElementCallableResult(element): element
                 VoidCallableResult: VoidType
 
-            Ok(CallableType(callable.parameters, result))
+            CallableType(callable.parameters, result)
         PurePredicateRuntimeType(element, boolean):
-            Ok(CallableType([element], UnionType(boolean.true_variant.variant_owner())))
+            CallableType([element], UnionType(boolean.true_variant.variant_owner()))
         DescriptorHandlerRuntimeType:
-            Ok(CallableType([BuiltinInt.primitive_ref()], VoidType))
+            CallableType([BuiltinInt.primitive_ref()], VoidType)
 
 
 pure func contract_signature(
-    contract: builtins.RuntimeContract[VariantInstanceId, TypeRef],
-    span: Span
-) -> Result[FunctionSignature, Diagnostic]:
-    result: TypeRef ?= match contract.return_type:
-        ValueResult(value_type): value_type.runtime_type_ref(span)
-        OptionalResult(_, option): Ok(UnionType(option.some.variant_owner()))
-        ResultResult(_, _, constructors): Ok(UnionType(constructors.ok.variant_owner()))
-        BooleanResult(boolean): Ok(UnionType(boolean.true_variant.variant_owner()))
+    contract: builtins.RuntimeContract[VariantInstanceId, TypeRef]
+) -> FunctionSignature:
+    result: TypeRef = match contract.return_type:
+        ValueResult(value_type): value_type.runtime_type_ref()
+        OptionalResult(_, option): UnionType(option.some.variant_owner())
+        ResultResult(_, _, constructors): UnionType(constructors.ok.variant_owner())
+        BooleanResult(boolean): UnionType(boolean.true_variant.variant_owner())
 
-    parameters ?= contract.parameters.translated_list(
-        pure func(
-            parameter: builtins.RuntimeType[VariantInstanceId, TypeRef]
-        ) -> Result[TypeRef, Diagnostic]: parameter.runtime_type_ref(span)
-    )
-
-    Ok({ parameters = parameters, return_type = result })
+    { parameters = contract.parameters.map(runtime_type_ref), return_type = result }
 
 
 pure func runtime_signature(
-    operation: RuntimeOperation[VariantInstanceId, TypeRef],
-    span: Span
-) -> Result[FunctionSignature, Diagnostic]:
+    operation: RuntimeOperation[VariantInstanceId, TypeRef]
+) -> FunctionSignature:
     operation
         .runtime_contract()
-        .contract_signature(span)
+        .contract_signature()
 
 
 record ConcreteRecordField {
@@ -1693,7 +1682,8 @@ private record PartialRecordKey {
 -- (its index) and representation; only references to layouts that were still
 -- in progress when it completed remain unresolved, and every one of them is
 -- filled when that layout completes. Sealing accepts complete slots only.
--- Either slot holds what copying one of its values costs (union_copy_cost),
+-- Either slot holds what copying one of its values costs (NoCount for plain
+-- data, OneCount for a box, and the widest case for an inline owning union),
 -- which a holder reads instead of costing the payloads again.
 private union UnionSlot:
     CompleteUnion(UnionInstance)
@@ -2333,6 +2323,14 @@ private pure func fields_cost(
         None: Ok(cost)
 
 
+-- The wider of two copy costs, for an inline union's cases.
+private pure func wider(left: CopyCost, right: CopyCost) -> CopyCost:
+    match (left, right):
+        (SeveralCounts, _) | (_, SeveralCounts): SeveralCounts
+        (OneCount, _) | (_, OneCount): OneCount
+        (NoCount, NoCount): NoCount
+
+
 -- An inline union costs its widest case.
 private pure func cases_cost(
     variants: List[List[PartialType]],
@@ -2345,14 +2343,8 @@ private pure func cases_cost(
 
     for payloads in variants:
         match payloads.fields_cost(unions, records, span):
-            Ok(NoCount):
-                void
-            Ok(OneCount):
-                cost = match cost:
-                    NoCount: OneCount
-                    OneCount | SeveralCounts: cost
-            Ok(SeveralCounts):
-                cost = SeveralCounts
+            Ok(case_cost):
+                cost = cost.wider(case_cost)
             Err(error):
                 failure = Some(error)
                 break
@@ -2360,22 +2352,6 @@ private pure func cases_cost(
     match failure:
         Some(error): Err(error)
         None: Ok(cost)
-
-
--- What copying a union's value costs: nothing for plain data, one count for
--- a box, and its widest case for an owning union. Its slot holds the cost
--- from publication, and rederived_union_slot derives it again.
-private pure func union_copy_cost(
-    representation: UnionRepresentation,
-    variants: List[List[PartialType]],
-    unions: IndexedList[UnionSlot],
-    records: IndexedList[RecordSlot],
-    span: Span
-) -> Result[CopyCost, Diagnostic]:
-    match representation:
-        InlineUnmanaged: Ok(NoCount)
-        BoxedRecursive: Ok(OneCount)
-        InlineOwningPayload: variants.cases_cost(unions, records, span)
 
 
 -- A String, a List, a callable, a boxed union and any record that is not
@@ -2504,11 +2480,12 @@ private pure func prepare_union(
     )
 
     var variants: List[List[PartialType]] = []
-    var owning: Bool = False
+    var widest_cost: CopyCost = NoCount
     var failure: Option[Diagnostic] = None
 
     for variant in declaration.variants:
         var fields: List[PartialType] = []
+        var variant_cost: CopyCost = NoCount
 
         for written in variant.fields:
             match written.value_type.prepare_type(
@@ -2529,10 +2506,8 @@ private pure func prepare_union(
                     fields = fields.append(prepared.value_type)
 
                     match prepared.value_type.copy_cost(dependencies, record_dependencies, span):
-                        Ok(NoCount):
-                            void
-                        Ok(OneCount | SeveralCounts):
-                            owning = True
+                        Ok(field_cost):
+                            variant_cost = variant_cost.plus(field_cost)
                         Err(error):
                             failure = Some(error)
                             break
@@ -2540,6 +2515,7 @@ private pure func prepare_union(
         if failure.is_some():
             break
 
+        widest_cost = widest_cost.wider(variant_cost)
         variants = variants.append(fields)
 
     _: Void ?= match failure:
@@ -2553,7 +2529,7 @@ private pure func prepare_union(
         model.StoredOnHeap:
             Ok(BoxedRecursive)
         model.StoredByValue:
-            if owning:
+            if widest_cost != NoCount:
                 Ok(InlineOwningPayload)
             else:
                 Ok(InlineUnmanaged)
@@ -2576,7 +2552,11 @@ private pure func prepare_union(
     -- next identity; only references back to layouts still on the
     -- path, including its own self payloads, remain to fill.
     id: UnionInstanceId = UnionInstanceId.Underlying(dependencies.entries.length())
-    cost ?= representation.union_copy_cost(variants, dependencies, record_dependencies, span)
+
+    cost: CopyCost = match representation:
+        InlineUnmanaged: NoCount
+        BoxedRecursive: OneCount
+        InlineOwningPayload: widest_cost
 
     slot ?= settle_union(
         { key = key, variants = variants, representation = representation, copy_cost = cost },
