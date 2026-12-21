@@ -1,0 +1,205 @@
+---
+Per-shard disk-memoized C probe builder for migrated runtime `.test.brp`
+suites. Each `test` in a file stays in one shard (`--shard-files`) and shares
+`BLORP_E2E_WORK_DIR`, so the first test builds the probe under
+`${work_directory}/probes/${name}/` and writes `.ready` (or `.error`)
+atomically; subsequent tests in that shard reuse the cached paths without
+recompiling. Give each probe a `name` unique across every runtime suite that
+can share a shard's `work_directory`.
+---
+import:
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: kind_of, make_directories, read_file, rename_file, write_file
+    ../../../driver/harness: CCompiler
+
+
+private pure func fail_with(message: String) -> Result[t, TestFailure]:
+    Err({ message = message, detail = None, location = None })
+
+
+private pure func validate_name(name: String) -> Result[Void, TestFailure]:
+    if (
+        name
+            .is_empty()
+            .or(name == ".")
+            .or(name.contains("/"))
+            .or(name.contains(".."))
+            .or(name.contains("\0"))
+    ):
+        fail_with(
+            "probe_cache: invalid probe name '${name}': expected a non-empty name without '/', '..', or NUL"
+        )
+    else:
+        Ok(void)
+
+
+private pure func validate_paths(name: String, paths: List[String]) -> Result[Void, TestFailure]:
+    var outcome: Result[Void, TestFailure] = Ok(void)
+
+    for path in paths:
+        if outcome.is_ok():
+            if path.is_empty():
+                outcome = fail_with("probe_cache: probe '${name}' returned an empty path")
+            else if path.contains("\n"):
+                outcome = fail_with(
+                    "probe_cache: probe '${name}' returned a path containing a newline"
+                )
+
+    outcome
+
+
+private pure func encode_paths(paths: List[String]) -> String:
+    paths.join("\n")
+
+
+private pure func decode_paths(text: String) -> List[String]:
+    if text.is_empty():
+        []
+    else:
+        text.split("\n")
+
+
+private func write_atomic(path: String, text: String) -> Result[Void, String]:
+    staged = "${path}.next"
+    _ ?= write_file(staged, text)
+    rename_file(staged, path)
+
+
+private func build_and_record(
+    c_compiler: CCompiler,
+    probe_dir: String,
+    ready_file: String,
+    error_file: String,
+    name: String,
+    build: (CCompiler, String) -> Result[List[String], String]
+) -> Result[List[String], TestFailure]:
+    _ ?= allow FileWrite:
+        from_harness_error(make_directories(probe_dir))
+
+    built = build(c_compiler, probe_dir)
+
+    match built:
+        Ok(paths): record_ready(ready_file, name, paths)
+        Err(message): record_error(error_file, message)
+
+
+private func record_ready(
+    ready_file: String,
+    name: String,
+    paths: List[String]
+) -> Result[List[String], TestFailure]:
+    _ ?= validate_paths(name, paths)
+
+    _ ?= allow FileWrite:
+        from_harness_error(write_atomic(ready_file, encode_paths(paths)))
+
+    Ok(paths)
+
+
+private func record_error(error_file: String, message: String) -> Result[List[String], TestFailure]:
+    _ ?= allow FileWrite:
+        from_harness_error(write_atomic(error_file, message))
+
+    fail_with(message)
+
+
+private func read_error_or_build(
+    c_compiler: CCompiler,
+    probe_dir: String,
+    ready_file: String,
+    error_file: String,
+    name: String,
+    build: (CCompiler, String) -> Result[List[String], String]
+) -> Result[List[String], TestFailure]:
+    error_kind ?= allow FileRead:
+        from_harness_error(kind_of(error_file))
+
+    match error_kind:
+        Some(_): read_cached_error(error_file)
+        None: build_and_record(c_compiler, probe_dir, ready_file, error_file, name, build)
+
+
+private func read_cached_error(error_file: String) -> Result[List[String], TestFailure]:
+    message ?= allow FileRead:
+        from_harness_error(read_file(error_file))
+
+    fail_with(message)
+
+
+-- Disk-memoized probe paths stored under `${work_directory}/probes/${name}/`.
+-- Exported so unit tests can exercise caching in a scratch directory directly.
+func cached_probe_paths_in(
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    build: (CCompiler, String) -> Result[List[String], String]
+) -> Result[List[String], TestFailure]:
+    _ ?= validate_name(name)
+    probe_dir = "${work_directory}/probes/${name}"
+    ready_file = "${probe_dir}/.ready"
+    error_file = "${probe_dir}/.error"
+
+    ready_kind ?= allow FileRead:
+        from_harness_error(kind_of(ready_file))
+
+    match ready_kind:
+        Some(_):
+            allow FileRead:
+                from_harness_error(read_file(ready_file)).map(decode_paths)
+        None:
+            read_error_or_build(c_compiler, probe_dir, ready_file, error_file, name, build)
+
+
+-- Memoizes an arbitrary list of probe artifact paths for the current shard.
+func cached_probe_paths(
+    name: String,
+    build: (CCompiler, String) -> Result[List[String], String]
+) -> Result[List[String], TestFailure]:
+    context ?= runtime_context()
+    cached_probe_paths_in(context.c_compiler, context.work_directory, name, build)
+
+
+-- Memoizes a single built probe executable for the current shard.
+func cached_probe(
+    name: String,
+    build: (CCompiler, String) -> Result[String, String]
+) -> Result[String, TestFailure]:
+    paths ?= cached_probe_paths(
+        name,
+        func(c_compiler: CCompiler, directory: String) -> Result[List[String], String]: build(
+            c_compiler,
+            directory
+        ).map(pure func(path: String) -> List[String]: [path])
+    )
+
+    match paths:
+        [path]:
+            Ok(path)
+        _:
+            fail_with(
+                "probe_cache: expected 1 path for '${name}', got ${paths.length()}; check that each probe uses a unique cache name"
+            )
+
+
+-- Memoizes a pair of built probe executables (e.g. sanitized and optimized) for
+-- the current shard.
+func cached_probe_pair(
+    name: String,
+    build: (CCompiler, String) -> Result[(String, String), String]
+) -> Result[(String, String), TestFailure]:
+    paths ?= cached_probe_paths(
+        name,
+        func(c_compiler: CCompiler, directory: String) -> Result[List[String], String]: build(
+            c_compiler,
+            directory
+        ).map(pure func(pair: (String, String)) -> List[String]: [pair[0], pair[1]])
+    )
+
+    match paths:
+        [first, second]:
+            Ok((first, second))
+        _:
+            fail_with(
+                "probe_cache: expected 2 paths for '${name}', got ${paths.length()}; check that each probe uses a unique cache name"
+            )

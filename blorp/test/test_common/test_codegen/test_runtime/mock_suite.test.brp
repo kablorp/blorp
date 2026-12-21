@@ -1,0 +1,173 @@
+---
+Native runtime probe suite for `mock_header_runtime` and `mock_body_runtime`
+integrated with `JOIN_RUNTIME` and `SCHEDULER_RUNTIME`. Runs under ASan+UBSan
+and `-O2`; ThreadSanitizer cases live in `mock_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: without_peak_heap
+    ./mock_probe: MOCK_PROBE, THREAD_COUNTS
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+private ABORT_SIGNAL: Int = 6
+
+private NON_LIFO_MESSAGE: String = "error: mock frame stack corrupted (non-LIFO pop)\n"
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(work_directory, MOCK_PROBE)
+        sanitized ?= build_probe(c_compiler, work_directory, MOCK_PROBE, "_sanitized", SANITIZED)
+        optimized ?= build_probe(c_compiler, work_directory, MOCK_PROBE, "_opt", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+private func run_clean(
+    executable: String,
+    flavor: String,
+    mode: String,
+    threads: Option[String],
+    strict_leak: Bool
+) -> Result[Void, String]:
+    base ?= isolated(executable, [mode])
+    var env = base.environment
+
+    label = match threads:
+        Some(count):
+            env = env.set("BLORP_THREADS", Some(count))
+            "mock probe ${mode} (${flavor}, BLORP_THREADS=${count})"
+        None:
+            "mock probe ${mode} (${flavor})"
+
+    if strict_leak:
+        env = env.set("BLORP_LEAK_CHECK", Some("strict"))
+
+    result ?= capture_within(label, { base | environment = env }, CHILD_TIMEOUT_MS)
+
+    match result.exit:
+        Exited(0):
+            if strict_leak:
+                if (result.stdout == "").and(
+                    (
+                        without_peak_heap(result.stderr)
+                        == Ok("blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n")
+                    )
+                ):
+                    Ok(void)
+                else:
+                    Err(
+                        "${label}: unexpected strict output stdout [${result.stdout}] stderr [${result.stderr}]"
+                    )
+            else if (result.stdout == "").and(result.stderr == ""):
+                Ok(void)
+            else:
+                Err(
+                    "${label}: expected silent exit 0; got stdout [${result.stdout}] stderr [${result.stderr}]"
+                )
+        _:
+            Err(
+                "${label}: expected exit 0; got ${result.exit.ending()}, stdout [${result.stdout}] stderr [${result.stderr}]"
+            )
+
+
+private func run_aborts(
+    executable: String,
+    mode: String,
+    expected_stderr: String
+) -> Result[Void, String]:
+    base ?= isolated(executable, [mode])
+    result ?= capture_within("mock probe ${mode}", base, CHILD_TIMEOUT_MS)
+
+    if (
+        (result.exit == Signaled(ABORT_SIGNAL))
+            .and(result.stdout == "")
+            .and(result.stderr == expected_stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "mock probe ${mode}: expected signal ${ABORT_SIGNAL} with [${expected_stderr}]; got ${result.exit.ending()}, stdout [${result.stdout}] stderr [${result.stderr}]"
+        )
+
+
+private func check_both(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("mock_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(run_clean(sanitized, "sanitized", mode, None, True))
+        from_harness_error(run_clean(optimized, "optimized", mode, None, False))
+
+
+private func check_all_thread_counts(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("mock_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        var outcome: Result[Void, String] = Ok(void)
+
+        for count in THREAD_COUNTS:
+            if outcome.is_ok():
+                outcome = match run_clean(sanitized, "sanitized", mode, Some("${count}"), True):
+                    Ok(_): run_clean(optimized, "optimized", mode, Some("${count}"), False)
+                    Err(error): Err(error)
+
+        from_harness_error(outcome)
+
+
+private func check_abort(mode: String, expected_stderr: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("mock_runtime", build_probes)
+    (_, optimized) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(run_aborts(optimized, mode, expected_stderr))
+
+
+test "thread pool inherits mocks and restores worker slots across 1..8 threads":
+    assert check_all_thread_counts("pool_inheritance")
+
+
+test "impure fibers inherit outer mocks and isolate sibling mocks across yields":
+    assert check_both("fiber_isolation")
+
+
+test "parallel.map inside impure fibers inherits fiber mocks under leapfrogging":
+    assert check_all_thread_counts("fiber_pool_leapfrog")
+
+
+test "first: races and simulate inherit outer mocks":
+    assert check_both("race_and_simulate")
+
+
+test "mixed concurrent scope pool offload and inline fallback inherit mocks across 1..8 threads":
+    assert check_all_thread_counts("mixed_pool_scope")
+
+
+test "mixed concurrent scope under simulate inside fiber inherits fiber mocks inline":
+    assert check_both("mixed_pool_simulate")
+
+
+test "non-LIFO blorp_mock_pop aborts with invariant message":
+    assert check_abort("non_lifo_abort", NON_LIFO_MESSAGE)

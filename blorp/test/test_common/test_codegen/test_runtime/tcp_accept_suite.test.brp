@@ -1,0 +1,270 @@
+---
+serve's native, tcp.accept_each (NETWORKING_PLAN.md, section 3), and the
+connection ceiling it admits by (section 6), driven by
+fixtures/tcp_accept_test.c on loopback. The probe includes every fragment a
+program that calls serve emits before the ceiling, with the peer natives that
+serve's lend calls, as tcp_accept_base_runtime.c, with mmap, mprotect and
+munmap renamed so a case can fail a handler's fiber; the ceiling's as
+tcp_accept_ceiling_runtime.c, with getrlimit renamed so a case can fix it;
+and the native's own as tcp_accept_runtime.c, with accept renamed so a case
+can inject its errors. Each case runs under ASan and UBSan with memory
+diagnostics, where it must print one balanced strict report, and again at
+-O2, where it prints nothing. A fault must stop the program with its message.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../../src/common/codegen/links: HostSystem(Linux), host_system
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/connection_ceiling: connection_ceiling_runtime
+    ../../../../src/common/codegen/runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/readiness: SOCKET_WAIT_RUNTIME, WAIT_OUTCOMES_RUNTIME
+    ../../../../src/common/codegen/runtime/scheduler: SCHEDULER_RELEASE_RUNTIME, SCHEDULER_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/tcp:
+        TCP_ACCEPT_RUNTIME,
+        TCP_HELPERS_RUNTIME,
+        TCP_PEER_ADDRESS_RUNTIME,
+        TCP_PEER_PORT_RUNTIME
+    ../../../../src/common/codegen/runtime/thread:
+        THREAD_RUNTIME,
+        THREAD_SIMULATION_RUNTIME,
+        THREAD_START_RUNTIME
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: report_allocations
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: RuntimeProbe, build_probe, write_runtimes
+
+
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+private PROBE: RuntimeProbe = {
+    name = "tcp_accept_probe",
+    source = "blorp/test/test_common/test_codegen/test_runtime/fixtures/tcp_accept_test.c",
+    runtimes = [
+        (
+            "tcp_accept_base_runtime.c",
+            [
+                MEMORY_RUNTIME,
+                STRING_RUNTIME,
+                THREAD_RUNTIME,
+                THREAD_START_RUNTIME,
+                THREAD_SIMULATION_RUNTIME,
+                FS_HELPERS_RUNTIME,
+                PROCESS_HELPERS_RUNTIME,
+                CLOCK_HELPERS_RUNTIME,
+                WAIT_OUTCOMES_RUNTIME,
+                SOCKET_WAIT_RUNTIME,
+                TCP_HELPERS_RUNTIME,
+                TCP_PEER_ADDRESS_RUNTIME,
+                TCP_PEER_PORT_RUNTIME,
+                KERNEL_LOCK_RUNTIME,
+                FIBER_RUNTIME,
+                BLOCKING_RUNTIME,
+                SCHEDULER_RUNTIME,
+                SCHEDULER_RELEASE_RUNTIME
+            ].join("\n")
+        ),
+        (
+            "tcp_accept_ceiling_runtime.c",
+            connection_ceiling_runtime({
+                lookups = False,
+                certificate_checks = False,
+                pure_pool = False
+            })
+        ),
+        ("tcp_accept_runtime.c", TCP_ACCEPT_RUNTIME)
+    ]
+}
+
+
+-- As the scheduler suite's probes: the sanitized one's idle waits never spin,
+-- so the carrier sleeps whenever nothing is ready.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan's fake stacks, which every switch must save and restore.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+-- SIGABRT, which a fault ends the program with.
+private ABORT_SIGNAL: Int = 6
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, PROBE)
+        sanitized ?= build_probe(c_compiler, directory, PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A run of `mode` under the strict leak check that must end as `exit`, print
+-- nothing to stdout, and print what `printed` accepts to stderr.
+private func ends(
+    executable: String,
+    mode: String,
+    exit: Exit,
+    printed: pure (String) -> Result[Void, String]
+) -> Result[Void, String]:
+    command ?= isolated(executable, [mode])
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture_within(mode, { command | environment = environment }, CASE_TIMEOUT_MS)
+    stderr_checked = printed(captured.stderr)
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == "")
+            .and(stderr_checked.is_ok())
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${mode}: expected ${exit.ending()}; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+private pure func balanced(stderr: String) -> Result[Void, String]:
+    report_allocations(stderr).map(pure func(count: Int) -> Void: void)
+
+
+private pure func silent(stderr: String) -> Result[Void, String]:
+    if stderr == "":
+        Ok(void)
+    else:
+        Err("expected no stderr")
+
+
+private pure func is_message(stderr: String, message: String) -> Result[Void, String]:
+    if stderr == message:
+        Ok(void)
+    else:
+        Err("expected the fault's message")
+
+
+-- `mode` passes on both probes: the sanitized one's strict report balances,
+-- and the optimized one, without memory diagnostics, prints nothing.
+private func check_passes(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("tcp_accept", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(ends(sanitized, mode, Exited(0), balanced))
+        from_harness_error(ends(optimized, mode, Exited(0), silent))
+
+
+-- `mode` stops the program with the fault's message, naming `errno_text`.
+private func check_faults(mode: String, errno_text: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("tcp_accept", build_probes)
+    (sanitized, _) = probes
+    message = "blorp: tcp runtime defect: serve's listener is not a listening socket (${errno_text})\n"
+
+    allow Clock, Console, Process:
+        from_harness_error(
+            ends(
+                sanitized,
+                mode,
+                Signaled(ABORT_SIGNAL),
+                pure func(stderr: String) -> Result[Void, String]: stderr.is_message(message)
+            )
+        )
+
+
+test "limit 2 admits two connections at a time, each handler beginning as one ends, and never more than two live":
+    assert check_passes("admission")
+
+
+test "accept's errors to try again come at once, and the rest back off from 5 ms, doubling to 1 s, starting again after a connection is served":
+    assert check_passes("accept_errors")
+
+
+test "a cancel while the acceptor waits for its listener ends the wait, and serve returns":
+    assert check_passes("cancel_while_waiting")
+
+
+test "a cancel while the acceptor waits for admission ends the handler's sleep, and serve returns, leaving the next connection in the backlog":
+    assert check_passes("cancel_while_admitting")
+
+
+test "serve called in a cancelled task returns at once and accepts nothing":
+    assert check_passes("already_cancelled")
+
+
+test "a client that resets before its accept leaves serve serving the next":
+    assert check_passes("reset_before_accept")
+
+
+test "a handler reads its peer's address, as inet_ntop writes it, and port from its descriptor, over IPv4 and IPv6":
+    assert check_passes("peer_addresses")
+
+
+test "each term of the connection ceiling is what is left of its limit over what a connection holds, the least binds, and a limit or count that cannot be read is left out":
+    assert check_passes("ceiling_terms")
+
+
+test "the ceiling is the least term less 128 connections' worth, and at least 1":
+    assert check_passes("ceiling_reserve_and_floor")
+
+
+test "lookups set aside 256 threads, 512 descriptors and on Linux 512 mappings, certificate checks on macOS 256 threads and 512 descriptors, before each limit is divided":
+    assert check_passes("ceiling_share")
+
+
+test "the ceiling's readers read this machine's limits and counts, and the ceiling is taken once":
+    assert check_passes("ceiling_readings")
+
+
+test "two serves under a ceiling of 2 take places first come, first served, and never run more than 2 handlers":
+    assert check_passes("ceiling_fifo")
+
+
+test "a cancel ends a serve's wait for a place, closing the connection it held, and the next place goes to the serve still serving":
+    assert check_passes("ceiling_cancel_while_queued")
+
+
+test "a handler whose fiber cannot be mapped or guarded closes its connection, gives up its place and backs off, while serve goes on":
+    assert check_passes("unmade_handler_fiber")
+
+
+test "a serve in a handler's simulate, while the suspended serve holds every place, sheds each connection that comes with a backoff and waits on its empty listener":
+    assert check_passes("serve_under_suspended_places")
+
+
+test "a cancel that finds a place already passed to its serve gives the place on to the next serve and closes the connection unserved":
+    assert check_passes("cancel_after_place_passed")
+
+
+test "a handler's end passes its place over a serve whose wait a cancel ended while it is still queued, to the next serve":
+    assert check_passes("place_skips_cancelled_waiter")
+
+
+test "on Linux, the ceiling reads counts, limits, status, loadavg, lines, entries and the least pids left up a cgroup v2 hierarchy, from fixed files":
+    allow Process:
+        if host_system() != Linux:
+            assert testing.skip("Linux only")
+
+    assert check_passes("ceiling_linux_files")
+
+
+test "EBADF, EINVAL and ENOTSOCK from accept stop the program, naming the errno":
+    assert check_faults("fault_ebadf", "Bad file descriptor")
+    assert check_faults("fault_einval", "Invalid argument")
+    assert check_faults("fault_enotsock", "Socket operation on non-socket")

@@ -22,7 +22,8 @@ import:
         build_c_side,
         isolated,
         reported,
-        run_expecting
+        run_expecting,
+        stack_probe_arguments
     ../driver/suites: TestSuite
     ../support/text_search: occurrences
 
@@ -3638,10 +3639,9 @@ private func test_reports_skipped_tests_and_restores_mocks_on_skip(
 
     _ ?= expect_output(compiled, "", "")
 
-    link_args = if c_compiler.stack_probe.is_empty():
-        ["-std=c11", "-O0", "-o", standalone_bin, standalone_c]
-    else:
-        ["-std=c11", "-O0", c_compiler.stack_probe, "-o", standalone_bin, standalone_c]
+    link_args = ["-std=c11", "-O0"]
+        .concat(stack_probe_arguments(c_compiler))
+        .concat(["-o", standalone_bin, standalone_c])
 
     _ ?= run(c_compiler.path, link_args, prefix + "_standalone_link", 0)
     standalone ?= run(standalone_bin, [], prefix + "_standalone_run", 0)
@@ -3651,6 +3651,299 @@ private func test_reports_skipped_tests_and_restores_mocks_on_skip(
         "[PASS] ${standalone_file}:1:1 \"passes\"\n[SKIP] ${standalone_file}:5:1 \"skipped\" (Linux only)\n1 passed, 1 skipped, 0 failed\n",
         ""
     )
+
+
+private SHARD_FILE_A: String =
+    |pure test "a1":
+    |    assert True
+    |
+    |
+    |pure test "a2":
+    |    assert True
+    |
+
+
+private SHARD_FILE_B: String =
+    |pure test "b1":
+    |    assert True
+    |
+    |
+    |pure test "b2":
+    |    assert True
+    |
+    |
+    |pure test "b3":
+    |    assert True
+    |
+
+
+private SHARD_FILE_C: String =
+    |pure test "c1":
+    |    assert True
+    |
+
+
+private func collect_shard_passes(
+    suite_bin: String,
+    root: String,
+    flag: String,
+    tag: String,
+    width: Int,
+    expected_sorted: String
+) -> Result[Void, String]:
+    var outcome: Result[List[String], String] = Ok([])
+    var index: Int = 0
+
+    while index < width:
+        report = "${root}/${tag}_w${width}_${index}.report"
+
+        outcome = match outcome:
+            Err(error):
+                Err(error)
+            Ok(seen):
+                match run(
+                    suite_bin,
+                    ["--blorp-test", report, "0", "verbose", flag, "${index}/${width}"],
+                    "${root}/${tag}_w${width}_${index}",
+                    0
+                ):
+                    Err(error):
+                        Err(error)
+                    Ok(ran):
+                        match expect(ran.stderr, "", "${tag} shard ${index}/${width} stderr"):
+                            Err(error):
+                                Err(error)
+                            Ok(_):
+                                var next = seen
+
+                                if ran.stdout != "":
+                                    for line in ran.stdout.split("\n"):
+                                        if line != "":
+                                            next = next.append(line)
+
+                                Ok(next)
+
+        index = index + 1
+
+    seen ?= outcome
+
+    expect(
+        seen
+            .sort()
+            .join("\n"),
+        expected_sorted,
+        "${tag} shard width ${width}"
+    )
+
+
+private func test_suite_sharding_partitions_cases_and_files_and_rejects_bad_requests(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_sharding"
+    _ ?= make_directories(root)
+    file_a = "${root}/a.test.brp"
+    file_b = "${root}/b.test.brp"
+    file_c = "${root}/c.test.brp"
+    _ ?= written(file_a, SHARD_FILE_A)
+    _ ?= written(file_b, SHARD_FILE_B)
+    _ ?= written(file_c, SHARD_FILE_C)
+    suite_c = "${root}/sharded.c"
+    suite_bin = "${root}/sharded"
+
+    compiled ?= run(
+        compiler,
+        [
+            "compile",
+            "--test-suite",
+            file_a,
+            file_b,
+            file_c,
+            "--library-root",
+            LIBRARY_ROOT,
+            "-o",
+            suite_c
+        ],
+        "${root}/compile",
+        0
+    )
+
+    _ ?= expect_output(compiled, "", "")
+
+    link_args = ["-std=c11", "-O0"]
+        .concat(stack_probe_arguments(c_compiler))
+        .concat(["-o", suite_bin, suite_c])
+
+    _ ?= run(c_compiler.path, link_args, "${root}/link", 0)
+
+    a1 = "[PASS] ${file_a}:1:1 \"a1\""
+    a2 = "[PASS] ${file_a}:5:1 \"a2\""
+    b1 = "[PASS] ${file_b}:1:1 \"b1\""
+    b2 = "[PASS] ${file_b}:5:1 \"b2\""
+    b3 = "[PASS] ${file_b}:9:1 \"b3\""
+    c1 = "[PASS] ${file_c}:1:1 \"c1\""
+
+    every_sorted = [a1, a2, b1, b2, b3, c1]
+        .sort()
+        .join("\n")
+
+    -- Case sharding across widths 1..4 runs every test once in flat round-robin order.
+    shard_0_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/case_0_2.report", "0", "verbose", "--shard", "0/2"],
+        "${root}/case_0_2",
+        0
+    )
+
+    _ ?= expect_output(shard_0_of_2, "${a1}\n${b1}\n${b3}\n", "")
+
+    shard_1_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/case_1_2.report", "0", "verbose", "--shard", "1/2"],
+        "${root}/case_1_2",
+        0
+    )
+
+    _ ?= expect_output(shard_1_of_2, "${a2}\n${b2}\n${c1}\n", "")
+
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 1, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 2, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 3, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard", "case", 4, every_sorted)
+
+    -- File sharding keeps all tests of one file together and allows an empty shard.
+    file_0_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/file_0_2.report", "0", "verbose", "--shard-files", "0/2"],
+        "${root}/file_0_2",
+        0
+    )
+
+    _ ?= expect_output(file_0_of_2, "${a1}\n${a2}\n${c1}\n", "")
+
+    file_1_of_2 ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/file_1_2.report", "0", "verbose", "--shard-files", "1/2"],
+        "${root}/file_1_2",
+        0
+    )
+
+    _ ?= expect_output(file_1_of_2, "${b1}\n${b2}\n${b3}\n", "")
+
+    empty_report = "${root}/file_3_4.report"
+
+    empty_shard ?= run(
+        suite_bin,
+        ["--blorp-test", empty_report, "0", "verbose", "--shard-files", "3/4"],
+        "${root}/file_3_4",
+        0
+    )
+
+    _ ?= expect_output(empty_shard, "", "")
+    _ ?= contents_are(empty_report, "tests 0\n")
+
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 1, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 2, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 3, every_sorted)
+    _ ?= collect_shard_passes(suite_bin, root, "--shard-files", "file", 4, every_sorted)
+
+    -- Numbered selection (0-based test numbers) keeps working for `blorp test --filter`.
+    numbered ?= run(
+        suite_bin,
+        ["--blorp-test", "${root}/numbered.report", "0", "verbose", "1", "5"],
+        "${root}/numbered",
+        0
+    )
+
+    _ ?= expect_output(numbered, "${a2}\n${c1}\n", "")
+
+    -- Malformed --shard / --shard-files / --blorp-test requests exit 1 with stderr and run nothing.
+    bad_requests: List[(String, List[String], String)] = [
+        (
+            "bad_shard_range",
+            ["--blorp-test", "${root}/bad1.report", "0", "verbose", "--shard", "2/2"],
+            "invalid --shard argument '2/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_negative",
+            ["--blorp-test", "${root}/bad2.report", "0", "verbose", "--shard", "-1/2"],
+            "invalid --shard argument '-1/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_zero_count",
+            ["--blorp-test", "${root}/bad3.report", "0", "verbose", "--shard", "0/0"],
+            "invalid --shard argument '0/0': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_missing",
+            ["--blorp-test", "${root}/bad4.report", "0", "verbose", "--shard"],
+            "invalid --shard arguments: expected '--shard INDEX/COUNT'\n"
+        ),
+        (
+            "bad_shard_extra",
+            ["--blorp-test", "${root}/bad5.report", "0", "verbose", "--shard", "0/2", "extra"],
+            "invalid --shard arguments: expected '--shard INDEX/COUNT'\n"
+        ),
+        (
+            "bad_shard_files_value",
+            ["--blorp-test", "${root}/bad6.report", "0", "verbose", "--shard-files", "a/2"],
+            "invalid --shard-files argument 'a/2': expected INDEX/COUNT with 0 <= INDEX < COUNT\n"
+        ),
+        (
+            "bad_shard_files_extra",
+            ["--blorp-test", "${root}/bad7.report", "0", "verbose", "--shard-files", "0/2", "1"],
+            "invalid --shard-files arguments: expected '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "unknown_option",
+            ["--blorp-test", "${root}/bad8.report", "0", "verbose", "--shard-file", "0/2"],
+            "unknown --blorp-test option '--shard-file': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers\n"
+        ),
+        (
+            "mixed_number_and_option",
+            ["--blorp-test", "${root}/bad8b.report", "0", "verbose", "0", "--shard", "0/2"],
+            "unknown --blorp-test option '--shard': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers\n"
+        ),
+        (
+            "invalid_test_number",
+            ["--blorp-test", "${root}/bad8c.report", "0", "verbose", "bogus"],
+            "invalid --blorp-test test number 'bogus': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "negative_test_number",
+            ["--blorp-test", "${root}/bad8d.report", "0", "verbose", "-1"],
+            "invalid --blorp-test test number '-1': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'\n"
+        ),
+        (
+            "bad_limit",
+            ["--blorp-test", "${root}/bad9.report", "nope", "verbose"],
+            "invalid --blorp-test limit 'nope': expected a non-negative integer\n"
+        ),
+        (
+            "negative_limit",
+            ["--blorp-test", "${root}/bad10.report", "-1", "verbose"],
+            "invalid --blorp-test limit '-1': expected a non-negative integer\n"
+        ),
+        (
+            "too_few_args",
+            ["--blorp-test", "${root}/bad11.report"],
+            "invalid --blorp-test arguments: expected REPORT LIMIT SHOWN [SELECTION...]\n"
+        )
+    ]
+
+    var bad_outcome: Result[Void, String] = Ok(void)
+
+    for (label, args, expected_stderr) in bad_requests:
+        bad_outcome = match bad_outcome:
+            Err(error):
+                Err(error)
+            Ok(_):
+                match run(suite_bin, args, "${root}/${label}", 1):
+                    Err(error): Err(error)
+                    Ok(bad): expect_output(bad, "", expected_stderr)
+
+    bad_outcome
 
 
 private func test_verbose_shows_each_test_that_passed(
@@ -4793,6 +5086,16 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 "test reports skipped tests and restores mocks on skip",
                 func(): reported(
                     test_reports_skipped_tests_and_restores_mocks_on_skip(
+                        compiler,
+                        c_compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "test-suite runner shards cases and files and rejects bad shard requests",
+                func(): reported(
+                    test_suite_sharding_partitions_cases_and_files_and_rejects_bad_requests(
                         compiler,
                         c_compiler,
                         work_directory

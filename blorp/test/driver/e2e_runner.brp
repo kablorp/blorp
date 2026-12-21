@@ -1,0 +1,308 @@
+---
+Pre-shard build and sharded execution of migrated `.test.brp` e2e and
+runtime-tsan programs. Compiles each group's `.test.brp` files once to a
+separate `<name>.compiled.c` staging file and links through `binary_cache`
+so `<name>.c` stays exclusively `cached_binary`'s sentinel.
+---
+import:
+    console/output: flush
+    files/entry: EntryKind(File)
+    first: First(Finished, Timeout)
+    process: Captured, CaptureError, Command, Exit(Exited, Cancelled), capture
+    time: milliseconds
+    ./binary_cache: cached_binary, prepare_binary_cache
+    ./file_access: kind_of, path_of, read_file, remove_file_if_present
+    ./harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        c_compiler_version,
+        ending,
+        isolated,
+        prepare_binaries,
+        required_libraries_for,
+        run_expecting,
+        strict_leak_check
+    ./selection:
+        E2E_BUILD_ROOT,
+        E2E_PROGRAM_TIMEOUT_MS,
+        EndToEndRun,
+        Shard,
+        ShardStrategy(ByCase, ByFile),
+        TSAN_BUILD_ROOT,
+        ThreadSanitizerRun,
+        Tools,
+        e2e_link_arguments,
+        e2e_run_command,
+        e2e_toolchain_stamp,
+        suite_compile_arguments,
+        with_running_test,
+        without_final_newline
+
+
+PLATFORM_CASES_PROGRAM: String = "e2e_platform_cases"
+PLATFORM_RUNTIME_PROGRAM: String = "e2e_platform_runtime"
+LANGUAGE_CASES_PROGRAM: String = "e2e_language_cases"
+SELECTED_CASES_PROGRAM: String = "e2e_selected_cases"
+SELECTED_WHOLE_PROGRAM: String = "e2e_selected_whole"
+RUNTIME_TSAN_PROGRAM: String = "runtime_tsan"
+
+
+private func require_source(source: String) -> Result[Void, String]:
+    kind ?= kind_of(source)
+
+    match kind:
+        Some(File): Ok(void)
+        Some(_): Err("e2e test source is not a file: " + source)
+        None: Err("e2e test source does not exist: " + source)
+
+
+private func require_sources(sources: List[String]) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for source in sources:
+        match outcome:
+            Ok(_): outcome = require_source(source)
+            Err(_): void
+
+    outcome
+
+
+private func print_captured(captured: Captured) -> Void:
+    if captured.stdout.length() > 0:
+        print(without_final_newline(captured.stdout))
+
+    if captured.stderr.length() > 0:
+        flush()
+        print_error(without_final_newline(captured.stderr))
+
+
+private func capture_program(invocation: Command) -> Result[Captured, CaptureError]:
+    result = capture(invocation)
+
+    match result:
+        Ok(captured):
+            if captured.exit == Cancelled:
+                print_captured(captured)
+        Err(_):
+            void
+
+    result
+
+
+private func report_text(report: String) -> String:
+    read_file(report).get_or("")
+
+
+private func link_staged(
+    tools: Tools,
+    staged_c: String,
+    required: List[String],
+    output: String
+) -> Result[Void, String]:
+    link ?= isolated(tools.c_compiler.path, e2e_link_arguments(tools, staged_c, output, required))
+
+    _ ?= run_expecting(output + ".link", link, COMPILATION_TIMEOUT_MS, 0)
+    Ok(void)
+
+
+-- Compiles `sources` into `root/name.compiled.c` under strict leak checking
+-- and links `root/name` through `cached_binary` when the generated C changed.
+private func build_suite_program(
+    root: String,
+    name: String,
+    tools: Tools,
+    sources: List[String]
+) -> Result[String, String]:
+    _ ?= require_sources(sources)
+    binary = "${root}/${name}"
+    staged_c = "${binary}.compiled.c"
+    compile ?= isolated(tools.compiler, suite_compile_arguments(sources, staged_c))
+
+    _ ?= run_expecting(
+        binary + ".compile",
+        { compile | environment = strict_leak_check() },
+        COMPILATION_TIMEOUT_MS,
+        0
+    )
+
+    source ?= read_file(staged_c)
+
+    _: Void ?= if source.is_empty():
+        Err("${binary}: compilation emitted empty C")
+    else:
+        Ok(void)
+
+    required = required_libraries_for(source)
+
+    cached_binary(
+        binary,
+        source,
+        func(output: String): link_staged(tools, staged_c, required, output)
+    )
+
+
+-- Prepares the fixture binary cache and builds each non-empty migrated
+-- `--test-suite` program once before the group's shards start.
+func prepare_e2e_programs(
+    tools: Tools,
+    programs: List[(String, List[String])]
+) -> Result[Void, String]:
+    _ ?= prepare_binaries(tools.c_compiler)
+    cc_version ?= c_compiler_version(tools.c_compiler)
+    _ ?= prepare_binary_cache(E2E_BUILD_ROOT, e2e_toolchain_stamp(tools, cc_version))
+    var outcome: Result[Void, String] = Ok(void)
+
+    for (name, sources) in programs:
+        if (
+            outcome
+                .is_ok()
+                .and(
+                    sources
+                        .is_empty()
+                        .not()
+                )
+        ):
+            outcome = build_suite_program(E2E_BUILD_ROOT, name, tools, sources).map(
+                pure func(_: String) -> Void: void
+            )
+
+    outcome
+
+
+private func run_suite_program(
+    binary_path: String,
+    report: String,
+    shard_flag: Option[(String, Shard)],
+    environment: Dict[String, Option[String]]
+) -> Result[Void, String]:
+    _ ?= remove_file_if_present(report)
+    binary ?= path_of(binary_path)
+    invocation = e2e_run_command(binary, report, shard_flag, environment)
+
+    outcome = first:
+        timeout(milliseconds(E2E_PROGRAM_TIMEOUT_MS))
+        capture_program(invocation)
+
+    match outcome:
+        Finished(Ok(captured)):
+            print_captured(captured)
+
+            if captured.exit == Exited(0):
+                Ok(void)
+            else:
+                Err(
+                    (
+                        "${binary_path}: "
+                        + with_running_test(captured.exit.ending(), report_text(report))
+                    )
+                )
+        Finished(Err(error)):
+            Err("${binary_path}: ${error}")
+        Timeout:
+            Err(
+                (
+                    "${binary_path}: "
+                    + with_running_test(
+                        "timed out after ${E2E_PROGRAM_TIMEOUT_MS} ms",
+                        report_text(report)
+                    )
+                )
+            )
+
+
+private pure func e2e_environment(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Dict[String, Option[String]]:
+    strict_leak_check()
+        .set("BLORP_E2E_COMPILER", Some(compiler))
+        .set("BLORP_E2E_CC", Some(c_compiler.path))
+        .set("BLORP_E2E_STACK_PROBE", Some(c_compiler.stack_probe))
+        .set("BLORP_E2E_WORK_DIR", Some(work_directory))
+
+
+private pure func runtime_environment(
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Dict[String, Option[String]]:
+    strict_leak_check()
+        .set("BLORP_E2E_CC", Some(c_compiler.path))
+        .set("BLORP_E2E_STACK_PROBE", Some(c_compiler.stack_probe))
+        .set("BLORP_E2E_WORK_DIR", Some(work_directory))
+
+
+private pure func flag_for(strategy: ShardStrategy) -> String:
+    match strategy:
+        ByCase: "--shard"
+        ByFile: "--shard-files"
+
+
+-- Runs this shard's slice of each non-empty pre-built `.test.brp` program.
+func run_migrated_e2e_programs(
+    run: EndToEndRun,
+    work_directory: String,
+    programs: List[(String, List[String], ShardStrategy)]
+) -> Int:
+    environment = e2e_environment(run.compiler, run.c_compiler, work_directory)
+    var status: Int = 0
+
+    for (name, sources, strategy) in programs:
+        if (
+            sources
+                .is_empty()
+                .not()
+        ):
+            binary = "${E2E_BUILD_ROOT}/${name}"
+            report = "${work_directory}/${name}.report"
+
+            match run_suite_program(
+                binary,
+                report,
+                Some((flag_for(strategy), run.shard)),
+                environment
+            ):
+                Ok(_):
+                    void
+                Err(error):
+                    print_error(error)
+                    status = 1
+
+    status
+
+
+-- Builds and runs migrated ThreadSanitizer `.test.brp` suites.
+func run_migrated_tsan_programs(
+    run: ThreadSanitizerRun,
+    work_directory: String,
+    sources: List[String]
+) -> Int:
+    if sources.is_empty():
+        0
+    else:
+        outcome = build_and_run_tsan(run, work_directory, sources)
+
+        match outcome:
+            Ok(_):
+                0
+            Err(error):
+                print_error(error)
+                1
+
+
+private func build_and_run_tsan(
+    run: ThreadSanitizerRun,
+    work_directory: String,
+    sources: List[String]
+) -> Result[Void, String]:
+    cc_version ?= c_compiler_version(run.tools.c_compiler)
+    _ ?= prepare_binary_cache(TSAN_BUILD_ROOT, e2e_toolchain_stamp(run.tools, cc_version))
+    binary ?= build_suite_program(TSAN_BUILD_ROOT, RUNTIME_TSAN_PROGRAM, run.tools, sources)
+    report = "${work_directory}/${RUNTIME_TSAN_PROGRAM}.report"
+
+    run_suite_program(
+        binary,
+        report,
+        None,
+        runtime_environment(run.tools.c_compiler, work_directory)
+    )

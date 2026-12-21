@@ -166,8 +166,9 @@ with the already-built test compiler, which `make -C blorp compiler` or
 it run exactly those suites instead. Every `*.test.brp` file
 under `blorp/test/`, outside the `fixtures` folders whose programs e2e cases
 build, is selected: a full run fails before it builds anything, naming each
-file that `COMPONENT_SOURCES` does not list. Add a new suite to the list, or
-delete it.
+file that none of the driver's source lists (`COMPONENT_SOURCES`,
+`MIGRATED_PLATFORM_SUITES`, `MIGRATED_LANGUAGE_SUITES`, `MIGRATED_TSAN_SOURCES`)
+names. Add a new suite to its list, or delete it.
 Rejections check exact message, help and span. Embedded programs use aligned
 multiline strings with exact contents; keep quoted escapes where they make
 the bytes clearer, such as CRLF or malformed indentation. Using multiline
@@ -182,35 +183,44 @@ runner API the cases share (`Program`, `verify_program` and the rest) is
 groups, each an explicit list in the driver: `test-e2e-platform`, the suites whose
 results can differ by platform or C compiler (the runtime's C, the natives that call
 the OS and the programs that use them), and `test-e2e-language`, the language
-fixtures. A new suite joins one list, as `CaseByCase` when building it does no
-work, so its `suite` constructor is pure, or as `WholeSuite` when building it
-links probes or prepares files. A suite of `test/test_compile/` joins as
-`Selectable`, named by its file stem.
-`make -C blorp test-target-e2e TARGET_E2E_SUITES="network jobs"` runs only those
-suites, each given by name or as `blorp/test/test_compile/NAME.brp`; like
-`test-target-components`, it uses the already-built test compiler. Make runs
-`TEST_SHARDS` drivers, 4 by default, on the components, on each e2e group and on
-a selected e2e run at once, each running its share of the cases
-([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a); `TEST_SHARDS=1` runs one. The
-shards share the binary cache, so a program's name must be unique in its run,
+fixtures. Migrated suites are ordinary `.test.brp` files (using `test`, `assert`,
+`testing.skip`, [test/driver/e2e.brp](test/driver/e2e.brp), and
+[probe_cache.brp](test/test_common/test_codegen/test_runtime/probe_cache.brp))
+listed in `MIGRATED_PLATFORM_SUITES`, `MIGRATED_LANGUAGE_SUITES`, or
+`MIGRATED_TSAN_SOURCES`, with shard strategy `ByCase` (`--shard`) or `ByFile`
+(`--shard-files`). Unmigrated legacy suites remain `TestSuite`s in
+`platform_suites` / `language_suites` (`CaseByCase` or `WholeSuite`, `Selectable`
+when in `test/test_compile/`).
+`make -C blorp test-target-e2e TARGET_E2E_SUITES="wav toml"` runs only those
+suites, each given by name or as `blorp/test/test_compile/NAME.test.brp` (or
+`NAME.brp` for unmigrated suites); like `test-target-components`, it uses the
+already-built test compiler. Make runs `prepare-e2e` once per group before
+starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
+validate the fixture binary cache and pre-build the group's migrated
+`--test-suite` binaries once ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a;
+[E2E_TEST_MIGRATION_PLAN.md](E2E_TEST_MIGRATION_PLAN.md)). Each shard then
+runs its slice of the pre-built `--test-suite` binaries with explicit
+`BLORP_E2E_*` environment variables and its slice of any remaining legacy suites.
+The shards share the binary cache, so a program's name must be unique in its run,
 which `build_program` checks.
 The driver's approved orchestration entry is an ordinary `main(args)` that
-constructs the `TestSuite`s of [test/driver/suites.brp](test/driver/suites.brp) and
-calls its `run_suite`. Make builds it once per invocation with the compiler under test and passes a mode (`components`,
-`binary-cache`, `e2e-platform`, `e2e-language`, `e2e-selected` or
-`runtime-tsan`), the shard, the exact compiler and C compiler paths, the C
-compiler's stack-probing flag (`STACK_PROBE_FLAG`), for the component modes the
-link libraries and for `e2e-selected` the suite names as argv; the driver makes
-its own e2e work directory with `files/temporary_directory`'s
-`with_temporary_directory`. This narrow entry exception does not authorize
-alternate fixture mains or assertion frameworks.
+runs migrated `--test-suite` binaries and the remaining legacy `TestSuite`s of
+[test/driver/suites.brp](test/driver/suites.brp). Make builds it once per
+invocation with the compiler under test and passes a mode (`components`,
+`prepare-e2e`, `e2e-platform`, `e2e-language`, `e2e-selected` or
+`runtime-tsan`), the shard or group, the exact compiler and C compiler paths, the C
+compiler's stack-probing flag (`STACK_PROBE_FLAG`), link libraries where needed,
+and for `e2e-selected` the suite names as argv; the driver makes its own e2e work
+directory with `files/temporary_directory`'s `with_temporary_directory`. This
+narrow entry exception does not authorize alternate fixture mains or assertion
+frameworks.
 Port bounded suites incrementally through ordinary target TestSuites and real
 fixture mains. Existing fixture parity checks compare compiler outputs only;
 they do not establish native execution. Keep artifacts under ignored `build/`.
 
 **The direct C exception.** Unit tests of target runtime helpers under
 `test/test_common/test_codegen/test_runtime/` may be C, compiled and run by a
-Blorp `TestSuite`. This includes String and generated concrete aggregate helpers for supported records, unions
+migrated `.test.brp` suite or legacy Blorp `TestSuite`. This includes String and generated concrete aggregate helpers for supported records, unions
 and collections, as explicitly approved on 2026-10-13. Tests use the same pure
 production runtime/emission fragments as normal compilation and test-local
 allocator wrappers that delegate to actual allocation/free. Observe allocation

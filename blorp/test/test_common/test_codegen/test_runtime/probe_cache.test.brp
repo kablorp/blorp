@@ -1,0 +1,244 @@
+import:
+    environment/current_directory: get_current_directory
+    environment/variables: EnvironmentVariableError, get_variable
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    path: Path, to_path
+    testing: TestFailure
+    ../../../driver/file_access: read_file, write_file
+    ../../../driver/harness: CCompiler
+    ./probe_cache: cached_probe, cached_probe_pair, cached_probe_paths_in
+
+
+private SCRATCH_PARENT: String = "blorp/build"
+private DUMMY_CC: CCompiler = { path = "/usr/bin/cc", stack_probe = "-fstack-check" }
+
+
+private test func in_scratch(
+    check: (String) -> Result[Void, TestFailure]
+) -> Result[Void, TestFailure]:
+    parent ?= SCRATCH_PARENT
+        .to_path()
+        .map_err(pure func(error) -> String: "${SCRATCH_PARENT}: ${error}")
+
+    with_temporary_directory(
+        parent,
+        "probe-cache-test.",
+        func(scratch: Path) -> Result[Void, TestFailure]: check("${scratch}"),
+        pure func(error: TemporaryDirectoryError) -> TestFailure: {
+            message = "${error}",
+            detail = None,
+            location = None
+        }
+    )
+
+
+private func record_build(log_path: String) -> Result[Void, String]:
+    before = read_file(log_path).get_or("")
+    write_file(log_path, before + "b")
+
+
+private func build_count(log_path: String) -> Int:
+    read_file(log_path)
+        .get_or("")
+        .byte_length()
+
+
+private test func caches_paths_across_calls_without_rebuilding(
+    scratch: String
+) -> Result[Void, TestFailure]:
+    log_path = "${scratch}/builds"
+
+    builder = func(c_compiler: CCompiler, probe_dir: String) -> Result[List[String], String]:
+        record_build(log_path).map(
+            pure func(_: Void) -> List[String]: [
+                "${probe_dir}/sanitized",
+                "${probe_dir}/optimized"
+            ]
+        )
+
+    first ?= cached_probe_paths_in(DUMMY_CC, scratch, "demo", builder)
+    second ?= cached_probe_paths_in(DUMMY_CC, scratch, "demo", builder)
+    expected = ["${scratch}/probes/demo/sanitized", "${scratch}/probes/demo/optimized"]
+    assert first == expected
+    assert second == expected
+    assert build_count(log_path) == 1
+    Ok(void)
+
+
+private test func empty_path_list_round_trips_as_empty_list(
+    scratch: String
+) -> Result[Void, TestFailure]:
+    log_path = "${scratch}/builds"
+
+    builder = func(c_compiler: CCompiler, probe_dir: String) -> Result[List[String], String]:
+        record_build(log_path).map(pure func(_: Void) -> List[String]: [])
+
+    first ?= cached_probe_paths_in(DUMMY_CC, scratch, "empty", builder)
+    second ?= cached_probe_paths_in(DUMMY_CC, scratch, "empty", builder)
+    empty: List[String] = []
+    assert first == empty
+    assert second == empty
+    assert build_count(log_path) == 1
+    Ok(void)
+
+
+private test func caches_build_error_without_rebuilding(
+    scratch: String
+) -> Result[Void, TestFailure]:
+    log_path = "${scratch}/builds"
+
+    builder = func(c_compiler: CCompiler, probe_dir: String) -> Result[List[String], String]:
+        match record_build(log_path):
+            Ok(_): Err("clang failed with warning")
+            Err(error): Err(error)
+
+    first = cached_probe_paths_in(DUMMY_CC, scratch, "broken", builder)
+    second = cached_probe_paths_in(DUMMY_CC, scratch, "broken", builder)
+
+    match first:
+        Ok(_): assert False, "expected first build error"
+        Err(failure): assert failure.message == "clang failed with warning"
+
+    match second:
+        Ok(_): assert False, "expected cached build error"
+        Err(failure): assert failure.message == "clang failed with warning"
+
+    assert build_count(log_path) == 1
+    Ok(void)
+
+
+private test func rejects_invalid_names_and_paths(scratch: String) -> Result[Void, TestFailure]:
+    noop = func(c_compiler: CCompiler, probe_dir: String) -> Result[List[String], String]: Ok([])
+
+    for bad_name in ["", ".", "..", "a/b", "a..b", "bad\0name"]:
+        match cached_probe_paths_in(DUMMY_CC, scratch, bad_name, noop):
+            Ok(_): assert False, "expected invalid probe name '${bad_name}' to fail"
+            Err(failure): assert failure.message.starts_with("probe_cache: invalid probe name ")
+
+    newline_builder = func(
+        c_compiler: CCompiler,
+        probe_dir: String
+    ) -> Result[List[String], String]: Ok(["${probe_dir}/bad\npath"])
+
+    match cached_probe_paths_in(DUMMY_CC, scratch, "newline", newline_builder):
+        Ok(_):
+            assert False, "expected newline path to fail"
+        Err(failure):
+            assert (
+                failure.message
+                == "probe_cache: probe 'newline' returned a path containing a newline"
+            )
+
+    empty_path_builder = func(
+        c_compiler: CCompiler,
+        probe_dir: String
+    ) -> Result[List[String], String]: Ok([""])
+
+    match cached_probe_paths_in(DUMMY_CC, scratch, "blank", empty_path_builder):
+        Ok(_): assert False, "expected empty path to fail"
+        Err(failure): assert failure.message == "probe_cache: probe 'blank' returned an empty path"
+
+    Ok(void)
+
+
+private test func check_single_and_pair_wrappers(abs_scratch: String) -> Result[Void, TestFailure]:
+    single_log = "${abs_scratch}/single_builds"
+
+    single_builder = func(c_compiler: CCompiler, probe_dir: String) -> Result[String, String]:
+        record_build(single_log).map(pure func(_: Void) -> String: "${probe_dir}/probe")
+
+    p1 ?= cached_probe("single", single_builder)
+    p2 ?= cached_probe("single", single_builder)
+    assert p1 == "${abs_scratch}/probes/single/probe"
+    assert p2 == p1
+    assert build_count(single_log) == 1
+
+    pair_log = "${abs_scratch}/pair_builds"
+
+    pair_builder = func(
+        c_compiler: CCompiler,
+        probe_dir: String
+    ) -> Result[(String, String), String]:
+        record_build(pair_log).map(
+            pure func(_: Void) -> (String, String): (
+                "${probe_dir}/sanitized",
+                "${probe_dir}/optimized"
+            )
+        )
+
+    first_pair ?= cached_probe_pair("pair", pair_builder)
+    second_pair ?= cached_probe_pair("pair", pair_builder)
+
+    assert (
+        first_pair
+        == ("${abs_scratch}/probes/pair/sanitized", "${abs_scratch}/probes/pair/optimized")
+    )
+
+    assert second_pair == first_pair
+    assert build_count(pair_log) == 1
+
+    match cached_probe("pair", single_builder):
+        Ok(_):
+            assert False, "expected single wrapper to reject 2-path cached entry"
+        Err(failure):
+            assert (
+                failure.message
+                == "probe_cache: expected 1 path for 'pair', got 2; check that each probe uses a unique cache name"
+            )
+
+    match cached_probe_pair("single", pair_builder):
+        Ok(_):
+            assert False, "expected pair wrapper to reject 1-path cached entry"
+        Err(failure):
+            assert (
+                failure.message
+                == "probe_cache: expected 2 paths for 'single', got 1; check that each probe uses a unique cache name"
+            )
+
+    Ok(void)
+
+
+private test func typed_wrappers_cache_single_and_pair_via_runtime_context(
+    scratch: String
+) -> Result[Void, TestFailure]:
+    cwd ?= allow Environment:
+        get_current_directory()
+
+    abs_scratch = "${cwd}/${scratch}"
+
+    env = pure func(name: String) -> Result[Option[String], EnvironmentVariableError]:
+        match name:
+            "BLORP_E2E_CC": Ok(Some("/usr/bin/cc"))
+            "BLORP_E2E_STACK_PROBE": Ok(Some("-fstack-check"))
+            "BLORP_E2E_WORK_DIR": Ok(Some(abs_scratch))
+            _: Ok(None)
+
+    mock get_variable = env:
+        assert check_single_and_pair_wrappers(abs_scratch)
+
+    Ok(void)
+
+
+test "probe_cache builds once and reuses cached paths across calls":
+    allow FileRead, FileWrite:
+        assert in_scratch(caches_paths_across_calls_without_rebuilding)
+
+
+test "probe_cache preserves empty path lists":
+    allow FileRead, FileWrite:
+        assert in_scratch(empty_path_list_round_trips_as_empty_list)
+
+
+test "probe_cache memoizes build failures without rebuilding":
+    allow FileRead, FileWrite:
+        assert in_scratch(caches_build_error_without_rebuilding)
+
+
+test "probe_cache rejects invalid names, newlines and empty paths":
+    allow FileRead, FileWrite:
+        assert in_scratch(rejects_invalid_names_and_paths)
+
+
+test "cached_probe and cached_probe_pair memoize through runtime_context":
+    allow Environment, FileRead, FileWrite:
+        assert in_scratch(typed_wrappers_cache_single_and_pair_via_runtime_context)

@@ -5,24 +5,37 @@ import:
     ../driver/harness: LIBRARY_ROOT, PACKAGES_ROOT
     ../driver/selection:
         COMPONENT_TIMEOUT_MS,
+        E2E_PROGRAM_TIMEOUT_MS,
         ComponentGroup,
         DirectoryScan,
+        EndToEndGroup(PlatformGroup, LanguageGroup, SelectedGroup),
+        MigratedSuite,
+        PrepareEndToEndRun,
+        SelectedSuites,
+        ShardStrategy(ByCase, ByFile),
         Tools,
         compile_arguments,
+        e2e_link_arguments,
+        e2e_run_command,
+        e2e_toolchain_stamp,
         link_arguments,
+        migrated_sources,
+        overlapping_selectable_names,
         run_command,
         component_selection,
         NO_SOURCES_SELECTED,
         group_sources,
         program_directory,
         scan_entries,
+        sources_by_strategy,
+        suite_compile_arguments,
         unselected_message,
         unselected_sources,
         with_running_test,
         without_final_newline,
         Invocation(
             Components,
-            PrepareBinaryCache,
+            PrepareEndToEnd,
             PlatformEndToEnd,
             LanguageEndToEnd,
             SelectedEndToEnd,
@@ -34,7 +47,8 @@ import:
         GroupSuite(CaseByCase, WholeSuite),
         EndToEndSuite(Selectable, GroupOnly),
         group_suites,
-        selected_suites,
+        selected_e2e_suites,
+        selected_migrated_suites,
         Shard,
         parse_invocation,
         parse_shard,
@@ -249,16 +263,32 @@ pure func example_entries() -> List[EndToEndSuite]:
     ]
 
 
--- The descriptions of the suites a request selects from the example entries,
--- or the rejection.
-func selected_descriptions(requested: List[String]) -> Result[List[String], String]:
-    selected ?= selected_suites(example_entries(), requested)
+pure func example_migrated() -> List[MigratedSuite]:
+    [
+        {
+            name = None,
+            source = "blorp/test/test_common/test_codegen/test_runtime/value_record_suite.test.brp",
+            strategy = ByFile
+        },
+        { name = Some("wav"), source = "blorp/test/test_compile/wav.test.brp", strategy = ByCase },
+        {
+            name = Some("toml"),
+            source = "blorp/test/test_compile/toml.test.brp",
+            strategy = ByCase
+        }
+    ]
+
+
+-- The descriptions of the legacy suites and sources of the migrated suites
+-- that a request selects from the example entries, or the rejection.
+func selected_summary(requested: List[String]) -> Result[(List[String], List[String]), String]:
+    selected ?= selected_e2e_suites(example_migrated(), example_entries(), requested)
     var descriptions: List[String] = []
 
-    for entry in selected:
+    for entry in selected.legacy:
         descriptions = descriptions.append(named_suite(entry)[0])
 
-    Ok(descriptions)
+    Ok((migrated_sources(selected.migrated), descriptions))
 
 
 pure func configured_tools() -> Tools:
@@ -340,7 +370,7 @@ pure test "an unlisted test file is named with how to select it":
         unselected_message(["d/stack.test.brp"])
         == (
             "d/stack.test.brp: no suite runs this test file\n"
-            + "help: list it in COMPONENT_SOURCES in blorp/test/driver/driver.brp, or delete it"
+            + "help: list it in COMPONENT_SOURCES, MIGRATED_PLATFORM_SUITES, MIGRATED_LANGUAGE_SUITES or MIGRATED_TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it"
         )
     )
 
@@ -453,9 +483,9 @@ pure test "each unselected source is named with how to select it":
         unselected_message(["d/a.test.brp", "d/c.test.brp"])
         == (
             "d/a.test.brp: no suite runs this test file\n"
-            + "help: list it in COMPONENT_SOURCES in blorp/test/driver/driver.brp, or delete it\n"
+            + "help: list it in COMPONENT_SOURCES, MIGRATED_PLATFORM_SUITES, MIGRATED_LANGUAGE_SUITES or MIGRATED_TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it\n"
             + "d/c.test.brp: no suite runs this test file\n"
-            + "help: list it in COMPONENT_SOURCES in blorp/test/driver/driver.brp, or delete it"
+            + "help: list it in COMPONENT_SOURCES, MIGRATED_PLATFORM_SUITES, MIGRATED_LANGUAGE_SUITES or MIGRATED_TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it"
         )
     )
 
@@ -505,6 +535,97 @@ pure test "link arguments pass the C compiler's stack-probing flag":
     )
 
 
+pure test "empty stack-probing flag is omitted from component and e2e link arguments":
+    without_probe: Tools = {
+        compiler = "/work/compiler",
+        c_compiler = { path = "/usr/bin/cc", stack_probe = "" },
+        libraries = ["-lm", "-lpthread"]
+    }
+
+    assert link_arguments(without_probe, "build/all_suites")
+        .contains("")
+        .not()
+
+    e2e_args = e2e_link_arguments(without_probe, "build/e2e/group.compiled.c", "build/e2e/group", [
+        "-ldl"
+    ])
+
+    assert e2e_args
+        .contains("")
+        .not()
+
+    assert e2e_args.contains("-fsanitize=undefined")
+
+    assert e2e_args
+        .contains("-fsanitize=address")
+        .not()
+
+    assert (
+        e2e_args.drop(e2e_args.length() - 5)
+        == ["-o", "build/e2e/group", "-ldl", "-lm", "-lpthread"]
+    )
+
+    with_probe = e2e_link_arguments(
+        configured_tools(),
+        "build/e2e/group.compiled.c",
+        "build/e2e/group",
+        []
+    )
+
+    assert with_probe.contains("-fstack-clash-protection")
+
+    assert (
+        suite_compile_arguments(["a.test.brp"], "out.compiled.c")
+        == [
+            "compile",
+            "--test-suite",
+            "a.test.brp",
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            PACKAGES_ROOT,
+            "-o",
+            "out.compiled.c"
+        ]
+    )
+
+
+pure test "e2e toolchain stamp changes with compiler, version, probe or libraries":
+    base = e2e_toolchain_stamp(configured_tools(), "clang 16")
+    other_version = e2e_toolchain_stamp(configured_tools(), "clang 17")
+    other_libraries = e2e_toolchain_stamp({ configured_tools() | libraries = ["-lm"] }, "clang 16")
+
+    assert base != other_version
+    assert base != other_libraries
+    assert base.contains("/usr/bin/cc")
+    assert base.contains("-fstack-clash-protection")
+    assert base.contains("-fsanitize=undefined")
+    assert E2E_PROGRAM_TIMEOUT_MS == 1800000
+
+
+pure test func e2e_run_command_passes_optional_shard_flag_and_environment() -> Result[Void, TestFailure]:
+    program ?= to_path("blorp/build/self-hosted-tests/e2e/group")
+    shard ?= parse_shard("2/4")
+    env: Dict[String, Option[String]] = { "BLORP_E2E_CC" => Some("/usr/bin/cc") }
+
+    sharded = e2e_run_command(program, "/tmp/work/group.report", Some(("--shard", shard)), env)
+
+    assert (
+        sharded.arguments
+        == ["--blorp-test", "/tmp/work/group.report", "0", "verbose", "--shard", "2/4"]
+    )
+
+    assert sharded.environment.get("BLORP_E2E_CC") == Some(Some("/usr/bin/cc"))
+
+    unsharded = e2e_run_command(program, "/tmp/work/tsan.report", None, env)
+    assert unsharded.arguments == ["--blorp-test", "/tmp/work/tsan.report", "0", "verbose"]
+    Ok(void)
+
+
+pure test "e2e run command passes optional shard flag and environment":
+    assert e2e_run_command_passes_optional_shard_flag_and_environment()
+
+
 pure test "the program runs under strict leak checking":
     assert the_program_runs_under_strict_leak_checking()
 
@@ -538,19 +659,102 @@ pure test "a selected e2e run takes the group arguments, then the suites it name
     assert a_selected_e2e_run_takes_the_group_arguments_then_the_suites_it_names()
 
 
-pure test "binary-cache takes the C compiler and the stack probe":
-    expected: Invocation = PrepareBinaryCache({ path = "/cc", stack_probe = "-fstack-check" })
-    assert parse_invocation(["driver", "binary-cache", "/cc", "-fstack-check"]) == Ok(expected)
+pure test "prepare-e2e takes the group, tools, libraries and optional selected suites":
+    platform: PrepareEndToEndRun = {
+        group = PlatformGroup,
+        tools = {
+            compiler = "/compiler",
+            c_compiler = { path = "/cc", stack_probe = "-fstack-check" },
+            libraries = ["-lm", "-lpthread"]
+        },
+        requested = []
+    }
+
+    selected: PrepareEndToEndRun = {
+        group = SelectedGroup,
+        tools = {
+            compiler = "/compiler",
+            c_compiler = { path = "/cc", stack_probe = "-fstack-check" },
+            libraries = ["-lm", "-lpthread"]
+        },
+        requested = ["wav", "toml"]
+    }
+
+    platform_invocation: Invocation = PrepareEndToEnd(platform)
+    language_invocation: Invocation = PrepareEndToEnd({ platform | group = LanguageGroup })
+    selected_invocation: Invocation = PrepareEndToEnd(selected)
+
+    assert (
+        parse_invocation([
+            "driver",
+            "prepare-e2e",
+            "e2e-platform",
+            "/compiler",
+            "/cc",
+            "-fstack-check",
+            "-lm",
+            "-lpthread",
+            "--"
+        ])
+        == Ok(platform_invocation)
+    )
+
+    assert (
+        parse_invocation([
+            "driver",
+            "prepare-e2e",
+            "e2e-language",
+            "/compiler",
+            "/cc",
+            "-fstack-check",
+            "-lm",
+            "-lpthread",
+            "--"
+        ])
+        == Ok(language_invocation)
+    )
+
+    assert (
+        parse_invocation([
+            "driver",
+            "prepare-e2e",
+            "e2e-selected",
+            "/compiler",
+            "/cc",
+            "-fstack-check",
+            "-lm",
+            "-lpthread",
+            "--",
+            "wav",
+            "toml"
+        ])
+        == Ok(selected_invocation)
+    )
 
 
-pure test "runtime-tsan takes the C compiler, the stack probe and the temporary parent":
+pure test "runtime-tsan takes the compilers, stack probe, temporary parent and libraries":
     expected: ThreadSanitizerRun = {
-        c_compiler = { path = "/cc", stack_probe = "-fstack-clash-protection" },
+        tools = {
+            compiler = "/compiler",
+            c_compiler = { path = "/cc", stack_probe = "-fstack-clash-protection" },
+            libraries = ["-lm", "-lpthread"]
+        },
         temporary_parent = "/tmp"
     }
 
     invocation: Invocation = ThreadSanitizer(expected)
-    arguments = ["driver", "runtime-tsan", "/cc", "-fstack-clash-protection", "/tmp"]
+
+    arguments = [
+        "driver",
+        "runtime-tsan",
+        "/compiler",
+        "/cc",
+        "-fstack-clash-protection",
+        "/tmp",
+        "-lm",
+        "-lpthread"
+    ]
+
     assert parse_invocation(arguments) == Ok(invocation)
 
 
@@ -562,14 +766,15 @@ pure test "unknown modes and wrong argument counts print the usage":
         ["driver", "components"],
         ["driver", "components", "0/1", "/compiler"],
         ["driver", "components", "0/1", "/compiler", "/cc"],
-        ["driver", "binary-cache", "/cc"],
-        ["driver", "binary-cache", "/cc", "-fstack-check", "extra"],
+        ["driver", "binary-cache", "/cc", "-fstack-check"],
+        ["driver", "prepare-e2e", "e2e-platform", "/compiler", "/cc"],
+        ["driver", "prepare-e2e", "unknown-group", "/compiler", "/cc", "-fstack-check"],
+        ["driver", "prepare-e2e", "e2e-platform", "/compiler", "/cc", "-fstack-check", "--", "wav"],
         ["driver", "e2e-platform"],
         ["driver", "e2e-platform", "0/1", "/compiler", "/cc", "-fstack-check"],
         ["driver", "e2e-language", "0/1", "/compiler", "/cc", "-fstack-check", "/tmp", "extra"],
         ["driver", "e2e-selected", "0/1", "/compiler", "/cc", "-fstack-check"],
-        ["driver", "runtime-tsan", "/cc", "-fstack-check"],
-        ["driver", "runtime-tsan", "/cc", "-fstack-check", "/tmp", "extra"]
+        ["driver", "runtime-tsan", "/compiler", "/cc", "-fstack-check"]
     ]
 
     assert rejected.all(
@@ -581,13 +786,15 @@ pure test "relative tool and directory paths are rejected":
     rejected = [
         ["driver", "components", "0/1", "compiler", "/cc", "-fstack-check"],
         ["driver", "components", "0/1", "/compiler", "cc", "-fstack-check"],
-        ["driver", "binary-cache", "cc", "-fstack-check"],
+        ["driver", "prepare-e2e", "e2e-platform", "compiler", "/cc", "-fstack-check"],
+        ["driver", "prepare-e2e", "e2e-platform", "/compiler", "cc", "-fstack-check"],
         ["driver", "e2e-platform", "0/1", "compiler", "/cc", "-fstack-check", "/tmp"],
         ["driver", "e2e-language", "0/1", "/compiler", "cc", "-fstack-check", "/tmp"],
         ["driver", "e2e-selected", "0/1", "/compiler", "/cc", "-fstack-check", "tmp", "network"],
         ["driver", "e2e-platform", "0/1", "/compiler", "/cc", "-fstack-check", "tmp"],
-        ["driver", "runtime-tsan", "cc", "-fstack-check", "/tmp"],
-        ["driver", "runtime-tsan", "/cc", "-fstack-check", "tmp"]
+        ["driver", "runtime-tsan", "compiler", "/cc", "-fstack-check", "/tmp"],
+        ["driver", "runtime-tsan", "/compiler", "cc", "-fstack-check", "/tmp"],
+        ["driver", "runtime-tsan", "/compiler", "/cc", "-fstack-check", "tmp"]
     ]
 
     assert rejected.all(
@@ -665,41 +872,88 @@ test "a whole group run keeps every entry in order":
     assert descriptions == ["runtime", "network", "files", "jobs"]
 
 
-test "a selected run takes each named suite once, in group order":
-    requested = ["jobs", "network", "jobs"]
+test "a selected run takes each named legacy and migrated suite once, in group order":
+    requested = ["jobs", "toml", "network", "jobs", "wav"]
 
-    assert selected_descriptions(requested) == Ok(["network", "jobs"])
+    assert (
+        selected_summary(requested)
+        == Ok(
+            (
+                ["blorp/test/test_compile/wav.test.brp", "blorp/test/test_compile/toml.test.brp"],
+                ["network", "jobs"]
+            )
+        )
+    )
 
 
-test "a suite is named by its name or its file":
-    requested = ["blorp/test/test_compile/files.brp"]
+test "a suite is named by its name or its actual repository path":
+    requested = ["blorp/test/test_compile/files.brp", "blorp/test/test_compile/wav.test.brp"]
 
-    assert selected_descriptions(requested) == Ok(["files"])
+    assert selected_summary(requested) == Ok((["blorp/test/test_compile/wav.test.brp"], ["files"]))
+
+
+pure test "migrated suites partition cleanly by shard strategy and detect overlap":
+    assert (
+        sources_by_strategy(example_migrated(), ByCase)
+        == ["blorp/test/test_compile/wav.test.brp", "blorp/test/test_compile/toml.test.brp"]
+    )
+
+    assert (
+        sources_by_strategy(example_migrated(), ByFile)
+        == ["blorp/test/test_common/test_codegen/test_runtime/value_record_suite.test.brp"]
+    )
+
+    assert overlapping_selectable_names(example_migrated(), example_entries()).is_empty()
+
+    duplicate: List[MigratedSuite] = [
+        {
+            name = Some("network"),
+            source = "blorp/test/test_compile/network.test.brp",
+            strategy = ByCase
+        }
+    ]
+
+    assert overlapping_selectable_names(duplicate, example_entries()) == ["network"]
 
 
 test "each unknown suite is rejected with the names that can be chosen":
     expected = (
         "netwrk: no suite of blorp/test/test_compile/ has this name\n"
         + "test_compile/jobs.brp: no suite of blorp/test/test_compile/ has this name\n"
-        + "help: choose from files, jobs, network, each by name or as blorp/test/test_compile/NAME.brp"
+        + "blorp/test/test_compile/wav.brp: no suite of blorp/test/test_compile/ has this name\n"
+        + "help: choose from files, jobs, network, toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp (or .brp for unmigrated suites)"
     )
 
-    assert selected_descriptions(["netwrk", "network", "test_compile/jobs.brp"]) == Err(expected)
+    assert (
+        selected_summary([
+            "netwrk",
+            "network",
+            "test_compile/jobs.brp",
+            "blorp/test/test_compile/wav.brp"
+        ])
+        == Err(expected)
+    )
 
 
 test "a suite that only its group runs cannot be chosen":
     expected = (
         "runtime: no suite of blorp/test/test_compile/ has this name\n"
-        + "help: choose from files, jobs, network, each by name or as blorp/test/test_compile/NAME.brp"
+        + "value_record_suite: no suite of blorp/test/test_compile/ has this name\n"
+        + "help: choose from files, jobs, network, toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp (or .brp for unmigrated suites)"
     )
 
-    assert selected_descriptions(["runtime"]) == Err(expected)
+    assert selected_summary(["runtime", "value_record_suite"]) == Err(expected)
 
 
 test "a request for no suite is an error, not a pass":
     expected = (
         "no e2e suites selected; name them in TARGET_E2E_SUITES\n"
-        + "help: choose from files, jobs, network, each by name or as blorp/test/test_compile/NAME.brp"
+        + "help: choose from files, jobs, network, toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp (or .brp for unmigrated suites)"
     )
 
-    assert selected_descriptions([]) == Err(expected)
+    assert selected_summary([]) == Err(expected)
+
+    assert (
+        selected_migrated_suites(example_migrated(), ["files", "jobs", "network"], [])
+        == Err(expected)
+    )

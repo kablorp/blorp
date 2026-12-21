@@ -466,10 +466,10 @@ run_test_target() {
 		BLORP_COMPILER_C='blorp/build/output compiler.c' TEST_SHARDS=1 "$@" \
 		>"$scratch/make.stdout" 2>"$scratch/make.stderr"
 }
-# The compiler every components or e2e call was given: their third argument,
-# after the mode and the shard.
+# The compiler every components, prepare-e2e or e2e call was given: their third
+# argument, after the mode and the shard or group name.
 compilers_given() {
-	grep -v '^binary-cache|' "$TEST_DRIVER_ARGS" | cut -d '|' -f 3 | sort -u
+	cut -d '|' -f 3 "$TEST_DRIVER_ARGS" | sort -u
 }
 
 # Only a diagnostic link prints the strict allocation report that e2e checks on
@@ -489,31 +489,38 @@ pass 'after compiler, every test target runs the diagnostic test compiler'
 reset_driver_logs
 if ! run_test_target test-e2e; then cat "$scratch/make.stderr" >&2; fail 'test-e2e must run the driver'; fi
 for group in platform language; do
-	printf 'driver:binary-cache:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture"
+	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture"
 done >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not prepare the cache and run exactly the platform and language groups, in order, strictly from the repository root'
 for group in platform language; do
-	printf 'binary-cache|%s|%s\n' "$expected_cc" "$expected_probe"
+	printf 'prepare-e2e|e2e-%s|%s|%s|%s|-lm|-lpthread|--\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe"
 	printf 'e2e-%s|0/1|%s|%s|%s|%s\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
 done >"$scratch/expected"
-cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the shard, the absolute tools, the stack probe and the physical temporary parent'
-pass 'test-e2e prepares the cache, then runs each e2e group with absolute tools, the stack probe and the symlink-resolved temporary parent'
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not prepare-e2e followed by the shard, the absolute tools, the stack probe and the physical temporary parent'
+pass 'test-e2e prepares each e2e group, then runs it with absolute tools, the stack probe and the symlink-resolved temporary parent'
 
 for group in platform language; do
 	reset_driver_logs
 	if ! run_test_target "test-e2e-$group"; then cat "$scratch/make.stderr" >&2; fail "test-e2e-$group must run the driver"; fi
-	printf 'driver:binary-cache:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture" >"$scratch/expected"
+	printf 'driver:prepare-e2e:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture" >"$scratch/expected"
 	cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail "test-e2e-$group did not run exactly its own group"
 done
 pass 'each e2e group target runs only its own group'
 
 reset_driver_logs
+if ! run_test_target test-target-e2e TARGET_E2E_SUITES='wav toml'; then cat "$scratch/make.stderr" >&2; fail 'test-target-e2e must run the driver'; fi
+printf 'prepare-e2e|e2e-selected|%s|%s|%s|-lm|-lpthread|--|wav|toml\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
+printf 'e2e-selected|0/1|%s|%s|%s|%s|wav|toml\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >>"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-target-e2e did not pass the selected suites to both prepare-e2e and e2e-selected'
+pass 'test-target-e2e passes TARGET_E2E_SUITES to prepare-e2e and e2e-selected'
+
+reset_driver_logs
 if ! run_test_target test-runtime-tsan; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan must run the driver'; fi
 printf 'driver:runtime-tsan:strict:%s\n' "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-runtime-tsan did not run exactly the runtime-tsan mode strictly from the repository root'
-printf 'runtime-tsan|%s|%s|%s\n' "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute C compiler, the stack probe and the physical temporary parent'
-pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute C compiler, the stack probe and the symlink-resolved temporary parent'
+printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute compilers, the stack probe, the physical temporary parent and libraries'
+pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute compilers, the stack probe, the symlink-resolved temporary parent and libraries'
 
 printf 'compiler:strict\ncompile blorp/test/driver/driver.brp --library-root blorp/standard_library -o blorp/build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
 cmp -s "$TEST_COMPILER_ARGS" "$scratch/expected" || fail 'the driver was not compiled strictly from the driver entry'
@@ -541,8 +548,8 @@ pass "test-target-components leaves an empty selection to the driver's built-in 
 # shard is one driver with its own index; their order among themselves is open.
 reset_driver_logs
 if ! run_test_target test-e2e-platform TEST_SHARDS=3; then cat "$scratch/make.stderr" >&2; fail 'a sharded test-e2e-platform must run the driver'; fi
-printf 'binary-cache|%s|%s\n' "$expected_cc" "$expected_probe" >"$scratch/expected"
-head -n 1 "$TEST_DRIVER_ARGS" | cmp -s - "$scratch/expected" || fail 'the binary cache was not prepared before the shards started'
+printf 'prepare-e2e|e2e-platform|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
+head -n 1 "$TEST_DRIVER_ARGS" | cmp -s - "$scratch/expected" || fail 'prepare-e2e did not run before the shards started'
 for index in 0 1 2; do
 	printf 'e2e-platform|%s/3|%s|%s|%s|%s\n' "$index" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
 done >"$scratch/expected"
@@ -562,8 +569,8 @@ if ! TMPDIR="$link_parent" make -s -C "$fixture/blorp" test BLORP_CC="$tools/fak
 	fail 'test must run the self-hosted driver'
 fi
 [ "$(grep -c '^compiler:strict$' "$TEST_COMPILER_ARGS")" = 1 ] || fail 'test did not build the driver exactly once'
-printf 'driver:%s:strict:%s\n' components "$fixture" binary-cache "$fixture" e2e-platform "$fixture" \
-	binary-cache "$fixture" e2e-language "$fixture" >"$scratch/expected"
+printf 'driver:%s:strict:%s\n' components "$fixture" prepare-e2e "$fixture" e2e-platform "$fixture" \
+	prepare-e2e "$fixture" e2e-language "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test did not run components and e2e in that order'
 [ "$(compilers_given)" = "$expected_compiler" ] || fail 'test did not run the test compiler it linked'
 pass 'test builds the driver once and runs components and e2e in order'

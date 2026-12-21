@@ -60,7 +60,8 @@ DEFAULT_STACK_KIB := 8192
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
 # The suites of test/test_compile that test-target-e2e runs, each by name or as
-# blorp/test/test_compile/NAME.brp, as in TARGET_E2E_SUITES="network jobs".
+# blorp/test/test_compile/NAME.test.brp (or NAME.brp for unmigrated suites), as
+# in TARGET_E2E_SUITES="wav toml".
 TARGET_E2E_SUITES :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs are built from
@@ -168,8 +169,8 @@ format-check:
 	"$$compiler_path" format --check \
 		$(addprefix --exclude ,$(FORMAT_EXCLUDED)) $(FORMAT_ROOTS)
 
-# The driver is an ordinary Blorp main(args) running its own TestSuites; fixtures retain
-# their own real mains. It receives all configuration explicitly from Make, and
+# The driver is an ordinary Blorp main(args) orchestrating migrated `--test-suite`
+# binaries and remaining legacy TestSuites; fixtures retain their own real mains. It receives all configuration explicitly from Make, and
 # is built by the compiler under test, so a compiler defect cannot hide behind
 # a driver built by another one.
 # It is built without AddressSanitizer, on every platform, for now; a follow-up
@@ -239,14 +240,15 @@ logs="$(TEST_SHARD_LOGS)/$(1)"; rm -rf "$$logs"; mkdir -p "$$logs"; \
 endef
 
 # Runs the e2e group the driver's mode $(1) names, at a user's default stack,
-# after preparing the binary cache the group's shards share. Both groups use
-# that one cache, and .NOTPARALLEL keeps them from running at once. $(2) adds
-# to the mode's arguments.
+# after preparing the binary cache and pre-building migrated `.test.brp` binaries
+# that the group's shards share. Both groups use that one cache, and .NOTPARALLEL
+# keeps them from running at once. $(2) adds to the mode's arguments.
 define RUN_E2E_GROUP
 set -eu; $(RESOLVE_TEST_TOOLS); \
 	temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
 	ulimit -S -s $(DEFAULT_STACK_KIB); \
-	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" binary-cache "$$cc_path" "$(STACK_PROBE_FLAG)"; \
+	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" prepare-e2e $(1) "$$compiler_path" \
+		"$$cc_path" "$(STACK_PROBE_FLAG)" $(TEST_COMPILER_LIBRARIES) -- $(2); \
 	set -- "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" "$$temporary_parent" $(2); \
 	$(call RUN_SHARDS,$(1))
 endef
@@ -276,5 +278,5 @@ test-target-e2e: build-test-driver
 test-runtime-tsan: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" runtime-tsan "$$cc_path" "$(STACK_PROBE_FLAG)" \
-			"$$temporary_parent"
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" runtime-tsan "$$compiler_path" "$$cc_path" \
+			"$(STACK_PROBE_FLAG)" "$$temporary_parent" $(TEST_COMPILER_LIBRARIES)

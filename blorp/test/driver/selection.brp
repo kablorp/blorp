@@ -7,7 +7,7 @@ import:
     path: Path, parent, to_path
     process: Command, command
     ../../src/test/directory_end: read_report
-    ./harness: CCompiler, LIBRARY_ROOT, PACKAGES_ROOT, strict_leak_check
+    ./harness: CCompiler, LIBRARY_ROOT, PACKAGES_ROOT, stack_probe_arguments, strict_leak_check
     ./suites: TestSuite
 
 
@@ -17,6 +17,8 @@ import:
 -- Paths are relative to the repository root, where Make runs the driver.
 private TEST_ROOT: String = "blorp/test/"
 private BUILD_ROOT: String = "blorp/build/self-hosted-tests"
+E2E_BUILD_ROOT: String = "blorp/build/self-hosted-tests/e2e"
+TSAN_BUILD_ROOT: String = "blorp/build/self-hosted-tests/runtime-tsan"
 private TEST_SOURCE_SUFFIX: String = ".brp"
 private TEST_FILE_SUFFIX: String = ".test.brp"
 -- A directory of programs that cases compile and run, such as the test files that
@@ -105,6 +107,9 @@ pure func group_sources(sources: List[String]) -> List[ComponentGroup]:
 -- A component program runs every suite of one phase directory under strict
 -- leak checking. Ten minutes is far above any observed run, and bounds a hang.
 COMPONENT_TIMEOUT_MS: Int = 600000
+-- An e2e/runtime `--test-suite` binary runs a full shard of native cases or
+-- runtime probes (including 300 s TSan probes); thirty minutes bounds hangs.
+E2E_PROGRAM_TIMEOUT_MS: Int = 1800000
 
 
 -- test-target-components linked these before the driver existed: warnings are
@@ -120,27 +125,63 @@ private COMPONENT_FLAGS: List[String] = [
 ]
 
 
+-- Pre-built e2e and runtime-tsan `--test-suite` binaries match the driver's own
+-- link flags: UBSan + strict leak diagnostics, without ASan (macOS ASan+fork
+-- SIGKILL issue documented in blorp/Makefile).
+private E2E_RUNNER_FLAGS: List[String] = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-O0",
+    "-fsanitize=undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+-- The compiler's arguments for a `--test-suite` build writing `output_c`.
+pure func suite_compile_arguments(sources: List[String], output_c: String) -> List[String]:
+    ["compile", "--test-suite"]
+        .concat(sources)
+        .concat(["--library-root", LIBRARY_ROOT, "--packages-root", PACKAGES_ROOT, "-o", output_c])
+
+
 -- The compiler's arguments; `program` is the path of a group's one program,
 -- with its C beside it.
 pure func compile_arguments(group: ComponentGroup, program: String) -> List[String]:
-    ["compile", "--test-suite"]
-        .concat(group.sources)
-        .concat([
-            "--library-root",
-            LIBRARY_ROOT,
-            "--packages-root",
-            PACKAGES_ROOT,
-            "-o",
-            program + ".c"
-        ])
+    suite_compile_arguments(group.sources, program + ".c")
 
 
--- The C compiler's arguments.
+-- The C compiler's arguments for a component program.
 pure func link_arguments(tools: Tools, program: String) -> List[String]:
     COMPONENT_FLAGS
-        .append(tools.c_compiler.stack_probe)
+        .concat(stack_probe_arguments(tools.c_compiler))
         .concat([program + ".c", "-o", program])
         .concat(tools.libraries)
+
+
+-- The C compiler's arguments for a pre-built e2e or runtime-tsan `--test-suite` program.
+pure func e2e_link_arguments(
+    tools: Tools,
+    source_c: String,
+    output: String,
+    required: List[String]
+) -> List[String]:
+    E2E_RUNNER_FLAGS
+        .concat(stack_probe_arguments(tools.c_compiler))
+        .concat([source_c, "-o", output])
+        .concat(required)
+        .concat(tools.libraries)
+
+
+-- Everything besides the generated C that determines an e2e/runtime-tsan runner link.
+pure func e2e_toolchain_stamp(tools: Tools, cc_version: String) -> String:
+    [tools.c_compiler.path, cc_version, tools.c_compiler.stack_probe]
+        .concat(E2E_RUNNER_FLAGS)
+        .concat(tools.libraries)
+        .join("\n")
 
 
 -- The file a component program writes its report to, beside the program. It is
@@ -154,6 +195,27 @@ pure func run_command(program: Path, report: String) -> Command:
     { command(program, ["--blorp-test", report, NO_TEST_LIMIT, "verbose"]) |
         environment = strict_leak_check()
     }
+
+
+pure func shard_text(shard: Shard) -> String:
+    "${shard.index}/${shard.count}"
+
+
+-- Runs a pre-built e2e or runtime-tsan `--test-suite` program with its shard flag (if any)
+-- and explicit environment variables.
+pure func e2e_run_command(
+    program: Path,
+    report: String,
+    shard_flag: Option[(String, Shard)],
+    environment: Dict[String, Option[String]]
+) -> Command:
+    base = ["--blorp-test", report, NO_TEST_LIMIT, "verbose"]
+
+    arguments = match shard_flag:
+        Some((flag, shard)): base.concat([flag, shard_text(shard)])
+        None: base
+
+    { command(program, arguments) | environment = environment }
 
 
 -- What a program that did not end well was doing, from its report: the test it
@@ -216,7 +278,7 @@ pure func scan_entries(directory: String, entries: List[Entry]) -> DirectoryScan
     }
 
 
--- The test sources no component selection runs, in scan order.
+-- The test sources no driver source list runs, in scan order.
 pure func unselected_sources(test_sources: List[String], selected: List[String]) -> List[String]:
     test_sources.filter(
         pure func(source: String): selected
@@ -229,7 +291,7 @@ pure func unselected_sources(test_sources: List[String], selected: List[String])
 pure func unselected_message(unselected: List[String]) -> String:
     unselected
         .map(
-            pure func(source: String): "${source}: no suite runs this test file\nhelp: list it in COMPONENT_SOURCES in blorp/test/driver/driver.brp, or delete it"
+            pure func(source: String): "${source}: no suite runs this test file\nhelp: list it in COMPONENT_SOURCES, MIGRATED_PLATFORM_SUITES, MIGRATED_LANGUAGE_SUITES or MIGRATED_TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it"
         )
         .join("\n")
 
@@ -259,12 +321,13 @@ pure func without_final_newline(text: String) -> String:
 -- INDEX/COUNT, which names the share of the group's cases it runs.
 --   components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
 --       builds and runs one program per directory of SOURCE..., or of the
---       built-in selection when none are given. The built-in selection first
---       fails on any *.test.brp under blorp/test that it does not
---       list.
---   binary-cache C_COMPILER STACK_PROBE
---       empties the e2e binary cache unless this toolchain filled it. Make
---       runs it once, before an e2e group's shards start.
+--       built-in selection when none are given. On shard 0 of a full run, first
+--       fails on any *.test.brp under blorp/test that none of the driver's
+--       source lists owns, or on any selectable e2e name listed twice.
+--   prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]
+--       empties the e2e binary cache unless this toolchain filled it, and
+--       compiles and links the migrated `.test.brp` programs for GROUP once
+--       before the group's shards start.
 --   e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the native suites whose results can differ by platform or C
 --       compiler, in a directory made inside TEMPORARY_PARENT.
@@ -274,11 +337,11 @@ pure func without_final_newline(text: String) -> String:
 --   e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]
 --       runs only the e2e suites of blorp/test/test_compile that SUITE...
 --       names, each by name or path.
---   runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT
+--   runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...]
 --       runs the runtime suites whose probes start threads or fibers, built
 --       under ThreadSanitizer, in a directory made inside TEMPORARY_PARENT.
 private COMPONENTS_MODE: String = "components"
-private BINARY_CACHE_MODE: String = "binary-cache"
+private PREPARE_E2E_MODE: String = "prepare-e2e"
 private PLATFORM_E2E_MODE: String = "e2e-platform"
 private LANGUAGE_E2E_MODE: String = "e2e-language"
 private SELECTED_E2E_MODE: String = "e2e-selected"
@@ -290,7 +353,7 @@ private PATH_ROOT: String = "/"
 private END_TO_END_ARGUMENTS: Int = 5
 
 
-USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted binary-cache C_COMPILER STACK_PROBE\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT"
+USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...]"
 
 
 NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
@@ -415,14 +478,61 @@ pure func group_suites(entries: List[EndToEndSuite]) -> List[GroupSuite]:
     )
 
 
--- Whether `request` names the suite `name`: by the name or by its file.
+-- How a migrated `.test.brp` suite is sharded across workers.
+fixed union ShardStrategy:
+    -- Each `test` in the file is an independent share (`--shard`).
+    ByCase
+    -- All tests in one `.test.brp` file stay in one shard (`--shard-files`) so
+    -- its disk-cached C probes build once per shard.
+    ByFile
+
+
+-- A migrated `.test.brp` suite belonging to an e2e group. `name` is Some(stem)
+-- for selectable `test_compile/` suites and None for group-only suites.
+record MigratedSuite {
+    name: Option[String],
+    source: String,
+    strategy: ShardStrategy
+}
+
+
+-- The selected suites for `e2e-selected`, partitioned across migrated `.test.brp`
+-- suites and unmigrated `TestSuite` entries during coexistence.
+record SelectedSuites {
+    migrated: List[MigratedSuite],
+    legacy: List[GroupSuite]
+}
+
+
+pure func migrated_sources(suites: List[MigratedSuite]) -> List[String]:
+    suites.map(pure func(suite: MigratedSuite) -> String: suite.source)
+
+
+pure func sources_by_strategy(suites: List[MigratedSuite], strategy: ShardStrategy) -> List[String]:
+    suites
+        .filter(pure func(suite: MigratedSuite) -> Bool: suite.strategy == strategy)
+        .map(pure func(suite: MigratedSuite) -> String: suite.source)
+
+
+-- Whether `request` names the legacy suite `name`: by the name or by its `.brp` file.
 private pure func names_suite(request: String, name: String) -> Bool:
     request
         .equals(name)
         .or(request.equals(SELECTABLE_ROOT + name + TEST_SOURCE_SUFFIX))
 
 
-private pure func selectable_names(entries: List[EndToEndSuite]) -> List[String]:
+-- Whether `request` names the migrated selectable suite: by its name or by its `.test.brp` file.
+private pure func names_migrated_suite(request: String, suite: MigratedSuite) -> Bool:
+    match suite.name:
+        Some(name):
+            request
+                .equals(name)
+                .or(request.equals(suite.source))
+        None:
+            False
+
+
+pure func selectable_names(entries: List[EndToEndSuite]) -> List[String]:
     var names: List[String] = []
 
     for entry in entries:
@@ -433,31 +543,61 @@ private pure func selectable_names(entries: List[EndToEndSuite]) -> List[String]
     names
 
 
+private pure func migrated_selectable_names(suites: List[MigratedSuite]) -> List[String]:
+    var names: List[String] = []
+
+    for suite in suites:
+        match suite.name:
+            Some(name): names = names.append(name)
+            None: void
+
+    names
+
+
+-- Any selectable suite names that appear in both migrated and legacy lists.
+-- Must stay empty so no suite is selected or run twice during coexistence.
+pure func overlapping_selectable_names(
+    migrated: List[MigratedSuite],
+    legacy_entries: List[EndToEndSuite]
+) -> List[String]:
+    legacy_names = selectable_names(legacy_entries)
+
+    migrated_selectable_names(migrated).filter(
+        pure func(name: String) -> Bool: legacy_names.contains(name)
+    )
+
+
 private pure func selection_help(names: List[String]) -> String:
     listed = names
         .sort()
         .join(", ")
 
-    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_SOURCE_SUFFIX}"
+    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_FILE_SUFFIX} (or ${TEST_SOURCE_SUFFIX} for unmigrated suites)"
 
 
--- The suites a selected run shards: each selectable entry `requested` names,
--- once, in group order. Asking for none is an error, because running no suite
--- would report success.
-pure func selected_suites(
-    entries: List[EndToEndSuite],
+-- Validates `requested` against the union of migrated and legacy selectable names
+-- and returns the matching migrated suites in list order.
+pure func selected_migrated_suites(
+    migrated: List[MigratedSuite],
+    legacy_names: List[String],
     requested: List[String]
-) -> Result[List[GroupSuite], String]:
-    names = selectable_names(entries)
+) -> Result[List[MigratedSuite], String]:
+    all_names = migrated_selectable_names(migrated).concat(legacy_names)
 
-    unknown = requested.filter(
-        pure func(request: String) -> Bool: names
-            .any(pure func(name: String): names_suite(request, name))
+    unknown = requested.filter(pure func(request: String) -> Bool:
+        in_migrated = migrated.any(
+            pure func(suite: MigratedSuite) -> Bool: names_migrated_suite(request, suite)
+        )
+
+        in_legacy = legacy_names.any(pure func(name: String) -> Bool: names_suite(request, name))
+
+        in_migrated
+            .or(in_legacy)
             .not()
     )
 
     if requested.is_empty():
-        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(names))
+        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(all_names))
     else if unknown.length() > 0:
         rejections = unknown
             .map(
@@ -465,17 +605,39 @@ pure func selected_suites(
             )
             .join("\n")
 
-        Err(rejections + "\n" + selection_help(names))
+        Err(rejections + "\n" + selection_help(all_names))
     else:
-        selected = entries.filter(pure func(entry: EndToEndSuite) -> Bool:
-            match entry:
-                Selectable(name, _):
-                    requested.any(pure func(request: String): names_suite(request, name))
-                GroupOnly(_):
-                    False
+        kept_migrated = migrated.filter(pure func(suite: MigratedSuite) -> Bool:
+            requested.any(pure func(request: String) -> Bool: names_migrated_suite(request, suite))
         )
 
-        Ok(group_suites(selected))
+        Ok(kept_migrated)
+
+
+-- The suites a selected run shards across both migrated `.test.brp` suites and
+-- legacy `TestSuite` entries, each once in group order.
+pure func selected_e2e_suites(
+    migrated: List[MigratedSuite],
+    legacy_entries: List[EndToEndSuite],
+    requested: List[String]
+) -> Result[SelectedSuites, String]:
+    kept_migrated ?= selected_migrated_suites(migrated, selectable_names(legacy_entries), requested)
+
+    kept_legacy = legacy_entries.filter(pure func(entry: EndToEndSuite) -> Bool:
+        match entry:
+            Selectable(name, _):
+                requested.any(pure func(request: String): names_suite(request, name))
+            GroupOnly(_):
+                False
+    )
+
+    Ok({ migrated = kept_migrated, legacy = group_suites(kept_legacy) })
+
+
+fixed union EndToEndGroup:
+    PlatformGroup
+    LanguageGroup
+    SelectedGroup
 
 
 record ComponentRun {
@@ -483,6 +645,14 @@ record ComponentRun {
     tools: Tools,
     -- Empty selects the built-in list.
     sources: List[String]
+}
+
+
+record PrepareEndToEndRun {
+    group: EndToEndGroup,
+    tools: Tools,
+    -- Non-empty only for SelectedGroup.
+    requested: List[String]
 }
 
 
@@ -495,7 +665,7 @@ record EndToEndRun {
 
 
 record ThreadSanitizerRun {
-    c_compiler: CCompiler,
+    tools: Tools,
     temporary_parent: String
 }
 
@@ -503,7 +673,7 @@ record ThreadSanitizerRun {
 -- The e2e modes share a run and differ only in their suites.
 union Invocation:
     Components(ComponentRun)
-    PrepareBinaryCache(CCompiler)
+    PrepareEndToEnd(PrepareEndToEndRun)
     PlatformEndToEnd(EndToEndRun)
     LanguageEndToEnd(EndToEndRun)
     -- A run of only the suites named, each as given.
@@ -524,30 +694,21 @@ private pure func shard_of(rest: List[String]) -> Result[Shard, String]:
     parse_shard(text)
 
 
--- Libraries come before the separator and sources after it.
-private pure func components_run(
-    shard: Shard,
-    compiler: String,
-    c_compiler: CCompiler,
-    rest: List[String]
-) -> ComponentRun:
-    var libraries: List[String] = []
-    var sources: List[String] = []
-    var reading_sources: Bool = False
+-- Libraries come before the separator and trailing names (sources or suites) after it.
+private pure func split_at_separator(rest: List[String]) -> (List[String], List[String]):
+    var before: List[String] = []
+    var after: List[String] = []
+    var past_separator: Bool = False
 
     for argument in rest:
-        if reading_sources:
-            sources = sources.append(argument)
+        if past_separator:
+            after = after.append(argument)
         else if argument.equals(SOURCES_SEPARATOR):
-            reading_sources = True
+            past_separator = True
         else:
-            libraries = libraries.append(argument)
+            before = before.append(argument)
 
-    {
-        shard = shard,
-        tools = { compiler = compiler, c_compiler = c_compiler, libraries = libraries },
-        sources = sources
-    }
+    (before, after)
 
 
 private pure func parse_components(rest: List[String]) -> Result[Invocation, String]:
@@ -566,36 +727,73 @@ private pure func parse_components(rest: List[String]) -> Result[Invocation, Str
         .to_result(USAGE)
 
     if is_absolute(compiler).and(is_absolute(c_compiler)):
-        invocation: Invocation = Components(
-            components_run(
-                shard,
-                compiler,
-                { path = c_compiler, stack_probe = stack_probe },
-                rest.drop(4)
-            )
-        )
+        (libraries, sources) = split_at_separator(rest.drop(4))
 
+        run: ComponentRun = {
+            shard = shard,
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = libraries
+            },
+            sources = sources
+        }
+
+        invocation: Invocation = Components(run)
         Ok(invocation)
     else:
         Err(NOT_ABSOLUTE)
 
 
--- The C compiler and its stack-probing flag, which the cache's toolchain
--- stamp records; nothing else.
-private pure func parse_binary_cache(rest: List[String]) -> Result[Invocation, String]:
-    match rest:
-        [c_compiler, stack_probe]:
-            if is_absolute(c_compiler):
-                invocation: Invocation = PrepareBinaryCache({
-                    path = c_compiler,
-                    stack_probe = stack_probe
-                })
+private pure func parse_prepare_e2e(rest: List[String]) -> Result[Invocation, String]:
+    group_text ?= rest
+        .get(0)
+        .to_result(USAGE)
 
-                Ok(invocation)
-            else:
-                Err(NOT_ABSOLUTE)
-        _:
-            Err(USAGE)
+    group: EndToEndGroup ?= match group_text:
+        "e2e-platform": Ok(EndToEndGroup.PlatformGroup)
+        "e2e-language": Ok(EndToEndGroup.LanguageGroup)
+        "e2e-selected": Ok(EndToEndGroup.SelectedGroup)
+        _: Err(USAGE)
+
+    compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    c_compiler ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    (libraries, requested) = split_at_separator(rest.drop(4))
+
+    _: Void ?= if (group != SelectedGroup).and(
+        requested
+            .is_empty()
+            .not()
+    ):
+        Err(USAGE)
+    else:
+        Ok(void)
+
+    if is_absolute(compiler).and(is_absolute(c_compiler)):
+        run: PrepareEndToEndRun = {
+            group = group,
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = libraries
+            },
+            requested = requested
+        }
+
+        invocation: Invocation = PrepareEndToEnd(run)
+        Ok(invocation)
+    else:
+        Err(NOT_ABSOLUTE)
 
 
 -- The shard, the two tool paths, the stack-probing flag and the temporary
@@ -645,22 +843,43 @@ private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, St
         Err(NOT_ABSOLUTE)
 
 
--- The C compiler, its stack-probing flag and the temporary parent; nothing else.
+-- The compiler, the C compiler, its stack-probing flag, the temporary parent,
+-- and any link libraries.
 private pure func parse_thread_sanitized(rest: List[String]) -> Result[Invocation, String]:
-    match rest:
-        [c_compiler, stack_probe, temporary_parent]:
-            if is_absolute(c_compiler).and(is_absolute(temporary_parent)):
-                run: ThreadSanitizerRun = {
-                    c_compiler = { path = c_compiler, stack_probe = stack_probe },
-                    temporary_parent = temporary_parent
-                }
+    compiler ?= rest
+        .get(0)
+        .to_result(USAGE)
 
-                invocation: Invocation = ThreadSanitizer(run)
-                Ok(invocation)
-            else:
-                Err(NOT_ABSOLUTE)
-        _:
-            Err(USAGE)
+    c_compiler ?= rest
+        .get(1)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(2)
+        .to_result(USAGE)
+
+    temporary_parent ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    if (
+        is_absolute(compiler)
+            .and(is_absolute(c_compiler))
+            .and(is_absolute(temporary_parent))
+    ):
+        run: ThreadSanitizerRun = {
+            tools = {
+                compiler = compiler,
+                c_compiler = { path = c_compiler, stack_probe = stack_probe },
+                libraries = rest.drop(4)
+            },
+            temporary_parent = temporary_parent
+        }
+
+        invocation: Invocation = ThreadSanitizer(run)
+        Ok(invocation)
+    else:
+        Err(NOT_ABSOLUTE)
 
 
 -- `arguments` start with the program name.
@@ -671,8 +890,8 @@ pure func parse_invocation(arguments: List[String]) -> Result[Invocation, String
 
     if mode.equals(COMPONENTS_MODE):
         parse_components(rest)
-    else if mode.equals(BINARY_CACHE_MODE):
-        parse_binary_cache(rest)
+    else if mode.equals(PREPARE_E2E_MODE):
+        parse_prepare_e2e(rest)
     else if mode.equals(PLATFORM_E2E_MODE):
         parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation: PlatformEndToEnd(run))
     else if mode.equals(LANGUAGE_E2E_MODE):

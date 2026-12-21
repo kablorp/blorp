@@ -644,5 +644,10 @@ Each landing follows TDD (failing test first) and includes explicit oracles:
     - own source: `+0.2479%` allocations (`20,522,474` -> `20,573,343`), `+0.1787%` peak heap (`280,041,035` -> `280,541,491`), `+0.2657%` instructions (`20,777,991,254` -> `20,833,200,634`).
   - Pre-commit reviews: code/soundness (`0 blockers, 3 should-fix, 2 nits`) + ergonomics/docs (`0 blockers, 7 should-fix, 4 nits`), all findings fixed and re-verified.
   - Note: Linux CI will run across Landings 1–3 together after Landing 3 commits.
-- [ ] Landing 3: `make -C blorp test`, `make -C blorp test-runtime-tsan`, `make -C blorp test-target-e2e TARGET_E2E_SUITES="wav toml"`, `bash blorp/test/test_bootstrap/test_bootstrap.sh`, `self-compile-cost`, and full Linux CI (`before` + `after` jobs) pass; every migrated pilot runs the exact same case count (with `ceiling_linux_files` skipped on macOS and passing on Linux) and no wall-clock regression vs baseline.
-- [ ] Every landing receives two independent pre-commit reviews (code/soundness + ergonomics/docs) and passes `make -C blorp format-check`.
+- [x] Landing 3 (`c44d094e4` / amended): sharded `--test-suite` e2e/runtime runner, `prepare-e2e`, `e2e.brp`, `probe_cache.brp`, and 5 pilot migrations (`wav`, `toml`, `value_record_suite`, `tcp_accept_suite` with `testing.skip("Linux only")`, `mock_suite` + `mock_tsan`).
+  - Production lines: `+0` in `blorp/src/`, `+137` net in `blorp/standard_library/_test_runner.brp` (ceiling `<= 140`).
+  - `self-compile-cost a0b13cece c44d094e4 --rounds 3` (macOS arm64, Apple clang, raw samples in `blorp/build/self-compile-cost/a0b13cece-c44d094e4/run-1ebi26fn`):
+    - fixed input: identical C (`14cabd236689f129`), `+0.0000%` allocations (`20,573,343`), `+0.0000%` peak heap (`280,540,707`), `-0.0929%` instructions (`20,818,843,739` -> `20,799,504,522`).
+    - own source: `+0.0009%` allocations (`20,573,343` -> `20,573,518`), `+0.0059%` peak heap (`280,540,706` -> `280,557,278`), `-0.1020%` instructions (`20,820,788,847` -> `20,799,555,701`).
+  - Pre-commit reviews: code/soundness (`0 blockers, 4 should-fix, 2 nits`) + ergonomics/docs (`0 blockers, 5 should-fix, 5 nits`), all findings fixed and re-verified across `format-check`, `test-target-components`, `test-e2e-platform`, `test-e2e-language`, `test-runtime-tsan`, `test-target-e2e`, `test_bootstrap.sh`, and pilot break-test oracles.
+- [x] Every landing received two independent pre-commit reviews (code/soundness + ergonomics/docs) and passed `make -C blorp format-check`.

@@ -1,0 +1,169 @@
+import:
+    environment/variables: EnvironmentVariableError(InvalidUtf8), get_variable
+    testing: TestFailure
+    ../driver/e2e: E2eContext, RuntimeContext, e2e_context, from_harness_error, runtime_context
+
+
+private EXPECTED_HELP: String = "help: run through Make, e.g. make -C blorp test-target-e2e TARGET_E2E_SUITES=<name> (or test-e2e-platform / test-runtime-tsan)"
+
+
+private pure func env_from(
+    values: Dict[String, String]
+) -> pure (String) -> Result[Option[String], EnvironmentVariableError]:
+    pure func(name: String) -> Result[Option[String], EnvironmentVariableError]: Ok(
+        values.get(name)
+    )
+
+
+test "runtime_context reads explicit environment variables including empty stack probe":
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_CC" => "/usr/bin/clang",
+                "BLORP_E2E_STACK_PROBE" => "",
+                "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work"
+            }
+        )
+    ):
+        expected: RuntimeContext = {
+            c_compiler = { path = "/usr/bin/clang", stack_probe = "" },
+            work_directory = "/tmp/blorp-work"
+        }
+
+        assert runtime_context() == Ok(expected)
+
+
+test "e2e_context reads all four required environment variables":
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_COMPILER" => "/repo/blorp/build/blorp-test",
+                "BLORP_E2E_CC" => "/usr/bin/clang",
+                "BLORP_E2E_STACK_PROBE" => "-fstack-check",
+                "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work"
+            }
+        )
+    ):
+        expected: E2eContext = {
+            compiler = "/repo/blorp/build/blorp-test",
+            c_compiler = { path = "/usr/bin/clang", stack_probe = "-fstack-check" },
+            work_directory = "/tmp/blorp-work"
+        }
+
+        assert e2e_context() == Ok(expected)
+
+
+test "missing environment variable fails loudly with runnable Make hint in detail":
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_CC" => "/usr/bin/clang",
+                "BLORP_E2E_STACK_PROBE" => "-fstack-check",
+                "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work"
+            }
+        )
+    ):
+        match e2e_context():
+            Ok(_):
+                assert False, "expected missing BLORP_E2E_COMPILER to fail"
+            Err(failure):
+                assert failure.message == "missing environment variable BLORP_E2E_COMPILER"
+                assert failure.detail == Some(EXPECTED_HELP)
+
+    mock (
+        get_variable = env_from(
+            { "BLORP_E2E_CC" => "/usr/bin/clang", "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work" }
+        )
+    ):
+        match runtime_context():
+            Ok(_):
+                assert False, "expected missing BLORP_E2E_STACK_PROBE to fail"
+            Err(failure):
+                assert failure.message == "missing environment variable BLORP_E2E_STACK_PROBE"
+                assert failure.detail == Some(EXPECTED_HELP)
+
+
+test "unreadable environment variable reports its error":
+    mock (
+        get_variable = pure func(name: String) -> Result[Option[String], EnvironmentVariableError]: Err(
+            InvalidUtf8
+        )
+    ):
+        match runtime_context():
+            Ok(_):
+                assert False, "expected InvalidUtf8 error"
+            Err(failure):
+                assert (
+                    failure.message
+                    == "could not read environment variable BLORP_E2E_CC: the environment variable value is not valid UTF-8"
+                )
+
+                assert failure.detail == None
+
+
+test "relative and empty paths in BLORP_E2E_* variables are rejected":
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_COMPILER" => "blorp/build/blorp-test",
+                "BLORP_E2E_CC" => "/usr/bin/clang",
+                "BLORP_E2E_STACK_PROBE" => "-fstack-check",
+                "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work"
+            }
+        )
+    ):
+        match e2e_context():
+            Ok(_):
+                assert False, "expected relative BLORP_E2E_COMPILER to fail"
+            Err(failure):
+                assert (
+                    failure.message
+                    == "BLORP_E2E_COMPILER must be an absolute path, got 'blorp/build/blorp-test'"
+                )
+
+                assert failure.detail == Some(EXPECTED_HELP)
+
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_CC" => "",
+                "BLORP_E2E_STACK_PROBE" => "-fstack-check",
+                "BLORP_E2E_WORK_DIR" => "/tmp/blorp-work"
+            }
+        )
+    ):
+        match runtime_context():
+            Ok(_):
+                assert False, "expected empty BLORP_E2E_CC to fail"
+            Err(failure):
+                assert failure.message == "BLORP_E2E_CC must be an absolute path, got ''"
+                assert failure.detail == Some(EXPECTED_HELP)
+
+    mock (
+        get_variable = env_from(
+            {
+                "BLORP_E2E_CC" => "/usr/bin/clang",
+                "BLORP_E2E_STACK_PROBE" => "-fstack-check",
+                "BLORP_E2E_WORK_DIR" => "tmp/work"
+            }
+        )
+    ):
+        match runtime_context():
+            Ok(_):
+                assert False, "expected relative BLORP_E2E_WORK_DIR to fail"
+            Err(failure):
+                assert (
+                    failure.message
+                    == "BLORP_E2E_WORK_DIR must be an absolute path, got 'tmp/work'"
+                )
+
+                assert failure.detail == Some(EXPECTED_HELP)
+
+
+pure test "from_harness_error preserves Ok values and wraps Err messages":
+    ok_value: Result[Int, String] = Ok(42)
+    err_value: Result[Int, String] = Err("build failed")
+    assert from_harness_error(ok_value) == Ok(42)
+
+    expected_failure: TestFailure = { message = "build failed", detail = None, location = None }
+    assert from_harness_error(err_value) == Err(expected_failure)

@@ -1,0 +1,95 @@
+---
+Shared context and assertion helpers for migrated end-to-end and runtime
+`.test.brp` suites. Reads explicit `BLORP_E2E_*` environment variables set by
+the test driver and fails loudly when any required variable is missing or
+invalid.
+---
+import:
+    environment/variables: get_variable
+    testing: TestFailure
+    ./harness: CCompiler, Program, verify_program
+
+
+record E2eContext {
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+}
+
+
+record RuntimeContext {
+    c_compiler: CCompiler,
+    work_directory: String
+}
+
+
+private RUN_HINT: String = "run through Make, e.g. make -C blorp test-target-e2e TARGET_E2E_SUITES=<name> (or test-e2e-platform / test-runtime-tsan)"
+
+
+-- Converts a harness `Result[t, String]` into `Result[t, TestFailure]` with
+-- the error string as the failure message.
+pure func from_harness_error(result: Result[t, String]) -> Result[t, TestFailure]:
+    result.map_err(
+        pure func(message: String) -> TestFailure: {
+            message = message,
+            detail = None,
+            location = None
+        }
+    )
+
+
+private pure func fail_with(message: String, detail: Option[String]) -> Result[t, TestFailure]:
+    Err({ message = message, detail = detail, location = None })
+
+
+private func require_variable(name: String) -> Result[String, TestFailure]:
+    outcome = allow Environment:
+        get_variable(name)
+
+    match outcome:
+        Err(error): fail_with("could not read environment variable ${name}: ${error}", None)
+        Ok(None): fail_with("missing environment variable ${name}", Some("help: " + RUN_HINT))
+        Ok(Some(value)): Ok(value)
+
+
+private pure func require_absolute(name: String, value: String) -> Result[String, TestFailure]:
+    if value.starts_with("/"):
+        Ok(value)
+    else:
+        fail_with("${name} must be an absolute path, got '${value}'", Some("help: " + RUN_HINT))
+
+
+-- Context for runtime and TSan `.test.brp` suites (does not require
+-- `BLORP_E2E_COMPILER`).
+func runtime_context() -> Result[RuntimeContext, TestFailure]:
+    cc_value ?= require_variable("BLORP_E2E_CC")
+    cc ?= require_absolute("BLORP_E2E_CC", cc_value)
+    stack_probe ?= require_variable("BLORP_E2E_STACK_PROBE")
+    work_value ?= require_variable("BLORP_E2E_WORK_DIR")
+    work_directory ?= require_absolute("BLORP_E2E_WORK_DIR", work_value)
+    Ok({ c_compiler = { path = cc, stack_probe = stack_probe }, work_directory = work_directory })
+
+
+-- Context for compiler e2e `.test.brp` suites.
+func e2e_context() -> Result[E2eContext, TestFailure]:
+    compiler_value ?= require_variable("BLORP_E2E_COMPILER")
+    compiler ?= require_absolute("BLORP_E2E_COMPILER", compiler_value)
+    runtime ?= runtime_context()
+
+    Ok({
+        compiler = compiler,
+        c_compiler = runtime.c_compiler,
+        work_directory = runtime.work_directory
+    })
+
+
+-- Compiles, links, and verifies `program` under normal and strict native modes.
+-- Leaves `TestFailure.location` unset so the caller's `assert` records the
+-- `.test.brp` line directly.
+func check_program(program: Program) -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+
+    allow Clock, Console, Environment, FileRead, FileWrite, Process:
+        from_harness_error(
+            verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+        )

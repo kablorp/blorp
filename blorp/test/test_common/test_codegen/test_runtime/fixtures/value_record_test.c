@@ -1,4 +1,4 @@
-/* Drives the helpers emitted for value_record_suite.brp's SOURCE. The suite
+/* Drives the helpers emitted for value_record_suite.test.brp's SOURCE. The suite
    admits the C names only after checking the program's typed catalogue:
    record 0 is `Named { name: String, count: Int }`, stored by value, and
    record 1 the counted closure environment holding one Named. Each mode

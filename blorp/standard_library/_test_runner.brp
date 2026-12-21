@@ -2,7 +2,7 @@
 -- builds. Only the entry that the compiler writes for that program calls this module.
 import:
     _base: Bool(False, True), Int, List, Option(None, Some), Result(Err, Ok), String, UInt8, Void
-    console/output: flush, print
+    console/output: flush, print, print_error
     int64: Int methods
     list: List methods
     option: Option methods
@@ -12,7 +12,8 @@ import:
 
 
 -- What a run says, in this order: how many tests it runs, then each test's start and
--- how it ended, then how many passed, skipped and failed.
+-- how it ended, then how many passed, skipped and failed. BadRequest reports an invalid
+-- internal `--blorp-test` invocation to stderr without running any test.
 union TestEvent:
     Planned(Int)
     Started(String)
@@ -20,6 +21,7 @@ union TestEvent:
     Skipped(String, String)
     Failed(String, TestFailure)
     Finished(Int, Int, Int)
+    BadRequest(String)
 
 
 -- A test program's exit statuses. `test_command.brp` in the compiler reads them.
@@ -34,67 +36,174 @@ private LINE_FEED: UInt8 = 10
 private CARRIAGE_RETURN: UInt8 = 13
 
 
--- What `blorp test` asks for, which `test_command.brp` writes as this program's
--- arguments: the file to report to, the seconds that a test may take (0 is no limit),
--- whether to show the tests that pass or are skipped, and the numbers of the tests to run.
+-- Which tests an internal `--blorp-test` run executes.
+private union TestSelection:
+    AllTests
+    NumberedTests(List[String])
+    CaseShard(Int, Int)
+    FileShard(Int, Int)
+
+
+-- What `blorp test` or the test driver asks for: the file to report to, the seconds
+-- that a test may take (0 is no limit), whether to show the tests that pass or are
+-- skipped, and which tests to run.
 private record RunRequest {
     report: String,
     limit_seconds: Int,
     verbose: Bool,
-    numbers: List[String]
+    selection: TestSelection
 }
 
 
--- None for a program that a person or another tool started. It runs and shows every
--- test, with no limit and no report.
-private pure func read_request(arguments: List[String]) -> Option[RunRequest]:
-    match arguments:
-        [_, "--blorp-test", report, limit, shown, ...numbers]:
-            limit
-                .parse_int()
-                .map(
-                    pure func(limit_seconds: Int) -> RunRequest: {
-                        report = report,
-                        limit_seconds = limit_seconds,
-                        verbose = shown == "verbose",
-                        numbers = numbers
-                    }
-                )
+private union ParsedRequest:
+    Standalone
+    Requested(RunRequest)
+    Invalid(String)
+
+
+private pure func parse_shard(text: String) -> Option[(Int, Int)]:
+    match text.split("/"):
+        [index_text, count_text]:
+            match (index_text.parse_int(), count_text.parse_int()):
+                (Some(index), Some(count)):
+                    if (index >= 0).and(index < count):
+                        Some((index, count))
+                    else:
+                        None
+                _:
+                    None
         _:
             None
 
 
----
-Runs the tests of each root of the program, in order, and returns the program's exit
-status. A test is its number, what shows it and its body. The program's `arguments`
-say which tests to run. A run stops when `report` returns False, which says that an
-event could not be recorded.
----
-func run_tests(
-    arguments: List[String],
+private pure func parse_selection(rest: List[String]) -> Result[TestSelection, String]:
+    match rest:
+        []:
+            Ok(AllTests)
+        ["--shard", shard]:
+            match parse_shard(shard):
+                Some((index, count)):
+                    Ok(CaseShard(index, count))
+                None:
+                    Err(
+                        "invalid --shard argument '${shard}': expected INDEX/COUNT with 0 <= INDEX < COUNT"
+                    )
+        ["--shard-files", shard]:
+            match parse_shard(shard):
+                Some((index, count)):
+                    Ok(FileShard(index, count))
+                None:
+                    Err(
+                        "invalid --shard-files argument '${shard}': expected INDEX/COUNT with 0 <= INDEX < COUNT"
+                    )
+        ["--shard", ..._]:
+            Err("invalid --shard arguments: expected '--shard INDEX/COUNT'")
+        ["--shard-files", ..._]:
+            Err("invalid --shard-files arguments: expected '--shard-files INDEX/COUNT'")
+        _:
+            var outcome: Result[TestSelection, String] = Ok(NumberedTests(rest))
+
+            for argument in rest:
+                if outcome.is_ok():
+                    if argument.starts_with("--"):
+                        outcome = Err(
+                            "unknown --blorp-test option '${argument}': expected '--shard INDEX/COUNT', '--shard-files INDEX/COUNT', or test numbers"
+                        )
+                    else if (
+                        argument
+                            .parse_int()
+                            .map(pure func(number: Int): number >= 0)
+                        != Some(True)
+                    ):
+                        outcome = Err(
+                            "invalid --blorp-test test number '${argument}': expected a non-negative integer, '--shard INDEX/COUNT', or '--shard-files INDEX/COUNT'"
+                        )
+
+            outcome
+
+
+-- Standalone for a program that a person or another tool started. It runs and shows
+-- every test, with no limit and no report.
+private pure func read_request(arguments: List[String]) -> ParsedRequest:
+    match arguments:
+        [_, "--blorp-test", report, limit, shown, ...rest]:
+            match limit.parse_int():
+                Some(limit_seconds):
+                    if limit_seconds < 0:
+                        Invalid(
+                            "invalid --blorp-test limit '${limit}': expected a non-negative integer"
+                        )
+                    else:
+                        match parse_selection(rest):
+                            Ok(selection):
+                                Requested({
+                                    report = report,
+                                    limit_seconds = limit_seconds,
+                                    verbose = shown == "verbose",
+                                    selection = selection
+                                })
+                            Err(message):
+                                Invalid(message)
+                None:
+                    Invalid(
+                        "invalid --blorp-test limit '${limit}': expected a non-negative integer"
+                    )
+        [_, "--blorp-test", ..._]:
+            Invalid("invalid --blorp-test arguments: expected REPORT LIMIT SHOWN [SELECTION...]")
+        _:
+            Standalone
+
+
+private pure func flatten_roots(
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]]
+) -> List[(String, String, () -> Result[Void, TestStop])]:
+    roots.fold(
+        [],
+        pure func(
+            all: List[(String, String, () -> Result[Void, TestStop])],
+            root: List[(String, String, () -> Result[Void, TestStop])]
+        ): all.concat(root)
+    )
+
+
+private pure func keep_shard(items: List[item], index: Int, count: Int) -> List[item]:
+    initial: (Int, List[item]) = (0, [])
+
+    items.fold(initial, pure func(state: (Int, List[item]), value: item):
+        (position, kept) = state
+
+        if position % count == index:
+            (position + 1, kept.append(value))
+        else:
+            (position + 1, kept)
+    )[1]
+
+
+private pure func select_tests(
     roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    selection: TestSelection
+) -> List[(String, String, () -> Result[Void, TestStop])]:
+    match selection:
+        AllTests:
+            flatten_roots(roots)
+        NumberedTests(numbers):
+            flatten_roots(roots).filter(
+                pure func(test: (String, String, () -> Result[Void, TestStop])) -> Bool:
+                    (number, _, _) = test
+                    numbers.contains(number)
+            )
+        CaseShard(index, count):
+            flatten_roots(roots).keep_shard(index, count)
+        FileShard(index, count):
+            flatten_roots(roots.keep_shard(index, count))
+
+
+private func run_selected(
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    selection: TestSelection,
     report: (TestEvent) -> Bool
 ) -> Int:
-    numbers = match arguments.read_request():
-        Some(request): request.numbers
-        None: []
-
-    tests = roots
-        .fold(
-            [],
-            pure func(
-                all: List[(String, String, () -> Result[Void, TestStop])],
-                root: List[(String, String, () -> Result[Void, TestStop])]
-            ): all.concat(root)
-        )
-        .filter(pure func(test: (String, String, () -> Result[Void, TestStop])) -> Bool:
-            (number, _, _) = test
-
-            numbers
-                .is_empty()
-                .or(numbers.contains(number))
-        )
-
+    tests = select_tests(roots, selection)
     var recorded: Bool = report(Planned(tests.length()))
     var passed: Int = 0
     var skipped: Int = 0
@@ -127,6 +236,29 @@ func run_tests(
         FAILED_STATUS
     else:
         PASSED_STATUS
+
+
+---
+Runs the tests of each root of the program, in order, and returns the program's exit
+status. A test is its number, what shows it and its body. The program's `arguments`
+say which tests to run. A run stops when `report` returns False, which says that an
+event could not be recorded.
+---
+func run_tests(
+    arguments: List[String],
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
+    report: (TestEvent) -> Bool
+) -> Int:
+    match arguments.read_request():
+        Invalid(message):
+            if report(BadRequest(message)):
+                FAILED_STATUS
+            else:
+                UNREPORTED_STATUS
+        Standalone:
+            run_selected(roots, AllTests, report)
+        Requested(request):
+            run_selected(roots, request.selection, report)
 
 
 private pure func skip_lines(name: String, reason: String) -> List[String]:
@@ -186,7 +318,9 @@ private func record_line(request: Option[RunRequest], line: String, limit_second
 Shows and records one event of a run, and returns whether it was recorded.
 ---
 func report_event(arguments: List[String], event: TestEvent) -> Bool:
-    request = arguments.read_request()
+    request = match arguments.read_request():
+        Requested(asked): Some(asked)
+        _: None
 
     match event:
         Planned(count):
@@ -241,4 +375,7 @@ func report_event(arguments: List[String], event: TestEvent) -> Bool:
                 else:
                     print("${passed} passed, ${failed} failed")
 
+            True
+        BadRequest(message):
+            print_error(message)
             True
