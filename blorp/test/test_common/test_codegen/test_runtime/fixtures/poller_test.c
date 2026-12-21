@@ -78,6 +78,18 @@ static int probe_epoll_create1(int flags) {
 #endif
 
 enum { WATCHDOG_MS = 5000, WATCHDOG_TICK_MS = 10, WATCHDOG_EXIT = 3, ALARM_SECONDS = 30 };
+/* A loaded machine, such as the amd64 CI image under emulation, can deschedule a carrier for tens of milliseconds. Once
+   two wakes are both due, the runtime may deliver either first, so no case may rely on one short timer firing before
+   another, or bound a wait by a few milliseconds or a count of tries. A case orders its events by what it observes
+   instead, and bounds its waits by these, far below ALARM_SECONDS:
+   - STALL_BOUND_NS: how long it waits for what comes at once on an idle machine (a sibling's turn, a cancel, parked
+     waiters) before it takes it as lost;
+   - LATE_DEADLINE_NS: how far out it sets a deadline that must come after such an event; a case that uses one lasts
+     this long;
+   - PARKED_LOOK_NS: how often it looks for parked waiters. */
+static const int64_t STALL_BOUND_NS = (int64_t)2 * 1000000000;
+static const int64_t LATE_DEADLINE_NS = (int64_t)1000000000;
+static const int64_t PARKED_LOOK_NS = 1000000;
 static atomic_uint_fast64_t progress;
 static atomic_int watching;
 static pthread_t watchdog_thread;
@@ -108,6 +120,18 @@ static void start_watchdog(void) {
 static void stop_watchdog(void) {
     atomic_store(&watching, 0);
     assert(pthread_join(watchdog_thread, NULL) == 0);
+}
+
+/* On a fiber: waits until exactly `count` waits are parked in the poller, so that a case acts on parked waiters rather
+   than after a timer. 0 if they are not within STALL_BOUND_NS, or the fiber was cancelled meanwhile. */
+static int await_parked_waiters(size_t count) {
+    struct blorp_task *const self = blorp_task_current();
+    const int64_t give_up = blorp_clock_now() + STALL_BOUND_NS;
+    while (atomic_load(&blorp_poller.waiter_count) != count) {
+        if (blorp_task_cancelled() || blorp_clock_now() >= give_up) return 0;
+        blorp_task_sleep(self, PARKED_LOOK_NS);
+    }
+    return 1;
 }
 
 static void run_in_scope(struct blorp_task *task, void (*entry)(void *), void *argument) {
@@ -371,14 +395,16 @@ struct deadline_context {
     int tightened_ok;
 };
 
+/* Yields until its sibling has run. With several carriers the sibling may be on another carrier's thread, so the bound
+   is STALL_BOUND_NS, not a count of tries: 10,000 yields took 2 to 3 ms in the amd64 CI image under emulation. */
 static void past_deadline_waiter(void *argument) {
     struct deadline_context *const context = argument;
     struct blorp_task *const self = blorp_task_current();
     const int64_t past = blorp_clock_now() - 1000;
-    for (int tries = 0; tries < 10000; tries++) {
+    const int64_t give_up = blorp_clock_now() + STALL_BOUND_NS;
+    do {
         assert(blorp_poller_wait(self, context->fds[0], BLORP_POLL_READ, &past, 1) == BLORP_POLLER_TIMED_OUT);
-        if (atomic_load(&context->sibling_ran) == 1) break;
-    }
+    } while (atomic_load(&context->sibling_ran) == 0 && blorp_clock_now() < give_up);
     assert(atomic_load(&context->sibling_ran) == 1);
     const int64_t min_deadline = INT64_MIN;
     assert(blorp_poller_wait(self, context->fds[0], BLORP_POLL_READ, &min_deadline, 1) == BLORP_POLLER_TIMED_OUT);
@@ -431,9 +457,14 @@ static void tightener(void *argument) {
     context->tightened_ok = 1;
 }
 
+/* A cancelled waiter must be cancelled before its own deadline, so the cancels come once every waiter is parked, not
+   on a timer, and the deadlines are LATE_DEADLINE_NS out. */
 enum { HEAP_GROW_WAITERS = 20 };
+struct heap_grow_context;
 struct heap_grow_entry {
     struct blorp_task task;
+    /* So that a cancel host's claimer reaches the shared latch. */
+    struct heap_grow_context *grow;
     int fds[2];
     int64_t deadline;
     int cancel_me;
@@ -442,6 +473,8 @@ struct heap_grow_entry {
 struct heap_grow_context {
     struct heap_grow_entry entries[HEAP_GROW_WAITERS];
     int64_t shared_deadline;
+    /* Set once all HEAP_GROW_WAITERS waits were in the poller at once, before the first cancel lowers the count. */
+    atomic_int all_parked;
 };
 
 static void heap_grow_waiter(void *argument) {
@@ -449,14 +482,29 @@ static void heap_grow_waiter(void *argument) {
     entry->outcome = blorp_poller_wait(blorp_task_current(), entry->fds[0], BLORP_POLL_READ, &entry->deadline, 1);
 }
 
+/* Wins its race, cancelling the waiter beside it, once every waiter's deadline is in the heap, so that each cancel
+   removes a node from a full heap, often from its middle. It gives up at the shared deadline, so that a setup slower
+   than that fails the outcome check rather than waiting for the alarm. */
+static void heap_grow_claimer(void *argument) {
+    struct heap_grow_context *const grow = ((struct heap_grow_entry *)argument)->grow;
+    struct blorp_task *const self = blorp_task_current();
+    /* Not await_parked_waiters: the first cancel lowers the count below HEAP_GROW_WAITERS, so the later claimers go by
+       the latch instead. */
+    while (!atomic_load(&grow->all_parked) && blorp_clock_now() < grow->shared_deadline) {
+        if (atomic_load(&blorp_poller.waiter_count) == HEAP_GROW_WAITERS) atomic_store(&grow->all_parked, 1);
+        else blorp_task_sleep(self, PARKED_LOOK_NS);
+    }
+    assert(blorp_race_claim(self) == 1);
+}
+
 static void heap_grow_cancel_host(void *argument) {
     struct heap_grow_entry *const entry = argument;
     struct blorp_race race;
-    struct blorp_task branch;
-    const int64_t timeout = 8000000;
-    blorp_race_open(&race, &timeout);
-    blorp_scope_start(&race.scope, &branch, heap_grow_waiter, entry);
-    assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
+    struct blorp_task waiter, claimer;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &waiter, heap_grow_waiter, entry);
+    blorp_scope_start(&race.scope, &claimer, heap_grow_claimer, entry);
+    assert(blorp_race_wait(&race) == 1);
 }
 
 static void case_deadlines_non_early_and_cap(void) {
@@ -495,9 +543,10 @@ static void case_deadlines_non_early_and_cap(void) {
     /* Deadline heap growth (> 16), equal-deadline tie-breaking, and middle-node removal on cancel. */
     struct heap_grow_context grow;
     memset(&grow, 0, sizeof grow);
-    grow.shared_deadline = blorp_clock_now() + 25000000;
+    grow.shared_deadline = blorp_clock_now() + LATE_DEADLINE_NS;
     blorp_scope_open(&scope);
     for (int i = 0; i < HEAP_GROW_WAITERS; i++) {
+        grow.entries[i].grow = &grow;
         make_nonblocking_pair(grow.entries[i].fds);
         grow.entries[i].cancel_me = (i % 5 == 2);
         grow.entries[i].deadline = (i % 3 == 0) ? grow.shared_deadline : grow.shared_deadline + (int64_t)(i % 4) * 2000000;
@@ -510,6 +559,10 @@ static void case_deadlines_non_early_and_cap(void) {
     blorp_scope_wait(&scope);
     for (int i = 0; i < HEAP_GROW_WAITERS; i++) {
         const enum blorp_poller_result expected = grow.entries[i].cancel_me ? BLORP_POLLER_CANCELLED : BLORP_POLLER_TIMED_OUT;
+        if (grow.entries[i].outcome != expected) {
+            fprintf(stderr, "heap entry %d (cancelled %d, all parked %d): outcome %d, expected %d\n", i,
+                    grow.entries[i].cancel_me, atomic_load(&grow.all_parked), (int)grow.entries[i].outcome, (int)expected);
+        }
         assert(grow.entries[i].outcome == expected);
         assert(close(grow.entries[i].fds[0]) == 0 && close(grow.entries[i].fds[1]) == 0);
     }
@@ -542,9 +595,11 @@ static void cancellable_race_host(void *argument) {
     assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
 }
 
+/* Its race's winner cancels it once it is parked, then sends its byte if it sends one, so the cancel always comes
+   first. Waiting for a byte, its deadline is past any stall; waiting for its deadline, it is LATE_DEADLINE_NS out. */
 static void non_cancellable_waiter(void *argument) {
     struct cancel_context *const context = argument;
-    const int64_t deadline = blorp_clock_now() + 40000000;
+    const int64_t deadline = blorp_clock_now() + (context->send_byte ? STALL_BOUND_NS : LATE_DEADLINE_NS);
     context->outcome = blorp_poller_wait(blorp_task_current(), context->fds[0], BLORP_POLL_READ, &deadline, 0);
     assert(blorp_task_cancelled() == 1);
 }
@@ -556,9 +611,11 @@ static void immediate_winner(void *argument) {
     (void)blorp_race_claim(self);
 }
 
-static void delayed_byte_sender(void *argument) {
+/* Wins the race, cancelling the parked non-cancellable waiter, then sends its byte if it sends one. */
+static void parked_winner_then_sender(void *argument) {
     struct cancel_context *const context = argument;
-    blorp_task_sleep(blorp_task_current(), 15000000);
+    assert(await_parked_waiters(1));
+    assert(blorp_race_claim(blorp_task_current()) == 1);
     if (context->send_byte) {
         const char byte = 'K';
         assert(send(context->fds[1], &byte, 1, 0) == 1);
@@ -567,18 +624,12 @@ static void delayed_byte_sender(void *argument) {
 
 static void non_cancellable_race_host(void *argument) {
     struct cancel_context *const context = argument;
-    struct blorp_scope outer;
-    struct blorp_task sender;
-    blorp_scope_open(&outer);
-    blorp_scope_start(&outer, &sender, delayed_byte_sender, context);
-
     struct blorp_race race;
     struct blorp_task b0, b1;
     blorp_race_open(&race, NULL);
     blorp_scope_start(&race.scope, &b0, non_cancellable_waiter, context);
-    blorp_scope_start(&race.scope, &b1, immediate_winner, context);
+    blorp_scope_start(&race.scope, &b1, parked_winner_then_sender, context);
     assert(blorp_race_wait(&race) == 1);
-    blorp_scope_wait(&outer);
 }
 
 static void invalid_and_precancelled_branch(void *argument) {
@@ -586,7 +637,9 @@ static void invalid_and_precancelled_branch(void *argument) {
     struct blorp_task *const self = blorp_task_current();
     assert(blorp_poller_wait(self, -1, BLORP_POLL_READ, NULL, 1) == BLORP_POLLER_UNKNOWN);
     assert(blorp_poller_wait(self, context->fds[0], (enum blorp_poller_event)99, NULL, 1) == BLORP_POLLER_UNKNOWN);
-    blorp_task_sleep(self, 15000000);
+    /* The winner's cancel ends this sleep, after its own 5 ms. A sleep of a fixed 15 ms could end in the same carrier
+       pass as the winner's, which wakes them in an order its PRNG draws, so it waits as long as STALL_BOUND_NS. */
+    blorp_task_sleep(self, STALL_BOUND_NS);
     assert(blorp_task_cancelled() == 1);
     context->outcome = blorp_poller_wait(self, context->fds[0], BLORP_POLL_READ, NULL, 1);
 }
@@ -649,28 +702,34 @@ static void shared_waiter_two(void *argument) {
     context->second_outcome = blorp_poller_wait(blorp_task_current(), context->fds[0], BLORP_POLL_READ, NULL, 1);
 }
 
-static void shared_writer_10ms(void *argument) {
+/* Sends once both waiters are parked on the descriptor, so that the one byte wakes both. */
+static void shared_writer_once_parked(void *argument) {
     struct two_waiters_context *const context = argument;
-    blorp_task_sleep(blorp_task_current(), 10000000);
+    assert(await_parked_waiters(2));
     const char byte = '2';
+    assert(send(context->fds[1], &byte, 1, 0) == 1);
+}
+
+/* Once both waiters are parked, wins its race, cancelling waiter one, and sends once that waiter has left the poller,
+   so that the byte can only wake waiter two. It sends itself: a writer of its own, looking for the same counts, could
+   miss the moment both were parked. */
+static void shared_cancel_then_send(void *argument) {
+    struct two_waiters_context *const context = argument;
+    assert(await_parked_waiters(2));
+    assert(blorp_race_claim(blorp_task_current()) == 1);
+    assert(await_parked_waiters(1));
+    const char byte = 'S';
     assert(send(context->fds[1], &byte, 1, 0) == 1);
 }
 
 static void shared_cancel_first_host(void *argument) {
     struct two_waiters_context *const context = argument;
     struct blorp_race race;
-    struct blorp_task branch;
-    const int64_t timeout = 15000000;
-    blorp_race_open(&race, &timeout);
-    blorp_scope_start(&race.scope, &branch, shared_waiter_one, context);
-    assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
-}
-
-static void shared_writer_30ms(void *argument) {
-    struct two_waiters_context *const context = argument;
-    blorp_task_sleep(blorp_task_current(), 30000000);
-    const char byte = 'S';
-    assert(send(context->fds[1], &byte, 1, 0) == 1);
+    struct blorp_task waiter, canceller;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &waiter, shared_waiter_one, context);
+    blorp_scope_start(&race.scope, &canceller, shared_cancel_then_send, context);
+    assert(blorp_race_wait(&race) == 1);
 }
 
 static void case_two_waiters_same_fd(void) {
@@ -684,7 +743,7 @@ static void case_two_waiters_same_fd(void) {
     blorp_scope_open(&scope);
     blorp_scope_start(&scope, &t1, shared_waiter_one, &context);
     blorp_scope_start(&scope, &t2, shared_waiter_two, &context);
-    blorp_scope_start(&scope, &t3, shared_writer_10ms, &context);
+    blorp_scope_start(&scope, &t3, shared_writer_once_parked, &context);
     blorp_scope_wait(&scope);
     assert(context.first_outcome == BLORP_POLLER_READY);
     assert(context.second_outcome == BLORP_POLLER_READY);
@@ -697,7 +756,6 @@ static void case_two_waiters_same_fd(void) {
     blorp_scope_open(&scope);
     blorp_scope_start(&scope, &t1, shared_cancel_first_host, &context);
     blorp_scope_start(&scope, &t2, shared_waiter_two, &context);
-    blorp_scope_start(&scope, &t3, shared_writer_30ms, &context);
     blorp_scope_wait(&scope);
     assert(context.first_outcome == BLORP_POLLER_CANCELLED);
     assert(context.second_outcome == BLORP_POLLER_READY);
@@ -1210,11 +1268,13 @@ static void case_multi_carrier_poller_handoff(void) {
     assert(atomic_load(&wake_ctx.max_parallel) >= 2);
     assert(close(wake_ctx.fds[0]) == 0 && close(wake_ctx.fds[1]) == 0);
 
-    /* (b) Waking 1 fiber from poller_wait_multi that then spins hands off timer/poller duty to the other carrier. */
+    /* (b) Waking 1 fiber from poller_wait_multi that then spins hands off timer/poller duty to the other carrier. The race's
+       deadline is the timer the other carrier must fire, so it stays a timer; LATE_DEADLINE_NS puts it after the byte
+       has woken r1, which it must, on a stalled machine too. */
     int fds_a[2], fds_b[2];
     make_nonblocking_pair(fds_a);
     make_nonblocking_pair(fds_b);
-    const int64_t timeout = 30000000;
+    const int64_t timeout = LATE_DEADLINE_NS;
     struct blorp_race race;
     struct blorp_task r1, r2, r3;
     blorp_race_open(&race, &timeout);
@@ -1226,9 +1286,12 @@ static void case_multi_carrier_poller_handoff(void) {
     assert(close(fds_b[0]) == 0 && close(fds_b[1]) == 0);
     assert(atomic_load(&blorp_poller.waiter_count) == 0);
 
-    /* (c) Expiring 1 timer out of poller_wait_multi (got == 0) while a socket is parked hands off duty before spinning. */
+    /* (c) Expiring 1 timer out of poller_wait_multi (got == 0) while a socket is parked hands off duty before spinning. It
+       passes under any stall, since a deadline that comes first ends r1's sleep and r2's wait has no deadline of its own,
+       but a stall that brings both timers due at once may leave the handoff untested on that run. */
     make_nonblocking_pair(fds_b);
-    blorp_race_open(&race, &timeout);
+    const int64_t expiry_timeout = 30000000;
+    blorp_race_open(&race, &expiry_timeout);
     blorp_scope_start(&race.scope, &r1, mc_poller_sleep_then_spin, NULL);
     blorp_scope_start(&race.scope, &r2, mc_poller_idle_socket, fds_b);
     assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
