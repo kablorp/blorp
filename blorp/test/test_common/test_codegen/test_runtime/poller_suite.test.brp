@@ -1,0 +1,132 @@
+---
+Native runtime probe suite for the readiness poller (`fixtures/poller_test.c`):
+kqueue/epoll waits, deadlines, cancels and wakeups. Each case runs on an ASan
+and UBSan probe, where it must print one balanced strict report, and at -O2,
+where it prints nothing. ThreadSanitizer cases live in `poller_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: without_peak_heap
+    ./poller_probe: POLLER_PROBE
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, POLLER_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, POLLER_PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, POLLER_PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+private func matches(
+    executable: String,
+    mode: String,
+    reported: Bool,
+    stderr: String
+) -> Result[Void, String]:
+    command ?= isolated(executable, [mode])
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture_within(mode, { command | environment = environment }, CHILD_TIMEOUT_MS)
+
+    printed = match (reported, without_peak_heap(captured.stderr)):
+        (True, Ok(balanced)): balanced
+        _: captured.stderr
+
+    if (
+        (captured.exit == Exited(0))
+            .and(captured.stdout == "")
+            .and(printed == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${mode}: expected exit 0 and stderr [${stderr}]; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- `mode` passes on both probes: the sanitized one's strict report balances,
+-- and the optimized one, without memory diagnostics, prints nothing.
+private func check_passes(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("poller_runtime", build_probes)
+    (sanitized, optimized) = probes
+    balanced = "blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n"
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(matches(sanitized, mode, True, balanced))
+        from_harness_error(matches(optimized, mode, False, ""))
+
+
+test "read, write and full-duplex concurrent waits on one descriptor wake cleanly":
+    assert check_passes("read_write_ready")
+
+
+test "peer EOF and TCP RST wake parked read waiters":
+    assert check_passes("eof_and_reset")
+
+
+test "monotonic deadlines never fire early, clamp huge values, yield when past, and wake on tighten":
+    assert check_passes("deadlines_non_early_and_cap")
+
+
+test "cancellable waits cancel via race while non-cancellable waits finish on readiness or timeout":
+    assert check_passes("cancel_and_non_cancellable")
+
+
+test "two fibers parked on the same descriptor both wake, and cancelling one preserves the other":
+    assert check_passes("two_waiters_same_fd")
+
+
+test "close and descriptor reuse drop stale events through per-slot generations":
+    assert check_passes("close_and_fd_reuse_generation")
+
+
+test "descriptors above FD_SETSIZE grow the slot table and wake cleanly":
+    assert check_passes("high_descriptor")
+
+
+test "lazy poller init fails softly with OUT_OF_RESOURCES on EMFILE and retries cleanly":
+    assert check_passes("soft_failure_retry")
+
+
+test "a continuously yielding sibling fiber does not starve socket readiness or deadlines":
+    assert check_passes("yielding_fiber_no_starvation")
+
+
+test "real socket waits and deadlines under simulate keep virtual time isolated and preserve outer waits":
+    assert check_passes("simulate_interop")
+
+
+test "blocking-pool inbox pushes wake a carrier sleeping in the poller with zero lost wakes":
+    assert check_passes("inbox_wakeup_race")
+
+
+test "BLORP_THREADS=2 wakes a polling carrier when work arrives and hands off timer/poller duty when a woken fiber spins":
+    assert check_passes("multi_carrier_poller_handoff")

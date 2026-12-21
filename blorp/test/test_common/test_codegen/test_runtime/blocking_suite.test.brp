@@ -1,0 +1,265 @@
+---
+Native runtime probe suite for the blocking pool (`fixtures/blocking_test.c`).
+Each case runs on an ASan and UBSan probe and at -O2, as a program is built; a
+refusal stops the program on the sanitized probe. ThreadSanitizer cases live in
+`blocking_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ./blocking_probe: BLOCKING_PROBE, OPTIMIZED_RACE_ROUNDS
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: ProbeRun, build_probe, counted, run_with, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+-- As the fiber suite's probes: the sanitized one runs under ASan and UBSan,
+-- and its idle waits, the carriers' and the helpers', never spin; the
+-- optimized one is built as a program is.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+-- ASan's fake stacks, which every switch must save and restore, as in the
+-- fiber suite.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+private RACE_CARRIERS: List[String] = ["1", "4"]
+-- The rounds each race runs, per probe, passed to the fixture as -DRACE_ROUNDS.
+-- Measured on 2026-12-01 against the two bites that built these races (a
+-- cancel outside the pool's lock; no drain of a signalled helper's cancel
+-- pipe), 20 runs per count, each on 1 and 4 carriers. Both are caught 20 of 20
+-- at 10,000 rounds and above on the ASan probe, which missed one run of 20 at
+-- 3,000 (a cancel outside the lock, withdraw race, 4 carriers); the latest
+-- detection in about 650 runs was at round 4,098. The -O2 probe caught every
+-- run at 3,000. Each count is at least 3 times the smallest that caught every
+-- run: 30,000 for the ASan probe, and 10,000 for the -O2 probe, which rounds
+-- 9,000 up. Evidence: build/concurrency/race-rounds/ in the main checkout;
+-- the record is TEST_SPEED_PLAN.md, "S2 results".
+private SANITIZED_RACE_ROUNDS: Int = 30000
+-- SIGABRT, which a refused job or helper ends the program with.
+private ABORT_SIGNAL: Int = 6
+
+
+private BEFORE_START_MESSAGE: String = "error: blocking pool invariant broken: a job was submitted before the pool started\n"
+
+
+-- The probe's wrappers fail a thread's start with EAGAIN and a pipe with
+-- EMFILE.
+private THREAD_FAILURE_MESSAGE: String = "error: cannot start a blocking helper: pthread_create failed: Resource temporarily unavailable\n"
+
+
+private PIPE_FAILURE_MESSAGE: String = "error: cannot start a blocking helper: pipe failed: Too many open files\n"
+
+
+private ENDED_ELSEWHERE_MESSAGE: String = "error: blocking pool invariant broken: a blocking job's wait was ended by another party\n"
+
+
+private UNSUBMITTED_MESSAGE: String = "error: blocking pool invariant broken: a job was cancelled before it was submitted\n"
+
+
+private DRAIN_MESSAGE: String = "error: blocking pool invariant broken: a cancelled job read its cancel descriptor, which only its helper drains\n"
+
+
+private UNCAP_MESSAGE: String = "error: blocking pool invariant broken: only a running file-read job may leave the cap\n"
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, BLOCKING_PROBE)
+
+        sanitized ?= build_probe(
+            c_compiler,
+            directory,
+            BLOCKING_PROBE,
+            "",
+            SANITIZED.append("-DRACE_ROUNDS=${SANITIZED_RACE_ROUNDS}")
+        )
+
+        optimized ?= build_probe(
+            c_compiler,
+            directory,
+            BLOCKING_PROBE,
+            "_optimized",
+            OPTIMIZED.append("-DRACE_ROUNDS=${OPTIMIZED_RACE_ROUNDS}")
+        )
+
+        Ok((sanitized, optimized))
+
+
+-- A run of `arguments` that must end as `exit`, print `stderr` and print
+-- nothing to stdout.
+private func matches(
+    executable: String,
+    arguments: List[String],
+    exit: Exit,
+    stderr: String
+) -> Result[Void, String]:
+    run ?= isolated(executable, arguments)
+    label = arguments.join(" ")
+
+    invocation = { run | environment = run.environment.set("ASAN_OPTIONS", Some(FAKE_STACKS)) }
+    captured ?= capture_within(label, invocation, CHILD_TIMEOUT_MS)
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == "")
+            .and(captured.stderr == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${label}: expected ${exit.ending()} and stderr [${stderr}]; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- Each of `runs` passes on both probes; the first failure ends the check.
+private func check_runs(runs: List[ProbeRun]) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("blocking_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        var outcome: Result[Void, String] = Ok(void)
+
+        for run in runs:
+            for executable in [sanitized, optimized]:
+                if outcome.is_ok():
+                    outcome = matches(executable, run.arguments, Exited(0), "")
+
+        from_harness_error(outcome)
+
+
+-- `mode` stops the program with `message`, on the sanitized probe.
+private func check_stops(mode: String, message: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("blocking_runtime", build_probes)
+    (sanitized, _) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(matches(sanitized, [mode], Signaled(ABORT_SIGNAL), message))
+
+
+test "no helper starts before the first submit, and a helper sets the recorded signal mask and makes its cancel pipe above stderr":
+    assert check_runs([run_with(["starts"])])
+
+
+test "33 jobs that can wait without bound, each blocked until all have started, all complete":
+    assert check_runs([run_with(["never_queued", "4"])])
+
+
+test "no more than the cap of bounded jobs run at once, and a cancel withdraws a file read queued behind them but reaches no queued bounded job":
+    assert check_runs([run_with(["capped", "4"])])
+
+
+test "a cancel withdraws a job no helper has taken, signals a running cancellable one once, and does not reach an unbounded one":
+    assert check_runs([run_with(["cancels"])])
+
+
+test "a cancel reaches neither an unbounded nor a bounded job handed to a helper, and each runs to its end":
+    assert check_runs([run_with(["handed_runs"])])
+
+
+test "a cancel racing a job's start withdraws it or lets it end the wait, never both, and the waiter reads that wait's outcome, on 1 and 4 carriers":
+    assert check_runs(counted("withdraw_race", RACE_CARRIERS))
+
+
+test "a cancel racing a job's end never reaches the next job, and each helper holds two descriptors, on 1 and 4 carriers":
+    assert check_runs(counted("stale_cancel", RACE_CARRIERS))
+
+
+test "file-read jobs hold the cap, so a bounded job submitted behind 16 of them queues":
+    assert check_runs([run_with(["file_read_counts"])])
+
+
+test "a file-read job that leaves the cap passes its place, and the queued job runs while it still runs":
+    assert check_runs([run_with(["uncap_passes_place"])])
+
+
+test "a cancel that reaches a file-read job queued behind the cap is kept, so its helper starts it with its cancel readable":
+    assert check_runs([run_with(["signal_queued_read"])])
+
+
+test "a file-read job cancelled while it counts is signalled, and once it leaves the cap its wait sees the cancel":
+    assert check_runs([run_with(["cancel_before_uncap"])])
+
+
+test "a cancelled file-read job that never leaves the cap runs to its end, and the next job is not cancelled":
+    assert check_runs([run_with(["file_read_ignores_cancel"])])
+
+
+test "after a burst every idle helper retires, closing its cancel pipe, and a later submit reuses a retired helper's record":
+    assert check_runs([run_with(["helper_retires_after_idle"])])
+
+
+test "a submit that lands after a helper's idle wait gives up hands it the job, which it runs once rather than retire":
+    assert check_runs([run_with(["submit_races_retirement"])])
+
+
+test "a notify that reaches a helper after it ran the job and retired finds its record whole, and the next job reuses it":
+    assert check_runs([run_with(["notify_races_retirement"])])
+
+
+test "a job that reports a failed start ends its wait as not started when no helper record can be allocated, and a later job runs":
+    assert check_runs([run_with(["reported_calloc_fails"])])
+
+
+test "a job that reports a failed start ends its wait as not started when its helper's idle wait cannot be made, and a later job runs":
+    assert check_runs([run_with(["reported_idle_start_fails"])])
+
+
+test "a job that reports a failed start ends its wait as not started when its helper's cancel pipe cannot be made, leaving no descriptor":
+    assert check_runs([run_with(["reported_pipe_fails"])])
+
+
+test "a job that reports a failed start ends its wait as not started when its helper's thread cannot start, and the helper is reused":
+    assert check_runs([run_with(["reported_thread_fails"])])
+
+
+test "a cancel that withdraws a job before its helper's thread fails to start leaves no threadless helper idle, so a later job runs":
+    assert check_runs([run_with(["cancel_races_failed_start"])])
+
+
+test "a job that reports a failed start ends its wait as not started under a lowered descriptor limit, and runs once descriptors free":
+    assert check_runs([run_with(["reported_descriptor_limit"])])
+
+
+test "a helper that gives its job up before its starter settles stays off every list, refusing to retire, until the settle makes it idle":
+    assert check_runs([run_with(["settles_late"])])
+
+
+test "a job other than a running file read that leaves the cap stops the program":
+    assert check_stops("uncap_bounded", UNCAP_MESSAGE)
+
+
+test "a job submitted before the pool starts stops the program":
+    assert check_stops("before_start", BEFORE_START_MESSAGE)
+
+
+test "a helper whose thread cannot start stops the program, for a job that does not report it":
+    assert check_stops("thread_fails", THREAD_FAILURE_MESSAGE)
+
+
+test "a helper whose cancel pipe cannot be made stops the program, for a job that does not report it":
+    assert check_stops("pipe_fails", PIPE_FAILURE_MESSAGE)
+
+
+test "a job whose wait another party ended stops the program":
+    assert check_stops("ended_elsewhere", ENDED_ELSEWHERE_MESSAGE)
+
+
+test "cancelling a job that was never submitted stops the program":
+    assert check_stops("cancel_unsubmitted", UNSUBMITTED_MESSAGE)
+
+
+test "a cancelled job that reads its cancel descriptor stops the program rather than hang its helper":
+    assert check_stops("drain_consumed", DRAIN_MESSAGE)

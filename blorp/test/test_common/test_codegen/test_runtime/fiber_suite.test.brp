@@ -1,0 +1,527 @@
+---
+Native runtime probe suite for the fiber runtime (`fixtures/fiber_test.c`): the
+switch, stacks, kernel lock, parking, waits and the idle wait. Each case runs on
+an ASan and UBSan probe and at -O2, as a program is built; the cases whose
+threads race run on both probes at each of their thread counts, and under
+ThreadSanitizer in `fiber_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: without_peak_heap
+    ./fiber_probe: FIBER_PROBE
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: ProbeRun, build_probe, counted, run_with, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+-- The sanitized probe runs under ASan and UBSan, with memory diagnostics for
+-- the strict leak check, and its idle waits never spin, so every one sleeps and
+-- a notify can land between its look and its sleep. The optimized one is built
+-- as a program is, so the switch also meets what an optimizer does around a
+-- call.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan keeps the frames whose addresses escape on fake stacks of its own with
+-- these on, and every switch must save and restore the running one. Linux
+-- turns them on by default, macOS does not, so a case says which it runs with.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+private NO_FAKE_STACKS: String = "detect_stack_use_after_return=0"
+-- glibc turns shadow stacks on only when asked, and then only on a CPU and
+-- kernel that have them.
+private SHADOW_STACKS: String = "glibc.cpu.hwcaps=SHSTK:glibc.cpu.x86_shstk=on"
+private LOCK_THREADS: List[String] = ["4", "8"]
+private RACE_CARRIERS: List[String] = ["1", "4"]
+-- SIGABRT, which a refused fiber ends the program with, as an allocation
+-- failure does.
+private ABORT_SIGNAL: Int = 6
+
+
+-- Fibers allocate nothing through the Blorp allocator.
+private NO_ALLOCATIONS_REPORT: String = "blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n"
+
+
+private DEEP_DROP_REPORT: String = "blorp: leak check: 1000000 allocs, 1000000 releases, 0 leaked, 0 bytes\n"
+
+
+-- The probe's wrappers fail mmap with ENOMEM and mprotect with EACCES.
+private MAP_FAILURE_MESSAGE: String = "error: cannot start a fiber: mmap failed: Cannot allocate memory\n"
+
+
+private PROTECT_FAILURE_MESSAGE: String = "error: cannot start a fiber: mprotect failed: Permission denied\n"
+
+
+private SHADOW_STACK_MESSAGE: String = "error: cannot start a fiber: this process runs with shadow stacks, which Blorp fibers do not support yet\nhelp: run it without them, for example with GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK on x86-64 Linux\n"
+
+
+private DESTROY_SUSPENDED_MESSAGE: String = "error: fiber runtime invariant broken: only a new or finished fiber can be destroyed\n"
+
+
+private RESUME_FINISHED_MESSAGE: String = "error: fiber runtime invariant broken: a switch must resume a new or suspended fiber\n"
+
+
+private WRONG_CONTEXT_MESSAGE: String = "error: fiber runtime invariant broken: a switch must leave the context running on this thread\n"
+
+
+private OTHER_THREAD_MESSAGE: String = "error: fiber runtime invariant broken: a fiber must stay on the thread it first ran on\n"
+
+
+private WOKE_UNCLAIMED_MESSAGE: String = "error: fiber runtime invariant broken: a fiber woke before its wait was claimed\n"
+
+
+private PARK_OWED_MESSAGE: String = "error: fiber runtime invariant broken: a fiber armed a wait before parking for its last one\n"
+
+
+private PARKED_BY_FIBER_MESSAGE: String = "error: fiber runtime invariant broken: a fiber parks only when its carrier ran it\n"
+
+
+private OTHER_CARRIER_MESSAGE: String = "error: fiber runtime invariant broken: a fiber must stay under the carrier it first ran under\n"
+
+
+private NOT_RUNNING_MESSAGE: String = "error: fiber runtime invariant broken: a switch must leave the running context\n"
+
+
+private FINISHED_OWING_MESSAGE: String = "error: fiber runtime invariant broken: a fiber finished with a wait armed or a park owed\n"
+
+
+private PARKED_UNARMED_MESSAGE: String = "error: fiber runtime invariant broken: a fiber parked with no wait armed\n"
+
+
+private MIGRATION_STARTED_MESSAGE: String = "error: fiber runtime invariant broken: migration can only be enabled on a new fiber\n"
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, FIBER_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, FIBER_PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, FIBER_PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- How a run ended. A strict run's stderr lacks its peak heap line.
+private record Ending {
+    label: String,
+    exit: Exit,
+    stdout: String,
+    stderr: String
+}
+
+
+-- Runs the probe with `arguments`, the strict leak check when `strict`, ASan's
+-- fake stacks when `fake_stacks`, and GLIBC_TUNABLES set to `tunables`.
+private func run_case(
+    executable: String,
+    arguments: List[String],
+    strict: Bool,
+    fake_stacks: Bool,
+    tunables: Option[String]
+) -> Result[Ending, String]:
+    leak_check: Option[String] = if strict:
+        Some("strict")
+    else:
+        None
+
+    asan_options = if fake_stacks:
+        FAKE_STACKS
+    else:
+        NO_FAKE_STACKS
+
+    run ?= isolated(executable, arguments)
+
+    environment = run.environment
+        .set("BLORP_LEAK_CHECK", leak_check)
+        .set("BLORP_ALLOCATION_SITES", None)
+        .set("ASAN_OPTIONS", Some(asan_options))
+        .set("GLIBC_TUNABLES", tunables)
+
+    label = arguments.join(" ")
+    invocation = { run | environment = environment }
+    captured ?= capture_within(label, invocation, CHILD_TIMEOUT_MS)
+
+    stderr ?= if strict:
+        without_peak_heap(captured.stderr).map_err(
+            pure func(error: String) -> String: label + ": " + error
+        )
+    else:
+        Ok(captured.stderr)
+
+    Ok({ label = label, exit = captured.exit, stdout = captured.stdout, stderr = stderr })
+
+
+private pure func ends_as(run: Ending, exit: Exit, stderr: String) -> Bool:
+    (run.exit == exit)
+        .and(run.stdout == "")
+        .and(run.stderr == stderr)
+
+
+private pure func mismatch(run: Ending, expected: String) -> String:
+    "${run.label}: expected ${expected}; got ${run.exit.ending()}, stderr [${run.stderr}] and stdout [${run.stdout}]"
+
+
+-- A run of `arguments`, with ASan's fake stacks, that must end as `exit`,
+-- print `stderr` and print nothing to stdout.
+private func matches(
+    executable: String,
+    arguments: List[String],
+    strict: Bool,
+    exit: Exit,
+    stderr: String
+) -> Result[Void, String]:
+    run ?= run_case(executable, arguments, strict, True, None)
+
+    if run.ends_as(exit, stderr):
+        Ok(void)
+    else:
+        Err(run.mismatch("${exit.ending()} and stderr [${stderr}]"))
+
+
+-- `registers` under shadow stacks: where they come on, the first switch would
+-- fault at its ret unless the runtime stopped the program before it. `hwcaps`
+-- alone enables them only in a binary marked for them, and Clang's builds are
+-- not; `x86_shstk=on` always enables them (glibc's manual, "Hardware
+-- Capability Tunables").
+private func registers_under_shadow_stacks(executable: String) -> Result[Void, String]:
+    run ?= run_case(executable, ["registers"], False, True, Some(SHADOW_STACKS))
+
+    if (
+        run
+            .ends_as(Exited(0), "")
+            .or(run.ends_as(Signaled(ABORT_SIGNAL), SHADOW_STACK_MESSAGE))
+    ):
+        Ok(void)
+    else:
+        Err(run.mismatch("exited 0, or the shadow-stack message and SIGABRT"))
+
+
+-- The deep drop runs without fake stacks: they would move its frames off the
+-- fiber's stack, which is what it tests, and GCC's take about 45 s on it.
+private func drops_deep_chain(executable: String) -> Result[Void, String]:
+    run ?= run_case(executable, ["deep_drop"], True, False, None)
+
+    if run.ends_as(Exited(0), DEEP_DROP_REPORT):
+        Ok(void)
+    else:
+        Err(run.mismatch("exited 0 and stderr [${DEEP_DROP_REPORT}]"))
+
+
+-- The large frame runs without fake stacks too: they would move the frames
+-- that carry the fiber to the end of its stack off it. The probe exits 0 from
+-- its fault handler only when the fault was in the guard and the canary at the
+-- base of the next fiber's stack is intact.
+private func stops_large_frame(executable: String) -> Result[Void, String]:
+    run ?= run_case(executable, ["large_frame"], False, False, None)
+
+    if run.ends_as(Exited(0), ""):
+        Ok(void)
+    else:
+        Err(run.mismatch("exited 0, faulting in the guard with the canary intact"))
+
+
+-- `mode` passes with `executable`, which prints nothing.
+private func passes(executable: String, mode: String) -> Result[Void, String]:
+    matches(executable, [mode], False, Exited(0), "")
+
+
+-- `mode` passes on both probes.
+private func check_on_both(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(passes(sanitized, mode))
+        from_harness_error(passes(optimized, mode))
+
+
+-- `mode` passes on the optimized probe alone.
+private func check_optimized(mode: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (_, optimized) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(passes(optimized, mode))
+
+
+-- `mode` stops the program with `message`, on the sanitized probe.
+private func check_stops(mode: String, message: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, _) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(matches(sanitized, [mode], False, Signaled(ABORT_SIGNAL), message))
+
+
+private func check_deep_drop() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, _) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(drops_deep_chain(sanitized))
+
+
+private func check_large_frame() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(stops_large_frame(sanitized))
+        from_harness_error(stops_large_frame(optimized))
+
+
+-- Fibers allocate nothing, so the sanitized probe's strict report is empty.
+private func check_scale() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(
+            matches(sanitized, ["scale"], True, Exited(0), NO_ALLOCATIONS_REPORT)
+        )
+
+        from_harness_error(passes(optimized, "scale"))
+
+
+private func check_shadow_stacks() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, _) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(registers_under_shadow_stacks(sanitized))
+
+
+-- Each of `runs` passes on both probes; the first failure ends the check.
+private func check_runs(runs: List[ProbeRun]) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("fiber_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        var outcome: Result[Void, String] = Ok(void)
+
+        for executable in [sanitized, optimized]:
+            for run in runs:
+                if outcome.is_ok():
+                    outcome = matches(executable, run.arguments, False, Exited(0), "")
+
+        from_harness_error(outcome)
+
+
+test "callee-saved registers and rounding modes survive switches":
+    assert check_on_both("registers")
+
+
+test "a fiber recurses 1,000 frames of 4 KiB":
+    assert check_on_both("depth")
+
+
+test "a fiber releases a million-deep chain and the strict leak check balances":
+    assert check_deep_drop()
+
+
+test "running past a fiber's stack faults in its guard":
+    assert check_on_both("overflow")
+
+
+test "a frame four times the guard's size faults in the guard and leaves the next fiber's stack as it was":
+    assert check_large_frame()
+
+
+test "10,000 fibers are created, switched through and destroyed with no allocation":
+    assert check_scale()
+
+
+test "a destroyed fiber's stack is reused and the cache keeps at most its bound":
+    assert check_on_both("cache")
+
+
+test "backtrace() on a fiber stops at its entry":
+    assert check_on_both("backtrace")
+
+
+test "a thread waiting for the kernel lock sleeps":
+    assert check_optimized("lock_sleeps")
+
+
+test "a wake before its park leaves a permit, so the park yields, and a wake after it queues the fiber":
+    assert check_on_both("permit")
+
+
+test "a permit survives a fiber that switches back without parking, so its next park yields":
+    assert check_on_both("yield_keeps_permit")
+
+
+test "a wait ends once, and a party holding an earlier generation never ends a later wait":
+    assert check_on_both("stale")
+
+
+test "an idle thread sleeps":
+    assert check_optimized("idle_sleeps")
+
+
+test "spinning consumes the original idle timeout":
+    assert check_on_both("idle_spin")
+
+
+test "idle deadline nanoseconds carry into seconds":
+    assert check_on_both("idle_fraction")
+
+
+test "an unrepresentable idle deadline breaks an invariant":
+    assert check_stops(
+        "idle_overflow",
+        "error: fiber runtime invariant broken: idle deadline overflow\n"
+    )
+
+
+test "an invalid page size refuses a runtime stack":
+    assert check_stops(
+        "invalid_stack_page",
+        "error: system stack minimum or page size cannot fit the runtime stack ceiling\n"
+    )
+
+
+test "an elapsed idle timeout does not sleep":
+    assert check_on_both("idle_elapsed")
+
+
+test "idle deadlines use elapsed time across spurious wakes":
+    assert check_on_both("idle_deadline")
+
+
+test "a maximum-duration idle wait has a representable deadline":
+    assert check_on_both("idle_large")
+
+
+test "an epoch change wins a concurrent timeout":
+    assert check_on_both("idle_notify")
+
+
+test "thread and fiber stacks obey bounded page-aligned limits":
+    assert check_on_both("stack_limits")
+
+
+test "an unexpected timed-wait error breaks an invariant":
+    assert check_stops(
+        "idle_wait_error",
+        "error: fiber runtime invariant broken: timed idle wait failed\n"
+    )
+
+
+test "a failed monotonic clock read breaks an invariant":
+    assert check_stops(
+        "idle_clock_error",
+        "error: fiber runtime invariant broken: monotonic idle clock read failed\n"
+    )
+
+
+test "a fiber stops the program under shadow stacks, and a switch otherwise keeps registers under the tunable":
+    assert check_shadow_stacks()
+
+
+test "a fiber whose stack cannot be mapped stops the program":
+    assert check_stops("map_fails", MAP_FAILURE_MESSAGE)
+
+
+test "a fiber whose guard cannot be protected stops the program":
+    assert check_stops("protect_fails", PROTECT_FAILURE_MESSAGE)
+
+
+test "destroying a suspended fiber stops the program, which is also how the ASan hook's switch bookkeeping is tested":
+    assert check_stops("destroy_suspended", DESTROY_SUSPENDED_MESSAGE)
+
+
+test "resuming a finished fiber stops the program":
+    assert check_stops("resume_finished", RESUME_FINISHED_MESSAGE)
+
+
+test "resuming a fiber on another thread stops the program":
+    assert check_stops("other_thread", OTHER_THREAD_MESSAGE)
+
+
+test "leaving another thread's context stops the program":
+    assert check_stops("wrong_context", WRONG_CONTEXT_MESSAGE)
+
+
+test "destroying a fiber twice stops the program":
+    assert check_stops("double_destroy", DESTROY_SUSPENDED_MESSAGE)
+
+
+test "switching to a destroyed fiber stops the program":
+    assert check_stops("resume_destroyed", RESUME_FINISHED_MESSAGE)
+
+
+test "a fiber run again before its wait was ended stops the program":
+    assert check_stops("woke_unclaimed", WOKE_UNCLAIMED_MESSAGE)
+
+
+test "a fiber arming a wait while its last one is armed stops the program":
+    assert check_stops("armed_twice", PARK_OWED_MESSAGE)
+
+
+test "a fiber arming a wait before parking for its last, ended one stops the program":
+    assert check_stops("skipped_park", PARK_OWED_MESSAGE)
+
+
+test "destroying a fiber that finished with a park owed for its wait stops the program":
+    assert check_stops("finished_owing", FINISHED_OWING_MESSAGE)
+
+
+test "a fiber parking with no wait armed stops the program":
+    assert check_stops("parked_unarmed", PARKED_UNARMED_MESSAGE)
+
+
+test "a fiber that another fiber resumed parking stops the program":
+    assert check_stops("parked_by_fiber", PARKED_BY_FIBER_MESSAGE)
+
+
+test "a fiber that a context other than its carrier resumed parking stops the program":
+    assert check_stops("nested_parked_by_outer", PARKED_BY_FIBER_MESSAGE)
+
+
+test "a fiber run under a carrier other than its first stops the program":
+    assert check_stops("nested_run_by_outer", OTHER_CARRIER_MESSAGE)
+
+
+test "a fiber run from a context that is not running stops the program":
+    assert check_stops("run_on_fiber", NOT_RUNNING_MESSAGE)
+
+
+test "enabling migration on a fiber that has already started stops the program":
+    assert check_stops("allow_migration_started", MIGRATION_STARTED_MESSAGE)
+
+
+test "the kernel lock keeps exact totals on 4 and 8 threads":
+    assert check_runs(counted("lock_totals", LOCK_THREADS))
+
+
+test "a thread ending a wait while its fiber parks loses no wake, and the fiber reads that wait's outcome, on 1 and 4 carriers":
+    assert check_runs(counted("wake_race", RACE_CARRIERS))
+
+
+test "of four parties racing to end each of 100,000 waits exactly one wins, and its fiber reads the winner's outcome, on 1 and 4 carriers":
+    assert check_runs(counted("claim_race", RACE_CARRIERS))
+
+
+test "a notify racing the idle wait is never lost":
+    assert check_runs([run_with(["idle_race"])])
+
+
+test "a fiber carries another under itself, and parks back to its own carrier after":
+    assert check_runs([run_with(["nested_carried"])])
+
+
+test "migratable fibers move across 4 carrier threads without TLS, errno, ASan FakeStack, or stack-cache hazards":
+    assert check_runs([run_with(["migrate_stress", "4"])])

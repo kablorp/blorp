@@ -1,0 +1,236 @@
+---
+How a program with fibers ends: S3's exit cases (FIBERS_PLAN.md, "S3 results"),
+in direct C. fixtures/exit_test.c runs each case in a child of its own, on the
+system job suite's runtime, and checks how the child ended, what it printed and
+the terminal it left. Each case runs on an ASan and UBSan probe, whose idle waits
+never spin, and on a probe built at -O2 as a program is. The table of cases, and
+what each checks, is the fixture's; one test checks that the probe's table is
+the list these tests are written from. The ThreadSanitizer run is
+`exit_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ./exit_probe: exit_probe
+    ./probe_cache: cached_probe_pair
+    ./system_job_suite: system_job_libraries
+    ./threaded_probes: build_probe, write_runtimes
+
+
+-- The bound on one run of the probe: one case, or the listing. The case's
+-- child ends within ten seconds, by its own alarm if not before, and the rest
+-- is the probe's own work, slower under ASan on a loaded host. The
+-- ThreadSanitizer run of every case but one is bounded by threaded_probes.
+private RUN_TIMEOUT_MS: Int = 60000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+-- Each case's name and what it checks, as the fixture's table lists them. The
+-- tests below are these cases in this order; the first test checks the probe's
+-- table is this list.
+private EXPECTED_CASES: List[(String, String)] = [
+    (
+        "fault_in_place_mid_print",
+        "fault on a fiber, while printers are mid-line, ends by SIGABRT with its defect line"
+    ),
+    (
+        "fault_job_mid_print",
+        "fault as a job, while printers are mid-line, ends by SIGABRT with its defect line"
+    ),
+    (
+        "fault_beside_blocked_print",
+        "fault beside a print blocked on a full pipe ends by SIGABRT, since it never flushes"
+    ),
+    (
+        "exit_interrupted_job_mid_print",
+        "exit_interrupted as a job, while printers are mid-line, ends by SIGINT, every line whole"
+    ),
+    (
+        "exit_interrupted_sigint_blocked_job",
+        "exit_interrupted as a job with SIGINT blocked on main returns, as on main"
+    ),
+    (
+        "exit_interrupted_terminal_held_job",
+        "exit_interrupted as a job inside raw mode ends by SIGINT with the pty cooked"
+    ),
+    (
+        "exit_interrupted_whole_lines",
+        "a print that starts once exit_interrupted's flush is done cannot cut its line"
+    ),
+    (
+        "normal_exit_helpers_idle",
+        "a normal exit after many print jobs finds every helper idle and prints every line"
+    ),
+    (
+        "normal_exit_tail_stalled",
+        "a helper stalled after the last completion's unlock does not delay or change the exit"
+    ),
+    (
+        "normal_exit_closed_stdout",
+        "print jobs to a pipe whose reader has gone leave the program its own status"
+    ),
+    (
+        "report_drain_leave",
+        "a scope's leave drains reports and gives the terminal back on main, with no fiber live"
+    ),
+    (
+        "report_drain_at_exit",
+        "exit() inside a scope gives the terminal back on main, with no fiber live and no drain"
+    )
+]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, exit_probe())
+        libraries = system_job_libraries()
+
+        sanitized ?= build_probe(
+            c_compiler,
+            directory,
+            exit_probe(),
+            "",
+            SANITIZED.concat(libraries)
+        )
+
+        optimized ?= build_probe(
+            c_compiler,
+            directory,
+            exit_probe(),
+            "_optimized",
+            OPTIMIZED.concat(libraries)
+        )
+
+        Ok((sanitized, optimized))
+
+
+-- What a run of `arguments` printed, once it exited 0 with nothing on stderr.
+private func listed(executable: String, arguments: List[String]) -> Result[String, String]:
+    run ?= isolated(executable, arguments)
+    label = arguments.join(" ")
+    captured ?= capture_within(label, run, RUN_TIMEOUT_MS)
+
+    if (captured.exit == Exited(0)).and(captured.stderr == ""):
+        Ok(captured.stdout)
+    else:
+        Err(
+            "${label}: expected exit 0 and nothing on stderr; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- A case passes when its run exits 0 and prints nothing.
+private func passes(executable: String, name: String) -> Result[Void, String]:
+    printed ?= listed(executable, [name])
+
+    if printed == "":
+        Ok(void)
+    else:
+        Err("${name}: expected no output; got stdout [${printed}]")
+
+
+-- One of the fixture's "name<TAB>checks" lines as a pair.
+private pure func case_of(line: String) -> (String, String):
+    match line.split("\t"):
+        [name, checks]: (name, checks)
+        _: (line, "a case the fixture listed without what it checks: ${line}")
+
+
+-- The probe's table lists exactly `EXPECTED_CASES`: a case added to or dropped
+-- from the fixture without these tests fails here.
+private func check_listing() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("exit_runtime", build_probes)
+    (_, optimized) = probes
+
+    listing ?= allow Clock, Console, Process:
+        from_harness_error(listed(optimized, ["cases"]))
+
+    listed_cases = listing
+        .split("\n")
+        .filter(pure func(line: String) -> Bool: line != "")
+        .map(case_of)
+
+    if listed_cases == EXPECTED_CASES:
+        Ok(void)
+    else:
+        Err({
+            message = "the exit probe's cases differ from the tests' list",
+            detail = Some("probe listed:\n${listing}"),
+            location = None
+        })
+
+
+-- `name` passes on both probes.
+private func check_on_both(name: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("exit_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(passes(sanitized, name))
+        from_harness_error(passes(optimized, name))
+
+
+test "the exit probe lists the cases these tests are written from":
+    assert check_listing()
+
+
+test "fault on a fiber, while printers are mid-line, ends by SIGABRT with its defect line":
+    assert check_on_both("fault_in_place_mid_print")
+
+
+test "fault as a job, while printers are mid-line, ends by SIGABRT with its defect line":
+    assert check_on_both("fault_job_mid_print")
+
+
+test "fault beside a print blocked on a full pipe ends by SIGABRT, since it never flushes":
+    assert check_on_both("fault_beside_blocked_print")
+
+
+test "exit_interrupted as a job, while printers are mid-line, ends by SIGINT, every line whole":
+    assert check_on_both("exit_interrupted_job_mid_print")
+
+
+test "exit_interrupted as a job with SIGINT blocked on main returns, as on main":
+    assert check_on_both("exit_interrupted_sigint_blocked_job")
+
+
+test "exit_interrupted as a job inside raw mode ends by SIGINT with the pty cooked":
+    assert check_on_both("exit_interrupted_terminal_held_job")
+
+
+test "a print that starts once exit_interrupted's flush is done cannot cut its line":
+    assert check_on_both("exit_interrupted_whole_lines")
+
+
+test "a normal exit after many print jobs finds every helper idle and prints every line":
+    assert check_on_both("normal_exit_helpers_idle")
+
+
+test "a helper stalled after the last completion's unlock does not delay or change the exit":
+    assert check_on_both("normal_exit_tail_stalled")
+
+
+test "print jobs to a pipe whose reader has gone leave the program its own status":
+    assert check_on_both("normal_exit_closed_stdout")
+
+
+test "a scope's leave drains reports and gives the terminal back on main, with no fiber live":
+    assert check_on_both("report_drain_leave")
+
+
+test "exit() inside a scope gives the terminal back on main, with no fiber live and no drain":
+    assert check_on_both("report_drain_at_exit")

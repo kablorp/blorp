@@ -1,0 +1,122 @@
+---
+Native runtime probe suite for the dns lookup native, called directly
+(HTTP_CLIENT_PLAN.md, section 2; the probe is `dns_probe.brp`). It runs each case
+under ASan and UBSan and again at -O2, where a lookup must leave its deadline
+and its cancel within 50 ms, and its racing cases under ThreadSanitizer in
+`dns_tsan.test.brp`. A case passes with exit 0 and nothing on either output.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ./dns_probe:
+        DNS_PROBE,
+        ORDINARY_SLACK_MILLISECONDS,
+        OPTIMIZED_RACE_ROUNDS,
+        SANITIZED_RACE_ROUNDS,
+        SANITIZED_SLACK_MILLISECONDS,
+        defines
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 120000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, DNS_PROBE)
+
+        sanitized ?= build_probe(
+            c_compiler,
+            directory,
+            DNS_PROBE,
+            "",
+            SANITIZED.concat(defines(SANITIZED_SLACK_MILLISECONDS, SANITIZED_RACE_ROUNDS))
+        )
+
+        optimized ?= build_probe(
+            c_compiler,
+            directory,
+            DNS_PROBE,
+            "_optimized",
+            OPTIMIZED.concat(defines(ORDINARY_SLACK_MILLISECONDS, OPTIMIZED_RACE_ROUNDS))
+        )
+
+        Ok((sanitized, optimized))
+
+
+private func matches(executable: String, case: String) -> Result[Void, String]:
+    run ?= isolated(executable, [case])
+    captured ?= capture_within(case, run, CHILD_TIMEOUT_MS)
+
+    if (
+        (captured.exit == Exited(0))
+            .and(captured.stdout == "")
+            .and(captured.stderr == "")
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${case}: expected exit 0 and no output; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- `case` passes on both probes.
+private func check_on_both(case: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("dns_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(matches(sanitized, case))
+        from_harness_error(matches(optimized, case))
+
+
+test "a lookup gives each address as text in the order the system gave, leaves a link-local one out, and asks with the hints the plan names":
+    assert check_on_both("found_in_the_systems_order")
+
+
+test "getaddrinfo's codes are the runtime's own: not found, unavailable, out of resources, and a system error's errno":
+    assert check_on_both("each_failure_code")
+
+
+test "a resolver that never answers ends its lookup at the timeout, within 50 ms of it, and the thread gives its place and list back when it answers":
+    assert check_on_both("deadline_leaves_the_resolver")
+
+
+test "a cancel ends a lookup within 50 ms, and a cancel already readable ends the next one at once":
+    assert check_on_both("cancel_leaves_the_resolver")
+
+
+test "the 257th lookup at once is OutOfResources and starts nothing, and a place is given back when an abandoned lookup ends":
+    assert check_on_both("places_are_limited_and_given_back")
+
+
+test "a pipe, a record and a thread that cannot be made are OutOfResources and leave no place, descriptor or call":
+    assert check_on_both("failed_starts_undo_themselves")
+
+
+test "the lookup's thread runs with every signal blocked, and the starter's mask is back as it was":
+    assert check_on_both("signals_stay_blocked_in_the_thread")
+
+
+test "a child that runs while a lookup waits does not hold the waiter's pipe open, so the waiter leaves at the answer":
+    assert check_on_both("a_forked_child_does_not_hold_the_pipe")
+
+
+test "waiters that give up as their threads answer free each list once, and leave no place, descriptor or thread":
+    assert check_on_both("waiters_and_threads_race")

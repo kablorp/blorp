@@ -250,8 +250,8 @@ done.
     in the plan's Later list.
   - **In progress:** moving the remaining `TestSuite` suites (e2e, CLI, C-runtime
     probe and TSan) to test files, then deleting the legacy runner:
-    [`E2E_TEST_MIGRATION_PLAN.md`](E2E_TEST_MIGRATION_PLAN.md). Landings 1 to 4
-    and 6 are done.
+    [`E2E_TEST_MIGRATION_PLAN.md`](E2E_TEST_MIGRATION_PLAN.md). Landings 1 to 4,
+    6 and 7b are done.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

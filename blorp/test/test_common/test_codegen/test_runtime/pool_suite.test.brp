@@ -1,0 +1,455 @@
+---
+Native runtime probe suite for the work-stealing pool behind `join`
+(`fixtures/pool_test.c`). Every probe runs under ASan and UBSan, with or without
+memory diagnostics and with the pool's default deque capacity or a small one.
+ThreadSanitizer cases live in `pool_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: report_memory, without_peak_heap
+    ./pool_probe: POOL_PROBE
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+-- The pool sizes of the cases: serial, a pair, a typical machine and more
+-- threads than most test machines have cores.
+private THREAD_COUNTS: List[Int] = [1, 2, 4, 8]
+
+
+-- The first piece case leaves out one thread, which runs a whole range as one
+-- piece, by design.
+private SPLITTING_THREAD_COUNTS: List[Int] = [2, 4, 8]
+
+
+-- The leapfrog gap case needs exactly three: with more, an idle thread takes the
+-- unrelated task before the paused waiter does, and the case no longer tests it.
+private GAP_THREADS: List[Int] = [3]
+
+
+-- Every probe runs under ASan and UBSan. It is built with or without memory
+-- diagnostics, which count every allocation, and with the pool's default deque
+-- capacity or a small one that the overflow case, which nests far deeper, fills.
+private ADDRESS_SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private DIAGNOSTIC: List[String] = ["-DBLORP_MEMORY_DIAGNOSTICS=1"]
+private NORMAL: List[String] = ["-DBLORP_MEMORY_DIAGNOSTICS=0"]
+
+
+private DIAGNOSTIC_SMALL: List[String] = [
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_JOIN_DEQUE_CAPACITY=8"
+]
+
+
+private NORMAL_SMALL: List[String] = [
+    "-DBLORP_MEMORY_DIAGNOSTICS=0",
+    "-DBLORP_JOIN_DEQUE_CAPACITY=8"
+]
+
+
+-- SIGABRT, which a failed thread start ends the program with, as an allocation
+-- failure does.
+private ABORT_SIGNAL: Int = 6
+
+
+private BAD_THREADS_MESSAGE: String = "error: BLORP_THREADS must be a positive integer or unset\n"
+
+
+-- The wrapper in the fixture fails creation with EAGAIN.
+private START_FAILURE_MESSAGE: String = "error: cannot start the thread pool: pthread_create failed: Resource temporarily unavailable\n"
+
+
+-- The pool allocates nothing through the Blorp allocator, so a strict run that
+-- joins and exits reports no allocation at all.
+private IDLE_EXIT_REPORT: String = "blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n"
+
+
+-- "allocating_joins" allocates 64 blocks of 256 KiB in each of two rounds, all
+-- 64 live at once. With n threads the peak may be off by the runtime's fold
+-- threshold, 1 MiB, for each thread but one (blorp/README.md, "peak heap").
+private BLOCK_ALLOCATIONS: Int = 128
+private BLOCKS_PEAK: Int = 16777216
+private FOLD_BYTES: Int = 1048576
+
+
+-- The probes with the pool's default deque capacity, with memory diagnostics
+-- and without.
+private func build_default_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, POOL_PROBE)
+
+        diagnostic ?= build_probe(
+            c_compiler,
+            directory,
+            POOL_PROBE,
+            "",
+            ADDRESS_SANITIZED.concat(DIAGNOSTIC)
+        )
+
+        normal ?= build_probe(
+            c_compiler,
+            directory,
+            POOL_PROBE,
+            "_normal",
+            ADDRESS_SANITIZED.concat(NORMAL)
+        )
+
+        Ok((diagnostic, normal))
+
+
+-- The probes with a small deque capacity, which the overflow case fills.
+private func build_small_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, POOL_PROBE)
+
+        diagnostic ?= build_probe(
+            c_compiler,
+            directory,
+            POOL_PROBE,
+            "_small",
+            ADDRESS_SANITIZED.concat(DIAGNOSTIC_SMALL)
+        )
+
+        normal ?= build_probe(
+            c_compiler,
+            directory,
+            POOL_PROBE,
+            "_normal_small",
+            ADDRESS_SANITIZED.concat(NORMAL_SMALL)
+        )
+
+        Ok((diagnostic, normal))
+
+
+private func diagnostic_probe() -> Result[String, TestFailure]:
+    probes ?= cached_probe_pair("pool_runtime", build_default_probes)
+    Ok(probes[0])
+
+
+private func normal_probe() -> Result[String, TestFailure]:
+    probes ?= cached_probe_pair("pool_runtime", build_default_probes)
+    Ok(probes[1])
+
+
+private func small_diagnostic_probe() -> Result[String, TestFailure]:
+    probes ?= cached_probe_pair("pool_small_runtime", build_small_probes)
+    Ok(probes[0])
+
+
+private func small_normal_probe() -> Result[String, TestFailure]:
+    probes ?= cached_probe_pair("pool_small_runtime", build_small_probes)
+    Ok(probes[1])
+
+
+-- A run of the probe with BLORP_THREADS = `threads` (unset when None), which
+-- must end as `exit`, print nothing to stdout and print `stderr`, less a strict
+-- run's peak heap line, to stderr. `strict` turns the strict leak check on.
+private func run_matches(
+    executable: String,
+    mode: String,
+    threads: Option[String],
+    strict: Bool,
+    exit: Exit,
+    stderr: String
+) -> Result[Void, String]:
+    leak_check: Option[String] = if strict:
+        Some("strict")
+    else:
+        None
+
+    run ?= isolated(executable, [mode])
+
+    environment = run.environment
+        .set("BLORP_THREADS", threads)
+        .set("BLORP_LEAK_CHECK", leak_check)
+        .set("BLORP_ALLOCATION_SITES", None)
+
+    label = "${mode} with BLORP_THREADS=${threads.get_or("unset")}"
+    invocation = { run | environment = environment }
+    captured ?= capture_within(label, invocation, CHILD_TIMEOUT_MS)
+
+    before_peak ?= if strict:
+        without_peak_heap(captured.stderr).map_err(
+            pure func(error: String) -> String: label + ": " + error
+        )
+    else:
+        Ok(captured.stderr)
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == "")
+            .and(before_peak == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${label}: expected ${exit.ending()}, stderr [${stderr}] and no stdout; got ${captured.exit.ending()}, [${before_peak}] and [${captured.stdout}]"
+        )
+
+
+-- `mode` succeeds with `stderr` at each of `counts`.
+private func at_counts(
+    executable: String,
+    mode: String,
+    counts: List[Int],
+    strict: Bool,
+    stderr: String
+) -> Result[Void, String]:
+    var checked: Result[Void, String] = Ok(void)
+
+    for count in counts:
+        if checked.is_ok():
+            checked = run_matches(executable, mode, Some("${count}"), strict, Exited(0), stderr)
+
+    checked
+
+
+-- With BLORP_THREADS = `threads`, a strict "allocating_joins" counts every
+-- block, and its peak is within the bound of the true one.
+private func counts_blocks_with(executable: String, threads: Int) -> Result[Void, String]:
+    run ?= isolated(executable, ["allocating_joins"])
+    label = "allocating_joins with BLORP_THREADS=${threads}"
+
+    environment = run.environment
+        .set("BLORP_THREADS", Some("${threads}"))
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("BLORP_ALLOCATION_SITES", None)
+
+    captured ?= capture_within(label, { run | environment = environment }, CHILD_TIMEOUT_MS)
+
+    memory ?= report_memory(captured.stderr).map_err(
+        pure func(error: String) -> String: "${label}: ${error}: [${captured.stderr}]"
+    )
+
+    if (
+        (captured.exit == Exited(0))
+            .and(memory.allocations == BLOCK_ALLOCATIONS)
+            .and((memory.peak_heap - BLOCKS_PEAK).abs() <= (threads - 1) * FOLD_BYTES)
+    ):
+        Ok(void)
+    else:
+        Err("${label}: ${memory.allocations} allocations and a peak of ${memory.peak_heap}")
+
+
+private func counts_blocks(executable: String) -> Result[Void, String]:
+    var checked: Result[Void, String] = Ok(void)
+
+    for threads in THREAD_COUNTS:
+        if checked.is_ok():
+            checked = counts_blocks_with(executable, threads)
+
+    checked
+
+
+-- `mode` succeeds silently at each of `counts` on the probe `probe` builds.
+private func check_at_counts(
+    probe: () -> Result[String, TestFailure],
+    mode: String,
+    counts: List[Int]
+) -> Result[Void, TestFailure]:
+    executable ?= probe()
+
+    allow Clock, Console, Process:
+        from_harness_error(at_counts(executable, mode, counts, False, ""))
+
+
+private func check_deque_overflow(
+    probe: () -> Result[String, TestFailure]
+) -> Result[Void, TestFailure]:
+    check_at_counts(probe, "deque_overflow", THREAD_COUNTS)
+
+
+-- BLORP_THREADS = `value` is rejected with the message, or, when `value` is
+-- empty, taken as unset, as an empty BLORP_LEAK_CHECK is.
+private func check_rejects_threads(value: String) -> Result[Void, TestFailure]:
+    executable ?= normal_probe()
+
+    allow Clock, Console, Process:
+        if value == "":
+            from_harness_error(run_matches(executable, "start", Some(value), False, Exited(0), ""))
+        else:
+            from_harness_error(
+                run_matches(
+                    executable,
+                    "start",
+                    Some(value),
+                    False,
+                    Exited(1),
+                    BAD_THREADS_MESSAGE
+                )
+            )
+
+
+-- A thread that cannot be created stops the program, with the cause.
+private func check_thread_creation_fails() -> Result[Void, TestFailure]:
+    executable ?= normal_probe()
+
+    allow Clock, Console, Process:
+        from_harness_error(
+            run_matches(
+                executable,
+                "creation_fails",
+                Some("4"),
+                False,
+                Signaled(ABORT_SIGNAL),
+                START_FAILURE_MESSAGE
+            )
+        )
+
+
+private func check_counts_blocks() -> Result[Void, TestFailure]:
+    executable ?= diagnostic_probe()
+
+    allow Clock, Console, Process:
+        from_harness_error(counts_blocks(executable))
+
+
+private func check_exit_while_idle() -> Result[Void, TestFailure]:
+    executable ?= diagnostic_probe()
+
+    allow Clock, Console, Process:
+        from_harness_error(
+            at_counts(executable, "exit_while_idle", THREAD_COUNTS, True, IDLE_EXIT_REPORT)
+        )
+
+
+test "nested joins, diagnostics":
+    assert check_at_counts(diagnostic_probe, "nested_joins", THREAD_COUNTS)
+
+
+test "nested joins, normal":
+    assert check_at_counts(normal_probe, "nested_joins", THREAD_COUNTS)
+
+
+test "uneven halves, diagnostics":
+    assert check_at_counts(diagnostic_probe, "uneven_halves", THREAD_COUNTS)
+
+
+test "uneven halves, normal":
+    assert check_at_counts(normal_probe, "uneven_halves", THREAD_COUNTS)
+
+
+test "deep recursion, diagnostics":
+    assert check_at_counts(diagnostic_probe, "deep_recursion", THREAD_COUNTS)
+
+
+test "deep recursion, normal":
+    assert check_at_counts(normal_probe, "deep_recursion", THREAD_COUNTS)
+
+
+test "allocating on pool threads, diagnostics":
+    assert check_at_counts(diagnostic_probe, "allocating_joins", THREAD_COUNTS)
+
+
+test "allocating on pool threads, normal":
+    assert check_at_counts(normal_probe, "allocating_joins", THREAD_COUNTS)
+
+
+test "helping stays within the serial stack, diagnostics":
+    assert check_at_counts(diagnostic_probe, "helping_stack", THREAD_COUNTS)
+
+
+test "helping stays within the serial stack, normal":
+    assert check_at_counts(normal_probe, "helping_stack", THREAD_COUNTS)
+
+
+test "a waiter whose thief finished takes nothing, diagnostics":
+    assert check_at_counts(diagnostic_probe, "leapfrog_gap", GAP_THREADS)
+
+
+test "a waiter whose thief finished takes nothing, normal":
+    assert check_at_counts(normal_probe, "leapfrog_gap", GAP_THREADS)
+
+
+test "last task taken back or stolen, diagnostics":
+    assert check_at_counts(diagnostic_probe, "take_back_race", THREAD_COUNTS)
+
+
+test "last task taken back or stolen, normal":
+    assert check_at_counts(normal_probe, "take_back_race", THREAD_COUNTS)
+
+
+test "n threads start n - 1, diagnostics":
+    assert check_at_counts(diagnostic_probe, "thread_count", THREAD_COUNTS)
+
+
+test "n threads start n - 1, normal":
+    assert check_at_counts(normal_probe, "thread_count", THREAD_COUNTS)
+
+
+test "a map's first piece is split by the starting budget, diagnostics":
+    assert check_at_counts(diagnostic_probe, "first_piece", SPLITTING_THREAD_COUNTS)
+
+
+test "a map's first piece is split by the starting budget, normal":
+    assert check_at_counts(normal_probe, "first_piece", SPLITTING_THREAD_COUNTS)
+
+
+test "under simulate, joins run here in order and start no thread, diagnostics":
+    assert check_at_counts(diagnostic_probe, "serial_under_simulate", THREAD_COUNTS)
+
+
+test "under simulate, joins run here in order and start no thread, normal":
+    assert check_at_counts(normal_probe, "serial_under_simulate", THREAD_COUNTS)
+
+
+test "full deque, diagnostics":
+    assert check_deque_overflow(small_diagnostic_probe)
+
+
+test "full deque, normal":
+    assert check_deque_overflow(small_normal_probe)
+
+
+test "BLORP_THREADS=0 stops":
+    assert check_rejects_threads("0")
+
+
+test "BLORP_THREADS=-3 stops":
+    assert check_rejects_threads("-3")
+
+
+test "BLORP_THREADS=+4 stops":
+    assert check_rejects_threads("+4")
+
+
+test "BLORP_THREADS=' 4' stops":
+    assert check_rejects_threads(" 4")
+
+
+test "BLORP_THREADS=x stops":
+    assert check_rejects_threads("x")
+
+
+test "an empty BLORP_THREADS means unset":
+    assert check_rejects_threads("")
+
+
+test "a thread that cannot be created stops the program":
+    assert check_thread_creation_fails()
+
+
+test "pool threads count exactly, and their peak is within the bound":
+    assert check_counts_blocks()
+
+
+test "exit while idle leaves a clean strict report":
+    assert check_exit_while_idle()

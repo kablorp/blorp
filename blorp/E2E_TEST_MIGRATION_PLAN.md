@@ -560,6 +560,18 @@ shards. The helpers keep their bodies and parameters; two private bridges,
 harness error into the test's failure. Every CLI test passed in `make -C blorp
 test-e2e-platform`.
 
+#### Landing 7b record
+
+Landed 2026-12-21. The eight threaded runtime suites (scheduler, fiber, pool,
+blocking, dns, tls, exit and poller) became `NAME_suite.test.brp`, and their
+`thread_sanitized_suite`s became sibling `NAME_tsan.test.brp` files in
+`MIGRATED_TSAN_SOURCES`; each pair shares a plain `NAME_probe.brp`. Plain tests
+went from 231 to 233 and TSan tests from 137 to 139: `tls` now lists each host's
+cases and skips the other host's, which adds "a system that judges no server
+says so" on macOS as a skip, and `exit` gained a test that its static case list
+matches the probe's own listing. `make -C blorp test-e2e-platform` and
+`test-runtime-tsan` passed, TSan with 170 tests.
+
 ## Scope and Non-Goals
 
 - **In scope for this branch (Landings 1–3):** `environment.get_variable`,

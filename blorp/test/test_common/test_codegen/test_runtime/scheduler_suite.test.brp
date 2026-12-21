@@ -1,0 +1,478 @@
+---
+Native runtime probe suite for the fiber scheduler's scopes, carrier and inbox
+(`fixtures/scheduler_test.c`). Each case runs on an ASan and UBSan probe with
+the strict leak check, and at -O2 as a program is built; a refusal stops the
+program on the sanitized probe. ThreadSanitizer cases live in
+`scheduler_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: without_peak_heap
+    ./probe_cache: cached_probe_pair
+    ./scheduler_probe: SCHEDULER_PROBE
+    ./threaded_probes: build_probe, write_runtimes
+
+
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+-- As the fiber suite's probes: the sanitized one runs under ASan and UBSan,
+-- with memory diagnostics for the strict leak check, and its idle waits never
+-- spin, so the carrier sleeps whenever nothing is ready and only a helper's
+-- notify wakes it. The optimized one is built as a program is.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan's fake stacks, which every switch must save and restore.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+-- SIGABRT, which a refusal ends the program with.
+private ABORT_SIGNAL: Int = 6
+-- The values the cases' tasks allocate, which their openers release.
+private SPAWNED_ALLOCATIONS: Int = 2000
+private NESTED_ALLOCATIONS: Int = 17
+
+
+private STUCK_MESSAGE: String = "error: scheduler invariant broken: every fiber waits and nothing can wake one\n"
+
+
+-- The probe's mprotect fails with ENOMEM, as Linux's limit on mappings makes
+-- it; only on Linux does the help follow.
+private MAP_LIMIT_ERROR: String = "error: cannot start a fiber: mprotect failed: Cannot allocate memory\n"
+
+
+private MAP_LIMIT_HELP: String = "help: each live fiber holds two memory mappings, which Linux limits with vm.max_map_count; its default, 65530, allows about 32,700 live fibers. Raise it with sysctl, or keep fewer fibers live at once\n"
+
+
+private HOLDING_LOCK_MESSAGE: String = "error: fiber runtime invariant broken: a fiber switched away holding a kernel lock\n"
+
+
+private UNWAITED_MESSAGE: String = "error: scheduler invariant broken: a task finished without waiting for a scope it opened\n"
+
+
+private OUTERMOST_MESSAGE: String = "error: scheduler invariant broken: an outermost scope's wait returned with other fibers live\n"
+
+
+private OFF_FIBER_MESSAGE: String = "error: scheduler invariant broken: impure code ran off a fiber while fibers are live\n"
+
+
+private ADMISSION_LOST_MESSAGE: String = "error: scheduler invariant broken: an admission wait was ended by another party\n"
+
+
+private OTHER_SCHEDULER_MESSAGE: String = "error: scheduler invariant broken: a task ran under a scheduler other than its own\n"
+
+
+private CLAIM_OFF_FIBER_MESSAGE: String = "error: scheduler invariant broken: a branch claimed its race off its own fiber\n"
+
+
+private CLAIM_WITHOUT_RACE_MESSAGE: String = "error: scheduler invariant broken: a task of a concurrent: block claimed a race\n"
+
+
+private OUT_OF_ORDER_MESSAGE: String = "error: scheduler invariant broken: a task waited on a scope other than its innermost open one\n"
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, SCHEDULER_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, SCHEDULER_PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, SCHEDULER_PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A run of `mode` under the strict leak check that must end as `exit`, print
+-- `stderr` and print nothing to stdout. With `reported`, the run's last line
+-- is its peak heap, which is left out.
+private func matches(
+    executable: String,
+    mode: String,
+    reported: Bool,
+    exit: Exit,
+    stderr: String
+) -> Result[Void, String]:
+    command ?= isolated(executable, [mode])
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture_within(mode, { command | environment = environment }, CHILD_TIMEOUT_MS)
+
+    printed = match (reported, without_peak_heap(captured.stderr)):
+        (True, Ok(balanced)): balanced
+        _: captured.stderr
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == "")
+            .and(printed == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${mode}: expected ${exit.ending()} and stderr [${stderr}]; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- `mode` passes on both probes: the sanitized one's strict leak check counts
+-- `allocations`, each released, and the optimized one, without memory
+-- diagnostics, prints nothing.
+private func check_passes(mode: String, allocations: Int) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("scheduler_runtime", build_probes)
+    (sanitized, optimized) = probes
+    balanced = "blorp: leak check: ${allocations} allocs, ${allocations} releases, 0 leaked, 0 bytes\n"
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(matches(sanitized, mode, True, Exited(0), balanced))
+        from_harness_error(matches(optimized, mode, False, Exited(0), ""))
+
+
+-- `mode` stops the program with `message`.
+private func check_stops(mode: String, message: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("scheduler_runtime", build_probes)
+    (sanitized, _) = probes
+
+    allow Clock, Console, Process:
+        from_harness_error(matches(sanitized, mode, False, Signaled(ABORT_SIGNAL), message))
+
+
+-- Whether the probe was built for Linux, which it says by its exit status.
+private func built_for_linux(sanitized: String) -> Result[Bool, String]:
+    command ?= isolated(sanitized, ["linux"])
+    asked ?= capture_within("scheduler probe platform", command, CHILD_TIMEOUT_MS)
+
+    match asked.exit:
+        Exited(0): Ok(True)
+        Exited(1): Ok(False)
+        _: Err("scheduler probe platform: ${asked.exit.ending()}")
+
+
+-- The failed guard stops the program, and only on Linux does the help follow.
+private func check_map_limit() -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("scheduler_runtime", build_probes)
+    (sanitized, _) = probes
+
+    linux ?= allow Clock, Console, Process:
+        from_harness_error(built_for_linux(sanitized))
+
+    message = if linux:
+        MAP_LIMIT_ERROR + MAP_LIMIT_HELP
+    else:
+        MAP_LIMIT_ERROR
+
+    check_stops("map_limit_message", message)
+
+
+test "a first mixed block initializes the inbox before offloaded pool work completes":
+    assert check_passes("inbox_before_beside", 0)
+
+
+test "1,000 tasks started in one scope each run once, joined by the carrier and by a fiber":
+    assert check_passes("spawn_join", SPAWNED_ALLOCATIONS)
+
+
+test "a scope's wait returns only after its last child, through nested scopes, and at once with none":
+    assert check_passes("nested_scopes", NESTED_ALLOCATIONS)
+
+
+test "a child is counted out of its scope on the carrier, after its fiber is destroyed":
+    assert check_passes("finish_on_carrier", 0)
+
+
+test "helpers' completions wake their fibers through the inbox, and none is lost":
+    assert check_passes("helper_wake", 0)
+
+
+test "the thread waiting on an outermost scope carries its fibers, and nothing is mapped before":
+    assert check_passes("lazy_carrier", 0)
+
+
+test "console users' jobs run one at a time, admitted in arrival order and passed on before the holder resumes":
+    assert check_passes("admission_order", 0)
+
+
+test "a holder whose park finds its job's wait already ended yields, and admission passes on there":
+    assert check_passes("admission_yielded", 0)
+
+
+test "at one thread, a block's started fibers run to their first wait before beside, off a fiber and on one":
+    assert check_passes("started_first", 0)
+
+
+test "an outer job's completion during simulate goes to the outer scheduler, whose task runs once simulate returns":
+    assert check_passes("outer_job_during_simulate", 0)
+
+
+test "a simulated task's job keeps the nested loop idling, and the caller's sibling waits for simulate":
+    assert check_passes("nested_job", 0)
+
+
+test "admission passes to the running scheduler's waiting user, and to a suspended one's once it resumes":
+    assert check_passes("nested_console_admission", 0)
+
+
+test "a holder admitted by simulate's return gives way to the next simulate's user, and gets admission back":
+    assert check_passes("simulates_in_a_row", 0)
+
+
+test "a holder admitted by the outer loop gives way to a simulated user, and gets admission back":
+    assert check_passes("admitted_then_simulate", 0)
+
+
+test "a cancel signals a running cancellable job, and a handed unbounded job still runs and returns its result":
+    assert check_passes("signal_not_withdraw", 0)
+
+
+test "a cancel that meets admission passed on in its pass leaves the waiter admitted, and its job runs":
+    assert check_passes("admission_cancel_lost", 0)
+
+
+test "a cancel that reaches a cancellable job handed to a helper not yet running withdraws it without running":
+    assert check_passes("withdraw_before_take", 0)
+
+
+test "a terminal run that a cancel finds waiting for admission is cancelled without running":
+    assert check_passes("launch_admission_cancelled", 0)
+
+
+test "launches in an already-cancelled task yield and return cancelled without starting":
+    assert check_passes("launch_when_cancelled", 0)
+
+
+test "withdrawing a console holder's handed job passes admission on to the next waiter":
+    assert check_passes("withdrawn_console_holder", 0)
+
+
+test "a cancelled launch granted admission in the same pass passes admission on without running":
+    assert check_passes("cancelled_launch_handed_admission", 0)
+
+
+test "read_input in an already-cancelled task yields and returns cancelled without starting a helper":
+    assert check_passes("input_when_cancelled", 0)
+
+
+test "a cancelled read_input granted admission in the same pass passes admission on without starting a helper":
+    assert check_passes("cancelled_input_handed_admission", 0)
+
+
+test "an outer read_input holder keeps admission across nested simulate without console I/O":
+    assert check_passes("input_finish_across_simulate", 0)
+
+
+test "concurrent off-carrier scope cancels race safely with task finishes, timers and scope waits":
+    assert check_passes("concurrent_cancel_stress", 0)
+
+
+test "BLORP_THREADS=4 steals and migrates 200 allocating fibers across carriers cleanly":
+    assert check_passes("multi_carrier_stealing", 200)
+
+
+test "BLORP_THREADS=4 runs concurrent races, timers, jobs and cancels cleanly":
+    assert check_passes("multi_carrier_races_and_cancels", 0)
+
+
+test "BLORP_THREADS=4 isolates nested simulate alongside concurrent real-carrier fibers":
+    assert check_passes("multi_carrier_nested_simulate", 0)
+
+
+test "BLORP_THREADS=4 executes impure CPU fibers in parallel across distinct carrier threads":
+    assert check_passes("multi_carrier_cpu_scaling", 0)
+
+
+test "BLORP_THREADS=4 hands off timer_sleeper duty when a woken fiber spins until cancelled":
+    assert check_passes("multi_carrier_timer_handoff", 0)
+
+
+test "BLORP_THREADS=4 overflows local and global fiber stack caches cleanly under ASan":
+    assert check_passes("multi_carrier_local_cache_overflow", 0)
+
+
+test "a loser that starts a read once its race is decided starts it with its cancel readable":
+    assert check_passes("late_loser", 0)
+
+
+test "a console read in a cancelled task, with admission free, runs with its cancel readable":
+    assert check_passes("late_console_read", 0)
+
+
+test "a console read in a cancelled task gets the end of input at once while another task holds admission":
+    assert check_passes("cancelled_read_held", 0)
+
+
+test "a cancelled task that loops on reads while another task holds admission yields at each, so the holder finishes":
+    assert check_passes("cancelled_reads_yield", 0)
+
+
+test "a fiber's join, range and mixed block park/offload onto the pool so timers overlap and allocations match":
+    assert check_passes("pool_fiber_overlap", 128)
+
+
+test "under simulate, fiber pool work runs serially without starting pool threads":
+    assert check_passes("pool_fiber_simulate", 64)
+
+
+test "at BLORP_THREADS=1, fiber pool work and mixed blocks run in place on the carrier":
+    assert check_passes("pool_fiber_one_thread", 64)
+
+
+test "cancelling a fiber parked on pool work waits safely, and 5k post-read_input wrappers run without yielding":
+    assert check_passes("pool_fiber_cancel_and_5k", 0)
+
+
+test "simulate off a fiber runs its tasks in order on a scheduler of its own":
+    assert check_passes("simulate_off_fiber", 3)
+
+
+test "simulate on a fiber runs its tasks before the caller's ready siblings":
+    assert check_passes("simulate_on_fiber", 2)
+
+
+test "simulate within simulate suspends each scheduler under the next":
+    assert check_passes("simulate_nested_twice", 1)
+
+
+test "a deadline with no branches still initializes the inbox":
+    assert check_passes("inbox_without_branches", 0)
+
+
+test "the real scheduler initializes the monotonic inbox before a task runs, once":
+    assert check_passes("inbox_real_init", 0)
+
+
+test "a simulated scheduler initializes the monotonic inbox before a task runs, once":
+    assert check_passes("inbox_virtual_init", 0)
+
+
+test "on the real clock no sleeper wakes early, and a zero sleep only yields":
+    assert check_passes("timers", 0)
+
+
+test "under simulate the clock jumps to each deadline, and equal deadlines fire in one batch":
+    assert check_passes("virtual_clock", 0)
+
+
+test "a nested simulate's clock starts at zero and takes none of its caller's time":
+    assert check_passes("nested_clock", 0)
+
+
+test "one seed gives one order of a batch, and 50 seeds more than one":
+    assert check_passes("seeded_order", 0)
+
+
+test "a deadline that comes first gives Timeout, and ends the branch's sleep early":
+    assert check_passes("deadline_wins", 0)
+
+
+test "the first branch to finish wins by its index, and the deadline leaves the heap":
+    assert check_passes("branch_wins", 0)
+
+
+test "a deadline of 0 or less loses to a branch that never waits, and beats one that yields":
+    assert check_passes("zero_deadline", 0)
+
+
+test "a race decided before a cancel from above keeps its winner":
+    assert check_passes("winner_kept_when_cancelled", 0)
+
+
+test "a race without a deadline, cancelled from above, gives Timeout":
+    assert check_passes("cancelled_without_deadline", 0)
+
+
+test "a cancel ends every sleep three levels down, and every join waits for its children":
+    assert check_passes("nested_cancel", 0)
+
+
+test "a cancel walks 2,500 nested scopes on a small fiber stack":
+    assert check_passes("deep_nesting", 0)
+
+
+test "a task started in a cancelled scope is cancelled, a race opened there is decided, and off a fiber nothing is":
+    assert check_passes("started_cancelled", 0)
+
+
+test "a deadline and a branch due together are ordered by the seed, and 50 seeds give both outcomes":
+    assert check_passes("ties", 0)
+
+
+test "the plan's ticker ticks three times before a 3.5 s deadline stops it":
+    assert check_passes("ticker", 0)
+
+
+test "simulate from a cancelled task starts its body cancelled":
+    assert check_passes("simulate_cancelled", 0)
+
+
+test "a carrier whose every fiber waits with nothing to wake one stops the program":
+    assert check_stops("stuck_invariant", STUCK_MESSAGE)
+
+
+test "a fiber whose guard fails at the limit on mappings stops the program, naming vm.max_map_count on Linux":
+    assert check_map_limit()
+
+
+test "a fiber that parks, or finishes, holding a kernel lock stops the program":
+    assert check_stops("park_holding_lock", HOLDING_LOCK_MESSAGE)
+    assert check_stops("finish_holding_lock", HOLDING_LOCK_MESSAGE)
+
+
+test "a task that finishes without waiting for a scope it opened stops the program":
+    assert check_stops("unwaited_scope", UNWAITED_MESSAGE)
+
+
+test "an outermost scope's wait that returns with another outermost scope's fibers live stops the program":
+    assert check_stops("two_outermost", OUTERMOST_MESSAGE)
+
+
+test "admission passed to a user whose admission wait another party ended stops the program":
+    assert check_stops("admission_lost", ADMISSION_LOST_MESSAGE)
+
+
+test "impure code off a fiber while fibers are live stops the program, at a native and at a scope":
+    assert check_stops("impure_off_fiber", OFF_FIBER_MESSAGE)
+    assert check_stops("open_off_fiber", OFF_FIBER_MESSAGE)
+
+
+test "a simulated task that waits on nothing stops the program while an outer job is in flight":
+    assert check_stops("nested_stuck", STUCK_MESSAGE)
+
+
+test "an outer task met by a nested scheduler's loop stops the program":
+    assert check_stops("outer_run_while_suspended", OTHER_SCHEDULER_MESSAGE)
+
+
+test "a simulated root's wait that returns with another root's fibers live stops the program":
+    assert check_stops("simulated_two_roots", OUTERMOST_MESSAGE)
+
+
+test "simulate called holding a kernel lock stops the program":
+    assert check_stops("simulate_holding_lock", HOLDING_LOCK_MESSAGE)
+
+
+test "a claim for another branch, or by a task of a concurrent: block, stops the program":
+    assert check_stops("claim_for_another", CLAIM_OFF_FIBER_MESSAGE)
+    assert check_stops("claim_without_race", CLAIM_WITHOUT_RACE_MESSAGE)
+
+
+test "a task that waits on a scope other than its innermost open one stops the program":
+    assert check_stops("wait_out_of_order", OUT_OF_ORDER_MESSAGE)
+
+
+test "nested simulate attempting console I/O while an outer read_input awaits discard stops cleanly":
+    assert check_stops("input_finish_simulate_console_deadlock", STUCK_MESSAGE)
+
+
+test "impure code off a fiber while only simulated fibers are live stops the program, as simulate off a fiber does while fibers are live":
+    assert check_stops("impure_off_fiber_under_simulate", OFF_FIBER_MESSAGE)
+    assert check_stops("simulate_off_fiber_live", OFF_FIBER_MESSAGE)

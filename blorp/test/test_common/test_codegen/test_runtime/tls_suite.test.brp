@@ -1,0 +1,212 @@
+---
+Native runtime probe suite for what a TLS client asks of its platform, called
+directly (TLS_PLAN.md, "Testing"; the probe is `tls_probe.brp`). It runs each case
+under ASan and UBSan, where every Blorp allocation is counted too, and again at
+-O2, where a judging must leave its deadline and its cancel within 50 ms; the
+cases whose threads meet run under ThreadSanitizer in `tls_tsan.test.brp`. A case
+passes with exit 0 and nothing on either output. Only macOS has a judging to
+run, through Security.framework, so its cases skip elsewhere; elsewhere Blorp
+judges (certificates.brp, https.brp), and the runtime has only to say so and to
+draw randomness.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../../src/common/codegen/links: HostSystem(MacOS), host_system, library_arguments
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+    ./tls_probe:
+        JUDGINGS,
+        ORDINARY_SLACK_MILLISECONDS,
+        SANITIZED_SLACK_MILLISECONDS,
+        TLS_PROBE,
+        defines
+
+
+private CHILD_TIMEOUT_MS: Int = 300000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        frameworks = library_arguments(host_system(), JUDGINGS)
+        _ ?= write_runtimes(directory, TLS_PROBE)
+
+        sanitized ?= build_probe(
+            c_compiler,
+            directory,
+            TLS_PROBE,
+            "",
+            SANITIZED
+                .concat(defines(SANITIZED_SLACK_MILLISECONDS, 300, 300))
+                .concat(frameworks)
+        )
+
+        optimized ?= build_probe(
+            c_compiler,
+            directory,
+            TLS_PROBE,
+            "_optimized",
+            OPTIMIZED
+                .concat(defines(ORDINARY_SLACK_MILLISECONDS, 1000, 1000))
+                .concat(frameworks)
+        )
+
+        Ok((sanitized, optimized))
+
+
+private func matches(executable: String, case: String) -> Result[Void, String]:
+    run ?= isolated(executable, [case])
+    captured ?= capture_within(case, run, CHILD_TIMEOUT_MS)
+
+    if (
+        (captured.exit == Exited(0))
+            .and(captured.stdout == "")
+            .and(captured.stderr == "")
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${case}: expected exit 0 and no output; got ${captured.exit.ending()}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- `case` passes on both probes.
+private func check_on_both(case: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("tls_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(matches(sanitized, case))
+        from_harness_error(matches(optimized, case))
+
+
+test "a server is believed for a name in any form and for an address, and by an authority that it sends in any place":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("a_good_claim_is_accepted")
+
+
+test "a wrong name, an expired or early certificate, an unknown or missing issuer, a forged one, a key that may not sign, and a host that is no name are refused, each with its code":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("each_refused_certificate")
+
+
+test "a chain of which any part cannot be read is refused whole":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("each_unreadable_chain")
+
+
+test "each reason Security gives has its code, and a refusal with no reason is still one":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("each_reason_has_its_code")
+
+
+test "a judging refuses when any one call that it makes fails":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("each_call_is_tested")
+
+
+test "a signature counts only by the certificate's key, over the same content, and with the key and the curve that its scheme names":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("each_signature")
+
+
+test "random bytes come in the number asked for, and differ each time":
+    assert check_on_both("randomness_is_given")
+
+
+test "a trust service that never answers ends its judging at the timeout, within 50 ms of it":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("a_judging_leaves_at_its_deadline")
+
+
+test "a cancel ends a judging within 50 ms, and one that has already come ends the next at once":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("a_judging_leaves_at_a_cancel")
+
+
+test "the 257th judging at once is OutOfResources, and a place is given back when an abandoned one ends":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("judgings_are_limited")
+
+
+test "a pipe, a record or a thread that cannot be made accepts nothing and leaves nothing":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("failed_starts_undo_themselves")
+
+
+test "a judging whose wait fails accepts nothing":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("a_judging_whose_wait_fails")
+
+
+test "waiters that give up as their judgings answer free each record once":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("waiters_and_judgings_race")
+
+
+test "1,000 judgings, a third refused and a third abandoned, leave no memory, object, thread or descriptor":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only")
+
+    assert check_on_both("judgings_leave_nothing")
+
+
+test "a system that judges no server says so":
+    allow Process:
+        if host_system() == MacOS:
+            assert testing.skip("only where the system does not judge")
+
+    assert check_on_both("the_system_does_not_judge")
