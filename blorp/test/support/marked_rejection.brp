@@ -2,32 +2,20 @@
 -- their one diagnostic with `[[` and `]]`.
 import:
     bool: and
+    testing: TestFailure, fail
     ../../src/common/syntax/source: ModuleId, module_source, ROOT_MODULE_ID
     ../../src/common/syntax/syntax: Diagnostics
     ./text_search: find_text
 
 
--- `marked` writes a root with its expected span between `[[` and `]]`, which
--- `diagnose` receives without them. Its one diagnostic spans exactly that text,
--- with this message and help; a mismatch prints what was reported.
-func rejects_marked(
-    marked: String,
-    message: String,
-    help: String,
-    diagnose: (String) -> Result[Void, Diagnostics]
-) -> Bool:
-    rejects_marked_in(marked, ROOT_MODULE_ID, message, help, diagnose)
+private record MarkedSource {
+    source: String,
+    start: Int,
+    end: Int
+}
 
 
--- The same for a source that `diagnose` loads as `module`, such as a library
--- file the test supplies in place of the one on disk.
-func rejects_marked_in(
-    marked: String,
-    module: ModuleId,
-    message: String,
-    help: String,
-    diagnose: (String) -> Result[Void, Diagnostics]
-) -> Bool:
+private pure func split_marked(marked: String) -> MarkedSource:
     open = find_text(marked, "[[", 0).get_or(0)
     close = find_text(marked, "]]", open).get_or(0)
 
@@ -47,20 +35,30 @@ func rejects_marked_in(
             .get_or("")
     )
 
-    match diagnose(source):
+    {
+        source = source,
+        start = prefix.byte_length(),
+        end = prefix.byte_length() + span_text.byte_length()
+    }
+
+
+private pure func verify_marked(
+    expected: MarkedSource,
+    module: ModuleId,
+    message: String,
+    help: String,
+    outcome: Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    match outcome:
         Ok(_):
-            print_error("checked without a diagnostic")
-            False
+            fail("checked without a diagnostic")
         Err(diagnostics):
             first = diagnostics.first
 
             exact = and(
                 and(
                     first.span.source == module_source(module),
-                    and(
-                        first.span.start == prefix.byte_length(),
-                        first.span.end == prefix.byte_length() + span_text.byte_length()
-                    )
+                    and(first.span.start == expected.start, first.span.end == expected.end)
                 ),
                 and(
                     and(diagnostics.remaining.is_empty(), first.message == message),
@@ -68,9 +66,63 @@ func rejects_marked_in(
                 )
             )
 
-            if exact.not():
-                print_error(
-                    "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
-                )
+            if exact:
+                Ok(void)
+            else:
+                extra = if diagnostics.remaining.is_empty():
+                    ""
+                else:
+                    " (+${diagnostics.remaining.length()} more)"
 
-            exact
+                wrong_source = if first.span.source == module_source(module):
+                    ""
+                else:
+                    " (wrong module)"
+
+                Err({
+                    message = "diagnostic did not match marked expectation",
+                    detail = Some(
+                        (
+                            "expected: ${expected.start}..${expected.end} ${message} / ${help}\n"
+                            + "reported: ${first.span.start}..${first.span.end} ${first.message} / ${first.help}${wrong_source}${extra}"
+                        )
+                    ),
+                    location = None
+                })
+
+
+-- `marked` writes a root with its expected span between `[[` and `]]`, which
+-- `diagnose` receives without them. Its one diagnostic spans exactly that text,
+-- with this message and help.
+pure func rejects_marked(
+    marked: String,
+    message: String,
+    help: String,
+    diagnose: pure (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    rejects_marked_in(marked, ROOT_MODULE_ID, message, help, diagnose)
+
+
+-- The same for a source that `diagnose` loads as `module`, such as a library
+-- file the test supplies in place of the one on disk.
+pure func rejects_marked_in(
+    marked: String,
+    module: ModuleId,
+    message: String,
+    help: String,
+    diagnose: pure (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    expected = split_marked(marked)
+    verify_marked(expected, module, message, help, diagnose(expected.source))
+
+
+-- The same when `diagnose` itself performs I/O (such as loading the library
+-- from disk).
+func rejects_marked_impure(
+    marked: String,
+    message: String,
+    help: String,
+    diagnose: (String) -> Result[Void, Diagnostics]
+) -> Result[Void, TestFailure]:
+    expected = split_marked(marked)
+    verify_marked(expected, ROOT_MODULE_ID, message, help, diagnose(expected.source))

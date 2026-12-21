@@ -43,21 +43,23 @@ private pure func compiled(source: String) -> Result[String, Diagnostics]:
     generate_c(parsed)
 
 
-private func accepts(source: String) -> Bool:
+private pure func accepts(source: String) -> Result[Void, TestFailure]:
     match compiled(source):
-        Ok(_):
-            True
-        Err(diagnostics):
-            print_error("rejected: ${diagnostics.first.message}")
-            False
+        Ok(_): Ok(void)
+        Err(diagnostics): testing.fail("rejected: ${diagnostics.first.message}")
 
 
--- The single diagnostic, compared exactly; a mismatch prints what was reported.
-private func rejects(source: String, start: Int, end: Int, message: String, help: String) -> Bool:
+-- The single diagnostic, compared exactly.
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
     match compiled(source):
         Ok(_):
-            print_error("compiled without a diagnostic")
-            False
+            testing.fail("compiled without a diagnostic")
         Err(diagnostics):
             first = diagnostics.first
 
@@ -71,12 +73,12 @@ private func rejects(source: String, start: Int, end: Int, message: String, help
                 and(first.message == message, first.help == help)
             )
 
-            if exact.not():
-                print_error(
+            if exact:
+                Ok(void)
+            else:
+                testing.fail(
                     "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help} and ${diagnostics.remaining.length()} more"
                 )
-
-            exact
 
 
 private EXIT: String =
@@ -125,13 +127,13 @@ pure test func an_int_root_selection_tests_each_literal_on_the_int() -> Result[V
 
 -- The single diagnostic of a program over the reduced base that declares Int32,
 -- at the first `fragment` at or after the first `anchor`, compared exactly.
-private func rejects_int32(
+private pure func rejects_int32(
     source: String,
     anchor: String,
     fragment: String,
     message: String,
     help: String
-) -> Bool:
+) -> Result[Void, TestFailure]:
     anchored = find_text(source, anchor, 0).get_or(source.byte_length())
 
     match (integer_rejection(source), find_text(source, fragment, anchored)):
@@ -144,271 +146,264 @@ private func rejects_int32(
                 .and(first.help == help)
                 .and(diagnostics.remaining.is_empty())
 
-            if exact.not():
-                print_error(
-                    "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
-                )
+            if exact:
+                Ok(void)
+            else:
+                extra = if diagnostics.remaining.is_empty():
+                    ""
+                else:
+                    " (+${diagnostics.remaining.length()} more)"
 
-            exact
-        _:
-            print_error("no diagnostic, or the fragment is missing")
-            False
+                Err({
+                    message = "diagnostic did not match expectation",
+                    detail = Some(
+                        (
+                            "expected: ${start}..${start + fragment.byte_length()} ${message} / ${help}\n"
+                            + "reported: ${first.span.start}..${first.span.end} ${first.message} / ${first.help}${extra}"
+                        )
+                    ),
+                    location = None
+                })
+        (None, _):
+            testing.fail("checked without a diagnostic")
+        (_, None):
+            testing.fail("fragment `${fragment}` not found after `${anchor}`")
 
 
-test "an Int root with literals and a catch-all checks":
-    allow Console:
-        source: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		0: 1
-            |		-1: 2
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0)
-            |
+pure test "an Int root with literals and a catch-all checks":
+    source: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		0: 1
+        |		-1: 2
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0)
+        |
 
-        assert accepts(source)
+    assert accepts(source)
 
 
 pure test "an Int root selection tests each literal on the Int":
     assert an_int_root_selection_tests_each_literal_on_the_int()
 
 
-test "literals alone never cover an Int":
-    allow Console:
-        source: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		0: 1
-            |		-1: 2
-            |func main() -> Int:
-            |	classify(0)
-            |
+pure test "literals alone never cover an Int":
+    source: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		0: 1
+        |		-1: 2
+        |func main() -> Int:
+        |	classify(0)
+        |
 
-        assert rejects(
-            source,
-            40,
-            45,
-            "non-exhaustive match",
-            "add an arm for the missing pattern: _"
-        )
+    assert rejects(source, 40, 45, "non-exhaustive match", "add an arm for the missing pattern: _")
 
 
-test "literals alone never cover an Int32":
-    allow Console:
-        source: String =
-            |pure func classify(count: Int32) -> Int:
-            |    match count:
-            |        0: 1
-            |        -2147483648: 2
-            |func main() -> Int:
-            |    0
-            |
+pure test "literals alone never cover an Int32":
+    source: String =
+        |pure func classify(count: Int32) -> Int:
+        |    match count:
+        |        0: 1
+        |        -2147483648: 2
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects_int32(
-            source,
-            "match count",
-            "match",
-            "non-exhaustive match",
-            "add an arm for the missing pattern: _"
-        )
-
-
-test "a repeated Int32 literal is unreachable":
-    allow Console:
-        source: String =
-            |pure func classify(count: Int32) -> Int:
-            |    match count:
-            |        2147483647: 1
-            |        2147483647: 2
-            |        _: 3
-            |func main() -> Int:
-            |    0
-            |
-
-        assert rejects_int32(source, "2147483647: 2", "2147483647", UNREACHABLE, UNREACHABLE_HELP)
+    assert rejects_int32(
+        source,
+        "match count",
+        "match",
+        "non-exhaustive match",
+        "add an arm for the missing pattern: _"
+    )
 
 
-test "a repeated Int literal is unreachable":
-    allow Console:
-        repeated: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		0: 1
-            |		0: 2
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0)
-            |
+pure test "a repeated Int32 literal is unreachable":
+    source: String =
+        |pure func classify(count: Int32) -> Int:
+        |    match count:
+        |        2147483647: 1
+        |        2147483647: 2
+        |        _: 3
+        |func main() -> Int:
+        |    0
+        |
 
-        negative_zero: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		0: 1
-            |		-0: 2
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0)
-            |
-
-        assert rejects(repeated, 62, 63, UNREACHABLE, UNREACHABLE_HELP).and(
-            rejects(negative_zero, 62, 64, UNREACHABLE, UNREACHABLE_HELP)
-        )
+    assert rejects_int32(source, "2147483647: 2", "2147483647", UNREACHABLE, UNREACHABLE_HELP)
 
 
-test "a repeated Int alternative is unreachable":
-    allow Console:
-        source: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		0 | 0: 1
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0)
-            |
+pure test "a repeated Int literal is unreachable":
+    repeated: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		0: 1
+        |		0: 2
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0)
+        |
 
-        assert rejects(source, 59, 60, UNREACHABLE, UNREACHABLE_HELP)
+    negative_zero: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		0: 1
+        |		-0: 2
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0)
+        |
+
+    assert rejects(repeated, 62, 63, UNREACHABLE, UNREACHABLE_HELP)
+    assert rejects(negative_zero, 62, 64, UNREACHABLE, UNREACHABLE_HELP)
+
+
+pure test "a repeated Int alternative is unreachable":
+    source: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		0 | 0: 1
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0)
+        |
+
+    assert rejects(source, 59, 60, UNREACHABLE, UNREACHABLE_HELP)
 
 
 -- At the root a bare name is a constructor, so the alternatives sit in a field.
-test "Int alternatives must bind the same names":
-    allow Console:
-        source: String =
-            |pure func code(exit: Exit) -> Int:
-            |	match exit:
-            |		Exited(0) | Exited(n): 1
-            |		_: 3
-            |func main() -> Int:
-            |	code(Exited(0))
-            |
+pure test "Int alternatives must bind the same names":
+    source: String =
+        |pure func code(exit: Exit) -> Int:
+        |	match exit:
+        |		Exited(0) | Exited(n): 1
+        |		_: 3
+        |func main() -> Int:
+        |	code(Exited(0))
+        |
 
-        assert rejects(
-            EXIT + source,
-            102,
-            111,
-            "or-pattern alternatives bind different names",
-            "bind the same names in every alternative, or use '_' for fields the arm does not need"
-        )
-
-
-test "an Int field literal beside its capture is exhaustive":
-    allow Console:
-        source: String =
-            |pure func code(exit: Exit) -> Int:
-            |	match exit:
-            |		Exited(0): 0
-            |		Exited(status): status
-            |		Signaled(signal): signal
-            |func main() -> Int:
-            |	code(Exited(3))
-            |
-
-        assert accepts(EXIT + source)
+    assert rejects(
+        EXIT + source,
+        102,
+        111,
+        "or-pattern alternatives bind different names",
+        "bind the same names in every alternative, or use '_' for fields the arm does not need"
+    )
 
 
-test "Int List elements need a catch-all":
-    allow Console:
-        covered: String =
-            |pure func head(values: List[Int]) -> Int:
-            |	match values:
-            |		[0, ...rest]: 1
-            |		[_, 0]: 2
-            |		_: 3
-            |func main() -> Int:
-            |	head([0])
-            |
+pure test "an Int field literal beside its capture is exhaustive":
+    source: String =
+        |pure func code(exit: Exit) -> Int:
+        |	match exit:
+        |		Exited(0): 0
+        |		Exited(status): status
+        |		Signaled(signal): signal
+        |func main() -> Int:
+        |	code(Exited(3))
+        |
 
-        first_only: String =
-            |pure func head(values: List[Int]) -> Int:
-            |	match values:
-            |		[0, ...rest]: 1
-            |		[]: 2
-            |func main() -> Int:
-            |	head([0])
-            |
-
-        second_only: String =
-            |pure func head(values: List[Int]) -> Int:
-            |	match values:
-            |		[_, 0]: 2
-            |		[]: 2
-            |		[_]: 2
-            |		[_, _, _, ..._]: 2
-            |func main() -> Int:
-            |	head([0])
-            |
-
-        assert accepts(covered)
-            .and(
-                rejects(
-                    first_only,
-                    43,
-                    48,
-                    "non-exhaustive match",
-                    "add an arm for the missing pattern: [_, ..._]"
-                )
-            )
-            .and(
-                rejects(
-                    second_only,
-                    43,
-                    48,
-                    "non-exhaustive match",
-                    "add an arm for the missing pattern: [_, _]"
-                )
-            )
+    assert accepts(EXIT + source)
 
 
-test "literals must match the place type":
-    allow Console:
-        string_on_int: String =
-            |pure func classify(count: Int) -> Int:
-            |	match count:
-            |		"0": 1
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0)
-            |
+pure test "Int List elements need a catch-all":
+    covered: String =
+        |pure func head(values: List[Int]) -> Int:
+        |	match values:
+        |		[0, ...rest]: 1
+        |		[_, 0]: 2
+        |		_: 3
+        |func main() -> Int:
+        |	head([0])
+        |
 
-        int_on_string: String =
-            |pure func classify(text: String) -> Int:
-            |	match text:
-            |		0: 1
-            |		_: 3
-            |func main() -> Int:
-            |	classify("0")
-            |
+    first_only: String =
+        |pure func head(values: List[Int]) -> Int:
+        |	match values:
+        |		[0, ...rest]: 1
+        |		[]: 2
+        |func main() -> Int:
+        |	head([0])
+        |
 
-        int_on_float: String =
-            |union Reading:
-            |	Value(Float)
-            |pure func zero(reading: Reading) -> Int:
-            |	match reading:
-            |		Value(0): 1
-            |		Value(_): 0
-            |func main() -> Int:
-            |	zero(Value(0.5))
-            |
+    second_only: String =
+        |pure func head(values: List[Int]) -> Int:
+        |	match values:
+        |		[_, 0]: 2
+        |		[]: 2
+        |		[_]: 2
+        |		[_, _, _, ..._]: 2
+        |func main() -> Int:
+        |	head([0])
+        |
 
-        assert rejects(string_on_int, 55, 58, MISMATCH, MISMATCH_HELP)
-            .and(rejects(int_on_string, 56, 57, MISMATCH, MISMATCH_HELP))
-            .and(rejects(int_on_float, 94, 95, MISMATCH, MISMATCH_HELP))
+    assert accepts(covered)
+
+    assert rejects(
+        first_only,
+        43,
+        48,
+        "non-exhaustive match",
+        "add an arm for the missing pattern: [_, ..._]"
+    )
+
+    assert rejects(
+        second_only,
+        43,
+        48,
+        "non-exhaustive match",
+        "add an arm for the missing pattern: [_, _]"
+    )
 
 
-test "a Float scrutinee names every matchable type":
-    allow Console:
-        source: String =
-            |pure func classify(value: Float) -> Int:
-            |	match value:
-            |		_: 3
-            |func main() -> Int:
-            |	classify(0.5)
-            |
+pure test "literals must match the place type":
+    string_on_int: String =
+        |pure func classify(count: Int) -> Int:
+        |	match count:
+        |		"0": 1
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0)
+        |
 
-        assert rejects(
-            source,
-            48,
-            53,
-            "match requires a union, List, String, Int or tuple value",
-            "match one of those; use if for a Boolean condition"
-        )
+    int_on_string: String =
+        |pure func classify(text: String) -> Int:
+        |	match text:
+        |		0: 1
+        |		_: 3
+        |func main() -> Int:
+        |	classify("0")
+        |
+
+    int_on_float: String =
+        |union Reading:
+        |	Value(Float)
+        |pure func zero(reading: Reading) -> Int:
+        |	match reading:
+        |		Value(0): 1
+        |		Value(_): 0
+        |func main() -> Int:
+        |	zero(Value(0.5))
+        |
+
+    assert rejects(string_on_int, 55, 58, MISMATCH, MISMATCH_HELP)
+    assert rejects(int_on_string, 56, 57, MISMATCH, MISMATCH_HELP)
+    assert rejects(int_on_float, 94, 95, MISMATCH, MISMATCH_HELP)
+
+
+pure test "a Float scrutinee names every matchable type":
+    source: String =
+        |pure func classify(value: Float) -> Int:
+        |	match value:
+        |		_: 3
+        |func main() -> Int:
+        |	classify(0.5)
+        |
+
+    assert rejects(
+        source,
+        48,
+        53,
+        "match requires a union, List, String, Int or tuple value",
+        "match one of those; use if for a Boolean condition"
+    )

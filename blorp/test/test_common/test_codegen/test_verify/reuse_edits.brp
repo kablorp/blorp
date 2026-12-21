@@ -10,6 +10,7 @@ insertion and verification accept, and expects one exact rejection.
 ---
 import:
     bool: and
+    testing: TestFailure, fail
     ../../../../src/common/codegen/lower/lower as lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/verify/verify: verify
@@ -298,26 +299,39 @@ private pure func cell_text(cell: own.ReuseCell) -> String:
     "cell ${own.reuse_cell_number(cell)}"
 
 
-private func rejects(program: own.OwnershipProgram, message: String, at: Span) -> Bool:
+private pure func rejects(
+    program: own.OwnershipProgram,
+    message: String,
+    at: Span
+) -> Result[Void, TestFailure]:
     match verify(program):
         Ok(_):
-            print_error("accepted; expected: ${message}")
-            False
+            fail("accepted; expected: ${message}")
         Err(error):
+            expected_message = "ownership verification failed: " + message
+            expected_help = "report this compiler error with the input program"
+
             matched = and(
-                error.message == "ownership verification failed: " + message,
+                error.message == expected_message,
                 and(
-                    error.help == "report this compiler error with the input program",
+                    error.help == expected_help,
                     and(error.kind == CompilerFault, and(error.span == at, error.note.is_none()))
                 )
             )
 
-            if matched.not():
-                print_error(
-                    "reported: ${error.message} at ${error.span.start}; expected: ${message}"
-                )
-
-            matched
+            if matched:
+                Ok(void)
+            else:
+                Err({
+                    message = "verification diagnostic did not match expectation",
+                    detail = Some(
+                        (
+                            "expected: ${at.start}..${at.end} ${expected_message} / ${expected_help}\n"
+                            + "reported: ${error.span.start}..${error.span.end} ${error.message} / ${error.help}"
+                        )
+                    ),
+                    location = None
+                })
 
 
 -- How many cells each of `names` releases, over every list of its body.
@@ -332,169 +346,174 @@ pure func release_counts(program: own.OwnershipProgram, names: List[String]) -> 
     )
 
 
+private record TwiceCells {
+    first: Release,
+    second: Release,
+    built: Construction,
+    rebuilt: Construction
+}
+
+
 -- `twice`'s two releases and the two constructions that fill them, in order.
-private func with_twice(
+private pure func with_twice(
     program: own.OwnershipProgram,
-    check: (List[Release], List[Construction]) -> Bool
-) -> Bool:
+    check: pure (TwiceCells) -> Result[Void, TestFailure]
+) -> Result[Void, TestFailure]:
     body = program.body_of("twice")
 
     match (releases_in(body), fills_in(body)):
-        ([first, second], [built, rebuilt]): check([first, second], [built, rebuilt])
-        _: False
+        ([first, second], [built, rebuilt]):
+            check({ first = first, second = second, built = built, rebuilt = rebuilt })
+        _:
+            fail("`twice` did not release and fill two cells")
 
 
 -- The second fill takes the first cell.
-func rejects_a_cell_filled_twice(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, fills) -> Bool:
-        match (releases, fills):
-            ([first, _], [_, rebuilt]):
-                broken = program.edited(
-                    "twice",
-                    pure func(operations): operations.set(
-                        rebuilt.position,
-                        filling(rebuilt, own.ReusedCell(first.cell))
-                    )
-                )
+pure func rejects_a_cell_filled_twice(program: own.OwnershipProgram) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        broken = program.edited(
+            "twice",
+            pure func(operations): operations.set(
+                cells.rebuilt.position,
+                filling(cells.rebuilt, own.ReusedCell(cells.first.cell))
+            )
+        )
 
-                rejects(
-                    broken,
-                    "${cell_text(first.cell)} is filled more than once",
-                    rebuilt.definition.span
-                )
-            _:
-                False
+        rejects(
+            broken,
+            "${cell_text(cells.first.cell)} is filled more than once",
+            cells.rebuilt.definition.span
+        )
     )
 
 
-func rejects_an_unfilled_cell(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, fills) -> Bool:
-        match (releases, fills):
-            ([_, second], [_, rebuilt]):
-                broken = program.edited(
-                    "twice",
-                    pure func(operations): operations.set(
-                        rebuilt.position,
-                        filling(rebuilt, own.FreshCell)
-                    )
-                )
+pure func rejects_an_unfilled_cell(program: own.OwnershipProgram) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        broken = program.edited(
+            "twice",
+            pure func(operations): operations.set(
+                cells.rebuilt.position,
+                filling(cells.rebuilt, own.FreshCell)
+            )
+        )
 
-                rejects(broken, "${cell_text(second.cell)} is unfilled in its list", second.span)
-            _:
-                False
+        rejects(
+            broken,
+            "${cell_text(cells.second.cell)} is unfilled in its list",
+            cells.second.span
+        )
     )
 
 
-func rejects_a_cell_released_twice(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, _) -> Bool:
-        match releases:
-            [first, second]:
-                broken = program.edited(
-                    "twice",
-                    pure func(operations): operations.set(
-                        second.position,
-                        own.ReleaseForReuse(second.owner, first.cell, second.span)
-                    )
-                )
+pure func rejects_a_cell_released_twice(program: own.OwnershipProgram) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        broken = program.edited(
+            "twice",
+            pure func(operations): operations.set(
+                cells.second.position,
+                own.ReleaseForReuse(cells.second.owner, cells.first.cell, cells.second.span)
+            )
+        )
 
-                rejects(broken, "${cell_text(first.cell)} is released more than once", second.span)
-            _:
-                False
+        rejects(
+            broken,
+            "${cell_text(cells.first.cell)} is released more than once",
+            cells.second.span
+        )
     )
 
 
 -- The first fill, before the second release, takes the second cell.
-func rejects_a_cell_filled_before_its_release(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, fills) -> Bool:
-        match (releases, fills):
-            ([_, second], [built, _]):
-                broken = program.edited(
-                    "twice",
-                    pure func(operations): operations.set(
-                        built.position,
-                        filling(built, own.ReusedCell(second.cell))
-                    )
-                )
+pure func rejects_a_cell_filled_before_its_release(
+    program: own.OwnershipProgram
+) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        broken = program.edited(
+            "twice",
+            pure func(operations): operations.set(
+                cells.built.position,
+                filling(cells.built, own.ReusedCell(cells.second.cell))
+            )
+        )
 
-                rejects(
-                    broken,
-                    "${cell_text(second.cell)} is not released earlier in its list",
-                    built.definition.span
-                )
-            _:
-                False
+        rejects(
+            broken,
+            "${cell_text(cells.second.cell)} is not released earlier in its list",
+            cells.built.definition.span
+        )
     )
 
 
 -- The first release moves before `twice`'s first read, a field read or a
 -- call, which then borrows a released owner.
-func rejects_a_borrow_of_a_released_owner(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, _) -> Bool:
-        match releases:
-            [first, _]:
-                body = program.body_of("twice")
-                moved = own.ReleaseForReuse(first.owner, first.cell, first.span)
+pure func rejects_a_borrow_of_a_released_owner(
+    program: own.OwnershipProgram
+) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        first = cells.first
+        body = program.body_of("twice")
+        moved = own.ReleaseForReuse(first.owner, first.cell, first.span)
 
-                read_at = body.position_where(pure func(operation) -> Bool:
-                    match operation:
-                        own.DefineValue(definition):
-                            match definition.operation:
-                                own.ReadRecordFieldDefinition(_, _) | own.CallDefinition(_, _): True
-                                _: False
-                        _:
-                            False
-                )
+        read_at = body.position_where(pure func(operation) -> Bool:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.ReadRecordFieldDefinition(_, _) | own.CallDefinition(_, _): True
+                        _: False
+                _:
+                    False
+        )
 
-                match body.get(read_at):
-                    Some(own.DefineValue(definition)):
-                        broken = program.edited(
-                            "twice",
-                            pure func(operations): operations
-                                .slice(0, read_at)
-                                .append(moved)
-                                .concat(operations.slice(read_at, first.position))
-                                .concat(operations.slice(first.position + 1, operations.length()))
-                        )
-
-                        rejects(
-                            broken,
-                            "borrow refers to discharged owner ${own.owner_number(first.owner)}",
-                            definition.span
-                        )
-                    _:
-                        False
-            _:
-                False
-    )
-
-
-func rejects_an_owner_released_and_dropped(program: own.OwnershipProgram) -> Bool:
-    with_twice(program, func(releases, _) -> Bool:
-        match releases:
-            [first, _]:
-                dropped = own.DropOwner(first.owner, first.span)
-
+        match body.get(read_at):
+            Some(own.DefineValue(definition)):
                 broken = program.edited(
                     "twice",
                     pure func(operations): operations
-                        .slice(0, first.position + 1)
-                        .append(dropped)
+                        .slice(0, read_at)
+                        .append(moved)
+                        .concat(operations.slice(read_at, first.position))
                         .concat(operations.slice(first.position + 1, operations.length()))
                 )
 
                 rejects(
                     broken,
-                    "owner ${own.owner_number(first.owner)} has already been discharged",
-                    first.span
+                    "borrow refers to discharged owner ${own.owner_number(first.owner)}",
+                    definition.span
                 )
             _:
-                False
+                fail("`twice` has no read before its first release")
+    )
+
+
+pure func rejects_an_owner_released_and_dropped(
+    program: own.OwnershipProgram
+) -> Result[Void, TestFailure]:
+    with_twice(program, pure func(cells) -> Result[Void, TestFailure]:
+        first = cells.first
+        dropped = own.DropOwner(first.owner, first.span)
+
+        broken = program.edited(
+            "twice",
+            pure func(operations): operations
+                .slice(0, first.position + 1)
+                .append(dropped)
+                .concat(operations.slice(first.position + 1, operations.length()))
+        )
+
+        rejects(
+            broken,
+            "owner ${own.owner_number(first.owner)} has already been discharged",
+            first.span
+        )
     )
 
 
 -- `name` releases one cell and fills it; its fill builds fresh instead, and
 -- its last construction, of another record or union, fills the cell.
-func rejects_a_cell_filled_by_another_type(program: own.OwnershipProgram, name: String) -> Bool:
+pure func rejects_a_cell_filled_by_another_type(
+    program: own.OwnershipProgram,
+    name: String
+) -> Result[Void, TestFailure]:
     body = program.body_of(name)
 
     match (releases_in(body), fills_in(body), constructions_in(body).last()):
@@ -512,11 +531,13 @@ func rejects_a_cell_filled_by_another_type(program: own.OwnershipProgram, name: 
                 other.definition.span
             )
         _:
-            False
+            fail("`${name}` did not release and fill one cell before another construction")
 
 
 -- `chosen`'s arm fills the cell its body released, which its body also fills.
-func rejects_a_cell_filled_in_a_nested_list(program: own.OwnershipProgram) -> Bool:
+pure func rejects_a_cell_filled_in_a_nested_list(
+    program: own.OwnershipProgram
+) -> Result[Void, TestFailure]:
     match lists_of(program.body_of("chosen")):
         [body, arm, _]:
             match (releases_in(body), constructions_in(arm)):
@@ -536,15 +557,18 @@ func rejects_a_cell_filled_in_a_nested_list(program: own.OwnershipProgram) -> Bo
                         inner.definition.span
                     )
                 _:
-                    False
+                    fail("`chosen` did not release one outer cell and build one inner value")
         _:
-            False
+            fail("`chosen` did not have a body and nested arm list")
 
 
 -- `name`'s iteration drops `old`, may break, then builds `fresh`. It is given
 -- `twice`'s first cell as if insertion had paired the two, and verify rejects
 -- the first join between them.
-func rejects_a_cell_held_across_an_exit(program: own.OwnershipProgram, name: String) -> Bool:
+pure func rejects_a_cell_held_across_an_exit(
+    program: own.OwnershipProgram,
+    name: String
+) -> Result[Void, TestFailure]:
     none: List[own.OwnershipOperation] = []
 
     iteration = lists_of(program.body_of(name))
@@ -568,14 +592,17 @@ func rejects_a_cell_held_across_an_exit(program: own.OwnershipProgram, name: Str
 
                     rejects(broken, "${cell_text(minted.cell)} is held across a loop exit", exit)
                 _:
-                    False
+                    fail("`${name}` did not drop and exit between `old` and `fresh`")
         _:
-            False
+            fail("`${name}` did not have two constructions with `twice`'s releases")
 
 
 -- `name`'s first drop, of a value with no counted cell, is given `twice`'s
 -- first cell, and its last construction fills it.
-func rejects_a_cell_of_an_uncounted_owner(program: own.OwnershipProgram, name: String) -> Bool:
+pure func rejects_a_cell_of_an_uncounted_owner(
+    program: own.OwnershipProgram,
+    name: String
+) -> Result[Void, TestFailure]:
     body = program.body_of(name)
 
     dropped_at = body.position_where(pure func(operation) -> Bool:
@@ -599,12 +626,14 @@ func rejects_a_cell_of_an_uncounted_owner(program: own.OwnershipProgram, name: S
 
             rejects(broken, "${cell_text(minted.cell)}'s owner holds no counted cell", span)
         _:
-            False
+            fail("`${name}` did not drop an uncounted owner before its last construction")
 
 
 -- A release added to each selection edge of `chosen`'s join, at the span of
 -- its body's own release, not the scrutinee's.
-func rejects_a_release_in_a_selection_edge(program: own.OwnershipProgram) -> Bool:
+pure func rejects_a_release_in_a_selection_edge(
+    program: own.OwnershipProgram
+) -> Result[Void, TestFailure]:
     match releases_in(program.body_of("chosen")):
         [outer]:
             release = own.ReleaseForReuse(outer.owner, outer.cell, outer.span)
@@ -642,4 +671,4 @@ func rejects_a_release_in_a_selection_edge(program: own.OwnershipProgram) -> Boo
 
             rejects(broken, "selection edge releases a cell", outer.span)
         _:
-            False
+            fail("`chosen` did not release one cell")

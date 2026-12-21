@@ -24,77 +24,41 @@ import:
     ../../../../src/common/analysis/namespace/builtins: check_builtin_types
     ../../../../src/common/analysis/namespace/namespace: build_namespace
     ../../../../src/common/syntax/permissions: Permission(FileRead), single_permission
-    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
-    ../../../../src/common/syntax/syntax: PermissionScopeKind(AllowScope)
+    ../../../../src/common/syntax/syntax: Diagnostics, PermissionScopeKind(AllowScope)
     ../../../support/input: elaborated_bodies
+    ../../../support/marked_rejection: rejects_marked
     ../../../support/module_input: parse_modules
-    ../../../support/text_search: find_text
 
 
-private func check_rejects(marked: String, message: String, help: String) -> Bool:
-    open = find_text(marked, "[[", 0).get_or(0)
-    close = find_text(marked, "]]", open).get_or(0)
-
-    prefix = marked
-        .byte_slice(0, open)
-        .get_or("")
-
-    span_text = marked
-        .byte_slice(open + 2, close)
-        .get_or("")
-
-    source = (
-        prefix
-        + span_text
-        + marked
-            .byte_slice(close + 2, marked.byte_length())
-            .get_or("")
-    )
-
+private pure func diagnose_source(source: String) -> Result[Void, Diagnostics]:
     match parse_modules([{ source = source, targets = [] }]):
         Err(error):
-            print_error("parse failed: ${error.message}")
-            False
+            Err({ first = error, remaining = [] })
+        Ok(parsed):
+            check(parsed)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private pure func check_rejects(
+    marked: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    rejects_marked(marked, message, help, diagnose_source)
+
+
+private pure func check_accepts(source: String) -> Result[Void, TestFailure]:
+    match parse_modules([{ source = source, targets = [] }]):
+        Err(error):
+            testing.fail("parse failed: ${error.message}")
         Ok(parsed):
             match check(parsed):
                 Ok(_):
-                    print_error("unexpectedly accepted: ${source}")
-                    False
+                    Ok(void)
                 Err(failure):
                     error = render_failure(failure).first
-
-                    ok = and(
-                        and(
-                            and(
-                                error.span.source == module_source(ROOT_MODULE_ID),
-                                error.span.start == prefix.byte_length()
-                            ),
-                            error.span.end == open + span_text.byte_length()
-                        ),
-                        and(error.message == message, error.help == help)
-                    )
-
-                    if not(ok):
-                        print_error(
-                            "mismatch: got (${error.span.start}..${error.span.end}) ${error.message} | ${error.help}; expected (${prefix.byte_length()}..${open + span_text.byte_length()}) ${message}"
-                        )
-
-                    ok
-
-
-private func check_accepts(source: String) -> Bool:
-    match parse_modules([{ source = source, targets = [] }]):
-        Err(error):
-            print_error("parse failed: ${error.message}")
-            False
-        Ok(parsed):
-            match check(parsed):
-                Ok(_):
-                    True
-                Err(failure):
-                    error = render_failure(failure).first
-                    print_error("check failed: ${error.message} | ${error.help}")
-                    False
+                    testing.fail("check failed: ${error.message} | ${error.help}")
 
 
 private IMPURE_VAR_MESSAGE: String = "`var` cannot hold a value containing an impure function"
@@ -196,7 +160,7 @@ private pure func body_contains_permission_scope(
                     )
 
 
-test func check_erases_all_permission_scopes_and_preserves_control_flow() -> Result[Void, TestFailure]:
+pure test func check_erases_all_permission_scopes_and_preserves_control_flow() -> Result[Void, TestFailure]:
     source: String =
         |pure func step(x: Int) -> Result[Int, String]:
         |    Ok(x)
@@ -259,137 +223,124 @@ test func check_erases_all_permission_scopes_and_preserves_control_flow() -> Res
     Ok(void)
 
 
-test "concrete impure var is rejected directly and inside aggregates/nominals":
-    allow Console:
-        direct = check_rejects(
-            "func main() -> Int:\n    var [[f]] = func() -> Int: 1\n    f()\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+pure test "concrete impure var is rejected directly and inside aggregates/nominals":
+    assert check_rejects(
+        "func main() -> Int:\n    var [[f]] = func() -> Int: 1\n    f()\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        annotated_list = check_rejects(
-            "func main() -> Int:\n    var [[xs]]: List[() -> Int] = []\n    0\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+    assert check_rejects(
+        "func main() -> Int:\n    var [[xs]]: List[() -> Int] = []\n    0\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        tuple_nested = check_rejects(
-            "func main() -> Int:\n    var [[pair]] = (1, func() -> Int: 2)\n    pair[0]\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+    assert check_rejects(
+        "func main() -> Int:\n    var [[pair]] = (1, func() -> Int: 2)\n    pair[0]\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        record_nested = check_rejects(
-            "record Hook { run: () -> Int }\nrecord Outer { hook: Hook }\nfunc main() -> Int:\n    var [[outer]]: Outer = { hook = { run = func() -> Int: 1 } }\n    0\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+    assert check_rejects(
+        "record Hook { run: () -> Int }\nrecord Outer { hook: Hook }\nfunc main() -> Int:\n    var [[outer]]: Outer = { hook = { run = func() -> Int: 1 } }\n    0\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        recursive_union = check_rejects(
-            "union Node:\n    Leaf(() -> Int)\n    Link(Node)\nfunc main() -> Int:\n    var [[node]]: Node = Link(Leaf(func() -> Int: 1))\n    0\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+    assert check_rejects(
+        "union Node:\n    Leaf(() -> Int)\n    Link(Node)\nfunc main() -> Int:\n    var [[node]]: Node = Link(Leaf(func() -> Int: 1))\n    0\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        generic_instantiated = check_rejects(
-            "record Box[t] { value: t }\nfunc main() -> Int:\n    var [[box]]: Box[() -> Int] = { value = func() -> Int: 1 }\n    0\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
+    assert check_rejects(
+        "record Box[t] { value: t }\nfunc main() -> Int:\n    var [[box]]: Box[() -> Int] = { value = func() -> Int: 1 }\n    0\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
-        pure_returning_impure = check_rejects(
-            "func main() -> Int:\n    var [[make]]: pure () -> (() -> Int) = pure func(): func() -> Int: 1\n    0\n",
-            IMPURE_VAR_MESSAGE,
-            IMPURE_VAR_HELP
-        )
-
-        assert and(
-            and(and(direct, annotated_list), and(tuple_nested, record_nested)),
-            and(and(recursive_union, generic_instantiated), pure_returning_impure)
-        )
+    assert check_rejects(
+        "func main() -> Int:\n    var [[make]]: pure () -> (() -> Int) = pure func(): func() -> Int: 1\n    0\n",
+        IMPURE_VAR_MESSAGE,
+        IMPURE_VAR_HELP
+    )
 
 
-test "pure and generic callable vars remain accepted":
-    allow Console:
-        source: String =
-            |record Box[t] {
-            |    value: t
-            |}
-            |
-            |pure func swap_generic(first: t, second: t) -> t:
-            |    var current: t = first
-            |    var boxed: Box[t] = { value = first }
-            |    current = second
-            |    boxed = { value = current }
-            |    boxed.value
-            |
-            |func main() -> Int:
-            |    var fn = pure func(x: Int) -> Int: x
-            |    fn = pure func(x: Int) -> Int: 2
-            |    swap_generic(fn(1), 4)
-            |
+pure test "pure and generic callable vars remain accepted":
+    source: String =
+        |record Box[t] {
+        |    value: t
+        |}
+        |
+        |pure func swap_generic(first: t, second: t) -> t:
+        |    var current: t = first
+        |    var boxed: Box[t] = { value = first }
+        |    current = second
+        |    boxed = { value = current }
+        |    boxed.value
+        |
+        |func main() -> Int:
+        |    var fn = pure func(x: Int) -> Int: x
+        |    fn = pure func(x: Int) -> Int: 2
+        |    swap_generic(fn(1), 4)
+        |
 
-        assert check_accepts(source)
-
-
-test "illegal permission block sites are rejected while lambdas in constants remain accepted":
-    allow Console:
-        expr_msg = "an `allow` or `disallow` block cannot appear inside another expression"
-        expr_help = "bind its result to a local first, or put the block on its own line"
-
-        in_if_cond = check_rejects(
-            "func main() -> Int:\n    if (\n        [[allow Console:\n            True]]\n    ):\n        1\n    else:\n        0\n",
-            expr_msg,
-            expr_help
-        )
-
-        in_while_cond = check_rejects(
-            "func main() -> Int:\n    while (\n        [[allow Console:\n            False]]\n    ):\n        void\n    0\n",
-            expr_msg,
-            expr_help
-        )
-
-        in_for_list = check_rejects(
-            "func main(xs: List[String]) -> Int:\n    for x in (\n        [[allow Console:\n            xs]]\n    ):\n        void\n    0\n",
-            expr_msg,
-            expr_help
-        )
-
-        in_for_range = check_rejects(
-            "func main() -> Int:\n    for i in (\n        [[allow Console:\n            0]]\n    )..3:\n        void\n    0\n",
-            expr_msg,
-            expr_help
-        )
-
-        in_call_arg = check_rejects(
-            "pure func id(x: Int) -> Int:\n    x\nfunc main() -> Int:\n    id(\n        [[allow Console:\n            2]]\n    )\n",
-            expr_msg,
-            expr_help
-        )
-
-        in_constant = check_rejects(
-            "VALUE: Int = [[allow Console:\n    1]]\nfunc main() -> Int:\n    VALUE\n",
-            "`allow` cannot be used in a constant initializer",
-            "move the permission block into a function or lambda body"
-        )
-
-        valueless = check_rejects(
-            "func main() -> Int:\n    x = [[allow Console:\n        y = 1]]\n    x\n",
-            "this `allow` block has no final expression",
-            "end the block with a value expression, or use it as a statement on its own line"
-        )
-
-        lambda_in_constant = check_accepts(
-            "RUNNERS: List[() -> Int] = [\n    func() -> Int:\n        allow Console:\n            7\n]\nfunc main() -> Int:\n    0\n"
-        )
-
-        assert and(
-            and(and(in_if_cond, in_while_cond), and(in_for_list, in_for_range)),
-            and(and(in_call_arg, in_constant), and(valueless, lambda_in_constant))
-        )
+    assert check_accepts(source)
 
 
-test "check erases all permission scopes across statement, RHS, tail, loop, and lambda sites":
+pure test "illegal permission block sites are rejected while lambdas in constants remain accepted":
+    expr_msg = "an `allow` or `disallow` block cannot appear inside another expression"
+    expr_help = "bind its result to a local first, or put the block on its own line"
+
+    assert check_rejects(
+        "func main() -> Int:\n    if (\n        [[allow Console:\n            True]]\n    ):\n        1\n    else:\n        0\n",
+        expr_msg,
+        expr_help
+    )
+
+    assert check_rejects(
+        "func main() -> Int:\n    while (\n        [[allow Console:\n            False]]\n    ):\n        void\n    0\n",
+        expr_msg,
+        expr_help
+    )
+
+    assert check_rejects(
+        "func main(xs: List[String]) -> Int:\n    for x in (\n        [[allow Console:\n            xs]]\n    ):\n        void\n    0\n",
+        expr_msg,
+        expr_help
+    )
+
+    assert check_rejects(
+        "func main() -> Int:\n    for i in (\n        [[allow Console:\n            0]]\n    )..3:\n        void\n    0\n",
+        expr_msg,
+        expr_help
+    )
+
+    assert check_rejects(
+        "pure func id(x: Int) -> Int:\n    x\nfunc main() -> Int:\n    id(\n        [[allow Console:\n            2]]\n    )\n",
+        expr_msg,
+        expr_help
+    )
+
+    assert check_rejects(
+        "VALUE: Int = [[allow Console:\n    1]]\nfunc main() -> Int:\n    VALUE\n",
+        "`allow` cannot be used in a constant initializer",
+        "move the permission block into a function or lambda body"
+    )
+
+    assert check_rejects(
+        "func main() -> Int:\n    x = [[allow Console:\n        y = 1]]\n    x\n",
+        "this `allow` block has no final expression",
+        "end the block with a value expression, or use it as a statement on its own line"
+    )
+
+    assert check_accepts(
+        "RUNNERS: List[() -> Int] = [\n    func() -> Int:\n        allow Console:\n            7\n]\nfunc main() -> Int:\n    0\n"
+    )
+
+
+pure test "check erases all permission scopes across statement, RHS, tail, loop, and lambda sites":
     assert check_erases_all_permission_scopes_and_preserves_control_flow()
 
 
@@ -397,245 +348,241 @@ test "check erases all permission scopes across statement, RHS, tail, loop, and 
 -- `ScopedStatements(FileRead)` while leaving statements after the `allow`
 -- block unwrapped inside the `Ok` continuation, and block-local bindings must
 -- not leak past the `allow` block.
-test "C4 `?=` wraps only in-scope segments, preserves scoped facts, and keeps locals block-local":
-    allow Console:
-        source: String =
-            |pure func read_step() -> Result[Int, String]:
-            |    Ok(1)
-            |func inside_after(x: Int) -> Void:
-            |    void
-            |func outside_after() -> Void:
-            |    void
-            |func run_flow() -> Result[Int, String]:
-            |    allow FileRead:
-            |        x ?= read_step()
-            |        inside_after(x)
-            |    outside_after()
-            |    Ok(0)
-            |func main() -> Int:
-            |    0
-            |
+pure test "C4 `?=` wraps only in-scope segments, preserves scoped facts, and keeps locals block-local":
+    source: String =
+        |pure func read_step() -> Result[Int, String]:
+        |    Ok(1)
+        |func inside_after(x: Int) -> Void:
+        |    void
+        |func outside_after() -> Void:
+        |    void
+        |func run_flow() -> Result[Int, String]:
+        |    allow FileRead:
+        |        x ?= read_step()
+        |        inside_after(x)
+        |    outside_after()
+        |    Ok(0)
+        |func main() -> Int:
+        |    0
+        |
 
-        ir_shape_ok: Bool = match parse_modules([{ source = source, targets = [] }]):
-            Err(_):
-                False
-            Ok(program):
-                contents = parsed_contents(program)
+    ir_shape_ok: Bool = match parse_modules([{ source = source, targets = [] }]):
+        Err(_):
+            False
+        Ok(program):
+            contents = parsed_contents(program)
 
-                match check_builtin_types(program):
-                    Err(_):
-                        False
-                    Ok(foundation):
-                        match build_namespace(program):
-                            Err(_):
-                                False
-                            Ok(namespace):
-                                match validate_declarations(contents, namespace):
-                                    Err(_):
-                                        False
-                                    Ok(declared):
-                                        declarations = declared.declarations
+            match check_builtin_types(program):
+                Err(_):
+                    False
+                Ok(foundation):
+                    match build_namespace(program):
+                        Err(_):
+                            False
+                        Ok(namespace):
+                            match validate_declarations(contents, namespace):
+                                Err(_):
+                                    False
+                                Ok(declared):
+                                    declarations = declared.declarations
 
-                                        match accept_trait_contracts(
-                                            contents,
-                                            namespace,
-                                            foundation.designated.boolean
-                                        ):
-                                            Err(_):
-                                                False
-                                            Ok(contracts):
-                                                match validate_signatures(
-                                                    contents,
-                                                    namespace,
-                                                    foundation.designated,
-                                                    contracts.contracts.declarations
-                                                ):
-                                                    Err(_):
-                                                        False
-                                                    Ok(signatures):
-                                                        match validate_implementations(
-                                                            contents,
-                                                            namespace,
-                                                            signatures.implementation_headers,
-                                                            signatures.functions,
-                                                            contracts.contracts
-                                                        ):
-                                                            Err(_):
-                                                                False
-                                                            Ok(authored):
-                                                                match prepare_equality_availability(
-                                                                    contents,
-                                                                    authored,
-                                                                    declarations,
-                                                                    foundation.designated.boolean
-                                                                ):
-                                                                    Err(_):
-                                                                        False
-                                                                    Ok(availability):
-                                                                        match constant_annotations(
-                                                                            contents,
-                                                                            namespace
-                                                                        ):
-                                                                            Err(_):
-                                                                                False
-                                                                            Ok(annotations):
-                                                                                match constant_headers(
-                                                                                    contents,
-                                                                                    annotations.types
-                                                                                ):
-                                                                                    Err(_):
-                                                                                        False
-                                                                                    Ok(headers):
-                                                                                        match admit_receivers(
-                                                                                            namespace,
-                                                                                            signatures.functions,
-                                                                                            contents.modules.length(),
-                                                                                            contents.dependency_order,
-                                                                                            contents.implicit_sources,
-                                                                                            accepted_traits(
-                                                                                                availability
-                                                                                            )
-                                                                                        ):
-                                                                                            Err(_):
-                                                                                                False
-                                                                                            Ok(receivers):
-                                                                                                match resolve_functions(
-                                                                                                    signatures.functions,
-                                                                                                    contents.modules,
-                                                                                                    contents.names,
-                                                                                                    contents.manifest_policy,
-                                                                                                    False,
-                                                                                                    False,
-                                                                                                    False,
-                                                                                                    False,
-                                                                                                    declarations,
-                                                                                                    declarations.nominal_callable_facts(),
-                                                                                                    contents.declarations,
-                                                                                                    namespace,
-                                                                                                    receivers,
-                                                                                                    headers,
-                                                                                                    availability,
-                                                                                                    foundation.designated.result,
-                                                                                                    foundation.designated.boolean,
-                                                                                                    foundation.designated.option,
-                                                                                                    None,
-                                                                                                    None,
-                                                                                                    None,
-                                                                                                    [],
-                                                                                                    None,
-                                                                                                    None,
-                                                                                                    None
-                                                                                                ):
-                                                                                                    Err(_):
-                                                                                                        False
-                                                                                                    Ok(bodies):
-                                                                                                        match elaborated_bodies(
-                                                                                                            bodies.functions
-                                                                                                        ).get(
-                                                                                                            3
-                                                                                                        ):
-                                                                                                            Some(run_flow):
-                                                                                                                seg1_scoped: Bool = match run_flow.statements:
-                                                                                                                    [model.ScopedStatements(scoped_first)]:
-                                                                                                                        match scoped_first.statements:
-                                                                                                                            [model.InitializeBinding(_, _)]:
-                                                                                                                                info = scoped_first.info
+                                    match accept_trait_contracts(
+                                        contents,
+                                        namespace,
+                                        foundation.designated.boolean
+                                    ):
+                                        Err(_):
+                                            False
+                                        Ok(contracts):
+                                            match validate_signatures(
+                                                contents,
+                                                namespace,
+                                                foundation.designated,
+                                                contracts.contracts.declarations
+                                            ):
+                                                Err(_):
+                                                    False
+                                                Ok(signatures):
+                                                    match validate_implementations(
+                                                        contents,
+                                                        namespace,
+                                                        signatures.implementation_headers,
+                                                        signatures.functions,
+                                                        contracts.contracts
+                                                    ):
+                                                        Err(_):
+                                                            False
+                                                        Ok(authored):
+                                                            match prepare_equality_availability(
+                                                                contents,
+                                                                authored,
+                                                                declarations,
+                                                                foundation.designated.boolean
+                                                            ):
+                                                                Err(_):
+                                                                    False
+                                                                Ok(availability):
+                                                                    match constant_annotations(
+                                                                        contents,
+                                                                        namespace
+                                                                    ):
+                                                                        Err(_):
+                                                                            False
+                                                                        Ok(annotations):
+                                                                            match constant_headers(
+                                                                                contents,
+                                                                                annotations.types
+                                                                            ):
+                                                                                Err(_):
+                                                                                    False
+                                                                                Ok(headers):
+                                                                                    match admit_receivers(
+                                                                                        namespace,
+                                                                                        signatures.functions,
+                                                                                        contents.modules.length(),
+                                                                                        contents.dependency_order,
+                                                                                        contents.implicit_sources,
+                                                                                        accepted_traits(
+                                                                                            availability
+                                                                                        )
+                                                                                    ):
+                                                                                        Err(_):
+                                                                                            False
+                                                                                        Ok(receivers):
+                                                                                            match resolve_functions(
+                                                                                                signatures.functions,
+                                                                                                contents.modules,
+                                                                                                contents.names,
+                                                                                                contents.manifest_policy,
+                                                                                                False,
+                                                                                                False,
+                                                                                                False,
+                                                                                                False,
+                                                                                                declarations,
+                                                                                                declarations.nominal_callable_facts(),
+                                                                                                contents.declarations,
+                                                                                                namespace,
+                                                                                                receivers,
+                                                                                                headers,
+                                                                                                availability,
+                                                                                                foundation.designated.result,
+                                                                                                foundation.designated.boolean,
+                                                                                                foundation.designated.option,
+                                                                                                None,
+                                                                                                None,
+                                                                                                None,
+                                                                                                [],
+                                                                                                None,
+                                                                                                None,
+                                                                                                None
+                                                                                            ):
+                                                                                                Err(_):
+                                                                                                    False
+                                                                                                Ok(bodies):
+                                                                                                    match elaborated_bodies(
+                                                                                                        bodies.functions
+                                                                                                    ).get(
+                                                                                                        3
+                                                                                                    ):
+                                                                                                        Some(run_flow):
+                                                                                                            seg1_scoped: Bool = match run_flow.statements:
+                                                                                                                [model.ScopedStatements(scoped_first)]:
+                                                                                                                    match scoped_first.statements:
+                                                                                                                        [model.InitializeBinding(_, _)]:
+                                                                                                                            info = scoped_first.info
 
-                                                                                                                                and(
-                                                                                                                                    (
-                                                                                                                                        info.kind
-                                                                                                                                        == AllowScope
-                                                                                                                                    ),
-                                                                                                                                    (
-                                                                                                                                        info.coarse_domains
-                                                                                                                                        == single_permission(
-                                                                                                                                            FileRead
-                                                                                                                                        )
+                                                                                                                            and(
+                                                                                                                                (
+                                                                                                                                    info.kind
+                                                                                                                                    == AllowScope
+                                                                                                                                ),
+                                                                                                                                (
+                                                                                                                                    info.coarse_domains
+                                                                                                                                    == single_permission(
+                                                                                                                                        FileRead
                                                                                                                                     )
                                                                                                                                 )
-                                                                                                                            _:
-                                                                                                                                False
-                                                                                                                    _:
-                                                                                                                        False
+                                                                                                                            )
+                                                                                                                        _:
+                                                                                                                            False
+                                                                                                                _:
+                                                                                                                    False
 
-                                                                                                                seg2_ok: Bool = match run_flow.body:
-                                                                                                                    model.CheckedValueBody(model.ReturnExpression(value)):
-                                                                                                                        match value.form:
-                                                                                                                            model.Match(join):
-                                                                                                                                match join.arms.get(
-                                                                                                                                    0
-                                                                                                                                ):
-                                                                                                                                    Some(ok_arm):
-                                                                                                                                        match ok_arm.statements:
-                                                                                                                                            [model.ScopedStatements(scoped_second), model.DiscardExpression(_)]:
-                                                                                                                                                match scoped_second.statements:
-                                                                                                                                                    [model.DiscardExpression(_)]:
-                                                                                                                                                        info2 = scoped_second.info
+                                                                                                            seg2_ok: Bool = match run_flow.body:
+                                                                                                                model.CheckedValueBody(model.ReturnExpression(value)):
+                                                                                                                    match value.form:
+                                                                                                                        model.Match(join):
+                                                                                                                            match join.arms.get(
+                                                                                                                                0
+                                                                                                                            ):
+                                                                                                                                Some(ok_arm):
+                                                                                                                                    match ok_arm.statements:
+                                                                                                                                        [model.ScopedStatements(scoped_second), model.DiscardExpression(_)]:
+                                                                                                                                            match scoped_second.statements:
+                                                                                                                                                [model.DiscardExpression(_)]:
+                                                                                                                                                    info2 = scoped_second.info
 
-                                                                                                                                                        and(
-                                                                                                                                                            (
-                                                                                                                                                                info2.kind
-                                                                                                                                                                == AllowScope
-                                                                                                                                                            ),
-                                                                                                                                                            (
-                                                                                                                                                                info2.coarse_domains
-                                                                                                                                                                == single_permission(
-                                                                                                                                                                    FileRead
-                                                                                                                                                                )
+                                                                                                                                                    and(
+                                                                                                                                                        (
+                                                                                                                                                            info2.kind
+                                                                                                                                                            == AllowScope
+                                                                                                                                                        ),
+                                                                                                                                                        (
+                                                                                                                                                            info2.coarse_domains
+                                                                                                                                                            == single_permission(
+                                                                                                                                                                FileRead
                                                                                                                                                             )
                                                                                                                                                         )
-                                                                                                                                                    _:
-                                                                                                                                                        False
-                                                                                                                                            _:
-                                                                                                                                                False
-                                                                                                                                    None:
-                                                                                                                                        False
-                                                                                                                            _:
-                                                                                                                                False
-                                                                                                                    _:
-                                                                                                                        False
+                                                                                                                                                    )
+                                                                                                                                                _:
+                                                                                                                                                    False
+                                                                                                                                        _:
+                                                                                                                                            False
+                                                                                                                                None:
+                                                                                                                                    False
+                                                                                                                        _:
+                                                                                                                            False
+                                                                                                                _:
+                                                                                                                    False
 
+                                                                                                            and(
                                                                                                                 and(
-                                                                                                                    and(
-                                                                                                                        seg1_scoped,
-                                                                                                                        seg2_ok
-                                                                                                                    ),
-                                                                                                                    (
-                                                                                                                        bodies.permission_scoped_functions.length()
-                                                                                                                        == 1
-                                                                                                                    )
+                                                                                                                    seg1_scoped,
+                                                                                                                    seg2_ok
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    bodies.permission_scoped_functions.length()
+                                                                                                                    == 1
                                                                                                                 )
-                                                                                                            None:
-                                                                                                                False
+                                                                                                            )
+                                                                                                        None:
+                                                                                                            False
 
-        no_leak = check_rejects(
-            "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc run_flow() -> Result[Int, String]:\n    allow FileRead:\n        x ?= read_step()\n        void\n    Ok([[x]])\nfunc main() -> Int:\n    0\n",
-            "unknown value",
-            "use this function's parameter name, a declared variant, or a call"
-        )
+    assert ir_shape_ok
 
-        scoped_across_propagation = check_accepts(
-            "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc use_loan(loan: scoped pure () -> Int) -> Result[Int, String]:\n    allow FileRead:\n        keep = pure func() -> Int: loan()\n        _ ?= read_step()\n        ignored = keep()\n    Ok(0)\nfunc main() -> Int:\n    0\n"
-        )
+    assert check_rejects(
+        "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc run_flow() -> Result[Int, String]:\n    allow FileRead:\n        x ?= read_step()\n        void\n    Ok([[x]])\nfunc main() -> Int:\n    0\n",
+        "unknown value",
+        "use this function's parameter name, a declared variant, or a call"
+    )
 
-        -- Proves `ScopedStatements` preserves `Facts` across `?=`: `keep` stays scoped.
-        scoped_escape_rejected = check_rejects(
-            "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc take_ordinary(f: pure () -> Int) -> Int:\n    f()\nfunc use_loan(loan: scoped pure () -> Int) -> Result[Int, String]:\n    allow FileRead:\n        keep = pure func() -> Int: loan()\n        _ ?= read_step()\n        ignored = take_ordinary([[keep]])\n    Ok(0)\nfunc main() -> Int:\n    0\n",
-            "scoped callables require a scoped parameter",
-            "declare the receiving callback parameter scoped and call the function directly"
-        )
+    assert check_accepts(
+        "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc use_loan(loan: scoped pure () -> Int) -> Result[Int, String]:\n    allow FileRead:\n        keep = pure func() -> Int: loan()\n        _ ?= read_step()\n        ignored = keep()\n    Ok(0)\nfunc main() -> Int:\n    0\n"
+    )
 
-        tail_recursive_rejected = check_rejects(
-            "pure func read_step() -> Result[Int, String]:\n    Ok(1)\n@tail_recursive\nfunc run_flow() -> Result[Int, String]:\n    allow FileRead:\n        [[x ?= read_step()]]\n    Ok(0)\nfunc main() -> Int:\n    0\n",
-            "`?=` and `assert` are not supported in @tail_recursive functions",
-            "remove @tail_recursive, or match on the Result or Option explicitly"
-        )
+    -- Proves `ScopedStatements` preserves `Facts` across `?=`: `keep` stays scoped.
+    assert check_rejects(
+        "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc take_ordinary(f: pure () -> Int) -> Int:\n    f()\nfunc use_loan(loan: scoped pure () -> Int) -> Result[Int, String]:\n    allow FileRead:\n        keep = pure func() -> Int: loan()\n        _ ?= read_step()\n        ignored = take_ordinary([[keep]])\n    Ok(0)\nfunc main() -> Int:\n    0\n",
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
 
-        nested_disallow_ok = check_accepts(
-            "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc ping() -> Void:\n    void\nfunc run_nested() -> Result[Int, String]:\n    allow Console, FileRead:\n        disallow Console:\n            _ ?= read_step()\n            ping()\n        ping()\n    Ok(0)\nfunc main() -> Int:\n    0\n"
-        )
+    assert check_rejects(
+        "pure func read_step() -> Result[Int, String]:\n    Ok(1)\n@tail_recursive\nfunc run_flow() -> Result[Int, String]:\n    allow FileRead:\n        [[x ?= read_step()]]\n    Ok(0)\nfunc main() -> Int:\n    0\n",
+        "`?=` and `assert` are not supported in @tail_recursive functions",
+        "remove @tail_recursive, or match on the Result or Option explicitly"
+    )
 
-        assert and(
-            and(and(ir_shape_ok, no_leak), and(scoped_across_propagation, scoped_escape_rejected)),
-            and(tail_recursive_rejected, nested_disallow_ok)
-        )
+    assert check_accepts(
+        "pure func read_step() -> Result[Int, String]:\n    Ok(1)\nfunc ping() -> Void:\n    void\nfunc run_nested() -> Result[Int, String]:\n    allow Console, FileRead:\n        disallow Console:\n            _ ?= read_step()\n            ping()\n        ping()\n    Ok(0)\nfunc main() -> Int:\n    0\n"
+    )
