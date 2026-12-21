@@ -1,6 +1,7 @@
 # Migrating E2E, CLI, and Runtime Suites to First-Class Tests
 
 Status: revision 2 (all soundness & ergonomics review findings resolved; decisions D1–D4 settled by Keith, 2026-12-20).
+Landings 1–3 are done. Landings 4–7 are in progress; their records follow the follow-on table.
 Written against `origin/main` `e83aabbea`.
 
 ## Problem
@@ -512,6 +513,34 @@ protocol only; `blorp test` CLI is unchanged):
 | 5 | Migrate all 13 `e2e-platform` suites in `blorp/test/test_compile/` (using `testing.skip` for root in `files.test.brp` and OS in `https.test.brp`, and moving the 3 `SUITES_SOURCE` fixtures in `certificates` and `ciphers` onto `--test-suite` `.test.brp`). |
 | 6 | Migrate `blorp/test/test_main/cli.brp` -> `blorp/test/test_main/cli.test.brp`. |
 | 7 | Migrate remaining 27 `test_runtime/*_suite.brp` + 7 `*_tsan.test.brp`; delete `blorp/test/driver/suites.brp` and legacy `TestSuite` code in `driver.brp` and `selection.brp`. |
+
+On 2026-12-21 Keith asked for every remaining `TestSuite` suite to become a test
+file, and gave a standing go to land each part once it is reviewed and green. Six
+workers moved the suites in parallel, from main `661d8f3d8`, and each part lands
+on its own:
+
+- 4a: `surface`, `calls`, `data`, `int32`, `dict`, `lists`, `operators` and `float32`;
+- 4b: `mock_e2e`, `control`, `strings`, `permissions_e2e` and `debug_e2e`;
+- 5: the thirteen `e2e-platform` compile suites;
+- 6: `test_main/cli.brp`;
+- 7a: the twenty runtime probe suites without a TSan twin;
+- 7b: the eight threaded runtime suites and their `*_tsan.test.brp` twins;
+- 7c: deleting `suites.brp`, the legacy runner code and `SUITES_SOURCE`, and
+  merging the test-compile helper modules the parts added into one.
+
+Every part keeps each case's description, expected output and ceiling, and
+lists a case that applies only on some hosts as a test that skips elsewhere.
+
+#### Landing 4b record
+
+Landed 2026-12-21. The five suites became `<name>.test.brp`, one `test` for
+each case, and a selectable `MigratedSuite` each, so `TARGET_E2E_SUITES` still
+names them. They have 79 cases before and after: `mock_e2e` 6, `control` 45,
+`strings` 20, `permissions_e2e` 2 and `debug_e2e` 6. Embedded `--test-suite`
+programs, their compile ceilings and `debug_inputs/` are unchanged. A new plain
+module, `test_compile/context_checks.brp`, adapts the multi-step `verify_*`
+programs to `e2e_context()`. `make -C blorp test-e2e-language` passed with 313
+tests.
 
 ## Scope and Non-Goals
 

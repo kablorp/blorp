@@ -1,0 +1,1063 @@
+-- Native cases for matches, patterns, conditionals, loops, Result propagation,
+-- process input, effects, calculators, main signatures, suite entries, compile
+-- failures (a rejected program, an output path that is a directory and a
+-- missing module) and a compile's cost, which must not depend on how deep its
+-- source sits: each program compiles once within its ceiling, then runs once
+-- per case with exact status, stdout and stderr and strict allocation counts.
+-- Rejections check the exact diagnostic and that no C is created or
+-- overwritten.
+import:
+    list: repeat
+    testing: TestFailure
+    ../../src/common/cli/usage: EXIT_PATH
+    ../driver/e2e: check_program
+    ../driver/file_access: make_directories, read_file, write_file
+    ../driver/harness:
+        FIXTURES,
+        LIBRARY_ROOT,
+        compile_arguments,
+        compile_allocations,
+        exits_with,
+        expect_failure,
+        expect_status,
+        fixture_program,
+        once,
+        prints,
+        repeated,
+        suite_program,
+        verify_unpublished_rejection,
+        with_arguments
+    ./context_checks: checked_with_compiler
+
+
+-- Every program's compile ceiling is its measured cost plus 15%, rounded up to
+-- a whole count of the allocations in the compiler's strict report. The commit
+-- that changes a ceiling states the measured cost in its message.
+
+
+private VALUE_HEADER: String = "union Value:\n\tEmpty\n\tNumber(Int)\n"
+
+
+private CHOOSE_BODY: String = "pure func choose() -> Value:\n\tEmpty\nfunc main() -> Int:\n\tmatch choose():\n"
+
+
+private MISSING_PAYLOAD_BODY: String = "pure func unwrap(value: Value) -> Int:\n\tmatch value:\n\t\tEmpty: 0\n\t\tNumber(number): number\nfunc main() -> Int:\n\tunwrap(Number())\n"
+
+
+private INLINE_EFFECT_BODY: String = "func effect() -> Int:\n\t9\npure func unwrap(value: Value) -> Int:\n\tmatch value:\n\t\tEmpty: effect()\n\t\tNumber(number): number\nfunc main() -> Int:\n\tunwrap(Number(42))\n"
+
+
+private BLOCK_EFFECT_BODY: String = "func effect() -> Int:\n\t9\npure func unwrap(value: Value) -> Int:\n\tmatch value:\n\t\tEmpty:\n\t\t\tunused = effect()\n\t\t\t0\n\t\tNumber(number): number\nfunc main() -> Int:\n\tunwrap(Number(42))\n"
+
+
+private IMMUTABLE_CAPTURE_BODY: String = "pure func unwrap(value: Value) -> Int:\n\tmatch value:\n\t\tEmpty: 0\n\t\tNumber(number):\n\t\t\tnumber = 1\n\t\t\tnumber\nfunc main() -> Int:\n\tunwrap(Number(42))\n"
+
+
+private IMPURE_CALL_HELP: String = "help: mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)\n"
+
+
+private PATTERN_ALL_OUTPUT: String = (
+    "selected\nselected\nselected\né\0input\né\0input\né\0input\n"
+    + "é\0nested\né\0nested\ninner-none\nouter-none\n"
+    + "source\nselected\né\0R\né\0R\nselected\né\0R\nempty\nnone\nnonempty\nmany\nnonempty\nmany\nnothing\nabsent\n"
+    + "é\0tail\né\0tail\né\0tail\né\0tail\nhead\né\0tail\né\0tail\nempty\n"
+    + "exact\nexact\nshort\nother\nother\nempty\nother\n"
+)
+
+
+private VALUE_IF_ALL_OUTPUT: String = (
+    "condition\nthen\nold value\nnew value\nold value\ncondition only\nelse\nnew value\nnew value\nold value\nelse if\nanswer 42\n"
+    + "old list\nnew list\nold list\nold list\nold list\nold list\n"
+)
+
+
+private SOURCE_LOOPS_ALL_OUTPUT: String = (
+    "0\n0\n0\n0\nlow\nhigh\n1\n2\nitems\n6\n6\ninner\nouter\ninner\nouter\n232\n"
+    + "A?\nmiddle\nB!\nA!\nA!\nA\n3\n3\nS:B!A!B!\nB!\nA!\nB!\nB!\nA!\nB!\nB!\nB!\nA\nA\nB!\nA\nA\n"
+    + "0\n2\n6\n7\npre!xy\npre!xy\npre!x\npre!xy\npre!xy\npre!x\npre!\npre!\n"
+    + "src:1:1\nsrc:1:2\nsrc:2:1\nsrc:3:1\nsrc:3:3\nsrc:3:4\nsrc:3:5\n"
+    + "c0\nb0\nc1\nb1\nc2\nb2\nc3\ndone103\n"
+    + "i1\ni2\n2\n1\n"
+)
+
+
+private SOURCE_LOOPS_OUTPUTS: String =
+    |not read: 40:40
+    |read: 39:39
+    |one of two: 39:78
+    |next round, above: [0:0][5:0][10:5]
+    |next round, below: [10:5]
+    |loops alone: 78
+    |outer condition: 3
+    |lambda: 39,40
+    |else: skipped 39:156
+    |one arm: none 39:195
+    |one branch: 40:240 1:9
+    |extended: 41:413
+    |replaced: 2:3
+    |condition: 40:820
+    |list: 2:4
+    |continue: 12
+    |interpolation: <0123>
+    |dead branch: 6:9 2
+    |question: 50 of 39:351
+    |question: too long
+    |tasks: 39 39:390 39
+    |
+
+
+private RESULT_PROPAGATION_ALL_OUTPUT: String = (
+    "rhs\nprefix:42é\0\n4\n42é\0\nrhs\n42é\0\n42é\0\n"
+    + "1\n2\n5\n9\n16\n"
+    + "7\n1\n"
+    + "once\nshared-value\n7\nerror-once\nkept-error\n"
+)
+
+
+private EFFECTS_ALL_OUTPUT: String = (
+    "Hello, World!\n"
+    + "first\nsecond\n"
+    + "\né😀\0123\n"
+    + "> first\n> second\nquiet 2\nlast\n"
+    + "selected\nlast\n"
+    + "kept\nkept\nreplacement\n"
+    + "left\nleft\nright\nright\n"
+    + repeated("x\n", 64)
+)
+
+
+-- The test files that the next outputs name, as the compiler is given them.
+private TEST_ENTRY: String = "blorp/test/test_compile/fixtures/test_entry/"
+
+
+private PASSING_TESTS_OUTPUT: String = "[PASS] ${TEST_ENTRY}passing.test.brp:5:1 \"pure\"\neffect\n[PASS] ${TEST_ENTRY}passing.test.brp:9:1 \"effect\"\n"
+
+
+private FAILING_TESTS_OUTPUT: String = "first\n[FAIL] ${TEST_ENTRY}failing.test.brp:5:1 \"first case\"\n  ${TEST_ENTRY}failing.test.brp:9:5: assert False\nsecond\n[PASS] ${TEST_ENTRY}failing.test.brp:12:1 \"second case\"\nthird\n[FAIL] ${TEST_ENTRY}failing.test.brp:19:1 \"third case\"\n  ${TEST_ENTRY}failing.test.brp:23:5: assert False\n"
+
+
+private CHOOSE: String = VALUE_HEADER + CHOOSE_BODY
+
+
+private func rejection(name: String, text: String, diagnostic: String) -> Result[Void, TestFailure]:
+    checked_with_compiler(
+        func(compiler: String, work_directory: String) -> Result[Void, String]: verify_unpublished_rejection(
+            compiler,
+            work_directory,
+            name,
+            text,
+            diagnostic
+        )
+    )
+
+
+private func rejected_fixture(compiler: String, work_directory: String) -> Result[Void, String]:
+    verify_unpublished_rejection(
+        compiler,
+        work_directory,
+        "rejected",
+        "func start() -> Int:\n    0\n",
+        ":3:1: error: expected a main function\nhelp: declare func main() -> Int: as the entrypoint\n"
+    )
+
+
+-- fs words the failure, naming the output path the compiler was given.
+private func directory_output_fixture(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    source = work_directory + "/directory_output.brp"
+    _ ?= write_file(source, "func main() -> Int:\n    0\n")
+
+    expect_status(
+        compiler,
+        compile_arguments(LIBRARY_ROOT, source, work_directory),
+        work_directory + "/directory_output",
+        EXIT_PATH,
+        (
+            "blorp: error: could not write "
+            + work_directory
+            + ": is a directory\nhelp: provide a writable output path\n"
+        )
+    )
+
+
+-- fs words the failure, naming the module path the loader resolved.
+private func missing_module_fixture(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    source = work_directory + "/missing_module.brp"
+    _ ?= write_file(source, "import:\n    ./missing: thing\nfunc main() -> Int:\n    0\n")
+
+    expect_failure(
+        compiler,
+        compile_arguments(LIBRARY_ROOT, source, work_directory + "/missing_module.c"),
+        work_directory + "/missing_module",
+        (
+            source
+            + ":2:5: error: could not read module "
+            + work_directory
+            + "/missing.brp: no such file\nhelp: check the import path and provide a readable .brp file under its source root\n"
+        )
+    )
+
+
+-- Directories between the shallow and the deep copy of a fixture. Each extra
+-- level used to cost about four allocations, so eight is unmistakable.
+private DEPTH_LEVELS: String = "d1/d2/d3/d4/d5/d6/d7/d8"
+
+
+-- A compile's allocations are the same for a copy of a fixture however deep its
+-- directory sits, with absolute input and output paths and the same library
+-- root: the loader normalizes every path it is given, and a path that is
+-- already normal must cost nothing.
+private func verify_compile_depth_independence(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    fixture: String ?= read_file(FIXTURES + "return/zero.brp")
+    shallow = work_directory + "/depth_shallow"
+    deep = shallow + "/" + DEPTH_LEVELS
+    _ ?= make_directories(shallow)
+    _ ?= make_directories(deep)
+    _ ?= write_file(shallow + "/zero.brp", fixture)
+    _ ?= write_file(deep + "/zero.brp", fixture)
+
+    shallow_allocations: Int ?= compile_allocations(
+        compiler,
+        LIBRARY_ROOT,
+        [shallow + "/zero.brp"],
+        shallow + "/zero"
+    )
+
+    deep_allocations: Int ?= compile_allocations(
+        compiler,
+        LIBRARY_ROOT,
+        [deep + "/zero.brp"],
+        deep + "/zero"
+    )
+
+    if shallow_allocations == deep_allocations:
+        Ok(void)
+    else:
+        Err(
+            "compile allocations depend on directory depth: ${shallow_allocations} in ${shallow}, ${deep_allocations} in ${deep}"
+        )
+
+
+test "qualified flat patterns preserve captures":
+    assert check_program(
+        prints(
+            "match_qualified_flat",
+            "match/qualified_flat",
+            { allocations = 128316 },
+            "42\n7\n1\n0\n",
+            4
+        )
+    )
+
+
+test "basic zero-allocation union matches, captures, bindings and nonzero exit status":
+    assert check_program(exits_with("match_basic", "match/basic", { allocations = 89861 }, 23, 0))
+
+
+-- The 256 arms' one body and one incoming edge each, and the
+-- selection's flat shape, are asserted on the lowered data by
+-- test_lower/test_match_arms.brp; this runs the program they describe.
+test "256 constructor arms compile and select the payload":
+    assert check_program(
+        exits_with("match_many_arms", "match/many_arms", { allocations = 425527 }, 42, 0)
+    )
+
+
+test "constructor spine compiles and selects the payload":
+    assert check_program(
+        exits_with(
+            "match_constructor_spine",
+            "match/constructor_spine",
+            { allocations = 73203 },
+            42,
+            0
+        )
+    )
+
+
+test "straight-line arms run in loops, a closure, a self-tail loop and tasks":
+    assert check_program(
+        prints(
+            "match_straight_line",
+            "match/straight_line",
+            { allocations = 84745 },
+            "8 bcd head-tail\n10 5\n",
+            5
+        )
+    )
+
+
+test "rejected match without arms preserves output":
+    assert rejection(
+        "match_reject_non_exhaustive",
+        CHOOSE + "\t\tEmpty: 0\n",
+        ":7:2: error: non-exhaustive match\nhelp: add an arm for the missing variant: Number(_)\n"
+    )
+
+
+test "rejected unreachable arm preserves output":
+    assert rejection(
+        "match_reject_unreachable",
+        CHOOSE + "\t\tEmpty: 0\n\t\tEmpty: 1\n\t\tNumber(number): number\n",
+        ":9:3: error: match arm is unreachable\nhelp: remove this arm; earlier arms already cover all values it could match\n"
+    )
+
+
+test "rejected arm without a final value preserves output":
+    assert rejection(
+        "match_reject_no_final_value",
+        CHOOSE + "\t\tEmpty:\n\t\t\tunused = 0\n\t\tNumber(number): number\n",
+        ":8:3: error: match arm has no final value\nhelp: finish the arm with a value expression on its own indented line\n"
+    )
+
+
+test "rejected constructor without its payload preserves output":
+    assert rejection(
+        "match_reject_missing_payload",
+        VALUE_HEADER + MISSING_PAYLOAD_BODY,
+        ":9:9: error: constructor field count does not match its declaration\nhelp: expected 1 fields, got 0; pass one expression per declared field\n"
+    )
+
+
+test "rejected impure call in a pure arm expression preserves output":
+    assert rejection(
+        "match_reject_inline_effect",
+        VALUE_HEADER + INLINE_EFFECT_BODY,
+        ":8:10: error: pure functions cannot call impure functions\n" + IMPURE_CALL_HELP
+    )
+
+
+test "rejected impure call in a pure arm block preserves output":
+    assert rejection(
+        "match_reject_block_effect",
+        VALUE_HEADER + BLOCK_EFFECT_BODY,
+        ":9:13: error: pure functions cannot call impure functions\n" + IMPURE_CALL_HELP
+    )
+
+
+test "rejected assignment to an immutable capture preserves output":
+    assert rejection(
+        "match_reject_immutable_capture",
+        VALUE_HEADER + IMMUTABLE_CAPTURE_BODY,
+        ":8:4: error: cannot assign to an immutable binding\nhelp: declare the binding with var to allow reassignment\n"
+    )
+
+
+test "or-patterns, List rest, String bytes, nested fallthrough and managed alternatives":
+    assert check_program(
+        prints("pattern_all", "pattern/all", { allocations = 89589 }, PATTERN_ALL_OUTPUT, 13)
+    )
+
+
+test "32 nested constructors select deep and fallback values":
+    assert check_program(
+        prints(
+            "pattern_moderate_nested",
+            "pattern/moderate_nested",
+            { allocations = 278513 },
+            "42\n7\n0\n",
+            3
+        )
+    )
+
+
+test "value if/else if/else return values, selected-arm effects, String and List aliases":
+    assert check_program(
+        prints("value_if_all", "value_if/all", { allocations = 78583 }, VALUE_IF_ALL_OUTPUT, 14)
+    )
+
+
+test "thirty two nested loops compile at default C limits":
+    assert check_program(
+        prints("source_loops_nesting", "source_loops/nesting", { allocations = 142484 }, "1\n", 1)
+    )
+
+
+test "source for and while loops: sums, break/continue, managed headers, nesting, location and swaps":
+    assert check_program(
+        prints(
+            "source_loops_all",
+            "source_loops/all",
+            { allocations = 111210 },
+            SOURCE_LOOPS_ALL_OUTPUT,
+            84
+        )
+    )
+
+
+test "a loop copies only a variable that code after it reads, and every later read sees its last value":
+    assert check_program(
+        prints(
+            "source_loops_outputs",
+            "source_loops/outputs",
+            { allocations = 164914 },
+            SOURCE_LOOPS_OUTPUTS,
+            578
+        )
+    )
+
+
+test "Result propagation: managed prefixes, 1-to-16 chains, RHS carriers and discard propagation":
+    assert check_program(
+        prints(
+            "result_propagation_all",
+            "result_propagation/all",
+            { allocations = 106806 },
+            RESULT_PROPAGATION_ALL_OUTPUT,
+            15
+        )
+    )
+
+
+test "Option builtins and library functions: parse_int, 32 projections, byte_at and from_codepoint":
+    assert check_program(
+        prints("option_input_all", "option_input/all", { allocations = 89657 }, "\0\n", 3)
+    )
+
+
+test "effects: stdout, order, bytes, impure trait methods, selected arms, aliases, nested UFCS, Void and 64 prints":
+    assert check_program(
+        prints("effects_all", "effects/all", { allocations = 84335 }, EFFECTS_ALL_OUTPUT, 5)
+    )
+
+
+test "argument length bytes ordering and bounds":
+    assert check_program(
+        fixture_program("argument_input", "argument_input/basic", { allocations = 127658 }, [
+            with_arguments(
+                "no user arguments includes executable",
+                [],
+                0,
+                "1\nexecutable present\nmissing\nmissing\nmissing\nmissing\nmissing\nmissing\n",
+                3
+            ),
+            with_arguments(
+                "arguments retain order",
+                ["first", "second"],
+                0,
+                "3\nexecutable present\nfirst\nsecond\nmissing\nmissing\nmissing\nmissing\n",
+                5
+            ),
+            with_arguments(
+                "empty argument is present",
+                ["", "second"],
+                0,
+                "3\nexecutable present\n\nsecond\nmissing\nmissing\nmissing\nmissing\n",
+                5
+            ),
+            with_arguments(
+                "spaces and quotes stay within values",
+                ["two words", "\"quoted\""],
+                0,
+                "3\nexecutable present\ntwo words\n\"quoted\"\nmissing\nmissing\nmissing\nmissing\n",
+                5
+            ),
+            with_arguments(
+                "newline and CR are not stripped or split",
+                ["line\nbreak", "carriage\rreturn"],
+                0,
+                "3\nexecutable present\nline\nbreak\ncarriage\rreturn\nmissing\nmissing\nmissing\nmissing\n",
+                5
+            ),
+            with_arguments(
+                "Unicode stays in its original bytes",
+                ["é🙂", "é"],
+                0,
+                "3\nexecutable present\né🙂\né\nmissing\nmissing\nmissing\nmissing\n",
+                5
+            ),
+            with_arguments(
+                "one argument leaves the second absent",
+                ["first"],
+                0,
+                "2\nexecutable present\nfirst\nmissing\nmissing\nmissing\nmissing\nmissing\n",
+                4
+            ),
+            with_arguments(
+                "many arguments retain length and ordering",
+                ["first", "second"].concat(repeat("extra", 254)),
+                0,
+                "257\nexecutable present\nfirst\nsecond\nmissing\nmissing\nmissing\nmissing\n",
+                259
+            ),
+            with_arguments(
+                "long argument retains all bytes",
+                [repeated("x", 65536)],
+                0,
+                (
+                    "2\nexecutable present\n"
+                    + repeated("x", 65536)
+                    + "\nmissing\nmissing\nmissing\nmissing\nmissing\n"
+                ),
+                4
+            )
+        ])
+    )
+
+
+test "returned List aliases and escaped String ownership":
+    assert check_program(
+        fixture_program(
+            "argument_input_escaped_string",
+            "argument_input/escaped_string",
+            { allocations = 73362 },
+            [
+                with_arguments(
+                    "String remains owned after helper alias and first Option drop",
+                    ["kept é🙂", "unused"],
+                    0,
+                    "kept é🙂\nkept é🙂\n",
+                    4
+                ),
+                with_arguments("empty String survives a second lookup", [""], 0, "\n\n", 3),
+                with_arguments(
+                    "missing String remains absent twice",
+                    [],
+                    1,
+                    "missing\nmissing\n",
+                    2
+                ),
+                with_arguments(
+                    "unused argument ownership stress",
+                    ["kept"].concat(repeat("unused", 255)),
+                    0,
+                    "kept\nkept\n",
+                    258
+                )
+            ]
+        )
+    )
+
+
+test "64 accesses compile within default C depth":
+    assert check_program(
+        fixture_program(
+            "argument_input_access_stress",
+            "argument_input/access_stress",
+            { allocations = 147665 },
+            [
+                with_arguments(
+                    "64 owned successful lookups preserve bytes",
+                    ["é🙂"],
+                    0,
+                    repeated("é🙂\n", 64),
+                    3
+                ),
+                with_arguments(
+                    "64 absent lookups stay absent",
+                    [],
+                    0,
+                    repeated("missing\n", 64),
+                    2
+                )
+            ]
+        )
+    )
+
+
+test "integer addition inputs":
+    assert check_program(
+        fixture_program("calculator_addition", "calculator/addition", { allocations = 131253 }, [
+            with_arguments("two decimal operands", ["20", "22"], 0, "42\n", 5),
+            with_arguments("signed operands and leading zeros", ["+020", "-002"], 0, "18\n", 5),
+            with_arguments("integer negative zero", ["-0", "0"], 0, "0\n", 5),
+            with_arguments(
+                "maximum addition wraps",
+                ["9223372036854775807", "1"],
+                0,
+                "-9223372036854775808\n",
+                5
+            ),
+            with_arguments(
+                "minimum addition wraps",
+                ["-9223372036854775808", "-1"],
+                0,
+                "9223372036854775807\n",
+                5
+            ),
+            with_arguments(
+                "above maximum is rejected",
+                ["9223372036854775808", "0"],
+                1,
+                "invalid integer\n",
+                4
+            ),
+            with_arguments(
+                "below minimum is rejected",
+                ["-9223372036854775809", "0"],
+                1,
+                "invalid integer\n",
+                4
+            ),
+            with_arguments("suffix is rejected", ["1x", "2"], 1, "invalid integer\n", 4),
+            with_arguments("empty operand is invalid", ["", "2"], 1, "invalid integer\n", 4),
+            with_arguments(
+                "first invalid operand wins over missing second",
+                ["invalid"],
+                1,
+                "invalid integer\n",
+                3
+            ),
+            with_arguments("spaces are not stripped", [" 20", "22"], 1, "invalid integer\n", 4),
+            with_arguments("missing operands", [], 1, "missing input\n", 2),
+            with_arguments("missing second operand", ["20"], 1, "missing input\n", 3),
+            with_arguments(
+                "newline inside numeric argument is rejected",
+                ["20", "22\n"],
+                1,
+                "invalid integer\n",
+                4
+            ),
+            with_arguments("extra arguments are ignored", ["20", "22", "99"], 0, "42\n", 6)
+        ])
+    )
+
+
+test "integer operation inputs":
+    assert check_program(
+        fixture_program("calculator_integer", "calculator/integer", { allocations = 146891 }, [
+            with_arguments("multiply", ["multiply", "6", "7"], 0, "42\n", 6),
+            with_arguments("add", ["add", "20", "22"], 0, "42\n", 6),
+            with_arguments("subtract", ["subtract", "6", "7"], 0, "-1\n", 6),
+            with_arguments(
+                "minimum subtraction wraps",
+                ["subtract", "-9223372036854775808", "1"],
+                0,
+                "9223372036854775807\n",
+                6
+            ),
+            with_arguments("division truncates toward zero", ["divide", "-7", "2"], 0, "-3\n", 6),
+            with_arguments("zero divisor returns zero", ["divide", "7", "0"], 0, "0\n", 6),
+            with_arguments(
+                "minimum divided by negative one wraps",
+                ["divide", "-9223372036854775808", "-1"],
+                0,
+                "-9223372036854775808\n",
+                6
+            ),
+            with_arguments(
+                "remainder follows dividend sign",
+                ["remainder", "-7", "2"],
+                0,
+                "-1\n",
+                6
+            ),
+            with_arguments(
+                "minimum remainder negative one is zero",
+                ["remainder", "-9223372036854775808", "-1"],
+                0,
+                "0\n",
+                6
+            ),
+            with_arguments(
+                "zero remainder divisor returns zero",
+                ["remainder", "7", "0"],
+                0,
+                "0\n",
+                6
+            ),
+            with_arguments(
+                "multiplication wraps",
+                ["multiply", "9223372036854775807", "2"],
+                0,
+                "-2\n",
+                6
+            ),
+            with_arguments(
+                "minimum multiplied by negative one wraps",
+                ["multiply", "-9223372036854775808", "-1"],
+                0,
+                "-9223372036854775808\n",
+                6
+            ),
+            with_arguments(
+                "unknown operation before operand validation",
+                ["power"],
+                1,
+                "unknown operation\n",
+                3
+            ),
+            with_arguments(
+                "unknown operation wins over invalid operands",
+                ["power", "invalid", "invalid"],
+                1,
+                "unknown operation\n",
+                5
+            ),
+            with_arguments("empty operation is unknown", [""], 1, "unknown operation\n", 3),
+            with_arguments(
+                "extra arguments are ignored",
+                ["multiply", "6", "7", "invalid"],
+                0,
+                "42\n",
+                7
+            ),
+            with_arguments(
+                "operation words are case sensitive",
+                ["Multiply", "6", "7"],
+                1,
+                "unknown operation\n",
+                5
+            ),
+            with_arguments("missing second operand", ["multiply", "6"], 1, "missing input\n", 4),
+            with_arguments("missing operation", [], 1, "missing input\n", 2),
+            with_arguments("missing first operand", ["multiply"], 1, "missing input\n", 3),
+            with_arguments(
+                "invalid first operand before missing second argument",
+                ["multiply", "invalid"],
+                1,
+                "invalid integer\n",
+                4
+            ),
+            with_arguments(
+                "invalid second operand",
+                ["multiply", "6", "invalid"],
+                1,
+                "invalid integer\n",
+                5
+            ),
+            with_arguments(
+                "CR in operation is not stripped",
+                ["multiply\r", "6", "7"],
+                1,
+                "unknown operation\n",
+                5
+            )
+        ])
+    )
+
+
+test "Float operation inputs":
+    assert check_program(
+        fixture_program("calculator_float", "calculator/float", { allocations = 146892 }, [
+            with_arguments("multiply decimal operands", ["multiply", "6.5", "2"], 0, "13\n", 6),
+            with_arguments(
+                "addition needs seventeen digit precision",
+                ["add", "0.1", "0.2"],
+                0,
+                "0.30000000000000004\n",
+                6
+            ),
+            with_arguments("subtract", ["subtract", "1", "2"], 0, "-1\n", 6),
+            with_arguments(
+                "sign exponent and leading zeros",
+                ["add", "+001.25e1", "-0.5"],
+                0,
+                "12\n",
+                6
+            ),
+            with_arguments("negative zero is preserved", ["multiply", "-0", "2"], 0, "-0\n", 6),
+            with_arguments(
+                "negative zero divisor returns positive zero",
+                ["divide", "1", "-0"],
+                0,
+                "0\n",
+                6
+            ),
+            with_arguments(
+                "remainder truncates toward zero",
+                ["remainder", "-7", "2"],
+                0,
+                "-1\n",
+                6
+            ),
+            with_arguments(
+                "arithmetic overflow formats infinity",
+                ["multiply", "1e308", "1e308"],
+                0,
+                "inf\n",
+                6
+            ),
+            with_arguments(
+                "minimum subnormal round trips",
+                ["multiply", "5e-324", "1"],
+                0,
+                "4.94066e-324\n",
+                6
+            ),
+            with_arguments(
+                "underflow retains negative zero",
+                ["multiply", "-1e-9999", "1"],
+                0,
+                "-0\n",
+                6
+            ),
+            with_arguments(
+                "parse overflow is rejected",
+                ["multiply", "1e309", "1"],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments(
+                "NaN input is rejected",
+                ["multiply", "nan", "1"],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments(
+                "infinity input is rejected",
+                ["multiply", "inf", "1"],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments(
+                "CR is preserved and rejected",
+                ["multiply", "6.5\r", "2"],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments("missing second operand", ["multiply", "6.5"], 1, "missing input\n", 4),
+            with_arguments("missing operation", [], 1, "missing input\n", 2),
+            with_arguments(
+                "unknown operation wins over missing operands",
+                ["power"],
+                1,
+                "unknown operation\n",
+                3
+            ),
+            with_arguments(
+                "operation newline is not split",
+                ["multiply\n6.5\n2"],
+                1,
+                "unknown operation\n",
+                3
+            ),
+            with_arguments("missing first operand", ["multiply"], 1, "missing input\n", 3),
+            with_arguments(
+                "invalid first operand before missing second argument",
+                ["multiply", "invalid"],
+                1,
+                "invalid float\n",
+                4
+            ),
+            with_arguments(
+                "empty second operand",
+                ["multiply", "6.5", ""],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments(
+                "newline inside numeric argument is rejected",
+                ["multiply", "6.5", "2\n"],
+                1,
+                "invalid float\n",
+                5
+            ),
+            with_arguments(
+                "extra arguments are ignored",
+                ["multiply", "6.5", "2", "99"],
+                0,
+                "13\n",
+                7
+            )
+        ])
+    )
+
+
+test "Float literals arithmetic, exceptional output, and 64 consecutive literal calls":
+    assert check_program(
+        prints(
+            "calculator_float_literals_and_stress",
+            "calculator/float_literals_and_stress",
+            { allocations = 94156 },
+            (
+                "13\n0.30000000000000004\n-0\ninf\n-inf\nnan\n0\n0\n4.94066e-324\n1.7976931348623157e+308\n2.2250738585072014e-308\n"
+                + repeated("0.30000000000000004\n", 64)
+            ),
+            75
+        )
+    )
+
+
+test "impure Int without arguments":
+    assert check_program(
+        fixture_program("main_int_nullary", "main/int_nullary", { allocations = 119475 }, [
+            with_arguments("no user arguments", [], 7, "", 0),
+            with_arguments("two user arguments", ["first", "second"], 7, "", 0)
+        ])
+    )
+
+
+test "pure Int without arguments":
+    assert check_program(
+        fixture_program(
+            "main_pure_int_nullary",
+            "main/pure_int_nullary",
+            { allocations = 119475 },
+            [
+                with_arguments("no user arguments", [], 7, "", 0),
+                with_arguments("two user arguments", ["first", "second"], 7, "", 0)
+            ]
+        )
+    )
+
+
+test "impure Int with arguments":
+    assert check_program(
+        fixture_program("main_int_arguments", "main/int_arguments", { allocations = 120205 }, [
+            with_arguments("no user arguments", [], 1, "", 2),
+            with_arguments("two user arguments", ["first", "second"], 3, "", 4)
+        ])
+    )
+
+
+test "pure Int with arguments":
+    assert check_program(
+        fixture_program(
+            "main_pure_int_arguments",
+            "main/pure_int_arguments",
+            { allocations = 120206 },
+            [
+                with_arguments("no user arguments", [], 1, "", 2),
+                with_arguments("two user arguments", ["first", "second"], 3, "", 4)
+            ]
+        )
+    )
+
+
+test "pure Void with generic calls and discarded String":
+    assert check_program(
+        fixture_program(
+            "main_pure_void_nullary",
+            "main/pure_void_nullary",
+            { allocations = 121059 },
+            [
+                with_arguments("no user arguments", [], 0, "", 0),
+                with_arguments("two user arguments", ["first", "second"], 0, "", 0)
+            ]
+        )
+    )
+
+
+test "pure Void discards borrowed arguments":
+    assert check_program(
+        fixture_program(
+            "main_pure_implicit_void_arguments",
+            "main/pure_implicit_void_arguments",
+            { allocations = 119808 },
+            [
+                with_arguments("no user arguments", [], 0, "", 2),
+                with_arguments("two user arguments", ["first", "second"], 0, "", 4)
+            ]
+        )
+    )
+
+
+test "Void evaluates then discards an Int result":
+    assert check_program(
+        fixture_program("main_void_nullary", "main/void_nullary", { allocations = 120905 }, [
+            with_arguments("no user arguments", [], 0, "number\n", 0),
+            with_arguments("two user arguments", ["first", "second"], 0, "number\n", 0)
+        ])
+    )
+
+
+test "Void discards an owned String":
+    assert check_program(
+        fixture_program(
+            "main_implicit_void_nullary",
+            "main/implicit_void_nullary",
+            { allocations = 121169 },
+            [
+                with_arguments("no user arguments", [], 0, "owned\n", 1),
+                with_arguments("two user arguments", ["first", "second"], 0, "owned\n", 1)
+            ]
+        )
+    )
+
+
+test "Void discards an owned argument List":
+    assert check_program(
+        fixture_program("main_void_arguments", "main/void_arguments", { allocations = 122063 }, [
+            with_arguments("no user arguments", [], 0, "1\n", 3),
+            with_arguments("two user arguments", ["first", "second"], 0, "3\n", 5)
+        ])
+    )
+
+
+test "Void discards heterogeneous match results":
+    assert check_program(
+        fixture_program(
+            "main_implicit_void_arguments",
+            "main/implicit_void_arguments",
+            { allocations = 123187 },
+            [
+                with_arguments("no user arguments", [], 0, "", 2),
+                with_arguments("two user arguments", ["first", "second"], 0, "first\n", 5)
+            ]
+        )
+    )
+
+
+test "a pure and an impure test":
+    assert check_program(
+        suite_program(
+            "test_entry_passing",
+            "test_entry/passing.test",
+            [],
+            { allocations = 194260 },
+            once(0, PASSING_TESTS_OUTPUT + "2 passed, 0 failed\n", 13).append(
+                -- Only `blorp test`'s first word asks for a report and a limit.
+                with_arguments(
+                    "stray arguments",
+                    ["stray", "5", "verbose"],
+                    0,
+                    PASSING_TESTS_OUTPUT + "2 passed, 0 failed\n",
+                    16
+                )
+            )
+        )
+    )
+
+
+test "failed tests preserve order and continued execution":
+    assert check_program(
+        suite_program(
+            "test_entry_failing",
+            "test_entry/failing.test",
+            [],
+            { allocations = 196570 },
+            once(1, FAILING_TESTS_OUTPUT + "1 passed, 2 failed\n", 26)
+        )
+    )
+
+
+test "compile allocations do not depend on the checkout's depth":
+    assert checked_with_compiler(verify_compile_depth_independence)
+
+
+test "grouped test files run in order and a failed test fails the program":
+    assert check_program(
+        suite_program(
+            "grouped_suites",
+            "test_entry/passing.test",
+            ["test_entry/failing.test"],
+            { allocations = 201092 },
+            once(1, PASSING_TESTS_OUTPUT + FAILING_TESTS_OUTPUT + "3 passed, 2 failed\n", 33)
+        )
+    )
+
+
+test "rejected compilation creates no output and preserves an existing one":
+    assert checked_with_compiler(rejected_fixture)
+
+
+test "a compile whose output path is a directory fails with 'is a directory'":
+    assert checked_with_compiler(directory_output_fixture)
+
+
+test "an import of a missing module fails with its resolved path and 'no such file'":
+    assert checked_with_compiler(missing_module_fixture)

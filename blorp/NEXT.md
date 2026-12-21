@@ -248,6 +248,10 @@ done.
     test files, 13b, converting Blorp's own suites to test files, 13c, letting
     only tests `mock`, and 13d, removing `TESTS` suites, are done. What remains is
     in the plan's Later list.
+  - **In progress:** moving the remaining `TestSuite` suites (e2e, CLI, C-runtime
+    probe and TSan) to test files, then deleting the legacy runner:
+    [`E2E_TEST_MIGRATION_PLAN.md`](E2E_TEST_MIGRATION_PLAN.md). Landings 1 to 3
+    and 4b are done.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses
