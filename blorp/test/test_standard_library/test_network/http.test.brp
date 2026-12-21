@@ -3820,3 +3820,115 @@ pure test "a status below 200 does not exist, so success is only the 200s":
                 "200 OK"
             )
         )
+
+
+pure test "origin-form target validation runs before host checks and normalizes escapes once":
+    assert (
+        unmet([
+            ("GET /a#b HTTP/1.1\r\n\r\n", InvalidTarget),
+            ("GET /a%2g HTTP/1.1\r\nHost: a/b\r\n\r\n", InvalidTarget),
+            ("GET /a%2 HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET /%2?a=1 HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET / HTTP/1.1\r\nHost: :80\r\n\r\n", InvalidHost),
+            ("GET /00 HTTP/1.1\r\nHost: a%2\r\n\r\n", InvalidHost)
+        ])
+        == ""
+    )
+
+    origin_outcome = head_of(
+        "GET /a?b=c&d=%2f HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
+        DEFAULT_LIMITS
+    )
+
+    match origin_outcome:
+        Complete(head, _): assert "${head.target}" == "http://[::1]:8080/a?b=c&d=%2F"
+        _: assert False, "expected complete head, not ${debug.to_string(origin_outcome)}"
+
+    repeated_query = head_of("GET /a?b?c HTTP/1.1\r\nHost: h\r\n\r\n", DEFAULT_LIMITS)
+
+    match repeated_query:
+        Complete(head, _): assert "${head.target}" == "http://h/a?b?c"
+        _: assert False, "expected complete query head, not ${debug.to_string(repeated_query)}"
+
+    asterisk_outcome = head_of("OPTIONS * HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", DEFAULT_LIMITS)
+
+    match asterisk_outcome:
+        Complete(head, _):
+            assert "${head.target}" == "http://[::1]:8080"
+            assert head.is_server_wide()
+        _:
+            assert False, "expected complete asterisk head, not ${debug.to_string(asterisk_outcome)}"
+
+
+pure test "repeated Connection lines combine close and keep-alive across case and order":
+    assert head_shown(get("Connection: keep-alive\r\nConnection: close\r\n")).contains(
+        "persistent=False"
+    )
+
+    assert head_shown(get("Connection: CLOSE\r\nConnection: keep-alive\r\n")).contains(
+        "persistent=False"
+    )
+
+    assert head_shown(get("Connection: Keep-Alive\r\nConnection: upgrade\r\n")).contains(
+        "persistent=True"
+    )
+
+    assert head_shown(get_1_0("Connection: upgrade\r\nConnection: KEEP-ALIVE\r\n")).contains(
+        "persistent=True"
+    )
+
+    assert head_shown(get_1_0("Connection: keep-alive\r\nConnection: Close\r\n")).contains(
+        "persistent=False"
+    )
+
+    assert head_shown(get_1_0("Connection: close\r\nConnection: keep-alive\r\n")).contains(
+        "persistent=False"
+    )
+
+
+pure test "mixed ASCII and obs-text response and request fields write exact bytes":
+    obs_byte = from_list([233])
+
+    request = (
+        "GET / HTTP/1.1\r\nHost: h\r\nX-Before: a\r\nX-Obs: caf".to_bytes()
+        + obs_byte
+        + "\r\nX-After: b\r\n\r\n".to_bytes()
+    )
+
+    expected_response = (
+        "HTTP/1.1 200 OK\r\nhost: h\r\nx-before: a\r\nx-obs: caf".to_bytes()
+        + obs_byte
+        + "\r\nx-after: b\r\ncontent-length: 0\r\n\r\n".to_bytes()
+    )
+
+    match exchange_of(request, True, False):
+        Some(exchange):
+            response: Response = {
+                status = OK,
+                fields = exchange.head.fields,
+                body = "".to_bytes()
+            }
+
+            assert (
+                response
+                    .write_response(exchange, None)
+                    .on_the_wire()
+                == expected_response
+            )
+
+            expected_request = (
+                "GET / HTTP/1.1\r\nhost: h\r\nuser-agent: blorp\r\nx-before: a\r\nx-obs: caf".to_bytes()
+                + obs_byte
+                + "\r\nx-after: b\r\nconnection: close\r\n\r\n".to_bytes()
+            )
+
+            match "http://h/".to_url():
+                Ok(parsed):
+                    assert (
+                        write_request(GET, parsed, exchange.head.fields, "".to_bytes())
+                        == Some(expected_request)
+                    )
+                Err(_):
+                    assert False, "expected valid URL"
+        None:
+            assert False, "expected a parsed exchange"

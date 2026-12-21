@@ -224,43 +224,57 @@ TCP_CONNECT_RUNTIME: String =
 -- Up to 64 KiB of what the peer sent, or why there is none, within the
 -- timeout. The reply is at least one byte; with none, the error is why: a
 -- failure's code, or a receive's (TCP_HELPERS_RUNTIME), which network/tcp.brp
--- mirrors. Every read is on the caller's thread and never waits: a look takes
--- what the socket holds, as many bytes as FIONREAD says, into a reply
--- allocated only for bytes that arrived, and a one-byte peek tells an empty
--- socket from its end or its error. Only an empty look waits, with no buffer
--- held, until the socket is readable, the deadline passes, or a cancel comes;
--- then it looks once more. So bytes the socket holds come before Cancelled and
--- NothingYet, and a cancel is never the end of input.
+-- mirrors. Every read is on the caller's thread and never waits: a look tries
+-- one nonblocking recv into a small stack buffer, so empty, EOF, reset and
+-- typical small messages each take one syscall and hold no heap buffer while
+-- waiting. Only when the stack buffer fills completely does it check FIONREAD
+-- to drain up to 64 KiB into the same reply allocation. Only an empty look
+-- waits, with no buffer held, until the socket is readable, the deadline
+-- passes, or a cancel comes; then it looks once more. So bytes the socket holds
+-- come before Cancelled and NothingYet, and a cancel is never the end of input.
 pure func tcp_receive_runtime(byte_list_type: String) -> String:
-    |/* The most bytes one receive returns, as files' read_chunk reads. */
-    |enum {BLORP_TCP_RECEIVE_MOST=1<<16};
+    |/* The most bytes one receive returns, as files' read_chunk reads, and the
+    |   one-page stack buffer tried directly before consulting FIONREAD. */
+    |enum {BLORP_TCP_RECEIVE_MOST=1<<16,BLORP_TCP_STACK_BUFFER=1<<12};
+    |_Static_assert(BLORP_TCP_STACK_BUFFER<=BLORP_TCP_RECEIVE_MOST,"stack buffer exceeds receive cap");
     |enum blorp_tcp_look {BLORP_TCP_LOOK_BYTES,BLORP_TCP_LOOK_END,BLORP_TCP_LOOK_EMPTY,BLORP_TCP_LOOK_FAILED};
-    |static enum blorp_tcp_look blorp_tcp_look(int descriptor,${byte_list_type} *reply,int64_t *error){
-    |for(;;){
-    |int held=0;
-    |if(ioctl(descriptor,FIONREAD,&held)!=0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
-    |if(held>0){
-    |const size_t count=held<BLORP_TCP_RECEIVE_MOST?(size_t)held:BLORP_TCP_RECEIVE_MOST;
-    |${list_root_allocation(byte_list_type, "result", "count")}
+    |/* Out of line so the stack buffer leaves the fiber's frame before wait() parks. */
+    |static BLORP_NOINLINE enum blorp_tcp_look blorp_tcp_look(int descriptor,${byte_list_type} *reply,int64_t *error){
+    |uint8_t stack[BLORP_TCP_STACK_BUFFER];
     |ssize_t received;
-    |do received=recv(descriptor,result->values,count,0); while(received<0&&errno==EINTR);
+    |do received=recv(descriptor,stack,sizeof stack,0); while(received<0&&errno==EINTR);
     |if(received>0){
-    |result->length=(int64_t)received;
+    |const size_t got=(size_t)received;
+    |size_t extra=0;
+    |if(got==sizeof stack){
+    |int held=0;
+    |if(ioctl(descriptor,FIONREAD,&held)==0&&held>0){
+    |const size_t room=BLORP_TCP_RECEIVE_MOST-got;
+    |extra=(size_t)held<room?(size_t)held:room;
+    |}
+    |}
+    |const size_t total=got+extra;
+    |${list_root_allocation(byte_list_type, "result", "total")}
+    |memcpy(result->values,stack,got);
+    |result->length=(int64_t)got;
+    |if(extra>0){
+    |ssize_t more;
+    |do more=recv(descriptor,result->values+got,extra,0); while(more<0&&errno==EINTR);
+    |if(more>0)result->length+=(int64_t)more;
+    |else if(more<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK){
+    |const int number=errno;
+    |blorp_memory_release(result);
+    |*error=blorp_tcp_error(number,BLORP_TCP_CONNECTION_KINDS);
+    |return BLORP_TCP_LOOK_FAILED;
+    |}
+    |}
     |*reply=result;
     |return BLORP_TCP_LOOK_BYTES;
     |}
-    |const int number=errno;
-    |blorp_memory_release(result);
-    |if(received<0&&number!=EAGAIN&&number!=EWOULDBLOCK){*error=blorp_tcp_error(number,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
-    |continue;
-    |}
-    |uint8_t byte;
-    |ssize_t peeked;
-    |do peeked=recv(descriptor,&byte,1,MSG_PEEK); while(peeked<0&&errno==EINTR);
-    |if(peeked==0)return BLORP_TCP_LOOK_END;
-    |if(peeked<0&&(errno==EAGAIN||errno==EWOULDBLOCK))return BLORP_TCP_LOOK_EMPTY;
-    |if(peeked<0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
-    |}   /* a byte arrived after FIONREAD looked: look again */
+    |if(received==0)return BLORP_TCP_LOOK_END;
+    |if(errno==EAGAIN||errno==EWOULDBLOCK)return BLORP_TCP_LOOK_EMPTY;
+    |*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);
+    |return BLORP_TCP_LOOK_FAILED;
     |}
     |/* How receive waits for its socket once a look found it empty: in place below, and on a fiber as a job of its own
     |   (tcp_receive_call_runtime in native_jobs.brp). 1, with the readiness; or 0, with the error, when the wait could

@@ -20,6 +20,7 @@ import:
         receive_until_read,
         unread_from
     network/http:
+        Framing(NoBody),
         Limits,
         DEFAULT_LIMITS,
         ReadOutcome(Complete, Incomplete, Rejected),
@@ -208,6 +209,9 @@ private func receive_first(connection: Connection, timeout: Duration) -> Option[
         Err(_): None
 
 
+private EMPTY_BYTES: Bytes = from_list([])
+
+
 private func serve_head(
     connection: Connection,
     settings: ServerSettings,
@@ -216,31 +220,37 @@ private func serve_head(
     start: Int,
     deadline: Duration
 ) -> Next:
-    head_step = pure func(
-        bytes: Bytes,
-        head_start: Int,
-        previous: Int
-    ) -> ReadOutcome[RequestHead, Rejection]:
-        read_request_head(bytes, head_start, previous, False, settings.limits)
-
-    more = func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
-        connection,
-        left
-    )
-
-    match receive_until_read(more, void, received, start, deadline, head_step):
-        Ok((_, Read(head, buffer, after))):
-            serve_body(connection, settings, answer, head, buffer, after, deadline)
-        Ok((_, Refused(rejection))):
+    match read_request_head(received, start, start, False, settings.limits):
+        Complete(head, used):
+            serve_body(connection, settings, answer, head, received, start + used, deadline)
+        Rejected(rejection):
             refuse(connection, settings, rejection)
-        Ok((_, DeadlinePassed)):
-            Close
-        Ok((_, CutOff(_))):
-            Close
-        Ok((_, Reading.Cancelled)):
-            Close
-        Err(_):
-            Close
+        Incomplete:
+            head_step = pure func(
+                bytes: Bytes,
+                head_start: Int,
+                previous: Int
+            ) -> ReadOutcome[RequestHead, Rejection]:
+                read_request_head(bytes, head_start, previous, False, settings.limits)
+
+            more = func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
+                connection,
+                left
+            )
+
+            match receive_until_read(more, void, received, start, deadline, head_step):
+                Ok((_, Read(head, buffer, after))):
+                    serve_body(connection, settings, answer, head, buffer, after, deadline)
+                Ok((_, Refused(rejection))):
+                    refuse(connection, settings, rejection)
+                Ok((_, DeadlinePassed)):
+                    Close
+                Ok((_, CutOff(_))):
+                    Close
+                Ok((_, Reading.Cancelled)):
+                    Close
+                Err(_):
+                    Close
 
 
 -- `Expect: 100-continue`: a `Length` over `body_bytes` was already refused with a
@@ -254,39 +264,43 @@ private func serve_body(
     start: Int,
     deadline: Duration
 ) -> Next:
-    interim_sent = if head.expects_continue:
-        send(connection, CONTINUE_RESPONSE, settings.send_timeout).is_ok()
-    else:
-        True
+    match head.framing:
+        NoBody:
+            respond(connection, settings, answer, head, EMPTY_BYTES, received, start)
+        _:
+            interim_sent = if head.expects_continue:
+                send(connection, CONTINUE_RESPONSE, settings.send_timeout).is_ok()
+            else:
+                True
 
-    if interim_sent.not():
-        Close
-    else:
-        match read_body(
-            func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
-                connection,
-                left
-            ),
-            void,
-            head.framing,
-            received,
-            start,
-            deadline,
-            settings.limits,
-            Rejection.InvalidMessage
-        ):
-            Ok((_, Read(body, buffer, after))):
-                respond(connection, settings, answer, head, body, buffer, after)
-            Ok((_, Refused(rejection))):
-                refuse(connection, settings, rejection)
-            Ok((_, DeadlinePassed)):
+            if interim_sent.not():
                 Close
-            Ok((_, CutOff(_))):
-                Close
-            Ok((_, Reading.Cancelled)):
-                Close
-            Err(_):
-                Close
+            else:
+                match read_body(
+                    func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
+                        connection,
+                        left
+                    ),
+                    void,
+                    head.framing,
+                    received,
+                    start,
+                    deadline,
+                    settings.limits,
+                    Rejection.InvalidMessage
+                ):
+                    Ok((_, Read(body, buffer, after))):
+                        respond(connection, settings, answer, head, body, buffer, after)
+                    Ok((_, Refused(rejection))):
+                        refuse(connection, settings, rejection)
+                    Ok((_, DeadlinePassed)):
+                        Close
+                    Ok((_, CutOff(_))):
+                        Close
+                    Ok((_, Reading.Cancelled)):
+                        Close
+                    Err(_):
+                        Close
 
 
 -- Answers a refused request, dated by the wall clock, tells the program, and closes.

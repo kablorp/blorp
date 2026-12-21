@@ -809,8 +809,8 @@ layout follows the unions' declaration order.
 `String` implements `Orderable` by lexicographic unsigned UTF-8 byte order
 (Unicode scalar order). `string.is_empty`, `is_blank`, `starts_with`,
 `ends_with`, `contains`, `count`, `strip_prefix`, `strip_suffix`, `split`,
-`split_once`, `trim`, `trim_start`, `trim_end`, `replace`, `lines`, `codepoints`
-and `is_ascii` are ordinary pure helpers:
+`split_once`, `trim`, `trim_start`, `trim_end`, `replace`, `lines`, `codepoints`,
+`to_ascii_lowercase` and `is_ascii` are ordinary pure helpers:
 
 | Function | Contract |
 | --- | --- |
@@ -828,6 +828,7 @@ and `is_ascii` are ordinary pure helpers:
 | `replace(text, needle, replacement) -> String` | Replace every leftmost non-overlapping `needle` without re-scanning `replacement`; unchanged when `needle` is empty or absent. |
 | `lines(text) -> List[String]` | Split at each LF, dropping an immediately preceding CR; trailing line without LF kept; empty text gives `[]`. |
 | `codepoints(text) -> List[Int]` | The scalar value of every code point, in order, in one pass. |
+| `to_ascii_lowercase(text) -> String` | Lowercases ASCII `A`–`Z`, leaving every other byte unchanged; returns `text` directly when none appear. |
 | `is_ascii(text) -> Bool` | True when every code point is one byte, so `slice` and `codepoint_at` are O(1). |
 
 `length` counts code points and `byte_length` UTF-8 bytes; both are stored, so

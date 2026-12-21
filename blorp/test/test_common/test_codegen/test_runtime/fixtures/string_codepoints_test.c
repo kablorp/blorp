@@ -130,6 +130,9 @@ static void assert_byte_slice(const struct blorp_string *source, int64_t start, 
         assert(result == NULL);
         return;
     }
+    assert(result != source);
+    assert(atomic_load(&result->references) == 1);
+    assert(atomic_load(&source->references) == 1);
     assert_text(result, bytes, length, code_points);
     blorp_string_release(result);
 }
@@ -137,8 +140,15 @@ static void assert_byte_slice(const struct blorp_string *source, int64_t start, 
 static void byte_slice(void) {
     struct blorp_string *ascii = text("abc", 3);
     assert_byte_slice(ascii, 0, 2, 1, "ab", 2, 2);
+    assert_byte_slice(ascii, 0, 3, 1, "abc", 3, 3);
+    assert_byte_slice(ascii, 1, 1, 1, "", 0, 0);
     assert_byte_slice(ascii, 1, 4, 0, NULL, 0, 0);
     blorp_string_release(ascii);
+
+    struct blorp_string *ascii_nul = text("a\0b", 3);
+    assert_byte_slice(ascii_nul, 0, 3, 1, "a\0b", 3, 3);
+    assert_byte_slice(ascii_nul, 1, 3, 1, "\0b", 2, 2);
+    blorp_string_release(ascii_nul);
 
     struct blorp_string *source = text(mixed, MIXED_BYTES);
     assert_byte_slice(source, 1, 3, 1, "\xc3\xa9", 2, 1);
@@ -216,6 +226,43 @@ static void word_count(void) {
     }
 }
 
+/* Validate-and-count helper used by blorp_utf8_is_valid and blorp_bytes_to_text:
+ * checks 0..4-byte scalars with NUL, and rejects overlong, surrogate, >U+10FFFF
+ * and truncated sequences without writing *code_points. */
+static void utf8_validate_count(void) {
+    const int64_t sentinel = -99;
+    int64_t count = sentinel;
+
+    assert(blorp_utf8_validate_count("", 0, &count) == 1 && count == 0);
+    assert(blorp_utf8_validate_count("abc", 3, &count) == 1 && count == 3);
+    assert(blorp_utf8_validate_count("a\0b", 3, &count) == 1 && count == 3);
+    assert(blorp_utf8_validate_count(mixed, MIXED_BYTES, &count) == 1 && count == MIXED_CODE_POINTS);
+    assert(blorp_utf8_validate_count("\xe2\x82\xac\0\xc3\xa9", 6, &count) == 1 && count == 3);
+    assert(blorp_utf8_validate_count("\xf4\x8f\xbf\xbf", 4, &count) == 1 && count == 1);
+
+    /* Invalid sequences leave count untouched. */
+    static const struct {
+        const char *bytes;
+        size_t length;
+    } invalid[] = {
+        {"\x80", 1},               /* stray continuation */
+        {"\xc0\xaf", 2},           /* overlong 2-byte */
+        {"\xe0\x9f\x80", 3},       /* overlong 3-byte */
+        {"\xed\xa0\x80", 3},       /* UTF-16 surrogate U+D800 */
+        {"\xf0\x8f\xbf\xbf", 4},   /* overlong 4-byte */
+        {"\xf4\x90\x80\x80", 4},   /* above U+10FFFF */
+        {"\xc3", 1},               /* truncated 2-byte */
+        {"\xe2\x82", 2},           /* truncated 3-byte */
+        {"\xf0\x9f\x98", 3}        /* truncated 4-byte */
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        count = sentinel;
+        assert(blorp_utf8_validate_count(invalid[i].bytes, invalid[i].length, &count) == 0);
+        assert(count == sentinel);
+        assert(blorp_utf8_is_valid(invalid[i].bytes, invalid[i].length) == 0);
+    }
+}
+
 /* S9: a String whose count disagrees with its bytes aborts at its release
  * with the named fault, as a writer that forgot its count would. */
 static void wrong_count_faults(void) {
@@ -233,6 +280,7 @@ int main(int argc, char **argv) {
     else if (strcmp(name, "codepoint_slice") == 0) codepoint_slice();
     else if (strcmp(name, "byte_slice") == 0) byte_slice();
     else if (strcmp(name, "word_count") == 0) word_count();
+    else if (strcmp(name, "utf8_validate_count") == 0) utf8_validate_count();
     else if (strcmp(name, "wrong_count_faults") == 0) wrong_count_faults();
     else {
         fprintf(stderr, "unknown String code point test: %s\n", name);

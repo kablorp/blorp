@@ -179,11 +179,8 @@ private DIGIT_ZERO: UInt8 = 48
 private DIGIT_NINE: UInt8 = 57
 private UPPER_A: UInt8 = 65
 private UPPER_F: UInt8 = 70
-private UPPER_Z: UInt8 = 90
 private LOWER_A: UInt8 = 97
 private LOWER_F: UInt8 = 102
--- Lowercase `a` is 32 above `A`.
-private CASE_OFFSET: UInt8 = 32
 -- A letter digit's value is its distance from `a` or `A`, plus ten.
 private FIRST_LETTER_VALUE: UInt8 = 10
 private HEX_BASE: UInt8 = 16
@@ -231,6 +228,8 @@ private COMPONENT_ENCODINGS: List[String] = encodings(UNRESERVED, False)
 private FORM_ENCODINGS: List[String] = encodings(FORM_KEPT, True)
 
 private AUTHORITY_END: List[UInt8] = [SLASH, QUESTION, HASH]
+private SCHEME_END: List[UInt8] = [COLON, SLASH, QUESTION, HASH]
+private PATH_END: List[UInt8] = [QUESTION, HASH]
 
 
 private pure func membership(characters: String) -> List[Bool]:
@@ -301,9 +300,27 @@ private pure func allows(table: List[Bool], byte: UInt8) -> Bool:
 -- The text from byte `start` up to `end`. Callers pass offsets at ASCII bytes or
 -- at the ends, which are always on a character boundary, so `get_or` keeps it.
 private pure func piece(text: String, start: Int, end: Int) -> String:
-    text
-        .byte_slice(start, end)
-        .get_or("")
+    if start == end:
+        ""
+    else if (start == 0).and(end == text.byte_length()):
+        text
+    else:
+        text
+            .byte_slice(start, end)
+            .get_or("")
+
+
+-- The byte offset of the first `stop` from `start`, or `end` if none.
+private pure func first_byte(text: String, start: Int, end: Int, stop: UInt8) -> Int:
+    var position = start
+
+    while position < end:
+        if text.byte_value(position) == stop:
+            break
+
+        position = position + 1
+
+    position
 
 
 -- The byte offset of the first byte in `stops` from `start`, or `end` if none.
@@ -368,25 +385,6 @@ private pure func escape_digits_at(text: String, offset: Int) -> Option[UInt8]:
     Some(high * HEX_BASE + low)
 
 
-private pure func lower_byte(byte: UInt8) -> UInt8:
-    if (byte >= UPPER_A).and(byte <= UPPER_Z):
-        byte + CASE_OFFSET
-    else:
-        byte
-
-
--- `text` must be ASCII, as every caller's is once validated; the bytes then
--- stay valid UTF-8, so `get_or` keeps the result.
-private pure func ascii_lowercase(text: String) -> String:
-    text
-        .to_bytes()
-        .to_list()
-        .map(lower_byte)
-        .from_list()
-        .to_text()
-        .get_or(text)
-
-
 -- Validates the bytes from `start` up to `end` as `allowed` characters and escapes,
 -- and returns them with each escape's digits in uppercase, and the rest in
 -- lowercase when `lower_case`. Offsets are bytes, which equal code points up to
@@ -432,19 +430,19 @@ private pure func component(
         Some(error):
             Err(error)
         None:
-            Ok(
-                (
-                    written
-                    + text
-                        .piece(copied, end)
-                        .lowercased_if(lower_case)
-                )
-            )
+            tail = text
+                .piece(copied, end)
+                .lowercased_if(lower_case)
+
+            if copied == start:
+                Ok(tail)
+            else:
+                Ok(written + tail)
 
 
 private pure func lowercased_if(text: String, lower_case: Bool) -> String:
     if lower_case:
-        ascii_lowercase(text)
+        text.to_ascii_lowercase()
     else:
         text
 
@@ -460,7 +458,7 @@ private union Prefix:
 -- Where the scheme ends: the first `:`, `/`, `?` or `#`, and a `:` ends one.
 private pure func scheme_split(text: String) -> Result[Prefix, UrlError]:
     size = text.byte_length()
-    colon = text.first_of(0, size, [COLON, SLASH, QUESTION, HASH])
+    colon = text.first_of(0, size, SCHEME_END)
 
     if text.byte_is(colon, COLON):
         var failure: Option[UrlError] = None
@@ -486,7 +484,14 @@ private pure func scheme_split(text: String) -> Result[Prefix, UrlError]:
                 if colon == 0:
                     Err(InvalidScheme(0))
                 else:
-                    Ok(Scheme(ascii_lowercase(text.piece(0, colon)), colon + 1))
+                    Ok(
+                        Scheme(
+                            text
+                                .piece(0, colon)
+                                .to_ascii_lowercase(),
+                            colon + 1
+                        )
+                    )
     else:
         Ok(Relative)
 
@@ -622,7 +627,7 @@ private pure func is_ip_future(inside: String) -> Bool:
 -- Returns it as it is written, and the offset where it ends.
 private pure func host_in(text: String, start: Int, end: Int) -> Result[(String, Int), UrlError]:
     if text.byte_is(start, LEFT_BRACKET):
-        close = text.first_of(start, end, [RIGHT_BRACKET])
+        close = text.first_byte(start, end, RIGHT_BRACKET)
         inside = text.piece(start + 1, close)
 
         if (close == end).or(
@@ -638,9 +643,9 @@ private pure func host_in(text: String, start: Int, end: Int) -> Result[(String,
         ):
             Err(InvalidCharacter(close + 1))
         else:
-            Ok(("[${ascii_lowercase(inside)}]", close + 1))
+            Ok(("[${inside.to_ascii_lowercase()}]", close + 1))
     else:
-        host_end = text.first_of(start, end, [COLON])
+        host_end = text.first_byte(start, end, COLON)
 
         text
             .component(start, host_end, REG_NAME, True)
@@ -666,7 +671,7 @@ private pure func optional_component(
 
 -- `[user_info "@"] host [":" port]`, from `start` up to `end`.
 private pure func authority_in(text: String, start: Int, end: Int) -> Result[Authority, UrlError]:
-    at = text.first_of(start, end, [AT])
+    at = text.first_byte(start, end, AT)
     has_user_info = at < end
     user_info ?= text.optional_component(has_user_info, start, at, USER_INFO)
 
@@ -706,8 +711,8 @@ private pure func parts_in(text: String, start: Int) -> Result[Parts, UrlError]:
     else:
         Ok(None)
 
-    path_end = text.first_of(authority_end, size, [QUESTION, HASH])
-    query_end = text.first_of(path_end, size, [HASH])
+    path_end = text.first_of(authority_end, size, PATH_END)
+    query_end = text.first_byte(path_end, size, HASH)
     path ?= text.component(authority_end, path_end, PATH, False)
 
     query ?= text.optional_component(

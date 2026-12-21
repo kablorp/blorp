@@ -426,10 +426,15 @@ private SPACE: UInt8 = 32
 private TAB: UInt8 = 9
 private CR: UInt8 = 13
 private LF: UInt8 = 10
+private HASH: UInt8 = 35
+private PERCENT: UInt8 = 37
 private PERIOD: UInt8 = 46
+private SLASH: UInt8 = 47
 private COLON: UInt8 = 58
 private SEMICOLON: UInt8 = 59
 private EQUALS: UInt8 = 61
+private QUESTION: UInt8 = 63
+private AT: UInt8 = 64
 private QUOTE: UInt8 = 34
 private BACKSLASH: UInt8 = 92
 private DELETE_BYTE: UInt8 = 127
@@ -465,6 +470,10 @@ private DIGIT: String = "0123456789"
 -- RFC 9110's `tchar` (section 5.6.2), indexed by the byte.
 private TOKEN_BYTES: List[Bool] = membership(ALPHA + DIGIT + "!#$%&'*+-.^_`|~")
 private BLANK_BYTES: List[Bool] = membership(" \t")
+-- RFC 3986 path and query characters (sections 3.3 and 3.4), without `%` which is
+-- checked with its two hex digits.
+private ORIGIN_PATH_BYTES: List[Bool] = membership(ALPHA + DIGIT + "-._~!$&'()*+,;=:@/")
+private ORIGIN_QUERY_BYTES: List[Bool] = membership(ALPHA + DIGIT + "-._~!$&'()*+,;=:@/?")
 -- A field value's bytes (section 5.5): HTAB, SP, VCHAR and `obs-text`.
 private VALUE_BYTES: List[Bool] = byte_table_of_values()
 
@@ -519,15 +528,18 @@ private pure func lower_byte(byte: UInt8) -> UInt8:
         byte
 
 
--- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps the result.
-private pure func ascii_lowercase(text: String) -> String:
-    text
-        .to_bytes()
-        .to_list()
-        .map(lower_byte)
-        .from_list()
+-- Decodes an ASCII slice of `data` from `start` up to `end` in lowercase, using
+-- one pre-sized byte list instead of slicing, decoding and re-encoding.
+private pure func lowered_ascii_slice(data: Bytes, start: Int, end: Int) -> String:
+    length = end - start
+    var lowered: List[UInt8] = repeat(0, length)
+
+    for offset in 0..length:
+        lowered = lowered.set(offset, lower_byte(data.get_or(start + offset, 0)))
+
+    from_list(lowered)
         .to_text()
-        .get_or(text)
+        .get_or("")
 
 
 -- The text of bytes known to be ASCII: a token, or a target already checked.
@@ -847,18 +859,55 @@ private pure func absolute_target(text: String, method: String) -> Result[Target
                     Err(halt): Err(halt)
 
 
--- Origin-form (section 3.2.1): `absolute-path [ "?" query ]`. The syntax is checked
--- against a stand-in host that the target's leading `/` cannot extend, since the real
--- one waits for the header section; a fragment is no part of the form.
+-- Origin-form (section 3.2.1): `absolute-path [ "?" query ]`, validated directly
+-- against RFC 3986's path and query rules so a bad target fails on the request
+-- line without building a throwaway URL; fragments are no part of the form.
 private pure func origin_target(text: String) -> Result[Target, Rejection]:
-    match "http://h${text}".to_url():
-        Ok(parsed):
-            if (parsed.fragment == None).and(parsed.path.starts_with("/")):
-                Ok(Origin(text))
+    size = text.byte_length()
+    var position = 0
+    var in_query = False
+    var valid = text.starts_with("/")
+
+    while valid.and(position < size):
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if byte == PERCENT:
+            high = text
+                .byte_at(position + 1)
+                .and_then(hex_value)
+
+            low = text
+                .byte_at(position + 2)
+                .and_then(hex_value)
+
+            if (
+                high
+                    .is_some()
+                    .and(low.is_some())
+            ):
+                position = position + 3
             else:
-                Err(InvalidTarget)
-        Err(_):
-            Err(InvalidTarget)
+                valid = False
+        else if (in_query.not()).and(byte == QUESTION):
+            in_query = True
+            position = position + 1
+        else:
+            table = if in_query:
+                ORIGIN_QUERY_BYTES
+            else:
+                ORIGIN_PATH_BYTES
+
+            if table.get_or(byte.to_int(), False):
+                position = position + 1
+            else:
+                valid = False
+
+    if valid:
+        Ok(Origin(text))
+    else:
+        Err(InvalidTarget)
 
 
 -- The target's form, by its first byte. `*` is the asterisk form, only for
@@ -1045,7 +1094,7 @@ private pure func named_field_at(
         Some(halt):
             Err(halt)
         None:
-            name = ascii_lowercase(ascii_text(received.slice(start, name_end)))
+            name = lowered_ascii_slice(received, start, name_end)
             Ok(Line({ name = name, value = value }, end))
 
 
@@ -1118,20 +1167,42 @@ private pure func field_section(
 
 -- The values of the fields called `name`, which is lowercase, in order.
 private pure func values_of(fields: List[Field], name: String) -> List[String]:
-    fields
-        .filter(pure func(field: Field) -> Bool: field.name == name)
-        .map(pure func(field: Field) -> String: field.value)
+    var found: List[String] = []
+
+    for field in fields:
+        if field.name == name:
+            found = found.append(field.value)
+
+    found
 
 
 -- The elements of a list field written over any number of lines (RFC 9110, section
 -- 5.6.1): lowercase, trimmed, and without the empty ones, which a recipient MUST
 -- accept (section 5.6.1.2).
 private pure func list_elements(values: List[String]) -> List[String]:
-    values
-        .join(",")
-        .split(",")
-        .map(pure func(element: String) -> String: ascii_lowercase(element.trim()))
-        .filter(pure func(element: String) -> Bool: element != "")
+    if values.is_empty():
+        []
+    else:
+        var elements: List[String] = []
+
+        for value in values:
+            if value.contains(","):
+                for piece in value.split(","):
+                    item = piece
+                        .trim()
+                        .to_ascii_lowercase()
+
+                    if item != "":
+                        elements = elements.append(item)
+            else:
+                item = value
+                    .trim()
+                    .to_ascii_lowercase()
+
+                if item != "":
+                    elements = elements.append(item)
+
+        elements
 
 
 private pure func scheme_of(secured: Bool) -> String:
@@ -1141,86 +1212,108 @@ private pure func scheme_of(secured: Bool) -> String:
         "http"
 
 
--- A `Host` value that is `uri-host [ ":" port ]` and nothing else (RFC 9110, section
--- 7.2): it is parsed alone, as the authority of `scheme://host/`, so a value that
--- holds `/`, `?`, `#` or `@` changes the path, query, fragment or user info that
--- must stay empty, and is refused here instead of redirecting the target.
-private pure func is_host_only(parsed: Url) -> Bool:
-    match parsed.authority:
-        Some(authority):
-            (authority.user_info == None)
-                .and(authority.host != "")
-                .and(parsed.path == "/")
-                .and(parsed.query == None)
-                .and(parsed.fragment == None)
-        None:
-            False
+-- Whether `text` holds a delimiter (`/`, `?`, `#` or `@`) that would end or split
+-- an authority if joined into `scheme://host...` (RFC 9110, section 7.2).
+private pure func has_host_delimiter(text: String) -> Bool:
+    var found = False
+
+    for position in 0..text.byte_length():
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (
+            (byte == SLASH)
+                .or(byte == QUESTION)
+                .or(byte == HASH)
+                .or(byte == AT)
+        ):
+            found = True
+            break
+
+    found
 
 
--- The one `Host` value, validated, or None when there is none.
-private pure func validated_host(
-    hosts: List[String],
-    secured: Bool
-) -> Result[Option[String], Rejection]:
-    if hosts.length() > 1:
-        Err(RepeatedHost)
-    else:
-        match hosts.get(0):
-            None:
-                Ok(None)
-            Some(text):
-                match "${scheme_of(secured)}://${text}/".to_url():
-                    Ok(parsed):
-                        if is_host_only(parsed):
-                            Ok(Some(text))
-                        else:
-                            Err(InvalidHost)
-                    Err(_):
-                        Err(InvalidHost)
-
-
--- Section 3.3: the validated host and what follows it, parsed.
-private pure func joined_target(
-    host: Option[String],
+-- Joins a validated `Host` with an already-validated origin-form `suffix` (or `""`
+-- for `*`, or `"/"` to check `Host` alone) in one URL parse. Because `host_text`
+-- holds none of `/`, `?`, `#` or `@`, the authority ends exactly at `host_text`.
+private pure func join_host_target(
+    host_text: String,
     secured: Bool,
     suffix: String
 ) -> Result[Url, Rejection]:
-    match host:
-        None:
-            Err(MissingHost)
-        Some(text):
-            match "${scheme_of(secured)}://${text}${suffix}".to_url():
-                Ok(joined): Ok(joined)
-                Err(_): Err(InvalidTarget)
+    if (host_text == "").or(has_host_delimiter(host_text)):
+        Err(InvalidHost)
+    else:
+        match "${scheme_of(secured)}://${host_text}${suffix}".to_url():
+            Ok(joined):
+                match joined.authority:
+                    Some(authority):
+                        if (authority.user_info == None).and(authority.host != ""):
+                            Ok(joined)
+                        else:
+                            Err(InvalidHost)
+                    None:
+                        Err(InvalidHost)
+            Err(_):
+                Err(InvalidHost)
+
+
+-- The `Host` fields seen in a header section: none, one, or repeated.
+private union HostField:
+    NoHost
+    OneHost(String)
+    MultipleHosts
 
 
 -- The target URI (section 3.3). An absolute-form target brings its own authority, so
 -- an HTTP/1.0 request needs no `Host`; the `Host` of HTTP/1.1 is required and, when
--- present, ignored (section 3.2.2).
+-- present, validated and ignored (section 3.2.2).
 private pure func target_uri(
     target: Target,
-    host: Option[String],
+    host: HostField,
     version: Version,
     secured: Bool
 ) -> Result[Url, Rejection]:
-    match target:
-        Origin(text):
-            joined_target(host, secured, text)
-        Asterisk:
-            joined_target(host, secured, "")
-        Absolute(parsed):
-            match (host, version):
-                (None, Http11): Err(MissingHost)
-                _: Ok(parsed)
+    match host:
+        MultipleHosts:
+            Err(RepeatedHost)
+        NoHost:
+            match target:
+                Origin(_):
+                    Err(MissingHost)
+                Asterisk:
+                    Err(MissingHost)
+                Absolute(parsed):
+                    match version:
+                        Http11: Err(MissingHost)
+                        Http10: Ok(parsed)
+        OneHost(host_text):
+            match target:
+                Origin(text):
+                    join_host_target(host_text, secured, text)
+                Asterisk:
+                    join_host_target(host_text, secured, "")
+                Absolute(parsed):
+                    match join_host_target(host_text, secured, "/"):
+                        Ok(_): Ok(parsed)
+                        Err(error): Err(error)
 
 
 private pure func is_digit_text(text: String) -> Bool:
-    (text != "").and(
-        text
-            .to_bytes()
-            .to_list()
-            .all(pure func(byte: UInt8) -> Bool: (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE))
-    )
+    size = text.byte_length()
+    var valid = size > 0
+
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte < DIGIT_ZERO).or(byte > DIGIT_NINE):
+            valid = False
+            break
+
+    valid
 
 
 -- The one `Content-Length` value (RFC 9110, section 8.6), or None. Strict choice:
@@ -1245,12 +1338,14 @@ private pure func length_within(digits: String, limit: Int) -> Result[Framing, H
     var value = 0
     var exceeded = False
 
-    for byte in (
-        digits
-            .to_bytes()
-            .to_list()
-    ):
-        digit = byte.to_int() - DIGIT_ZERO.to_int()
+    for position in 0..digits.byte_length():
+        digit = (
+            digits
+                .byte_at(position)
+                .get_or(0)
+                .to_int()
+            - DIGIT_ZERO.to_int()
+        )
 
         if (digit > limit).or(value > (limit - digit) / 10):
             exceeded = True
@@ -1291,15 +1386,15 @@ private pure func chunked_framing(values: List[String]) -> Result[Framing, Halt]
 
 
 -- Section 6.3, by the rules that stop request smuggling.
-private pure func framing_of(
-    fields: List[Field],
+private pure func framing_from(
+    content_lengths: List[String],
+    transfer_encodings: List[String],
     version: Version,
     body_bytes: Int
 ) -> Result[Framing, Halt]:
-    lengths ?= values_of(fields, "content-length").single_length()
-    codings = values_of(fields, "transfer-encoding")
+    lengths ?= content_lengths.single_length()
 
-    if codings.is_empty():
+    if transfer_encodings.is_empty():
         match lengths:
             Some(digits): digits.length_within(body_bytes)
             None: Ok(NoBody)
@@ -1308,49 +1403,84 @@ private pure func framing_of(
     else:
         match version:
             Http10: Err(Refused(TransferEncodingInHttp10))
-            Http11: chunked_framing(codings)
+            Http11: chunked_framing(transfer_encodings)
 
 
 -- RFC 9110, section 10.1.1: HTTP/1.1 only, and only `100-continue`.
 private pure func expects_continue(
-    fields: List[Field],
+    expect_values: List[String],
     version: Version,
     framing: Framing
 ) -> Result[Bool, Rejection]:
-    match version:
-        Http10:
-            Ok(False)
-        Http11:
-            expectations = list_elements(values_of(fields, "expect"))
+    if expect_values.is_empty():
+        Ok(False)
+    else:
+        match version:
+            Http10:
+                Ok(False)
+            Http11:
+                expectations = list_elements(expect_values)
 
-            has_content = match framing:
-                NoBody: False
-                Length(size): size > 0
-                Chunked: True
+                has_content = match framing:
+                    NoBody: False
+                    Length(size): size > 0
+                    Chunked: True
 
-            if expectations.all(pure func(element: String) -> Bool: element == "100-continue"):
-                Ok(
-                    expectations
-                        .is_empty()
-                        .not()
-                        .and(has_content)
-                )
-            else:
-                Err(UnsupportedExpectation)
+                if expectations.all(pure func(element: String) -> Bool: element == "100-continue"):
+                    Ok(
+                        expectations
+                            .is_empty()
+                            .not()
+                            .and(has_content)
+                    )
+                else:
+                    Err(UnsupportedExpectation)
+
+
+-- Section 9.3: updates `(closes, keeps)` from one `Connection` field value without
+-- allocating for the common single-token forms.
+private pure func scan_connection_value(
+    value: String,
+    closes_in: Bool,
+    keeps_in: Bool
+) -> (Bool, Bool):
+    if value == "keep-alive":
+        (closes_in, True)
+    else if value == "close":
+        (True, keeps_in)
+    else if (
+        value
+            .contains(",")
+            .not()
+    ):
+        item = value
+            .trim()
+            .to_ascii_lowercase()
+
+        if item == "close":
+            (True, keeps_in)
+        else if item == "keep-alive":
+            (closes_in, True)
+        else:
+            (closes_in, keeps_in)
+    else:
+        var closes = closes_in
+        var keeps = keeps_in
+
+        for item in list_elements([value]):
+            if item == "close":
+                closes = True
+            else if item == "keep-alive":
+                keeps = True
+
+        (closes, keeps)
 
 
 -- Section 9.3.
-private pure func is_persistent(fields: List[Field], version: Version) -> Bool:
-    options = list_elements(values_of(fields, "connection"))
-    closes = options.contains("close")
-
+private pure func is_persistent(closes: Bool, keeps: Bool, version: Version) -> Bool:
     match version:
-        Http11:
-            closes.not()
-        Http10:
-            options
-                .contains("keep-alive")
-                .and(closes.not())
+        Http11: closes.not()
+        Http10: keeps.and(closes.not())
 
 
 private pure func head_of(
@@ -1374,17 +1504,44 @@ private pure func head_of(
         .field_section(line.end, bound, limits.header_fields.max(0), WhitespaceBeforeField, False)
         .map_err(in_request)
 
-    host ?= values_of(section.fields, "host")
-        .validated_host(secured)
-        .map_err(refused)
+    var host: HostField = NoHost
+    var content_lengths: List[String] = []
+    var transfer_encodings: List[String] = []
+    var expect_values: List[String] = []
+    var connection_closes = False
+    var connection_keeps = False
+
+    for field in section.fields:
+        match field.name:
+            "host":
+                host = match host:
+                    NoHost: OneHost(field.value)
+                    OneHost(_): MultipleHosts
+                    MultipleHosts: MultipleHosts
+            "content-length":
+                content_lengths = content_lengths.append(field.value)
+            "transfer-encoding":
+                transfer_encodings = transfer_encodings.append(field.value)
+            "expect":
+                expect_values = expect_values.append(field.value)
+            "connection":
+                match scan_connection_value(field.value, connection_closes, connection_keeps):
+                    (closes, keeps):
+                        connection_closes = closes
+                        connection_keeps = keeps
+            _:
+                void
 
     target ?= target_uri(line.target, host, line.version, secured).map_err(refused)
 
-    framing ?= framing_of(section.fields, line.version, limits.body_bytes.max(0)).map_err(
-        in_request
-    )
+    framing ?= framing_from(
+        content_lengths,
+        transfer_encodings,
+        line.version,
+        limits.body_bytes.max(0)
+    ).map_err(in_request)
 
-    expecting ?= expects_continue(section.fields, line.version, framing).map_err(refused)
+    expecting ?= expects_continue(expect_values, line.version, framing).map_err(refused)
 
     Ok(
         (
@@ -1395,7 +1552,7 @@ private pure func head_of(
                 fields = section.fields,
                 framing = framing,
                 expects_continue = expecting,
-                persistent = is_persistent(section.fields, line.version)
+                persistent = is_persistent(connection_closes, connection_keeps, line.version)
             },
             section.end
         )
@@ -1526,14 +1683,23 @@ pure func read_request_head(
 
 -- Whether `text` is one or more token characters (RFC 9110, section 5.6.2).
 private pure func is_token(text: String) -> Bool:
-    bytes = text
-        .to_bytes()
-        .to_list()
+    size = text.byte_length()
+    var valid = size > 0
 
-    bytes
-        .is_empty()
-        .not()
-        .and(bytes.all(pure func(byte: UInt8) -> Bool: TOKEN_BYTES.get_or(byte.to_int(), False)))
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (
+            TOKEN_BYTES
+                .get_or(byte.to_int(), False)
+                .not()
+        ):
+            valid = False
+            break
+
+    valid
 
 
 -- The value of a hexadecimal digit.
@@ -1824,7 +1990,7 @@ pure func get_field(head: RequestHead, name: String) -> Option[String]:
 Every value of a field, in order; empty when it is absent.
 ---
 pure func get_field_values(head: RequestHead, name: String) -> List[String]:
-    values_of(head.fields, ascii_lowercase(name))
+    values_of(head.fields, name.to_ascii_lowercase())
 
 
 -- The registered final statuses (RFC 9110, section 15; RFC 6585), one per code. 305,
@@ -2014,17 +2180,6 @@ record Exchange {
 }
 
 
--- What goes on the wire, once the writer has decided each field of the head.
-private record Message {
-    status: Status,
-    fields: List[Field],
-    -- The `content-length` to write, if any.
-    length: Option[Int],
-    -- The `connection` option to write, if any.
-    connection: Option[String]
-}
-
-
 private FIRST_FINAL_STATUS: Int = 200
 private LAST_FINAL_STATUS: Int = 599
 private STATUS_NO_CONTENT: Int = 204
@@ -2071,17 +2226,23 @@ lowercased, as the reader's are. Non-ASCII text needs an encoding first, such as
 percent-encoding.
 ---
 pure func to_field(name: String, value: String) -> Option[Field]:
-    lowered = ascii_lowercase(name)
+    lowered = name.to_ascii_lowercase()
+    var valid_bytes = True
 
-    is_value = value
-        .to_bytes()
-        .to_list()
-        .all(
-            pure func(byte: UInt8) -> Bool: (byte < ASCII_LIMIT).and(
-                VALUE_BYTES.get_or(byte.to_int(), False)
-            )
-        )
-        .and(value.trim() == value)
+    for position in 0..value.byte_length():
+        byte = value
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte >= ASCII_LIMIT).or(
+            VALUE_BYTES
+                .get_or(byte.to_int(), False)
+                .not()
+        ):
+            valid_bytes = False
+            break
+
+    is_value = valid_bytes.and(value.trim() == value)
 
     if (
         is_token(name)
@@ -2121,20 +2282,24 @@ pure func keeps_connection(exchange: Exchange) -> Bool:
 
 
 -- A field line: the name, `: `, the value a byte per code point, and CRLF. `String`'s
--- `to_bytes` writes UTF-8, which would turn a value's `obs-text` into two bytes.
+-- `to_bytes` writes UTF-8, which matches ISO-8859-1 for ASCII values and only widens
+-- non-ASCII `obs-text`.
 private pure func field_line(name: String, value: String) -> Bytes:
-    -- Every value's code points are below 256 (`to_field` and the reader admit no
-    -- other), so the fallback is unreachable.
-    value_bytes = value
-        .codepoints()
-        .map(
-            pure func(code: Int) -> UInt8: code
-                .to_uint8()
-                .get_or(0)
-        )
-        .from_list()
+    if value.is_ascii():
+        (name + ": " + value + "\r\n").to_bytes()
+    else:
+        -- Every value's code points are below 256 (`to_field` and the reader admit no
+        -- other), so the fallback is unreachable.
+        value_bytes = value
+            .codepoints()
+            .map(
+                pure func(code: Int) -> UInt8: code
+                    .to_uint8()
+                    .get_or(0)
+            )
+            .from_list()
 
-    "${name}: ".to_bytes() + value_bytes + CRLF
+        (name + ": ").to_bytes() + value_bytes + CRLF
 
 
 private pure func weekday_name(day_of_week: Weekday) -> String:
@@ -2148,14 +2313,39 @@ private pure func weekday_name(day_of_week: Weekday) -> String:
         Sunday: "Sun"
 
 
--- `value` in decimal with leading zeros up to `width` digits.
-private pure func zero_padded(value: Int, width: Int) -> String:
-    var digits = "${value}"
+-- Appends `value` in decimal with leading zeros up to 2 or 4 digits, without
+-- allocating intermediate digit strings.
+private pure func append_two_digits(output: String, value: Int) -> String:
+    if (value >= 0).and(value < 10):
+        (output + "0").append_int(value)
+    else:
+        output.append_int(value)
 
-    while digits.byte_length() < width:
-        digits = "0${digits}"
 
-    digits
+private pure func append_four_digits(output: String, value: Int) -> String:
+    padded = if (value >= 0).and(value < 10):
+        output + "000"
+    else if (value >= 0).and(value < 100):
+        output + "00"
+    else if (value >= 0).and(value < 1000):
+        output + "0"
+    else:
+        output
+
+    padded.append_int(value)
+
+
+private pure func append_http_date(output: String, moment: Instant) -> String:
+    on = moment.date_at(UTC)
+    at = moment.time_of_day_at(UTC)
+    -- A month is 1 to 12, so the fallback is unreachable.
+    month_name = MONTH_NAMES.get_or(on.month() - 1, "")
+    var text = output + weekday_name(on.weekday()) + ", "
+    text = text.append_two_digits(on.day()) + " " + month_name + " "
+    text = text.append_four_digits(on.year()) + " "
+    text = text.append_two_digits(at.hour()) + ":"
+    text = text.append_two_digits(at.minute()) + ":"
+    text.append_two_digits(at.second()) + " GMT"
 
 
 ---
@@ -2164,45 +2354,60 @@ The moment as an HTTP date in IMF-fixdate (RFC 9110, section 5.6.7), as
 `last-modified` and similar fields.
 ---
 pure func to_http_date(moment: Instant) -> String:
-    on = moment.date_at(UTC)
-    at = moment.time_of_day_at(UTC)
-
-    name = weekday_name(on.weekday())
-    -- A month is 1 to 12, so the fallback is unreachable.
-    month_name = MONTH_NAMES.get_or(on.month() - 1, "")
-    time_text = "${zero_padded(at.hour(), 2)}:${zero_padded(at.minute(), 2)}:${zero_padded(at.second(), 2)}"
-
-    "${name}, ${zero_padded(on.day(), 2)} ${month_name} ${zero_padded(on.year(), 4)} ${time_text} GMT"
+    "".append_http_date(moment)
 
 
 -- The message's head (RFC 9112, section 4): the status line, the `date` when there is a
 -- clock, the caller's fields but the owned ones, then the framing fields and the empty
--- line.
-private pure func head_bytes(message: Message, now: Option[Instant]) -> Bytes:
-    phrase = reason_phrase(message.status.code)
-    var written = "HTTP/1.1 ${message.status.code} ${phrase}\r\n".to_bytes()
+-- line. Accumulates into one `String` buffer when all written fields are ASCII, switching
+-- to `Bytes` only if a field value holds ISO-8859-1 `obs-text`.
+private pure func head_bytes(
+    status: Status,
+    fields: List[Field],
+    length: Option[Int],
+    connection: Option[String],
+    now: Option[Instant]
+) -> Bytes:
+    var head = "HTTP/1.1 ".append_int(status.code) + " " + reason_phrase(status.code) + "\r\n"
 
     match now:
-        Some(moment): written = written + field_line("date", to_http_date(moment))
-        None: written = written
+        Some(moment): head = (head + "date: ").append_http_date(moment) + "\r\n"
+        None: void
 
-    for field in message.fields:
+    var raw_written: Option[Bytes] = None
+
+    for field in fields:
         if (
             OWNED_NAMES
                 .contains(field.name)
                 .not()
         ):
-            written = written + field_line(field.name, field.value)
+            match raw_written:
+                Some(written):
+                    raw_written = Some(written + field_line(field.name, field.value))
+                None:
+                    if field.value.is_ascii():
+                        head = head + field.name + ": " + field.value + "\r\n"
+                    else:
+                        raw_written = Some(head.to_bytes() + field_line(field.name, field.value))
 
-    match message.length:
-        Some(length): written = written + field_line("content-length", "${length}")
-        None: written = written
+    var tail = match raw_written:
+        Some(_): ""
+        None: head
 
-    match message.connection:
-        Some(option): written = written + field_line("connection", option)
-        None: written = written
+    match length:
+        Some(size): tail = (tail + "content-length: ").append_int(size) + "\r\n"
+        None: void
 
-    written + CRLF
+    match connection:
+        Some(option): tail = tail + "connection: " + option + "\r\n"
+        None: void
+
+    tail = tail + "\r\n"
+
+    match raw_written:
+        Some(written): written + tail.to_bytes()
+        None: tail.to_bytes()
 
 
 -- The `connection` field to write: `close` when the connection will not be kept, and
@@ -2253,15 +2458,7 @@ pure func write_response(
 ) -> WrittenResponse:
     (length, content) = framed_content(response.status.code, exchange.head.method, response.body)
 
-    head = head_bytes(
-        {
-            status = response.status,
-            fields = response.fields,
-            length = length,
-            connection = connection_option(exchange)
-        },
-        now
-    )
+    head = head_bytes(response.status, response.fields, length, connection_option(exchange), now)
 
     { head = head, content = content }
 
@@ -2272,15 +2469,7 @@ content, and `connection: close`. The server closes the connection after sending
 them, and logs `"${rejection}"`.
 ---
 pure func write_rejection(rejection: Rejection, now: Option[Instant]) -> Bytes:
-    head_bytes(
-        {
-            status = response_status(rejection),
-            fields = [],
-            length = Some(0),
-            connection = Some("close")
-        },
-        now
-    )
+    head_bytes(response_status(rejection), [], Some(0), Some("close"), now)
 
 
 ---
@@ -2308,7 +2497,15 @@ The first value of the field called `name`, or None; names ignore case. For a fi
 that may be repeated, such as a list field, read every `Field` of the list.
 ---
 pure func find_field(fields: List[Field], name: String) -> Option[String]:
-    values_of(fields, ascii_lowercase(name)).get(0)
+    lowered = name.to_ascii_lowercase()
+    var found: Option[String] = None
+
+    for field in fields:
+        if field.name == lowered:
+            found = Some(field.value)
+            break
+
+    found
 
 
 ---
@@ -2479,7 +2676,12 @@ private pure func response_framing(
     if has_no_content:
         Ok(Framed(NoBody))
     else:
-        match framing_of(fields, version, body_bytes):
+        match framing_from(
+            values_of(fields, "content-length"),
+            values_of(fields, "transfer-encoding"),
+            version,
+            body_bytes
+        ):
             Ok(NoBody): Ok(UntilClose)
             Ok(framing): Ok(Framed(framing))
             Err(halt): Err(halt)
@@ -2648,11 +2850,20 @@ pure func write_request(
             Some(text): "?${text}"
             None: ""
 
-        var written = "${method.name} ${path}${query} HTTP/1.1\r\n".to_bytes()
-        written = written + field_line("host", host_value(url))
+        var head = (
+            method.name
+            + " "
+            + path
+            + query
+            + " HTTP/1.1\r\nhost: "
+            + host_value(url)
+            + "\r\n"
+        )
 
         if fields.all(pure func(field: Field) -> Bool: field.name != "user-agent"):
-            written = written + field_line("user-agent", "blorp")
+            head = head + "user-agent: blorp\r\n"
+
+        var raw_written: Option[Bytes] = None
 
         for field in fields:
             if (
@@ -2660,9 +2871,36 @@ pure func write_request(
                     .contains(field.name)
                     .not()
             ):
-                written = written + field_line(field.name, field.value)
+                match raw_written:
+                    Some(written):
+                        raw_written = Some(written + field_line(field.name, field.value))
+                    None:
+                        if field.value.is_ascii():
+                            head = head + field.name + ": " + field.value + "\r\n"
+                        else:
+                            raw_written = Some(
+                                head.to_bytes() + field_line(field.name, field.value)
+                            )
 
-        if (body.length() > 0).or([POST, PUT, PATCH].contains(method)):
-            written = written + field_line("content-length", "${body.length()}")
+        var tail = match raw_written:
+            Some(_): ""
+            None: head
 
-        Some(written + field_line("connection", "close") + CRLF + body)
+        if (
+            (body.length() > 0)
+                .or(method == POST)
+                .or(method == PUT)
+                .or(method == PATCH)
+        ):
+            tail = (tail + "content-length: ").append_int(body.length()) + "\r\n"
+
+        tail = tail + "connection: close\r\n\r\n"
+
+        head_out = match raw_written:
+            Some(written): written + tail.to_bytes()
+            None: tail.to_bytes()
+
+        if body.is_empty():
+            Some(head_out)
+        else:
+            Some(head_out + body)

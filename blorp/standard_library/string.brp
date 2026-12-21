@@ -18,7 +18,7 @@ import:
         Stringable,
         List
     int64: Int methods
-    list: append
+    list: append, repeat, set
     uint8: UInt8 methods
 
 
@@ -30,6 +30,10 @@ private TAB: UInt8 = 9
 private LINE_FEED: UInt8 = 10
 private CARRIAGE_RETURN: UInt8 = 13
 private SPACE: UInt8 = 32
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+-- Lowercase `a` is 32 above `A`.
+private ASCII_CASE_OFFSET: UInt8 = 32
 
 -- UTF-8 (RFC 3629): a byte below 0x80 is a code point of its own, 0x80 to 0xBF
 -- continue one and carry six bits each, and a lead byte of 0xC0, 0xE0 or 0xF0
@@ -342,6 +346,48 @@ pure func strip_suffix(text: String, suffix: String) -> Option[String]:
         None
 
 
+private pure func native_bytes_to_text(data: List[UInt8]) -> Option[String]:
+    builtin("bytes.to_text")
+
+
+---
+Returns `text` with ASCII uppercase letters (`A` to `Z`) converted to lowercase,
+leaving every other byte unchanged. Returns `text` directly when none appear.
+---
+pure func to_ascii_lowercase(text: String) -> String:
+    size = text.byte_length()
+    var has_upper: Bool = False
+
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte >= UPPER_A).and(byte <= UPPER_Z):
+            has_upper = True
+            break
+
+    if has_upper.not():
+        text
+    else:
+        var lowered: List[UInt8] = repeat(0, size)
+
+        for position in 0..size:
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+
+            converted = if (byte >= UPPER_A).and(byte <= UPPER_Z):
+                byte + ASCII_CASE_OFFSET
+            else:
+                byte
+
+            lowered = lowered.set(position, converted)
+
+        -- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps it.
+        native_bytes_to_text(lowered).get_or(text)
+
+
 ---
 Splits `text` at each leftmost non-overlapping occurrence of `separator`.
 
@@ -353,30 +399,38 @@ pure func split(text: String, separator: String) -> List[String]:
     if separator.is_empty():
         [text]
     else:
-        var parts: List[String] = []
-        var start = 0
-        step = separator.byte_length()
+        match text.find_from(separator, 0):
+            None:
+                [text]
+            Some(first):
+                var parts: List[String] = []
+                var start = 0
+                var next_match = first
+                step = separator.byte_length()
+                var searching: Bool = True
 
-        while True:
-            match text.find_from(separator, start):
-                None:
+                while searching:
                     parts = parts.append(
                         text
-                            .byte_slice(start, text.byte_length())
+                            .byte_slice(start, next_match)
                             .get_or("")
                     )
 
-                    break
-                Some(index):
-                    parts = parts.append(
-                        text
-                            .byte_slice(start, index)
-                            .get_or("")
-                    )
+                    start = next_match + step
 
-                    start = index + step
+                    match text.find_from(separator, start):
+                        Some(index):
+                            next_match = index
+                        None:
+                            parts = parts.append(
+                                text
+                                    .byte_slice(start, text.byte_length())
+                                    .get_or("")
+                            )
 
-        parts
+                            searching = False
+
+                parts
 
 
 ---
@@ -537,37 +591,43 @@ pure func codepoint_at(value: String, index: Int) -> Option[Int]:
 The scalar value of every code point in `text`, in order, in one pass.
 ---
 pure func codepoints(text: String) -> List[Int]:
-    var scalars: List[Int] = []
-    var scalar = 0
-    var continuations_left = 0
+    if text.is_empty():
+        []
+    else:
+        var scalars: List[Int] = repeat(0, text.length())
+        var out = 0
+        var scalar = 0
+        var continuations_left = 0
 
-    -- Every String is valid UTF-8, so each lead byte is followed by exactly
-    -- the continuation bytes it announces.
-    for position in 0..text.byte_length():
-        byte = text
-            .byte_at(position)
-            .get_or(0)
-            .to_int()
+        -- Every String is valid UTF-8, so each lead byte is followed by exactly
+        -- the continuation bytes it announces.
+        for position in 0..text.byte_length():
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+                .to_int()
 
-        if byte < CONTINUATION_FIRST:
-            scalars = scalars.append(byte)
-        else if byte < TWO_BYTE_LEAD_FIRST:
-            scalar = scalar * CONTINUATION_RADIX + byte % CONTINUATION_RADIX
-            continuations_left = continuations_left - 1
+            if byte < CONTINUATION_FIRST:
+                scalars = scalars.set(out, byte)
+                out = out + 1
+            else if byte < TWO_BYTE_LEAD_FIRST:
+                scalar = scalar * CONTINUATION_RADIX + byte % CONTINUATION_RADIX
+                continuations_left = continuations_left - 1
 
-            if continuations_left == 0:
-                scalars = scalars.append(scalar)
-        else if byte < THREE_BYTE_LEAD_FIRST:
-            scalar = byte % TWO_BYTE_LEAD_RADIX
-            continuations_left = 1
-        else if byte < FOUR_BYTE_LEAD_FIRST:
-            scalar = byte % THREE_BYTE_LEAD_RADIX
-            continuations_left = 2
-        else:
-            scalar = byte % FOUR_BYTE_LEAD_RADIX
-            continuations_left = 3
+                if continuations_left == 0:
+                    scalars = scalars.set(out, scalar)
+                    out = out + 1
+            else if byte < THREE_BYTE_LEAD_FIRST:
+                scalar = byte % TWO_BYTE_LEAD_RADIX
+                continuations_left = 1
+            else if byte < FOUR_BYTE_LEAD_FIRST:
+                scalar = byte % THREE_BYTE_LEAD_RADIX
+                continuations_left = 2
+            else:
+                scalar = byte % FOUR_BYTE_LEAD_RADIX
+                continuations_left = 3
 
-    scalars
+        scalars
 
 
 -- The line from start up to the LF at end, less a CR just before that LF. When

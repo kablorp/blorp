@@ -816,6 +816,8 @@ and no function cuts a scalar:
   times.
 - `trim(text)`, `trim_start(text)` and `trim_end(text)` remove ASCII whitespace
   (` `, `\t`, `\n`, `\r`), returning `text` unchanged when nothing is trimmed.
+- `to_ascii_lowercase(text) -> String` converts ASCII `A`–`Z` to lowercase and
+  leaves every other byte unchanged, returning `text` unchanged when none appear.
 - `replace(text, needle, replacement) -> String` replaces every leftmost
   non-overlapping occurrence of `needle` without re-scanning `replacement`,
   returning `text` unchanged when `needle` is empty or absent.

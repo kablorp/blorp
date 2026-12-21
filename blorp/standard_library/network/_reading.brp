@@ -9,7 +9,7 @@ import:
     bytes: Bytes, from_list
     network/http:
         BodyPart(Content, End),
-        Framing,
+        Framing(NoBody),
         Limits,
         MessageFault,
         ReadOutcome(Complete, Incomplete, Rejected),
@@ -125,6 +125,9 @@ The loop leaves by `break`, so that no round carries the buffer it has already h
 on: the buffer is then extended in place, where a loop that ends on a flag copies it
 at every part.
 ---
+private EMPTY_BYTES: Bytes = from_list([])
+
+
 func read_body(
     receive: scoped (s, Duration) -> Result[(s, Received), e],
     source: s,
@@ -135,59 +138,67 @@ func read_body(
     limits: Limits,
     fault_of: pure (MessageFault) -> f
 ) -> Result[(s, Reading[Bytes, f]), e]:
-    var state = source
-    var body = from_list([])
-    var buffer = received
-    var offset = start
-    var outcome: Option[Result[(s, Reading[Bytes, f]), e]] = None
+    match framing:
+        NoBody:
+            Ok((source, Read(EMPTY_BYTES, received, start)))
+        _:
+            var state = source
+            var body = EMPTY_BYTES
+            var buffer = received
+            var offset = start
+            var outcome: Option[Result[(s, Reading[Bytes, f]), e]] = None
 
-    while True:
-        content_read = body.length()
+            while True:
+                content_read = body.length()
 
-        part_step = pure func(
-            bytes: Bytes,
-            part_start: Int,
-            previous: Int
-        ) -> ReadOutcome[BodyPart, MessageFault]:
-            read_body_part(bytes, part_start, previous, framing, content_read, limits)
+                part_step = pure func(
+                    bytes: Bytes,
+                    part_start: Int,
+                    previous: Int
+                ) -> ReadOutcome[BodyPart, MessageFault]:
+                    read_body_part(bytes, part_start, previous, framing, content_read, limits)
 
-        match receive_until_read(receive, state, buffer, offset, deadline, part_step):
-            Ok((next, Read(Content(data), grown, next_offset))):
-                state = next
+                match receive_until_read(receive, state, buffer, offset, deadline, part_step):
+                    Ok((next, Read(Content(data), grown, next_offset))):
+                        state = next
 
-                -- The first part is the body itself: appending it to the empty body
-                -- would copy it.
-                body = if body.is_empty():
-                    data
-                else:
-                    body + data
+                        -- The first part is the body itself: appending it to the empty body
+                        -- would copy it.
+                        body = if body.is_empty():
+                            data
+                        else:
+                            body + data
 
-                -- Bytes already read are dropped, so that a body that arrives in
-                -- parts of little content cannot make the buffer outgrow the limit.
-                -- A tuple binding cannot assign the loop's vars, so the pair is matched.
-                match unread_from(grown, next_offset):
-                    (unread, unread_offset):
-                        buffer = unread
-                        offset = unread_offset
-            Ok((next, Read(End(_), grown, next_offset))):
-                outcome = Some(Ok((next, Read(body, grown, next_offset))))
-                break
-            Ok((next, Refused(message))):
-                outcome = Some(Ok((next, Refused(fault_of(message)))))
-                break
-            Ok((next, DeadlinePassed)):
-                outcome = Some(Ok((next, DeadlinePassed)))
-                break
-            Ok((next, CutOff(arrived))):
-                outcome = Some(Ok((next, CutOff(arrived))))
-                break
-            Ok((next, Reading.Cancelled)):
-                outcome = Some(Ok((next, Reading.Cancelled)))
-                break
-            Err(failure):
-                outcome = Some(Err(failure))
-                break
+                        -- Bytes already read are dropped, so that a body that arrives in
+                        -- parts of little content cannot make the buffer outgrow the limit.
+                        -- A tuple binding cannot assign the loop's vars, so the pair is matched.
+                        match unread_from(grown, next_offset):
+                            (unread, unread_offset):
+                                buffer = unread
+                                offset = unread_offset
+                    Ok((next, Read(End(_), grown, next_offset))):
+                        outcome = Some(Ok((next, Read(body, grown, next_offset))))
+                        break
+                    Ok((next, Refused(message))):
+                        outcome = Some(Ok((next, Refused(fault_of(message)))))
+                        break
+                    Ok((next, DeadlinePassed)):
+                        outcome = Some(Ok((next, DeadlinePassed)))
+                        break
+                    Ok((next, CutOff(arrived))):
+                        outcome = Some(Ok((next, CutOff(arrived))))
+                        break
+                    Ok((next, Reading.Cancelled)):
+                        outcome = Some(Ok((next, Reading.Cancelled)))
+                        break
+                    Err(failure):
+                        outcome = Some(Err(failure))
+                        break
 
-    match outcome:
-        Some(answer): answer
-        None: fault("read_body's loop ended without an answer, which only a break after one ends")
+            match outcome:
+                Some(answer):
+                    answer
+                None:
+                    fault(
+                        "read_body's loop ended without an answer, which only a break after one ends"
+                    )

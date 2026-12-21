@@ -10,7 +10,20 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#include <errno.h>
+#include <sys/socket.h>
+static int fail_recv_after_countdown = 0;
+static int fail_recv_errno = 0;
+static ssize_t probe_recv(int descriptor, void *buffer, size_t count, int flags) {
+    if (fail_recv_after_countdown > 0 && --fail_recv_after_countdown == 0) {
+        errno = fail_recv_errno;
+        return -1;
+    }
+    return recv(descriptor, buffer, count, flags);
+}
+#define recv probe_recv
 #include "tcp_runtime.c"
+#undef recv
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
@@ -130,6 +143,139 @@ static void receive_end_of_input_and_reset(void) {
     require(setsockopt(peer, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof abort_on_close) == 0 && close(peer) == 0);
     require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_RESET);
     close_all(listener, connection, -1);
+}
+
+/* Boundary and drain coverage for blorp_tcp_look's stack-buffer fast path:
+ * 1) exact BLORP_TCP_STACK_BUFFER bytes (no extra drain needed),
+ * 2) 16 KiB payload draining past the stack buffer via FIONREAD in one reply,
+ * 3) 80 KiB payload exceeding BLORP_TCP_RECEIVE_MOST (each reply stays <= 64 KiB),
+ * 4) a hard error on the second drain recv reports Reset and leaks nothing. */
+enum { LARGE_RECEIVE_BYTES = 16384, OVER_CAP_RECEIVE_BYTES = 81920 };
+struct chunk_writer_args {
+    int peer;
+    const uint8_t *data;
+    size_t length;
+};
+static void *write_and_finish(void *raw) {
+    const struct chunk_writer_args *const args = (const struct chunk_writer_args *)raw;
+    size_t sent = 0;
+    while (sent < args->length) {
+        const ssize_t n = send(args->peer, args->data + sent, args->length - sent, 0);
+        require(n > 0);
+        sent += (size_t)n;
+    }
+    require(shutdown(args->peer, SHUT_WR) == 0);
+    return NULL;
+}
+static void fill_pattern(uint8_t *buffer, size_t length) {
+    for (size_t i = 0; i < length; i++) buffer[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+}
+static int wait_buffered_at_least(int64_t connection, int want) {
+    int held = 0;
+    for (int spin = 0; spin < 200; spin++) {
+        require(ioctl((int)connection, FIONREAD, &held) == 0);
+        if (held >= want) break;
+        const struct timespec pause = {0, 1000000};
+        nanosleep(&pause, NULL);
+    }
+    return held;
+}
+static void receive_large_chunk_past_stack_buffer(void) {
+    /* 1) Exact 4 KiB stack-buffer boundary: got == sizeof stack, FIONREAD == 0. */
+    {
+        int64_t listener;
+        int peer;
+        const int64_t connection = connected(&listener, &peer);
+        uint8_t payload[BLORP_TCP_STACK_BUFFER];
+        fill_pattern(payload, sizeof payload);
+        struct chunk_writer_args args = {peer, payload, sizeof payload};
+        write_and_finish(&args);
+        require(wait_buffered_at_least(connection, BLORP_TCP_STACK_BUFFER) == BLORP_TCP_STACK_BUFFER);
+        probe_bytes reply = NULL;
+        int64_t error = 0;
+        require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_SUCCEEDED);
+        require(reply->length == BLORP_TCP_STACK_BUFFER);
+        require(memcmp(reply->values, payload, sizeof payload) == 0);
+        blorp_list_drop_0_b(reply);
+        require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
+        close_all(listener, connection, peer);
+    }
+    /* 2) 16 KiB payload: drains past stack buffer via FIONREAD in one reply. */
+    {
+        int64_t listener;
+        int peer;
+        const int64_t connection = connected(&listener, &peer);
+        uint8_t payload[LARGE_RECEIVE_BYTES];
+        fill_pattern(payload, sizeof payload);
+        struct chunk_writer_args args = {peer, payload, sizeof payload};
+        write_and_finish(&args);
+        require(wait_buffered_at_least(connection, BLORP_TCP_STACK_BUFFER + 1) > BLORP_TCP_STACK_BUFFER);
+        size_t got_total = 0;
+        int saw_past_stack = 0;
+        while (got_total < sizeof payload) {
+            probe_bytes reply = NULL;
+            int64_t error = 0;
+            require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_SUCCEEDED);
+            require(reply->length > 0 && reply->length <= BLORP_TCP_RECEIVE_MOST);
+            require(got_total + (size_t)reply->length <= sizeof payload);
+            if (reply->length > BLORP_TCP_STACK_BUFFER) saw_past_stack = 1;
+            require(memcmp(reply->values, payload + got_total, (size_t)reply->length) == 0);
+            got_total += (size_t)reply->length;
+            blorp_list_drop_0_b(reply);
+        }
+        require(saw_past_stack);
+        require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
+        close_all(listener, connection, peer);
+    }
+    /* 3) 80 KiB payload (> 64 KiB cap): every reply stays <= BLORP_TCP_RECEIVE_MOST. */
+    {
+        int64_t listener;
+        int peer;
+        const int64_t connection = connected(&listener, &peer);
+        uint8_t *const payload = malloc(OVER_CAP_RECEIVE_BYTES);
+        require(payload != NULL);
+        fill_pattern(payload, OVER_CAP_RECEIVE_BYTES);
+        struct chunk_writer_args args = {peer, payload, OVER_CAP_RECEIVE_BYTES};
+        pthread_t writer;
+        require(pthread_create(&writer, NULL, write_and_finish, &args) == 0);
+        require(wait_buffered_at_least(connection, BLORP_TCP_STACK_BUFFER + 1) > BLORP_TCP_STACK_BUFFER);
+        size_t got_total = 0;
+        int saw_past_stack = 0;
+        while (got_total < OVER_CAP_RECEIVE_BYTES) {
+            probe_bytes reply = NULL;
+            int64_t error = 0;
+            require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_SUCCEEDED);
+            require(reply->length > 0 && reply->length <= BLORP_TCP_RECEIVE_MOST);
+            require(got_total + (size_t)reply->length <= OVER_CAP_RECEIVE_BYTES);
+            if (reply->length > BLORP_TCP_STACK_BUFFER) saw_past_stack = 1;
+            require(memcmp(reply->values, payload + got_total, (size_t)reply->length) == 0);
+            got_total += (size_t)reply->length;
+            blorp_list_drop_0_b(reply);
+        }
+        require(saw_past_stack);
+        require(pthread_join(writer, NULL) == 0);
+        require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
+        free(payload);
+        close_all(listener, connection, peer);
+    }
+    /* 4) Hard error on the second drain recv reports Reset and frees the reply root. */
+    {
+        int64_t listener;
+        int peer;
+        const int64_t connection = connected(&listener, &peer);
+        uint8_t payload[LARGE_RECEIVE_BYTES];
+        fill_pattern(payload, sizeof payload);
+        struct chunk_writer_args args = {peer, payload, sizeof payload};
+        write_and_finish(&args);
+        require(wait_buffered_at_least(connection, BLORP_TCP_STACK_BUFFER + 1) > BLORP_TCP_STACK_BUFFER);
+        probe_bytes reply = NULL;
+        int64_t error = 0;
+        fail_recv_errno = ECONNRESET;
+        fail_recv_after_countdown = 2;
+        require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_FAILED);
+        require(fail_recv_after_countdown == 0 && error == BLORP_TCP_RESET);
+        close_all(listener, connection, peer);
+    }
 }
 
 /* A socket and a cancel above FD_SETSIZE, where select watches only with a set sized for them: receive's wait polls,
@@ -369,7 +515,7 @@ struct case_entry {
 #define ENTRY(name) {#name, name}
 static const struct case_entry CASES[] = {
     ENTRY(receive_delivers_bytes_before_cancelled), ENTRY(receive_nothing_yet_at_its_deadline),
-    ENTRY(receive_end_of_input_and_reset), ENTRY(receive_above_fd_setsize), ENTRY(connect_cancelled_and_timed_out),
+    ENTRY(receive_end_of_input_and_reset), ENTRY(receive_large_chunk_past_stack_buffer), ENTRY(receive_above_fd_setsize), ENTRY(connect_cancelled_and_timed_out),
     ENTRY(connect_refused),
     ENTRY(send_to_a_peer_that_never_reads), ENTRY(send_deadline_spans_partial_writes), ENTRY(send_after_the_peer_has_gone),
     ENTRY(sockets_and_listeners), ENTRY(finish_and_discard)};
