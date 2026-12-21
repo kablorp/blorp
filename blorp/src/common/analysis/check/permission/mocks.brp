@@ -1,0 +1,919 @@
+---
+Mock catalog indexing, active-mock set operations, and static mock-reachability
+planning for `mock` blocks. Every mock target in a build is indexed once from
+`bodies.mocked_targets`, so active mock sets are canonical sorted `List[Int]`
+indices and require no structural `TypeRef` comparator.
+---
+import:
+    bool: and, or
+    list: repeat
+    ../../../syntax/syntax: COMPILER_SPAN
+    ../../../utils/stack: push_at
+    ../../ids: FunctionId, constant_number, function_number
+    ../bodies: CheckedBodies
+    ../callable_types: NominalCallableFacts, type_may_carry_callable
+    ../errors: CheckError, CheckerInvariant(InvalidInferenceWorklist), checker_invariant
+    ../model:
+        AcceptedMethodCall,
+        AcceptedTraits,
+        BlockTask,
+        BodyOwner(DeclaredBody),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        CallTarget(
+            CallableParameter,
+            JoinTasks,
+            RaceTasks,
+            RunTask,
+            RuntimeFunction,
+            StartFibers,
+            TraitMethod,
+            UserFunction,
+            ValueCall
+        ),
+        CallableChoice(
+            ForwardedCallable,
+            LambdaCallable,
+            MethodCallable,
+            NamedCallable,
+            StoredCallable,
+            VariantCallable
+        ),
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedCallOperand(CallableOperand, ValueOperand),
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(InvokeFunction, MakeCallable, Match, MockScope, PermissionScope, ReadConstant),
+        CheckedIteration(AscendingIntRange, ListIteration),
+        CheckedMockBinding,
+        CheckedMockTarget,
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            MockStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FunctionElaboration(BodyNotReached, ElaboratedBody, ElaboratedBuiltin),
+        ImplementedBody(AuthoredMethod, TraitDefault),
+        LambdaId,
+        TypeRef,
+        child_expressions,
+        fiber_block_tasks,
+        implementation_rows,
+        lambda_number,
+        method_body,
+        method_identity,
+        statement_expressions
+    ./model: ActiveMock, CachedMockSummary, ProgramEnv, append_unique
+
+
+-- One precomputed mock-set inference plan: the active-mock catalog indices
+-- plus bitsets of functions, lambdas, and constants reachable inside any `mock`
+-- block executing with that exact mock set.
+record MockPlan {
+    mocks: List[Int],
+    active_fns: List[Bool],
+    active_lams: List[Bool],
+    active_consts: List[Bool],
+    pending_fns: List[Int],
+    pending_lams: List[Int],
+    pending_consts: List[Int]
+}
+
+
+private record MockScanContext {
+    catalog: List[ActiveMock],
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    bodies: CheckedBodies
+}
+
+
+private union MockSiteOwner:
+    FunctionSiteOwner(FunctionId)
+    LambdaSiteOwner(Int)
+
+
+-- Builds the dense mock catalog once from `bodies.mocked_targets`.
+-- Returns `[]` with zero allocations when the build has no `mock` blocks.
+pure func build_mock_catalog(targets: List[CheckedMockTarget]) -> List[ActiveMock]:
+    if targets.is_empty():
+        []
+    else:
+        var catalog: List[ActiveMock] = []
+
+        for target in targets:
+            match target.body:
+                DeclaredBody(fn_id):
+                    entry: ActiveMock = { function = fn_id, arguments = target.arguments }
+
+                    if (
+                        catalog
+                            .contains(entry)
+                            .not()
+                    ):
+                        catalog = catalog.append(entry)
+                _:
+                    void
+
+        catalog
+
+
+pure func is_concrete_mocked_number(
+    catalog: List[ActiveMock],
+    active_mocks: List[Int],
+    fn_num: Int
+) -> Bool:
+    var matched = False
+
+    for idx in active_mocks:
+        match catalog.get(idx):
+            Some(entry):
+                if (entry.function.function_number() == fn_num).and(entry.arguments.is_empty()):
+                    matched = True
+                    break
+            None:
+                void
+
+    matched
+
+
+pure func is_generic_mocked_fn(
+    catalog: List[ActiveMock],
+    active_mocks: List[Int],
+    fn_id: FunctionId
+) -> Bool:
+    var matched = False
+
+    for idx in active_mocks:
+        match catalog.get(idx):
+            Some(entry):
+                if (entry.function == fn_id).and(entry.arguments.length() > 0):
+                    matched = True
+                    break
+            None:
+                void
+
+    matched
+
+
+pure func is_instantiation_mocked(
+    catalog: List[ActiveMock],
+    active_mocks: List[Int],
+    fn_id: FunctionId,
+    type_args: List[TypeRef]
+) -> Bool:
+    var matched = False
+
+    for idx in active_mocks:
+        match catalog.get(idx):
+            Some(entry):
+                if (entry.function == fn_id).and(entry.arguments == type_args):
+                    matched = True
+                    break
+            None:
+                void
+
+    matched
+
+
+pure func any_generic_mock(catalog: List[ActiveMock], active_mocks: List[Int]) -> Bool:
+    var found = False
+
+    for idx in active_mocks:
+        match catalog.get(idx):
+            Some(entry):
+                if entry.arguments.length() > 0:
+                    found = True
+                    break
+            None:
+                void
+
+    found
+
+
+-- Merges two canonical sorted lists of mock catalog indices without duplicates.
+pure func merge_active_mocks(left: List[Int], right: List[Int]) -> List[Int]:
+    if right.is_empty():
+        left
+    else if left.is_empty():
+        right
+    else if left == right:
+        left
+    else:
+        append_unique(left, right).sort_by(pure func(idx: Int) -> Int: idx)
+
+
+private pure func merge_mock_targets(
+    catalog: List[ActiveMock],
+    outer: List[Int],
+    bindings: List[CheckedMockBinding]
+) -> Result[List[Int], CheckError]:
+    var merged = outer
+    var added = False
+    var failure: Option[CheckError] = None
+
+    for binding in bindings:
+        match binding.target.body:
+            DeclaredBody(fn_id):
+                entry: ActiveMock = { function = fn_id, arguments = binding.target.arguments }
+
+                match catalog.index_of(entry):
+                    Some(idx):
+                        if (
+                            merged
+                                .contains(idx)
+                                .not()
+                        ):
+                            merged = merged.append(idx)
+                            added = True
+                    None:
+                        failure = Some(checker_invariant(COMPILER_SPAN, InvalidInferenceWorklist))
+                        break
+            _:
+                void
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if added:
+                Ok(merged.sort_by(pure func(idx: Int) -> Int: idx))
+            else:
+                Ok(merged)
+
+
+pure func mock_env_for(env: ProgramEnv, inner_mocks: List[Int]) -> Result[ProgramEnv, CheckError]:
+    if inner_mocks == env.active_mocks:
+        Ok(env)
+    else:
+        match (env.mock_cache.find(
+            pure func(entry: CachedMockSummary) -> Bool: entry.mocks == inner_mocks
+        )):
+            Some(entry):
+                Ok(
+                    { env |
+                        fn_perms = entry.fn_perms,
+                        lambda_perms = entry.lambda_perms,
+                        const_perms = entry.const_perms,
+                        active_mocks = inner_mocks,
+                        has_generic_mocks = any_generic_mock(env.mock_catalog, inner_mocks)
+                    }
+                )
+            None:
+                Err(checker_invariant(COMPILER_SPAN, InvalidInferenceWorklist))
+
+
+pure func enter_mock_env(
+    env: ProgramEnv,
+    bindings: List[CheckedMockBinding]
+) -> Result[ProgramEnv, CheckError]:
+    inner_mocks ?= merge_mock_targets(env.mock_catalog, env.active_mocks, bindings)
+    mock_env_for(env, inner_mocks)
+
+
+private pure func empty_mock_plan(mocks: List[Int]) -> MockPlan:
+    {
+        mocks = mocks,
+        active_fns = [],
+        active_lams = [],
+        active_consts = [],
+        pending_fns = [],
+        pending_lams = [],
+        pending_consts = []
+    }
+
+
+private pure func activate_plan_slot(
+    flags: List[Bool],
+    pending: List[Int],
+    num: Int,
+    capacity: Int
+) -> (List[Bool], List[Int]):
+    base = if flags.is_empty():
+        repeat(False, capacity)
+    else:
+        flags
+
+    (base.set(num, True), pending.append(num))
+
+
+private pure func add_plan_fn(plan: MockPlan, id: FunctionId, scan: MockScanContext) -> MockPlan:
+    num = id.function_number()
+
+    if is_concrete_mocked_number(scan.catalog, plan.mocks, num).or(
+        plan.active_fns.get_or(num, False)
+    ):
+        plan
+    else:
+        (flags, pending) = activate_plan_slot(
+            plan.active_fns,
+            plan.pending_fns,
+            num,
+            scan.bodies.functions.length()
+        )
+
+        { plan | active_fns = flags, pending_fns = pending }
+
+
+private pure func add_plan_lam(plan: MockPlan, id: LambdaId, lam_count: Int) -> MockPlan:
+    num = id.lambda_number()
+
+    if plan.active_lams.get_or(num, False):
+        plan
+    else:
+        (flags, pending) = activate_plan_slot(plan.active_lams, plan.pending_lams, num, lam_count)
+        { plan | active_lams = flags, pending_lams = pending }
+
+
+private pure func add_plan_tasks(
+    plan: MockPlan,
+    tasks: List[BlockTask],
+    lam_count: Int
+) -> MockPlan:
+    var next = plan
+
+    for task in tasks:
+        next = add_plan_lam(next, task.lambda, lam_count)
+
+    next
+
+
+private pure func add_plan_method(
+    plan: MockPlan,
+    call: AcceptedMethodCall,
+    scan: MockScanContext
+) -> MockPlan:
+    match scan.traits.method_body(call):
+        Some(selected):
+            match selected.body:
+                DeclaredBody(impl_id): add_plan_fn(plan, impl_id, scan)
+                _: plan
+        None:
+            var next = plan
+            target_method = call.method_identity()
+
+            for implementation in scan.traits.implementations.implementation_rows():
+                for member in implementation.methods:
+                    if member.method == target_method:
+                        match member.body:
+                            AuthoredMethod(impl_id) | TraitDefault(impl_id):
+                                next = add_plan_fn(next, impl_id, scan)
+                            _:
+                                void
+
+            for declared_trait in scan.traits.declarations:
+                for method in declared_trait.methods:
+                    if method.id == target_method:
+                        match method.default_body:
+                            Some(def_id): next = add_plan_fn(next, def_id, scan)
+                            None: void
+
+            next
+
+
+private pure func add_plan_choice(
+    plan: MockPlan,
+    choice: CallableChoice,
+    scan: MockScanContext
+) -> MockPlan:
+    match choice:
+        NamedCallable(fn_id, _): add_plan_fn(plan, fn_id, scan)
+        LambdaCallable(lam_id, _): add_plan_lam(plan, lam_id, scan.bodies.lambdas.length())
+        MethodCallable(method_call): add_plan_method(plan, method_call, scan)
+        VariantCallable(_, _) | ForwardedCallable(_) | StoredCallable(_): plan
+
+
+private pure func scan_expr_refs(
+    expr: CheckedExpr,
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    lam_count = scan.bodies.lambdas.length()
+    const_count = scan.bodies.constants.length()
+    var next = plan
+
+    match expr.form:
+        ReadConstant(const_id):
+            if (
+                only_callable
+                    .not()
+                    .or(type_may_carry_callable(scan.callable_facts, expr.value_type))
+            ):
+                num = const_id.constant_number()
+
+                if (
+                    next.active_consts
+                        .get_or(num, False)
+                        .not()
+                ):
+                    (flags, pending) = activate_plan_slot(
+                        next.active_consts,
+                        next.pending_consts,
+                        num,
+                        const_count
+                    )
+
+                    next = { next | active_consts = flags, pending_consts = pending }
+        MakeCallable(choice):
+            next = add_plan_choice(next, choice, scan)
+        InvokeFunction(call):
+            if (
+                only_callable
+                    .not()
+                    .or(type_may_carry_callable(scan.callable_facts, expr.value_type))
+            ):
+                next = match call.target:
+                    UserFunction(fn_id, _):
+                        add_plan_fn(next, fn_id, scan)
+                    TraitMethod(method_call):
+                        add_plan_method(next, method_call, scan)
+                    RunTask(task):
+                        add_plan_lam(next, task.lambda, lam_count)
+                    JoinTasks(left, right):
+                        add_plan_tasks(next, [left, right], lam_count)
+                    StartFibers(block):
+                        add_plan_tasks(next, block.fiber_block_tasks(), lam_count)
+                    RaceTasks(race):
+                        add_plan_tasks(
+                            add_plan_lam(next, race.first.lambda, lam_count),
+                            race.more,
+                            lam_count
+                        )
+                    CallableParameter(_) | ValueCall(_) | RuntimeFunction(_):
+                        next
+
+                for operand in call.operands:
+                    match operand:
+                        CallableOperand(_, choice, _): next = add_plan_choice(next, choice, scan)
+                        ValueOperand(_): void
+        _:
+            void
+
+    for child in child_expressions(expr.form):
+        next = scan_expr_refs(child, next, scan, only_callable)
+
+    next
+
+
+private pure func scan_stmts_refs(
+    statements: List[CheckedStatement],
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    var next = plan
+
+    for expr in statement_expressions(statements):
+        next = scan_expr_refs(expr, next, scan, only_callable)
+
+    next
+
+
+private pure func scan_exit_refs(
+    exit: CheckedExit,
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    match exit:
+        ReturnExpression(value):
+            scan_expr_refs(value, plan, scan, only_callable)
+        RecurWith(args, _):
+            var next = plan
+
+            for arg in args:
+                next = scan_expr_refs(arg, next, scan, only_callable)
+
+            next
+
+
+private pure func scan_body_refs(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    var next = scan_stmts_refs(statements, plan, scan, only_callable)
+
+    match body:
+        CheckedValueBody(exit):
+            scan_exit_refs(exit, next, scan, only_callable)
+        CheckedMatchBody(matched):
+            next = scan_expr_refs(matched.scrutinee, next, scan, only_callable)
+
+            for arm in matched.arms:
+                next = scan_stmts_refs(arm.statements, next, scan, only_callable)
+                next = scan_exit_refs(arm.body, next, scan, only_callable)
+
+            next
+
+
+private pure func seed_owner_callables(
+    owner: MockSiteOwner,
+    plan: MockPlan,
+    scan: MockScanContext
+) -> MockPlan:
+    match owner:
+        FunctionSiteOwner(fn_id):
+            match scan.bodies.functions.get(fn_id.function_number()):
+                Some(function):
+                    match function.elaboration:
+                        ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                            scan_body_refs(elaborated.statements, elaborated.body, plan, scan, True)
+                        BodyNotReached:
+                            plan
+                None:
+                    plan
+        LambdaSiteOwner(lam_num):
+            match scan.bodies.lambdas.get(lam_num):
+                Some(lambda):
+                    with_self = scan_body_refs(lambda.statements, lambda.body, plan, scan, True)
+
+                    if lambda.captures.is_empty():
+                        with_self
+                    else:
+                        match lambda.root:
+                            FunctionRoot(root_fn):
+                                seed_owner_callables(FunctionSiteOwner(root_fn), with_self, scan)
+                            InitializerRoot(root_const):
+                                match scan.bodies.constants.get(root_const.constant_number()):
+                                    Some(constant):
+                                        scan_expr_refs(constant.value, with_self, scan, True)
+                                    None:
+                                        with_self
+                None:
+                    plan
+
+
+private pure func upsert_mock_site(
+    plans: List[MockPlan],
+    mocks: List[Int],
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr],
+    owner: MockSiteOwner,
+    scan: MockScanContext
+) -> List[MockPlan]:
+    if mocks.is_empty():
+        plans
+    else:
+        var found_index: Option[Int] = None
+        var index = 0
+
+        for existing in plans:
+            if existing.mocks == mocks:
+                found_index = Some(index)
+                break
+
+            index = index + 1
+
+        base_plan = match found_index:
+            Some(pos): plans.get_or(pos, empty_mock_plan(mocks))
+            None: empty_mock_plan(mocks)
+
+        with_stmts = scan_stmts_refs(statements, base_plan, scan, False)
+
+        with_body = match value:
+            Some(expr): scan_expr_refs(expr, with_stmts, scan, False)
+            None: with_stmts
+
+        updated = seed_owner_callables(owner, with_body, scan)
+
+        match found_index:
+            Some(pos): plans.set(pos, updated)
+            None: plans.append(updated)
+
+
+private union PlanCollectWork:
+    CollectExpr(CheckedExpr, List[Int])
+    CollectStmt(CheckedStatement, List[Int])
+    CollectMock(List[CheckedMockBinding], List[CheckedStatement], Option[CheckedExpr], List[Int])
+
+
+private record PlanCollectStack {
+    items: List[PlanCollectWork],
+    depth: Int
+}
+
+
+private pure func push_collect_work(
+    stack: PlanCollectStack,
+    item: PlanCollectWork
+) -> PlanCollectStack:
+    depth = stack.depth
+    { items = stack.items.push_at(depth, item), depth = depth + 1 }
+
+
+private pure func push_collect_stmts(
+    stack: PlanCollectStack,
+    statements: List[CheckedStatement],
+    active: List[Int]
+) -> PlanCollectStack:
+    var depth = stack.depth
+    var items = stack.items
+
+    for stmt in statements:
+        items = items.push_at(depth, CollectStmt(stmt, active))
+        depth = depth + 1
+
+    { items = items, depth = depth }
+
+
+private pure func push_collect_exit(
+    stack: PlanCollectStack,
+    exit: CheckedExit,
+    active: List[Int]
+) -> PlanCollectStack:
+    match exit:
+        ReturnExpression(value):
+            stack.push_collect_work(CollectExpr(value, active))
+        RecurWith(args, _):
+            var depth = stack.depth
+            var items = stack.items
+
+            for arg in args:
+                items = items.push_at(depth, CollectExpr(arg, active))
+                depth = depth + 1
+
+            { items = items, depth = depth }
+
+
+-- Iterative `-O0`-safe collector of every mock set reachable from a body.
+-- Push order within siblings is irrelevant because `plans` accumulates sets and
+-- is sorted descending by mock-set cardinality at the end of `build_mock_plans`.
+private pure func collect_body_mock_plans(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    active: List[Int],
+    owner: MockSiteOwner,
+    initial_plans: List[MockPlan],
+    scan: MockScanContext
+) -> Result[List[MockPlan], CheckError]:
+    var stack: PlanCollectStack = { items = [], depth = 0 }
+    stack = stack.push_collect_stmts(statements, active)
+
+    stack = match body:
+        CheckedValueBody(exit):
+            stack.push_collect_exit(exit, active)
+        CheckedMatchBody(matched):
+            var next = stack.push_collect_work(CollectExpr(matched.scrutinee, active))
+
+            for arm in matched.arms:
+                next = next
+                    .push_collect_stmts(arm.statements, active)
+                    .push_collect_exit(arm.body, active)
+
+            next
+
+    var plans = initial_plans
+    var failure: Option[CheckError] = None
+
+    while stack.depth > 0:
+        next_depth = stack.depth - 1
+        stack = { stack | depth = next_depth }
+
+        match stack.items.get(next_depth):
+            None:
+                break
+            Some(CollectMock(bindings, stmts, val_opt, cur_active)):
+                match merge_mock_targets(scan.catalog, cur_active, bindings):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(inner):
+                        plans = upsert_mock_site(plans, inner, stmts, val_opt, owner, scan)
+                        stack = stack.push_collect_stmts(stmts, inner)
+
+                        match val_opt:
+                            Some(val): stack = stack.push_collect_work(CollectExpr(val, inner))
+                            None: void
+            Some(CollectExpr(expr, cur_active)):
+                match expr.form:
+                    MockScope(block):
+                        stack = stack
+                            .push_collect_stmts(block.setup, cur_active)
+                            .push_collect_work(
+                                CollectMock(
+                                    block.bindings,
+                                    block.statements,
+                                    Some(block.value),
+                                    cur_active
+                                )
+                            )
+                    PermissionScope(block):
+                        stack = stack
+                            .push_collect_stmts(block.statements, cur_active)
+                            .push_collect_work(CollectExpr(block.value, cur_active))
+                    Match(join):
+                        stack = stack.push_collect_work(CollectExpr(join.scrutinee, cur_active))
+
+                        for arm in join.arms:
+                            stack = stack
+                                .push_collect_stmts(arm.statements, cur_active)
+                                .push_collect_work(CollectExpr(arm.value, cur_active))
+                    _:
+                        void
+            Some(CollectStmt(statement, cur_active)):
+                match statement:
+                    InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                        stack = stack.push_collect_work(CollectExpr(value, cur_active))
+                    ScopedStatements(block):
+                        stack = stack.push_collect_stmts(block.statements, cur_active)
+                    MockStatements(block):
+                        stack = stack
+                            .push_collect_stmts(block.setup, cur_active)
+                            .push_collect_work(
+                                CollectMock(block.bindings, block.statements, None, cur_active)
+                            )
+                    RunWhile(loop):
+                        stack = stack
+                            .push_collect_work(CollectExpr(loop.condition, cur_active))
+                            .push_collect_stmts(loop.body, cur_active)
+                    RunFor(loop):
+                        stack = stack.push_collect_stmts(loop.body, cur_active)
+
+                        stack = match loop.iteration:
+                            ListIteration(iterable, _, _):
+                                stack.push_collect_work(CollectExpr(iterable, cur_active))
+                            AscendingIntRange(start, end, _):
+                                stack
+                                    .push_collect_work(CollectExpr(start, cur_active))
+                                    .push_collect_work(CollectExpr(end, cur_active))
+                    BreakSourceLoop(_) | ContinueSourceLoop(_):
+                        void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(plans)
+
+
+private pure func collect_owner_mock_plans(
+    owner: MockSiteOwner,
+    active: List[Int],
+    plans: List[MockPlan],
+    scan: MockScanContext
+) -> Result[List[MockPlan], CheckError]:
+    match owner:
+        FunctionSiteOwner(fn_id):
+            match scan.bodies.functions.get(fn_id.function_number()):
+                Some(function):
+                    match function.elaboration:
+                        ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                            collect_body_mock_plans(
+                                elaborated.statements,
+                                elaborated.body,
+                                active,
+                                owner,
+                                plans,
+                                scan
+                            )
+                        BodyNotReached:
+                            Ok(plans)
+                None:
+                    Ok(plans)
+        LambdaSiteOwner(lam_num):
+            match scan.bodies.lambdas.get(lam_num):
+                Some(lambda):
+                    collect_body_mock_plans(
+                        lambda.statements,
+                        lambda.body,
+                        active,
+                        owner,
+                        plans,
+                        scan
+                    )
+                None:
+                    Ok(plans)
+
+
+-- Builds and transitively closes mock reachability plans, ordered descending by
+-- mock-set size so innermost (larger) mock sets are cached before outer sets.
+pure func build_mock_plans(
+    catalog: List[ActiveMock],
+    bodies: CheckedBodies,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts
+) -> Result[List[MockPlan], CheckError]:
+    scan: MockScanContext = {
+        catalog = catalog,
+        traits = traits,
+        callable_facts = callable_facts,
+        bodies = bodies
+    }
+
+    var plans: List[MockPlan] = []
+    var failure: Option[CheckError] = None
+    var is_mock_fn: List[Bool] = repeat(False, bodies.functions.length())
+    var is_mock_lam: List[Bool] = repeat(False, bodies.lambdas.length())
+
+    for fn_id in bodies.mock_scoped_functions:
+        is_mock_fn = is_mock_fn.set(fn_id.function_number(), True)
+
+        if failure.is_none():
+            match collect_owner_mock_plans(FunctionSiteOwner(fn_id), [], plans, scan):
+                Err(error): failure = Some(error)
+                Ok(updated): plans = updated
+
+    for lam_id in bodies.mock_scoped_lambdas:
+        lam_num = lam_id.lambda_number()
+        is_mock_lam = is_mock_lam.set(lam_num, True)
+
+        if failure.is_none():
+            match collect_owner_mock_plans(LambdaSiteOwner(lam_num), [], plans, scan):
+                Err(error): failure = Some(error)
+                Ok(updated): plans = updated
+
+    -- Close each plan's reachability graph and discover dynamic cross-function
+    -- nested mock sets strictly inside reachable callees.
+    var progress: Bool = failure.is_none()
+
+    while and(progress, failure.is_none()):
+        progress = False
+        var plan_index = 0
+
+        while and(plan_index < plans.length(), failure.is_none()):
+            current = plans.get_or(plan_index, empty_mock_plan([]))
+
+            has_pending = or(
+                or(current.pending_fns.length() > 0, current.pending_lams.length() > 0),
+                current.pending_consts.length() > 0
+            )
+
+            if has_pending:
+                progress = True
+                work_fns = current.pending_fns
+                work_lams = current.pending_lams
+                work_consts = current.pending_consts
+
+                var closed: MockPlan = { current |
+                    pending_fns = [],
+                    pending_lams = [],
+                    pending_consts = []
+                }
+
+                var discovered: List[MockSiteOwner] = []
+
+                for fn_num in work_fns:
+                    match bodies.functions.get(fn_num):
+                        Some(function):
+                            match function.elaboration:
+                                ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                                    closed = scan_body_refs(
+                                        elaborated.statements,
+                                        elaborated.body,
+                                        closed,
+                                        scan,
+                                        False
+                                    )
+
+                                    if is_mock_fn.get_or(fn_num, False):
+                                        discovered = discovered.append(
+                                            FunctionSiteOwner(function.id)
+                                        )
+                                BodyNotReached:
+                                    void
+                        None:
+                            void
+
+                for lam_num in work_lams:
+                    match bodies.lambdas.get(lam_num):
+                        Some(lambda):
+                            closed = scan_body_refs(
+                                lambda.statements,
+                                lambda.body,
+                                closed,
+                                scan,
+                                False
+                            )
+
+                            if is_mock_lam.get_or(lam_num, False):
+                                discovered = discovered.append(LambdaSiteOwner(lam_num))
+                        None:
+                            void
+
+                for const_num in work_consts:
+                    match bodies.constants.get(const_num):
+                        Some(constant): closed = scan_expr_refs(constant.value, closed, scan, False)
+                        None: void
+
+                plans = plans.set(plan_index, closed)
+
+                for owner in discovered:
+                    match collect_owner_mock_plans(owner, closed.mocks, plans, scan):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok(updated):
+                            plans = updated
+
+            plan_index = plan_index + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(plans.sort_by(pure func(plan: MockPlan) -> Int: 0 - plan.mocks.length()))

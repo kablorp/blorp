@@ -1,0 +1,1002 @@
+---
+Top-level static permission checker orchestrator: runs Pass 0 structural scope
+validation, precomputes reachable mock-set summaries, iterates Pass 1 fixed-point
+inference (keeping local summary lists at RC=1 for in-place COW), enforces Pass 2
+scoped/entrypoint verification and `blorp.toml` dependency ceilings, and returns
+per-function permission summaries for `Analysis`.
+---
+import:
+    bool: or
+    list: repeat
+    ../../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        PermissionSet,
+        subtract_permissions,
+        union_permissions
+    ../../../syntax/syntax: Purity(Impure), Span, COMPILER_SPAN
+    ../../assemble:
+        DependencyPolicy,
+        ManifestPolicy,
+        ParsedContents,
+        ParsedModuleRow,
+        module_dependency_alias
+    ../../ids: FunctionId, function_number, inventory_functions, trait_number
+    ../bodies: CheckedBodies
+    ../callable_types: NominalCallableFacts, type_contains_impure_callable, type_may_carry_callable
+    ../errors:
+        CheckError,
+        PermissionError(DependencyPermissionDenied),
+        PermissionNote,
+        permission_error
+    ../model:
+        AcceptedTrait,
+        AcceptedTraits,
+        BodyRoot(FunctionRoot, InitializerRoot),
+        CheckedConstant,
+        CheckedFunction,
+        CheckedLambda,
+        FunctionElaboration(BodyNotReached, ElaboratedBody, ElaboratedBuiltin),
+        TypeRef,
+        lambda_number
+    ./eval: run_constant, run_function, run_lambda
+    ./mocks:
+        MockPlan,
+        any_generic_mock,
+        build_mock_catalog,
+        build_mock_plans,
+        is_concrete_mocked_number
+    ./model:
+        EMPTY_FUNCTION_PERMISSIONS,
+        EMPTY_VALUE,
+        ActiveMock,
+        BodyState,
+        CachedMockSummary,
+        EvalOutcome(EmptyOutcome, ErrorOutcome, SummaryOutcome),
+        FunctionPermissionSummary,
+        FunctionPermissions,
+        GenericTraitCall,
+        ParamPermissionFlow,
+        ProgramEnv,
+        RunOutcome(RunError, RunUnchanged, RunUpdated, RunWithActivations),
+        ScopeBound(ScopedTo, Unscoped),
+        ValuePermissions,
+        append_unique,
+        constant_module_row,
+        function_module_row,
+        seed_builtin_permissions
+    ./structure: verify_scope_structure
+    ./trace: trace_function_notes
+
+
+private record ActivePair {
+    functions: List[Bool],
+    lambdas: List[Bool],
+    added: Bool
+}
+
+
+private record EnvTemplate {
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    mock_catalog: List[ActiveMock],
+    active_mocks: List[Int],
+    has_generic_mocks: Bool,
+    mock_cache: List[CachedMockSummary]
+}
+
+
+private pure func make_env(
+    template: EnvTemplate,
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions],
+    fn_active: List[Bool],
+    lambda_active: List[Bool]
+) -> ProgramEnv:
+    {
+        parsed = template.parsed,
+        traits = template.traits,
+        callable_facts = template.callable_facts,
+        functions = template.functions,
+        lambdas = template.lambdas,
+        fn_perms = fn_perms,
+        lambda_perms = lambda_perms,
+        const_perms = const_perms,
+        fn_active = fn_active,
+        lambda_active = lambda_active,
+        mock_catalog = template.mock_catalog,
+        active_mocks = template.active_mocks,
+        has_generic_mocks = template.has_generic_mocks,
+        mock_cache = template.mock_cache
+    }
+
+
+private pure func initial_active_flags(
+    items: List[item],
+    plan_flags: Option[List[Bool]],
+    activates: pure (item) -> Bool
+) -> List[Bool]:
+    match plan_flags:
+        Some(allowed):
+            if allowed.is_empty():
+                []
+            else:
+                var flags: List[Bool] = []
+                var idx = 0
+
+                for entry in items:
+                    flag = if allowed.get_or(idx, False):
+                        activates(entry)
+                    else:
+                        False
+
+                    flags = flags.append(flag)
+                    idx = idx + 1
+
+                flags
+        None:
+            if items.any(activates):
+                items.map(activates)
+            else:
+                []
+
+
+private pure func dep_policy_for_module(
+    policy: ManifestPolicy,
+    row: Option[ParsedModuleRow]
+) -> Option[DependencyPolicy]:
+    match row:
+        Some(module):
+            match module_dependency_alias(module):
+                Some(dep_name): policy.dependencies.find(pure func(d): d.name == dep_name)
+                None: None
+        None:
+            None
+
+
+private pure func dep_ceiling_error(
+    dep: DependencyPolicy,
+    excess: PermissionSet,
+    span: Span,
+    notes: List[PermissionNote]
+) -> CheckError:
+    permission_error(
+        span,
+        DependencyPermissionDenied(dep.name, excess, dep.span, dep.restrict_to, notes)
+    )
+
+
+-- Enforces `blorp.toml` dependency ceilings unconditionally over every
+-- elaborated dependency function, lambda, and constant. `param_flows` are not
+-- charged, so dependencies may still accept and invoke application callbacks.
+private pure func own_required_permissions(perm: FunctionPermissions) -> PermissionSet:
+    union_permissions(
+        perm.direct,
+        union_permissions(perm.returned.invoked.direct, perm.returned.nested.direct)
+    )
+
+
+private pure func verify_dependency_ceilings(
+    parsed: ParsedContents,
+    bodies: CheckedBodies,
+    policy: ManifestPolicy,
+    env: ProgramEnv
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for function in bodies.functions:
+        match function.elaboration:
+            ElaboratedBody(_):
+                match dep_policy_for_module(policy, function_module_row(parsed, function.id)):
+                    Some(dep):
+                        perm = env.fn_perms.get_or(
+                            function.id.function_number(),
+                            EMPTY_FUNCTION_PERMISSIONS
+                        )
+
+                        excess = subtract_permissions(
+                            own_required_permissions(perm),
+                            dep.restrict_to
+                        )
+
+                        if excess != EMPTY_PERMISSIONS:
+                            span = match (
+                                parsed.declarations
+                                    .inventory_functions()
+                                    .get(function.id.function_number())
+                            ):
+                                Some(row): row.declaration.function_name.span
+                                None: COMPILER_SPAN
+
+                            notes = trace_function_notes(env, function.id, excess, False)
+                            failure = Some(dep_ceiling_error(dep, excess, span, notes))
+                            break
+                    None:
+                        void
+            _:
+                void
+
+    if failure.is_none():
+        var lam_index = 0
+
+        for lambda in bodies.lambdas:
+            row = match lambda.root:
+                FunctionRoot(id): function_module_row(parsed, id)
+                InitializerRoot(id): constant_module_row(parsed, id)
+
+            match dep_policy_for_module(policy, row):
+                Some(dep):
+                    perm = env.lambda_perms.get_or(lam_index, EMPTY_FUNCTION_PERMISSIONS)
+                    excess = subtract_permissions(own_required_permissions(perm), dep.restrict_to)
+
+                    if excess != EMPTY_PERMISSIONS:
+                        failure = Some(dep_ceiling_error(dep, excess, lambda.return_type.span, []))
+                        break
+                None:
+                    void
+
+            lam_index = lam_index + 1
+
+    if failure.is_none():
+        var const_index = 0
+
+        for constant in bodies.constants:
+            match dep_policy_for_module(policy, constant_module_row(parsed, constant.id)):
+                Some(dep):
+                    val_perm = env.const_perms.get_or(const_index, EMPTY_VALUE)
+
+                    excess = subtract_permissions(
+                        union_permissions(val_perm.invoked.direct, val_perm.nested.direct),
+                        dep.restrict_to
+                    )
+
+                    if excess != EMPTY_PERMISSIONS:
+                        failure = Some(dep_ceiling_error(dep, excess, constant.value.span, []))
+                        break
+                None:
+                    void
+
+            const_index = const_index + 1
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
+private pure func has_scoped_flows(summaries: List[FunctionPermissions]) -> Bool:
+    summaries.any(pure func(summary: FunctionPermissions) -> Bool:
+        or(
+            summary.param_flows.any(pure func(flow: ParamPermissionFlow) -> Bool:
+                match (flow.invoked_in_scope, flow.result_invoked_in_scope):
+                    (ScopedTo(_), _) | (_, ScopedTo(_)): True
+                    (Unscoped, Unscoped): False
+            ),
+            summary.direct_trait_calls.any(pure func(call: GenericTraitCall) -> Bool:
+                match call.scope:
+                    ScopedTo(_): True
+                    Unscoped: False
+            )
+        )
+    )
+
+
+private pure func trait_returns_callable(
+    declared: AcceptedTrait,
+    callable_facts: NominalCallableFacts
+) -> Bool:
+    declared.methods.any(
+        pure func(method) -> Bool: type_may_carry_callable(
+            callable_facts,
+            method.signature.return_type.value_type
+        )
+    )
+
+
+private pure func compute_trait_callable_returns(
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts
+) -> List[Bool]:
+    any_callable = traits.declarations.any(
+        pure func(declared) -> Bool: trait_returns_callable(declared, callable_facts)
+    )
+
+    if any_callable.not():
+        []
+    else:
+        var flags: List[Bool] = traits.declarations.map(
+            pure func(declared) -> Bool: trait_returns_callable(declared, callable_facts)
+        )
+
+        var changed = True
+
+        while changed:
+            changed = False
+            var index = 0
+
+            for declared in traits.declarations:
+                if (
+                    flags
+                        .get_or(index, False)
+                        .not()
+                ):
+                    snapshot = flags
+
+                    inherits = declared.supertraits.any(
+                        pure func(sup) -> Bool: snapshot.get_or(
+                            sup.required_trait.trait_number(),
+                            False
+                        )
+                    )
+
+                    if inherits:
+                        flags = flags.set(index, True)
+                        changed = True
+
+                index = index + 1
+
+        flags
+
+
+private pure func collect_impure_lambda_owners(
+    lambdas: List[CheckedLambda],
+    function_count: Int
+) -> List[Bool]:
+    if (
+        lambdas
+            .any(pure func(lambda: CheckedLambda) -> Bool: lambda.purity == Impure)
+            .not()
+    ):
+        []
+    else:
+        var owners: List[Bool] = repeat(False, function_count)
+
+        for lambda in lambdas:
+            if lambda.purity == Impure:
+                match lambda.root:
+                    FunctionRoot(fn_id): owners = owners.set(fn_id.function_number(), True)
+                    InitializerRoot(_): void
+
+        owners
+
+
+private pure func run_error(outcome: RunOutcome) -> Option[CheckError]:
+    match outcome:
+        RunError(error): Some(error)
+        RunUnchanged | RunUpdated(_) | RunWithActivations(_): None
+
+
+private pure func verify_function_ids(
+    ids: List[FunctionId],
+    bodies: CheckedBodies,
+    entries: List[FunctionId],
+    env: ProgramEnv
+) -> Option[CheckError]:
+    var failure: Option[CheckError] = None
+
+    for fn_id in ids:
+        match bodies.functions.get(fn_id.function_number()):
+            Some(function):
+                failure = run_error(run_function(function, entries.contains(fn_id), True, env))
+
+                if failure.is_some():
+                    break
+            None:
+                void
+
+    failure
+
+
+private pure func apply_activations(
+    flags: List[Bool],
+    capacity: Int,
+    indices: List[Int]
+) -> (List[Bool], Bool):
+    if indices.is_empty():
+        (flags, False)
+    else:
+        var next: List[Bool] = if flags.is_empty():
+            repeat(False, capacity)
+        else:
+            flags
+
+        var changed = False
+
+        for index in indices:
+            if (
+                next
+                    .get_or(index, True)
+                    .not()
+            ):
+                next = next.set(index, True)
+                changed = True
+
+        (next, changed)
+
+
+private pure func merge_activations(
+    fn_active: List[Bool],
+    fn_count: Int,
+    lambda_active: List[Bool],
+    lambda_count: Int,
+    new_fns: List[Int],
+    new_lams: List[Int]
+) -> ActivePair:
+    (next_fns, fn_added) = apply_activations(fn_active, fn_count, new_fns)
+    (next_lams, lam_added) = apply_activations(lambda_active, lambda_count, new_lams)
+    { functions = next_fns, lambdas = next_lams, added = or(fn_added, lam_added) }
+
+
+private pure func set_lambda_perm(
+    perms: List[FunctionPermissions],
+    capacity: Int,
+    index: Int,
+    updated: FunctionPermissions
+) -> List[FunctionPermissions]:
+    base = if perms.is_empty():
+        repeat(EMPTY_FUNCTION_PERMISSIONS, capacity)
+    else:
+        perms
+
+    base.set(index, updated)
+
+
+private pure func activates_in_env(
+    facts: NominalCallableFacts,
+    value_type: TypeRef,
+    is_mock_plan: Bool
+) -> Bool:
+    if is_mock_plan:
+        type_may_carry_callable(facts, value_type)
+    else:
+        type_contains_impure_callable(facts, value_type)
+
+
+private pure func lambda_activates_in_env(
+    lambda: CheckedLambda,
+    facts: NominalCallableFacts,
+    is_mock_plan: Bool
+) -> Bool:
+    or(
+        or(
+            lambda.purity == Impure,
+            activates_in_env(facts, lambda.return_type.value_type, is_mock_plan)
+        ),
+        lambda.parameters.any(
+            pure func(param) -> Bool: activates_in_env(facts, param.value_type, is_mock_plan)
+        )
+    )
+
+
+-- Fixed-point summary inference under `active_mocks`. Local `var` lists keep
+-- refcount 1 (dropping `env_opt = None` inline before any `.set(...)`) for in-place COW.
+private pure func infer_summaries(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    bodies: CheckedBodies,
+    mock_catalog: List[ActiveMock],
+    active_mocks: List[Int],
+    plan_filter: Option[MockPlan],
+    mock_cache: List[CachedMockSummary]
+) -> Result[ProgramEnv, CheckError]:
+    functions = bodies.functions
+    lambdas = bodies.lambdas
+    constants = bodies.constants
+    fn_count = functions.length()
+    lambda_count = lambdas.length()
+    trait_callable_returns = compute_trait_callable_returns(traits, callable_facts)
+    impure_lambda_owners = collect_impure_lambda_owners(lambdas, fn_count)
+    has_mocks = active_mocks.length() > 0
+    is_mock_plan = plan_filter.is_some()
+
+    template: EnvTemplate = {
+        parsed = parsed,
+        traits = traits,
+        callable_facts = callable_facts,
+        functions = functions,
+        lambdas = lambdas,
+        mock_catalog = mock_catalog,
+        active_mocks = active_mocks,
+        has_generic_mocks = any_generic_mock(mock_catalog, active_mocks),
+        mock_cache = mock_cache
+    }
+
+    var fn_perms: List[FunctionPermissions] = functions.map(
+        pure func(function: CheckedFunction) -> FunctionPermissions:
+            if has_mocks.and(
+                is_concrete_mocked_number(
+                    mock_catalog,
+                    active_mocks,
+                    function.id.function_number()
+                )
+            ):
+                EMPTY_FUNCTION_PERMISSIONS
+            else:
+                match function.elaboration:
+                    ElaboratedBuiltin(operation, _): seed_builtin_permissions(operation)
+                    BodyNotReached | ElaboratedBody(_): EMPTY_FUNCTION_PERMISSIONS
+    )
+
+    var fn_active: List[Bool] = functions.map(pure func(function: CheckedFunction) -> Bool:
+        fn_num = function.id.function_number()
+
+        allowed = match plan_filter:
+            Some(plan): plan.active_fns.get_or(fn_num, False)
+            None: True
+
+        if (
+            allowed
+                .not()
+                .or(has_mocks.and(is_concrete_mocked_number(mock_catalog, active_mocks, fn_num)))
+        ):
+            False
+        else:
+            match function.elaboration:
+                BodyNotReached | ElaboratedBuiltin(_, _):
+                    True
+                ElaboratedBody(_):
+                    if function.signature.purity == Impure:
+                        True
+                    else if impure_lambda_owners.get_or(fn_num, False):
+                        True
+                    else if activates_in_env(
+                        callable_facts,
+                        function.signature.return_type.value_type,
+                        is_mock_plan
+                    ):
+                        True
+                    else if function.signature.parameters.any(
+                        pure func(param) -> Bool: activates_in_env(
+                            callable_facts,
+                            param.value_type,
+                            is_mock_plan
+                        )
+                    ):
+                        True
+                    else:
+                        function.signature.requirements.any(
+                            pure func(req) -> Bool: trait_callable_returns.get_or(
+                                req.required_trait.trait_number(),
+                                False
+                            )
+                        )
+    )
+
+    var lambda_active: List[Bool] = initial_active_flags(
+        lambdas,
+        plan_filter.map(pure func(plan: MockPlan) -> List[Bool]: plan.active_lams),
+        pure func(lambda: CheckedLambda) -> Bool: lambda_activates_in_env(
+            lambda,
+            callable_facts,
+            is_mock_plan
+        )
+    )
+
+    var lambda_perms: List[FunctionPermissions] = if lambda_active.is_empty():
+        []
+    else:
+        repeat(EMPTY_FUNCTION_PERMISSIONS, lambda_count)
+
+    const_active: List[Bool] = initial_active_flags(
+        constants,
+        plan_filter.map(pure func(plan: MockPlan) -> List[Bool]: plan.active_consts),
+        pure func(constant: CheckedConstant) -> Bool: type_contains_impure_callable(
+            callable_facts,
+            constant.value.value_type
+        )
+    )
+
+    var const_perms: List[ValuePermissions] = if const_active.is_empty():
+        []
+    else:
+        repeat(EMPTY_VALUE, constants.length())
+
+    var env_opt: Option[ProgramEnv] = None
+    var failure: Option[CheckError] = None
+    var changed = True
+
+    while changed.and(failure.is_none()):
+        changed = False
+        var fn_index = 0
+
+        for function in functions:
+            match function.elaboration:
+                ElaboratedBody(_):
+                    if fn_active.get_or(fn_index, False):
+                        active_env = match env_opt:
+                            Some(existing):
+                                existing
+                            None:
+                                make_env(
+                                    template,
+                                    fn_perms,
+                                    lambda_perms,
+                                    const_perms,
+                                    fn_active,
+                                    lambda_active
+                                )
+
+                        env_opt = Some(active_env)
+
+                        match run_function(function, False, False, active_env):
+                            RunError(error):
+                                failure = Some(error)
+                                break
+                            RunUnchanged:
+                                void
+                            RunUpdated(updated):
+                                env_opt = None
+                                fn_perms = fn_perms.set(fn_index, updated)
+                                changed = True
+                            RunWithActivations(result):
+                                env_opt = None
+
+                                match result.updated_permissions:
+                                    Some(updated):
+                                        fn_perms = fn_perms.set(fn_index, updated)
+                                        changed = True
+                                    None:
+                                        void
+
+                                merged = merge_activations(
+                                    fn_active,
+                                    fn_count,
+                                    lambda_active,
+                                    lambda_count,
+                                    result.activated_functions,
+                                    result.activated_lambdas
+                                )
+
+                                fn_active = merged.functions
+                                lambda_active = merged.lambdas
+
+                                if merged.added:
+                                    changed = True
+                _:
+                    void
+
+            fn_index = fn_index + 1
+
+        if failure.is_some():
+            break
+
+        if lambda_active.length() > 0:
+            var lambda_index = 0
+
+            for lambda in lambdas:
+                if lambda_active.get_or(lambda_index, False):
+                    active_env = match env_opt:
+                        Some(existing):
+                            existing
+                        None:
+                            make_env(
+                                template,
+                                fn_perms,
+                                lambda_perms,
+                                const_perms,
+                                fn_active,
+                                lambda_active
+                            )
+
+                    env_opt = Some(active_env)
+                    prev = lambda_perms.get_or(lambda_index, EMPTY_FUNCTION_PERMISSIONS)
+
+                    match run_lambda(lambda, prev, False, active_env):
+                        RunError(error):
+                            failure = Some(error)
+                            break
+                        RunUnchanged:
+                            void
+                        RunUpdated(updated):
+                            env_opt = None
+
+                            lambda_perms = set_lambda_perm(
+                                lambda_perms,
+                                lambda_count,
+                                lambda_index,
+                                updated
+                            )
+
+                            changed = True
+                        RunWithActivations(result):
+                            env_opt = None
+
+                            match result.updated_permissions:
+                                Some(updated):
+                                    lambda_perms = set_lambda_perm(
+                                        lambda_perms,
+                                        lambda_count,
+                                        lambda_index,
+                                        updated
+                                    )
+
+                                    changed = True
+                                None:
+                                    void
+
+                            merged = merge_activations(
+                                fn_active,
+                                fn_count,
+                                lambda_active,
+                                lambda_count,
+                                result.activated_functions,
+                                result.activated_lambdas
+                            )
+
+                            fn_active = merged.functions
+                            lambda_active = merged.lambdas
+
+                            if merged.added:
+                                changed = True
+
+                lambda_index = lambda_index + 1
+
+        if failure.is_some():
+            break
+
+        if const_active.length() > 0:
+            var const_index = 0
+
+            for constant in constants:
+                if const_active.get_or(const_index, False):
+                    active_env = match env_opt:
+                        Some(existing):
+                            existing
+                        None:
+                            make_env(
+                                template,
+                                fn_perms,
+                                lambda_perms,
+                                const_perms,
+                                fn_active,
+                                lambda_active
+                            )
+
+                    env_opt = Some(active_env)
+
+                    const_state: Option[BodyState] = match run_constant(
+                        constant,
+                        False,
+                        active_env
+                    ):
+                        ErrorOutcome(error):
+                            failure = Some(error)
+                            None
+                        EmptyOutcome(next_state):
+                            Some(next_state)
+                        SummaryOutcome(step):
+                            if step.summary.value != const_perms.get_or(const_index, EMPTY_VALUE):
+                                env_opt = None
+                                const_perms = const_perms.set(const_index, step.summary.value)
+                                changed = True
+
+                            Some(step.state)
+
+                    match const_state:
+                        None:
+                            break
+                        Some(next_state):
+                            if or(
+                                next_state.activated_functions.length() > 0,
+                                next_state.activated_lambdas.length() > 0
+                            ):
+                                env_opt = None
+
+                                merged = merge_activations(
+                                    fn_active,
+                                    fn_count,
+                                    lambda_active,
+                                    lambda_count,
+                                    next_state.activated_functions,
+                                    next_state.activated_lambdas
+                                )
+
+                                fn_active = merged.functions
+                                lambda_active = merged.lambdas
+
+                                if merged.added:
+                                    changed = True
+
+                const_index = const_index + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            final_env = match env_opt:
+                Some(existing):
+                    existing
+                None:
+                    make_env(
+                        template,
+                        fn_perms,
+                        lambda_perms,
+                        const_perms,
+                        fn_active,
+                        lambda_active
+                    )
+
+            Ok(final_env)
+
+
+pure func check_permissions(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    bodies: CheckedBodies,
+    entrypoint: Option[FunctionId],
+    collect_summaries: Bool
+) -> Result[List[FunctionPermissionSummary], CheckError]:
+    -- Pass 0: structural checks on every body containing `allow`, `disallow`, or `mock`.
+    has_mocks = or(
+        bodies.mock_scoped_functions.length() > 0,
+        bodies.mock_scoped_lambdas.length() > 0
+    )
+
+    has_scoped = or(
+        has_mocks,
+        or(
+            bodies.permission_scoped_functions.length() > 0,
+            bodies.permission_scoped_lambdas.length() > 0
+        )
+    )
+
+    synthesized_entry: Option[FunctionId] = if parsed.synthesized_entry:
+        entrypoint
+    else:
+        None
+
+    _: Void ?= if has_scoped:
+        verify_scope_structure(parsed, bodies, synthesized_entry)
+    else:
+        Ok(void)
+
+    -- Precompute reachable mock-set summaries once after Pass 0, shared across
+    -- Pass 1 and Pass 2. Skipped completely when no `mock` block exists.
+    mock_catalog = build_mock_catalog(bodies.mocked_targets)
+    var mock_cache: List[CachedMockSummary] = []
+    var cache_failure: Option[CheckError] = None
+
+    mock_plans: List[MockPlan] ?= if has_mocks:
+        build_mock_plans(mock_catalog, bodies, traits, callable_facts)
+    else:
+        Ok([])
+
+    for plan in mock_plans:
+        match infer_summaries(
+            parsed,
+            traits,
+            callable_facts,
+            bodies,
+            mock_catalog,
+            plan.mocks,
+            Some(plan),
+            mock_cache
+        ):
+            Err(error):
+                cache_failure = Some(error)
+                break
+            Ok(inferred):
+                mock_cache = mock_cache.append({
+                    mocks = plan.mocks,
+                    fn_perms = inferred.fn_perms,
+                    lambda_perms = inferred.lambda_perms,
+                    const_perms = inferred.const_perms
+                })
+
+    _: Void ?= match cache_failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    -- Pass 1: iterate active functions, lambdas, and constants to fixed point.
+    final_env ?= infer_summaries(
+        parsed,
+        traits,
+        callable_facts,
+        bodies,
+        mock_catalog,
+        [],
+        None,
+        mock_cache
+    )
+
+    -- A test starts without permissions, as the entrypoint does, and before it, so
+    -- that an error is at the test's own call.
+    entry: List[FunctionId] = match entrypoint:
+        Some(id): [id]
+        None: []
+
+    entries = match parsed.tests:
+        Some(tests): tests.functions.concat(entry)
+        None: entry
+
+    -- Pass 2: verify entrypoint, scoped bodies, and (when scoped flows exist) all bodies & constants.
+    var failure: Option[CheckError] = None
+
+    check_all_bodies = or(
+        has_scoped_flows(final_env.fn_perms),
+        has_scoped_flows(final_env.lambda_perms)
+    )
+
+    if check_all_bodies:
+        for function in bodies.functions:
+            failure = run_error(
+                run_function(function, entries.contains(function.id), True, final_env)
+            )
+
+            if failure.is_some():
+                break
+
+        if failure.is_none():
+            for lambda in bodies.lambdas:
+                failure = run_error(run_lambda(lambda, EMPTY_FUNCTION_PERMISSIONS, True, final_env))
+
+                if failure.is_some():
+                    break
+
+        if failure.is_none():
+            for constant in bodies.constants:
+                match run_constant(constant, True, final_env):
+                    ErrorOutcome(error):
+                        failure = Some(error)
+                        break
+                    EmptyOutcome(_) | SummaryOutcome(_):
+                        void
+    else:
+        scoped_fns = append_unique(bodies.permission_scoped_functions, bodies.mock_scoped_functions)
+        failure = verify_function_ids(scoped_fns, bodies, entries, final_env)
+
+        if failure.is_none():
+            scoped_lams = append_unique(
+                bodies.permission_scoped_lambdas,
+                bodies.mock_scoped_lambdas
+            )
+
+            for lam_id in scoped_lams:
+                match bodies.lambdas.get(lam_id.lambda_number()):
+                    Some(lambda):
+                        failure = run_error(
+                            run_lambda(lambda, EMPTY_FUNCTION_PERMISSIONS, True, final_env)
+                        )
+
+                        if failure.is_some():
+                            break
+                    None:
+                        void
+
+        if failure.is_none():
+            unscoped_entries = entries.filter(
+                pure func(id: FunctionId) -> Bool: scoped_fns
+                    .contains(id)
+                    .not()
+            )
+
+            failure = verify_function_ids(unscoped_entries, bodies, entries, final_env)
+
+    if failure.is_none():
+        match parsed.manifest_policy:
+            Some(policy):
+                match verify_dependency_ceilings(parsed, bodies, policy, final_env):
+                    Err(error): failure = Some(error)
+                    Ok(_): void
+            None:
+                void
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if collect_summaries:
+                Ok(
+                    final_env.fn_perms.map(
+                        pure func(s: FunctionPermissions) -> FunctionPermissionSummary: {
+                            direct = s.direct,
+                            internal_allows = s.internal_allows
+                        }
+                    )
+                )
+            else:
+                Ok([])

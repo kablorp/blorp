@@ -4,20 +4,20 @@ violations, Option 2 non-escalation, nesting, pure/library bans, and located
 call-chain notes.
 ---
 import:
-    ../../syntax/permissions:
+    ../../../syntax/permissions:
         EMPTY_PERMISSIONS,
         PermissionSet,
         permission_name,
         permission_set_names
-    ../../syntax/syntax:
+    ../../../syntax/syntax:
         Diagnostic,
         DiagnosticNote(NoteLines),
         NoteLine,
         PermissionScopeKind(AllowScope, DisallowScope),
         Span,
         parsed_runtime_operation_label
-    ../../utils/results: translated_list
-    ./errors:
+    ../../../utils/results: translated_list
+    ../errors:
         CheckerInvariant(InvalidFunctionContract),
         PermissionCallee(
             BuiltinPermissionCallee,
@@ -58,7 +58,7 @@ import:
             MixedCallbackRecordNote
         ),
         PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope)
-    ./render_spelling:
+    ../render_spelling:
         RenderContext,
         function_spelling,
         method_label,
@@ -106,6 +106,10 @@ private pure func permission_list_text(set: PermissionSet) -> String:
         .join(", ")
 
 
+private pure func quoted_permissions(set: PermissionSet) -> String:
+    quoted_permission_names(set.permission_set_names())
+
+
 private pure func permission_phrase(set: PermissionSet) -> String:
     names = set.permission_set_names()
     quoted = quoted_permission_names(names)
@@ -114,6 +118,14 @@ private pure func permission_phrase(set: PermissionSet) -> String:
         "permission ${quoted}"
     else:
         "permissions ${quoted}"
+
+
+private pure func plain(
+    span: Span,
+    message: String,
+    help: String
+) -> Result[Diagnostic, Diagnostic]:
+    Ok(rendered(span, message, help))
 
 
 private pure func render_note(
@@ -199,7 +211,7 @@ private pure func with_notes(
     notes: List[PermissionNote]
 ) -> Result[Diagnostic, Diagnostic]:
     if notes.is_empty():
-        Ok(rendered(span, message, help))
+        plain(span, message, help)
     else:
         notes
             .translated_list(
@@ -218,10 +230,57 @@ private pure func with_notes(
             )
 
 
+private pure func with_callee_notes(
+    context: RenderContext,
+    span: Span,
+    callee: PermissionCallee,
+    suffix: String,
+    help: String,
+    notes: List[PermissionNote]
+) -> Result[Diagnostic, Diagnostic]:
+    callee_subject(context, span, callee).and_then(
+        pure func(subject: String): with_notes(context, span, "${subject}${suffix}", help, notes)
+    )
+
+
 private pure func permission_move_subject(callee: PermissionCallee) -> String:
     match callee:
         DeadlinePermissionCallee: "this first: block"
         _: "this call"
+
+
+private pure func render_in_pure_body(
+    span: Span,
+    word: String,
+    is_mock: Bool,
+    pure_context: PureScopeContext
+) -> Result[Diagnostic, Diagnostic]:
+    match pure_context:
+        PureFunctionScope:
+            plain(
+                span,
+                "`${word}` cannot be used in a pure function",
+                "remove `pure`, or remove `${word}`"
+            )
+        PureLambdaScope:
+            plain(
+                span,
+                "`${word}` cannot be used in a pure lambda",
+                "remove `pure`, or remove `${word}`"
+            )
+        PureTaskScope:
+            if is_mock:
+                plain(
+                    span,
+                    "`mock` cannot be used in a `pure` `concurrent:` task",
+                    "move `mock` outside the `concurrent:` block, or call it from an impure function"
+                )
+            else:
+                plain(
+                    span,
+                    "`${word}` cannot be used in a pure `concurrent:` task",
+                    "move `${word}` outside the `concurrent:` block"
+                )
 
 
 private pure func render_permission_result(
@@ -235,82 +294,69 @@ private pure func render_permission_result(
                 DeadlinePermissionCallee: "wrap this first: block in `allow Clock:`"
                 _: "wrap this call in `allow ${permission_list_text(missing)}:`"
 
-            callee_subject(context, span, callee).and_then(
-                pure func(subject: String): with_notes(
-                    context,
-                    span,
-                    "${subject} requires ${permission_phrase(missing)}, which is not allowed here",
-                    help,
-                    notes
-                )
+            with_callee_notes(
+                context,
+                span,
+                callee,
+                " requires ${permission_phrase(missing)}, which is not allowed here",
+                help,
+                notes
             )
         PermissionDeniedInAllow(callee, missing, allow_span, allowed, notes):
-            moved = callee.permission_move_subject()
-            missing_quoted = quoted_permission_names(missing.permission_set_names())
-
-            callee_subject(context, span, callee).and_then(
-                pure func(subject: String): with_notes(
-                    context,
-                    span,
-                    "${subject} requires ${permission_phrase(missing)}, which is not allowed here",
-                    "add ${missing_quoted} to the enclosing `allow`, or move ${moved} outside it",
-                    [EnclosingAllowNote(allow_span, allowed)].concat(notes)
-                )
+            with_callee_notes(
+                context,
+                span,
+                callee,
+                " requires ${permission_phrase(missing)}, which is not allowed here",
+                "add ${quoted_permissions(missing)} to the enclosing `allow`, or move ${callee.permission_move_subject()} outside it",
+                [EnclosingAllowNote(allow_span, allowed)].concat(notes)
             )
         PermissionDisallowed(callee, missing, disallow_span, notes):
-            moved = callee.permission_move_subject()
-            missing_quoted = quoted_permission_names(missing.permission_set_names())
-
-            callee_subject(context, span, callee).and_then(
-                pure func(subject: String): with_notes(
-                    context,
-                    span,
-                    "${subject} requires ${permission_phrase(missing)}, which is disallowed here",
-                    "remove ${missing_quoted} from `disallow`, or move ${moved} outside it",
-                    [DisallowedHereNote(disallow_span, missing)].concat(notes)
-                )
+            with_callee_notes(
+                context,
+                span,
+                callee,
+                " requires ${permission_phrase(missing)}, which is disallowed here",
+                "remove ${quoted_permissions(missing)} from `disallow`, or move ${callee.permission_move_subject()} outside it",
+                [DisallowedHereNote(disallow_span, missing)].concat(notes)
             )
         InternalAllowEscalation(callee, missing, allow_span, allowed, notes):
-            missing_quoted = quoted_permission_names(missing.permission_set_names())
-
-            callee_subject(context, span, callee).and_then(
-                pure func(subject: String): with_notes(
-                    context,
-                    span,
-                    "${subject} uses `allow ${permission_list_text(missing)}`, which is not allowed inside `allow ${permission_list_text(allowed)}`",
-                    "move this call outside `allow ${permission_list_text(allowed)}`, or add ${missing_quoted} to the enclosing `allow`",
-                    notes.append(EnclosingAllowNote(allow_span, allowed))
-                )
+            with_callee_notes(
+                context,
+                span,
+                callee,
+                " uses `allow ${permission_list_text(missing)}`, which is not allowed inside `allow ${permission_list_text(allowed)}`",
+                "move this call outside `allow ${permission_list_text(allowed)}`, or add ${quoted_permissions(missing)} to the enclosing `allow`",
+                notes.append(EnclosingAllowNote(allow_span, allowed))
             )
         InternalAllowDisallowed(callee, missing, disallow_span, notes):
-            callee_subject(context, span, callee).and_then(
-                pure func(subject: String): with_notes(
-                    context,
-                    span,
-                    "${subject} uses `allow ${permission_list_text(missing)}`, which is disallowed here",
-                    "remove ${quoted_permission_names(missing.permission_set_names())} from `disallow`, or move this call outside it",
-                    [DisallowedHereNote(disallow_span, missing)].concat(notes)
-                )
+            with_callee_notes(
+                context,
+                span,
+                callee,
+                " uses `allow ${permission_list_text(missing)}`, which is disallowed here",
+                "remove ${quoted_permissions(missing)} from `disallow`, or move this call outside it",
+                [DisallowedHereNote(disallow_span, missing)].concat(notes)
             )
         CallbackScopeViolation(callee, missing, allowed, notes):
-            callee_subject(context, span, callee).and_then(pure func(subject: String):
-                if allowed == EMPTY_PERMISSIONS:
-                    with_notes(
-                        context,
-                        span,
-                        "${subject} requires ${permission_phrase(missing)}, which is disallowed here",
-                        "pass a callback that does not require ${quoted_permission_names(missing.permission_set_names())}",
-                        notes
-                    )
-                else:
-                    with_notes(
-                        context,
-                        span,
-                        "${subject} requires ${permission_phrase(missing)}, which is not allowed inside `allow ${permission_list_text(allowed)}`",
-                        "pass a callback that only uses `allow ${permission_list_text(allowed)}`, or widen the callee's `allow`",
-                        notes
-                    )
-            )
+            if allowed == EMPTY_PERMISSIONS:
+                with_callee_notes(
+                    context,
+                    span,
+                    callee,
+                    " requires ${permission_phrase(missing)}, which is disallowed here",
+                    "pass a callback that does not require ${quoted_permissions(missing)}",
+                    notes
+                )
+            else:
+                with_callee_notes(
+                    context,
+                    span,
+                    callee,
+                    " requires ${permission_phrase(missing)}, which is not allowed inside `allow ${permission_list_text(allowed)}`",
+                    "pass a callback that only uses `allow ${permission_list_text(allowed)}`, or widen the callee's `allow`",
+                    notes
+                )
         NestedAllow(outer_span, outer_allowed):
             with_notes(
                 context,
@@ -320,12 +366,10 @@ private pure func render_permission_result(
                 [EnclosingAllowNote(outer_span, outer_allowed)]
             )
         DisallowOutsideAllow:
-            Ok(
-                rendered(
-                    span,
-                    "`disallow` can only be used inside an `allow` block",
-                    "remove `disallow`; permissions are denied by default outside `allow`"
-                )
+            plain(
+                span,
+                "`disallow` can only be used inside an `allow` block",
+                "remove `disallow`; permissions are denied by default outside `allow`"
             )
         DisallowInactivePermission(permission, outer_span, outer_allowed):
             name = permission.permission_name()
@@ -338,131 +382,65 @@ private pure func render_permission_result(
                 [EnclosingAllowNote(outer_span, outer_allowed)]
             )
         PermissionInPureBody(kind, pure_context):
-            word = scope_keyword(kind)
-
-            match pure_context:
-                PureFunctionScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`${word}` cannot be used in a pure function",
-                            "remove `pure`, or remove `${word}`"
-                        )
-                    )
-                PureLambdaScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`${word}` cannot be used in a pure lambda",
-                            "remove `pure`, or remove `${word}`"
-                        )
-                    )
-                PureTaskScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`${word}` cannot be used in a pure `concurrent:` task",
-                            "move `${word}` outside the `concurrent:` block"
-                        )
-                    )
+            render_in_pure_body(span, scope_keyword(kind), False, pure_context)
         PermissionInLibraryModule(kind):
             word = scope_keyword(kind)
 
-            Ok(
-                rendered(
-                    span,
-                    "library modules cannot use `${word}`",
-                    "remove `${word}`; callers choose which permissions to allow"
-                )
+            plain(
+                span,
+                "library modules cannot use `${word}`",
+                "remove `${word}`; callers choose which permissions to allow"
             )
         PermissionInPackageModule(kind):
             word = scope_keyword(kind)
 
-            Ok(
-                rendered(
-                    span,
-                    "package modules cannot use `${word}`",
-                    "move `${word}` to application code; packages declare their operations and callers grant permissions"
-                )
+            plain(
+                span,
+                "package modules cannot use `${word}`",
+                "move `${word}` to application code; packages declare their operations and callers grant permissions"
             )
         MockInPureBody(pure_context):
-            match pure_context:
-                PureFunctionScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`mock` cannot be used in a pure function",
-                            "remove `pure`, or remove `mock`"
-                        )
-                    )
-                PureLambdaScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`mock` cannot be used in a pure lambda",
-                            "remove `pure`, or remove `mock`"
-                        )
-                    )
-                PureTaskScope:
-                    Ok(
-                        rendered(
-                            span,
-                            "`mock` cannot be used in a `pure` `concurrent:` task",
-                            "move `mock` outside the `concurrent:` block, or call it from an impure function"
-                        )
-                    )
+            render_in_pure_body(span, "mock", True, pure_context)
         MockInLibraryModule:
-            Ok(
-                rendered(
-                    span,
-                    "library modules cannot use `mock`",
-                    "remove `mock`; only a `test` or a `test func` may mock functions"
-                )
+            plain(
+                span,
+                "library modules cannot use `mock`",
+                "remove `mock`; only a `test` or a `test func` may mock functions"
             )
         MockInPackageModule:
-            Ok(
-                rendered(
-                    span,
-                    "package modules cannot use `mock`",
-                    "move `mock` into a `test` or a `test func` of your own program"
-                )
+            plain(
+                span,
+                "package modules cannot use `mock`",
+                "move `mock` into a `test` or a `test func` of your own program"
             )
         PermissionInDependencyModule(kind):
             word = scope_keyword(kind)
 
-            Ok(
-                rendered(
-                    span,
-                    "dependency modules cannot use `${word}`",
-                    "remove `${word}`; application callers grant permissions to dependencies"
-                )
+            plain(
+                span,
+                "dependency modules cannot use `${word}`",
+                "remove `${word}`; application callers grant permissions to dependencies"
             )
         MockInDependencyModule:
-            Ok(
-                rendered(
-                    span,
-                    "dependency modules cannot use `mock`",
-                    "remove `mock`; only a `test` or a `test func` of your own program may mock functions"
-                )
+            plain(
+                span,
+                "dependency modules cannot use `mock`",
+                "remove `mock`; only a `test` or a `test func` of your own program may mock functions"
             )
         AllowExceedsRestrictTo(missing, target, ceiling, target_span):
-            quoted = quoted_permission_names(missing.permission_set_names())
-
             with_notes(
                 context,
                 span,
                 "`allow` requests ${permission_phrase(missing)}, which exceeds `restrict_to` for `${target}` in blorp.toml",
-                "add ${quoted} to `restrict_to` for `${target}` in blorp.toml, or remove it from `allow`",
+                "add ${quoted_permissions(missing)} to `restrict_to` for `${target}` in blorp.toml, or remove it from `allow`",
                 [ManifestRestrictNote(target_span, "`${target}`", ceiling)]
             )
         DependencyPermissionDenied(dep_name, missing, dep_span, dep_ceiling, notes):
-            quoted = quoted_permission_names(missing.permission_set_names())
-
             with_notes(
                 context,
                 span,
                 "dependency `${dep_name}` requires ${permission_phrase(missing)}, which is not allowed in `blorp.toml`",
-                "audit this dependency update; if intended, add ${quoted} to [dependencies].${dep_name}.restrict_to",
+                "audit this dependency update; if intended, add ${quoted_permissions(missing)} to [dependencies].${dep_name}.restrict_to",
                 [ManifestRestrictNote(dep_span, "`${dep_name}`", dep_ceiling)].concat(notes)
             )
 

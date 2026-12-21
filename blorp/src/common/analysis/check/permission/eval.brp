@@ -1,0 +1,3310 @@
+---
+Body, expression, statement, and mock-block evaluator for permission checking.
+Infers per-body effects and parameter flows (Pass 1) and enforces scope rules
+and non-escalation (Pass 2), keeping left-nested call chains iterative so deep
+chains never overflow C stack limits at `-O0`.
+---
+import:
+    bool: or
+    list: repeat
+    ../../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Clock),
+        PermissionSet,
+        intersect_permissions,
+        single_permission,
+        subtract_permissions,
+        union_permissions
+    ../../../syntax/syntax: PermissionScopeKind(AllowScope), Purity(Pure), Span
+    ../../ids: FunctionId, VariantId, constant_number, function_number
+    ../../namespace/builtins:
+        OperationAuthority(LentResource, Requires, RuntimeFault, RuntimeScheduler),
+        RuntimeEffect(ImpureEffect, PureEffect),
+        RuntimeOperation(
+            ConcurrencyParallelFilter,
+            ConcurrencyParallelMap,
+            ListAppend,
+            ListConcat,
+            ListGet,
+            ListRepeat,
+            ListSet,
+            ListSlice
+        ),
+        runtime_effect
+    ../callable_types: NominalCallableFacts, type_may_carry_callable
+    ../errors:
+        CheckError,
+        CheckerInvariant(InvalidBlockTask, UnreachedBodyInPermissionCheck),
+        PermissionCallee(
+            BuiltinPermissionCallee,
+            CallbackPermissionCallee,
+            DeadlinePermissionCallee,
+            MethodPermissionCallee,
+            NamedPermissionCallee
+        ),
+        PermissionError(
+            CallbackScopeViolation,
+            InternalAllowDisallowed,
+            InternalAllowEscalation,
+            PermissionDeniedInAllow,
+            PermissionDeniedOutsideAllow,
+            PermissionDisallowed
+        ),
+        PermissionNote(DisallowedHereNote),
+        checker_invariant,
+        permission_error
+    ../model:
+        BindingDefinition,
+        BindingId,
+        BindingOrigin(BodyLocal, CallableParameterBinding, MatchCapture, ParameterBinding),
+        BlockTask,
+        BodyOwner(DeclaredBody, DerivedEqualityBody, DerivedTupleEquality),
+        CallTarget(
+            CallableParameter,
+            JoinTasks,
+            RaceTasks,
+            RunTask,
+            RuntimeFunction,
+            StartFibers,
+            TraitMethod,
+            UserFunction,
+            ValueCall
+        ),
+        CallableChoice(
+            ForwardedCallable,
+            LambdaCallable,
+            MethodCallable,
+            NamedCallable,
+            StoredCallable,
+            VariantCallable
+        ),
+        CarriedBindings,
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedCall,
+        CheckedCallOperand(CallableOperand, ValueOperand),
+        CheckedConstant,
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(
+            ConstructList,
+            ConstructRecord,
+            ConstructTuple,
+            ConstructVariant,
+            InvokeFunction,
+            LiteralFloat,
+            LiteralInteger,
+            LiteralString,
+            LiteralVoid,
+            MakeCallable,
+            Match,
+            MockScope,
+            PermissionScope,
+            ReadBinding,
+            ReadCapture,
+            ReadConstant,
+            ReadRecordField,
+            ReadTupleElement,
+            UpdateRecord
+        ),
+        CheckedFunction,
+        CheckedIteration(AscendingIntRange, ListIteration),
+        CheckedJoin,
+        CheckedLambda,
+        CheckedMockScope,
+        CheckedMockStatements,
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            MockStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FunctionElaboration(BodyNotReached, ElaboratedBody),
+        LambdaId,
+        LambdaOrigin(BlockRest, BlockTask, WrittenLambda),
+        PermissionScopeInfo,
+        TypeParameterId,
+        TypeRef(CallableType, ParameterType, VoidType),
+        binding_number,
+        callable_position,
+        capture_number,
+        capture_owner,
+        contains_parameter,
+        fiber_block_tasks,
+        lambda_number,
+        method_body,
+        method_identity,
+        method_receiver
+    ./deferred:
+        attach_arg_bundle_to_trait_call,
+        instantiate_trait_calls,
+        make_deferred_trait_call,
+        translate_lambda_trait_refs
+    ./mocks:
+        enter_mock_env,
+        is_concrete_mocked_number,
+        is_generic_mocked_fn,
+        is_instantiation_mocked
+    ./model:
+        EMPTY_ARG_BUNDLE,
+        EMPTY_BODY_STATE,
+        EMPTY_EXPR,
+        EMPTY_FLOW,
+        EMPTY_FUNCTION_PERMISSIONS,
+        EMPTY_INSTANTIATED_TRAITS,
+        EMPTY_PAIR,
+        EMPTY_VALUE,
+        ActiveAllow,
+        ActiveScope(InAllowScope, NoActiveScope),
+        BodyContext,
+        BodyState,
+        CaptureReads(CapturePositions, CapturedValues),
+        DeferredCallTarget(DeferredMockFunctionTarget, DeferredTraitTarget),
+        EvalOutcome(EmptyOutcome, ErrorOutcome, SummaryOutcome),
+        ExprSummary,
+        FunctionPermissions,
+        GenericTraitCall,
+        InstantiatedTraits,
+        ParamPermissionFlow,
+        PermissionPair,
+        ProgramEnv,
+        RunOutcome(RunError, RunUnchanged, RunUpdated, RunWithActivations),
+        ScopeBound(ScopedTo, Unscoped),
+        TranslatedArgBundle,
+        ValuePermissions,
+        append_unique,
+        append_unique_trait_call,
+        arg_bundle_is_empty,
+        both_trait_refs,
+        callable_value_from_summary,
+        finish_eval,
+        flatten_expr,
+        flatten_value,
+        intersect_bound,
+        is_empty_expr,
+        mark_trait_refs_from_result,
+        merge_trait_calls,
+        mixed_record_notes,
+        pair_total,
+        runtime_op_as_parsed,
+        same_state_as_summary,
+        scope_bound_of,
+        seed_builtin_permissions,
+        shift_nested,
+        trait_method_is_impure,
+        union_expr,
+        union_pair,
+        union_value
+    ./structure: enter_scope_nesting
+    ./trace: materialize_deferred_failure, trace_function_notes_with_args
+
+
+private pure func find_disallow_span(active: ActiveAllow, missing: PermissionSet) -> Span:
+    var found = active.allow_span
+
+    for item in active.disallow_spans:
+        if intersect_permissions(item.permissions, missing) != EMPTY_PERMISSIONS:
+            found = item.span
+
+    found
+
+
+private pure func report_in_allow_violation(
+    env: ProgramEnv,
+    active: ActiveAllow,
+    call_span: Span,
+    callee: PermissionCallee,
+    missing: PermissionSet,
+    extra_notes: List[PermissionNote],
+    trace_fn: Option[(FunctionId, List[TypeRef])],
+    want_allow: Bool
+) -> CheckError:
+    chain = match trace_fn:
+        Some((id, args)): trace_function_notes_with_args(env, id, args, missing, want_allow)
+        None: []
+
+    disallowed_hit = intersect_permissions(missing, active.disallowed)
+
+    if disallowed_hit == missing:
+        span = find_disallow_span(active, missing)
+        notes = extra_notes.concat(chain)
+
+        error: PermissionError = if want_allow:
+            InternalAllowDisallowed(callee, missing, span, notes)
+        else:
+            PermissionDisallowed(callee, missing, span, notes)
+
+        permission_error(call_span, error)
+    else:
+        notes: List[PermissionNote] = if disallowed_hit != EMPTY_PERMISSIONS:
+            [DisallowedHereNote(find_disallow_span(active, disallowed_hit), disallowed_hit)]
+                .concat(extra_notes)
+                .concat(chain)
+        else:
+            extra_notes.concat(chain)
+
+        error: PermissionError = if want_allow:
+            InternalAllowEscalation(callee, missing, active.allow_span, active.allowed, notes)
+        else:
+            PermissionDeniedInAllow(callee, missing, active.allow_span, active.allowed, notes)
+
+        permission_error(call_span, error)
+
+
+private pure func check_required_in_scope(
+    context: BodyContext,
+    scope: ActiveScope,
+    call_span: Span,
+    callee: PermissionCallee,
+    required_direct: PermissionSet,
+    required_allows: PermissionSet,
+    extra_notes: List[PermissionNote],
+    trace_fn: Option[(FunctionId, List[TypeRef])]
+) -> Result[Void, CheckError]:
+    if context.verify.not():
+        Ok(void)
+    else:
+        match scope:
+            NoActiveScope:
+                if context.is_entrypoint.and(required_direct != EMPTY_PERMISSIONS):
+                    chain = match trace_fn:
+                        Some((id, args)):
+                            trace_function_notes_with_args(
+                                context.env,
+                                id,
+                                args,
+                                required_direct,
+                                False
+                            )
+                        None:
+                            []
+
+                    Err(
+                        permission_error(
+                            call_span,
+                            PermissionDeniedOutsideAllow(
+                                callee,
+                                required_direct,
+                                extra_notes.concat(chain)
+                            )
+                        )
+                    )
+                else:
+                    Ok(void)
+            InAllowScope(active):
+                missing_direct = subtract_permissions(required_direct, active.effective)
+
+                if missing_direct != EMPTY_PERMISSIONS:
+                    Err(
+                        report_in_allow_violation(
+                            context.env,
+                            active,
+                            call_span,
+                            callee,
+                            missing_direct,
+                            extra_notes,
+                            trace_fn,
+                            False
+                        )
+                    )
+                else:
+                    missing_allows = subtract_permissions(required_allows, active.effective)
+
+                    if missing_allows != EMPTY_PERMISSIONS:
+                        Err(
+                            report_in_allow_violation(
+                                context.env,
+                                active,
+                                call_span,
+                                callee,
+                                missing_allows,
+                                extra_notes,
+                                trace_fn,
+                                True
+                            )
+                        )
+                    else:
+                        Ok(void)
+
+
+private pure func record_ambient_effects(
+    state: BodyState,
+    verify: Bool,
+    scope: ActiveScope,
+    track_scoped: Bool,
+    direct: PermissionSet,
+    internal_allows: PermissionSet
+) -> BodyState:
+    if verify:
+        state
+    else:
+        match scope:
+            NoActiveScope:
+                if (direct == EMPTY_PERMISSIONS).and(internal_allows == EMPTY_PERMISSIONS):
+                    state
+                else:
+                    new_direct = union_permissions(state.direct, direct)
+                    new_allows = union_permissions(state.internal_allows, internal_allows)
+
+                    if (new_direct == state.direct).and(new_allows == state.internal_allows):
+                        state
+                    else:
+                        { state | direct = new_direct, internal_allows = new_allows }
+            InAllowScope(_):
+                if track_scoped:
+                    used = union_permissions(direct, internal_allows)
+
+                    if used == EMPTY_PERMISSIONS:
+                        state
+                    else:
+                        new_used = union_permissions(state.scoped_used, used)
+
+                        if new_used == state.scoped_used:
+                            state
+                        else:
+                            { state | scoped_used = new_used }
+                else:
+                    state
+
+
+private pure func activate_function(
+    state: BodyState,
+    context: BodyContext,
+    fn_num: Int
+) -> BodyState:
+    if context.verify.or(context.env.fn_active.get_or(fn_num, True)):
+        state
+    else if is_concrete_mocked_number(context.env.mock_catalog, context.env.active_mocks, fn_num):
+        state
+    else if state.activated_functions.contains(fn_num):
+        state
+    else:
+        { state | activated_functions = state.activated_functions.append(fn_num) }
+
+
+private pure func activate_lambda(
+    state: BodyState,
+    context: BodyContext,
+    lambda_num: Int
+) -> BodyState:
+    if context.verify.or(context.env.lambda_active.get_or(lambda_num, False)):
+        state
+    else if state.activated_lambdas.contains(lambda_num):
+        state
+    else:
+        { state | activated_lambdas = state.activated_lambdas.append(lambda_num) }
+
+
+private pure func binding_type_at(context: BodyContext, num: Int) -> Option[TypeRef]:
+    context.definitions
+        .get(num)
+        .map(pure func(definition: BindingDefinition) -> TypeRef: definition.value_type)
+
+
+private pure func binding_may_carry_callable(context: BodyContext, num: Int) -> Bool:
+    match binding_type_at(context, num):
+        Some(t): type_may_carry_callable(context.env.callable_facts, t)
+        None: False
+
+
+private pure func mark_param_invoked(
+    state: BodyState,
+    index: Int,
+    bound: ScopeBound,
+    is_result: Bool
+) -> BodyState:
+    match state.param_flows.get(index):
+        Some(flow):
+            updated: ParamPermissionFlow = match (bound, is_result):
+                (Unscoped, False):
+                    { flow | invoked_ambient = True }
+                (ScopedTo(_), False):
+                    { flow | invoked_in_scope = intersect_bound(flow.invoked_in_scope, bound) }
+                (Unscoped, True):
+                    { flow | result_invoked_ambient = True }
+                (ScopedTo(_), True):
+                    { flow |
+                        result_invoked_in_scope = intersect_bound(
+                            flow.result_invoked_in_scope,
+                            bound
+                        )
+                    }
+
+            if updated != flow:
+                { state | param_flows = state.param_flows.set(index, updated) }
+            else:
+                state
+        None:
+            state
+
+
+private pure func mark_params_invoked(
+    state: BodyState,
+    indices: List[Int],
+    bound: ScopeBound,
+    is_result: Bool
+) -> BodyState:
+    var current = state
+
+    for index in indices:
+        current = current.mark_param_invoked(index, bound, is_result)
+
+    current
+
+
+private pure func record_trait_refs_invoked(
+    state: BodyState,
+    refs: List[GenericTraitCall],
+    bound: ScopeBound
+) -> BodyState:
+    if refs.is_empty():
+        state
+    else:
+        var calls = state.direct_trait_calls
+
+        for item in refs:
+            calls = calls.append_unique_trait_call(
+                { item | scope = intersect_bound(item.scope, bound) }
+            )
+
+        { state | direct_trait_calls = calls }
+
+
+private fixed union ReturnFlowSlot:
+    DirectReturnSlot
+    ResultReturnSlot
+    WrappedReturnSlot
+
+
+private pure func mark_returned_slot(
+    flows: List[ParamPermissionFlow],
+    indices: List[Int],
+    slot: ReturnFlowSlot
+) -> (List[ParamPermissionFlow], Bool):
+    var next = flows
+    var changed = False
+
+    for index in indices:
+        match next.get(index):
+            Some(flow):
+                updated: ParamPermissionFlow = match slot:
+                    DirectReturnSlot: { flow | returned = True }
+                    ResultReturnSlot: { flow | result_returned = True }
+                    WrappedReturnSlot: { flow | wrapped_returned = True }
+
+                if updated != flow:
+                    next = next.set(index, updated)
+                    changed = True
+            None:
+                void
+
+    (next, changed)
+
+
+private pure func mark_returned_summary(state: BodyState, summary: ExprSummary) -> BodyState:
+    if is_empty_expr(summary):
+        state
+    else:
+        var current = state
+
+        if summary.value != EMPTY_VALUE:
+            new_returned = union_value(current.returned, summary.value)
+
+            if new_returned != current.returned:
+                current = { current | returned = new_returned }
+
+        (flows1, c1) = mark_returned_slot(
+            current.param_flows,
+            summary.direct_params,
+            DirectReturnSlot
+        )
+
+        (flows2, c2) = mark_returned_slot(flows1, summary.result_params, ResultReturnSlot)
+        (flows3, c3) = mark_returned_slot(flows2, summary.wrapped_params, WrappedReturnSlot)
+
+        if or(or(c1, c2), c3):
+            current = { current | param_flows = flows3 }
+
+        if summary.trait_refs.length() > 0:
+            current = { current |
+                returned_trait_calls = merge_trait_calls(
+                    current.returned_trait_calls,
+                    summary.trait_refs
+                )
+            }
+
+        current
+
+
+private pure func begin_allow_scope(
+    state: BodyState,
+    context: BodyContext,
+    info: PermissionScopeInfo
+) -> (BodyState, PermissionSet):
+    if context.verify.or(info.kind != AllowScope):
+        (state, EMPTY_PERMISSIONS)
+    else if context.env.active_mocks.is_empty():
+        new_allows = union_permissions(state.internal_allows, info.permission_set)
+
+        next_state = if new_allows == state.internal_allows:
+            state
+        else:
+            { state | internal_allows = new_allows }
+
+        (next_state, EMPTY_PERMISSIONS)
+    else:
+        ({ state | scoped_used = EMPTY_PERMISSIONS }, state.scoped_used)
+
+
+private pure func finish_allow_scope(
+    state: BodyState,
+    outer_scoped_used: PermissionSet,
+    context: BodyContext,
+    info: PermissionScopeInfo
+) -> BodyState:
+    if (
+        context.verify
+            .or(info.kind != AllowScope)
+            .or(context.env.active_mocks.is_empty())
+    ):
+        state
+    else:
+        used_inside = intersect_permissions(info.permission_set, state.scoped_used)
+        new_allows = union_permissions(state.internal_allows, used_inside)
+        restored = union_permissions(outer_scoped_used, state.scoped_used)
+        { state | internal_allows = new_allows, scoped_used = restored }
+
+
+private pure func check_callback_scope(
+    context: BodyContext,
+    span: Span,
+    pair: PermissionPair,
+    bound: PermissionSet,
+    arg: ExprSummary
+) -> Result[Void, CheckError]:
+    if context.verify.not():
+        Ok(void)
+    else:
+        missing = subtract_permissions(pair_total(pair), bound)
+
+        if missing == EMPTY_PERMISSIONS:
+            Ok(void)
+        else:
+            Err(
+                permission_error(
+                    span,
+                    CallbackScopeViolation(
+                        CallbackPermissionCallee,
+                        missing,
+                        bound,
+                        mixed_record_notes(arg)
+                    )
+                )
+            )
+
+
+private pure func mark_arg_invoked(
+    state: BodyState,
+    arg: ExprSummary,
+    bound: ScopeBound,
+    as_result: Bool,
+    track_params: Bool
+) -> BodyState:
+    var current = state
+
+    if track_params:
+        current = current
+            .mark_params_invoked(arg.direct_params, bound, as_result)
+            .mark_params_invoked(arg.result_params, bound, True)
+
+        if as_result:
+            current = current.mark_params_invoked(arg.wrapped_params, bound, False)
+
+    refs = if as_result:
+        mark_trait_refs_from_result(arg.trait_refs)
+    else:
+        arg.trait_refs
+
+    current.record_trait_refs_invoked(refs, bound)
+
+
+private pure func apply_immediate_ambient_param(
+    arg: ExprSummary,
+    as_result: Bool,
+    call_span: Span,
+    callee_label: PermissionCallee,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    pair = if as_result:
+        arg.value.nested
+    else:
+        arg.value.invoked
+
+    extra: List[PermissionNote] = if as_result:
+        []
+    else:
+        mixed_record_notes(arg)
+
+    _ ?= check_required_in_scope(
+        context,
+        scope,
+        call_span,
+        callee_label,
+        pair.direct,
+        pair.internal_allows,
+        extra,
+        None
+    )
+
+    Ok(
+        state
+            .record_ambient_effects(
+                context.verify,
+                scope,
+                context.env.active_mocks.length() > 0,
+                pair.direct,
+                pair.internal_allows
+            )
+            .mark_arg_invoked(arg, scope_bound_of(scope), as_result, context.track_params)
+    )
+
+
+private pure func accrue_deferred_ambient_param(
+    res: ExprSummary,
+    arg: ExprSummary,
+    as_result: Bool
+) -> ExprSummary:
+    if as_result:
+        { res |
+            value = { res.value |
+                invoked = union_pair(res.value.invoked, arg.value.nested),
+                arg_scope = intersect_bound(res.value.arg_scope, arg.value.nested_arg_scope)
+            },
+            direct_params = append_unique(res.direct_params, arg.wrapped_params),
+            result_params = append_unique(
+                append_unique(res.result_params, arg.direct_params),
+                arg.result_params
+            ),
+            trait_refs = merge_trait_calls(
+                res.trait_refs,
+                mark_trait_refs_from_result(arg.trait_refs)
+            )
+        }
+    else:
+        mixed_span = if arg.has_mixed_record:
+            arg.mixed_record_span
+        else:
+            res.mixed_record_span
+
+        { res |
+            value = { res.value |
+                invoked = union_pair(res.value.invoked, arg.value.invoked),
+                arg_scope = intersect_bound(res.value.arg_scope, arg.value.arg_scope)
+            },
+            direct_params = append_unique(res.direct_params, arg.direct_params),
+            result_params = append_unique(res.result_params, arg.result_params),
+            trait_refs = merge_trait_calls(res.trait_refs, arg.trait_refs),
+            has_mixed_record = or(res.has_mixed_record, arg.has_mixed_record),
+            mixed_record_span = mixed_span
+        }
+
+
+private pure func apply_scoped_param_flow(
+    res_val: ValuePermissions,
+    arg: ExprSummary,
+    pair: PermissionPair,
+    inner_bound: PermissionSet,
+    as_result: Bool,
+    immediate: Bool,
+    call_span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[(ValuePermissions, BodyState), CheckError]:
+    var next_val = res_val
+    var current = state
+
+    if (
+        context.verify
+            .not()
+            .and(context.env.active_mocks.length() > 0)
+    ):
+        used = intersect_permissions(inner_bound, pair_total(pair))
+
+        if used != EMPTY_PERMISSIONS:
+            if immediate:
+                current = current.record_ambient_effects(
+                    False,
+                    scope,
+                    True,
+                    EMPTY_PERMISSIONS,
+                    used
+                )
+            else:
+                next_val = { res_val |
+                    invoked = { res_val.invoked |
+                        internal_allows = union_permissions(res_val.invoked.internal_allows, used)
+                    }
+                }
+
+    current = current.mark_arg_invoked(arg, ScopedTo(inner_bound), as_result, context.track_params)
+
+    match check_callback_scope(context, call_span, pair, inner_bound, arg):
+        Err(error): Err(error)
+        Ok(_): Ok((next_val, current))
+
+
+private pure func accrue_wrapped_return(
+    res: ExprSummary,
+    arg: ExprSummary,
+    include_invoked: Bool
+) -> ExprSummary:
+    nested_pair = if include_invoked:
+        union_pair(arg.value.invoked, arg.value.nested)
+    else:
+        arg.value.nested
+
+    nested_scope = if include_invoked:
+        intersect_bound(arg.value.arg_scope, arg.value.nested_arg_scope)
+    else:
+        arg.value.nested_arg_scope
+
+    refs = if include_invoked:
+        both_trait_refs(arg.trait_refs)
+    else:
+        mark_trait_refs_from_result(arg.trait_refs)
+
+    { res |
+        value = { res.value |
+            nested = union_pair(res.value.nested, nested_pair),
+            nested_arg_scope = intersect_bound(res.value.nested_arg_scope, nested_scope)
+        },
+        wrapped_params = append_unique(
+            append_unique(append_unique(res.wrapped_params, arg.direct_params), arg.result_params),
+            arg.wrapped_params
+        ),
+        trait_refs = merge_trait_calls(res.trait_refs, refs)
+    }
+
+
+-- Shared parameter/capture flow engine for direct calls, lambdas, and tasks.
+-- When `immediate == True`, `invoked_ambient` runs now in `scope`; when `False`
+-- (closure creation), it accrues into the returned closure's `invoked` pair.
+private pure func apply_param_flows(
+    flows: List[ParamPermissionFlow],
+    flow_offset: Int,
+    args: List[ExprSummary],
+    immediate: Bool,
+    call_span: Span,
+    callee_label: PermissionCallee,
+    seed: ExprSummary,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    if (
+        flows
+            .is_empty()
+            .or(args.is_empty())
+    ):
+        finish_eval(seed, state)
+    else:
+        var current = state
+        var res = seed
+        var failure: Option[CheckError] = None
+        var index = 0
+
+        for arg in args:
+            if is_empty_expr(arg).not():
+                match flows.get(flow_offset + index):
+                    Some(flow):
+                        if flow.invoked_ambient:
+                            if immediate:
+                                match apply_immediate_ambient_param(
+                                    arg,
+                                    False,
+                                    call_span,
+                                    callee_label,
+                                    context,
+                                    scope,
+                                    current
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                        break
+                                    Ok(next):
+                                        current = next
+                            else:
+                                res = accrue_deferred_ambient_param(res, arg, False)
+
+                        match flow.invoked_in_scope:
+                            ScopedTo(inner_bound):
+                                match apply_scoped_param_flow(
+                                    res.value,
+                                    arg,
+                                    arg.value.invoked,
+                                    inner_bound,
+                                    False,
+                                    immediate,
+                                    call_span,
+                                    context,
+                                    scope,
+                                    current
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                        break
+                                    Ok((next_val, next_state)):
+                                        if next_val != res.value:
+                                            res = { res | value = next_val }
+
+                                        current = next_state
+                            Unscoped:
+                                void
+
+                        if flow.result_invoked_ambient:
+                            if immediate:
+                                match apply_immediate_ambient_param(
+                                    arg,
+                                    True,
+                                    call_span,
+                                    callee_label,
+                                    context,
+                                    scope,
+                                    current
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                        break
+                                    Ok(next):
+                                        current = next
+                            else:
+                                res = accrue_deferred_ambient_param(res, arg, True)
+
+                        match flow.result_invoked_in_scope:
+                            ScopedTo(inner_bound):
+                                match apply_scoped_param_flow(
+                                    res.value,
+                                    arg,
+                                    arg.value.nested,
+                                    inner_bound,
+                                    True,
+                                    immediate,
+                                    call_span,
+                                    context,
+                                    scope,
+                                    current
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                        break
+                                    Ok((next_val, next_state)):
+                                        if next_val != res.value:
+                                            res = { res | value = next_val }
+
+                                        current = next_state
+                            Unscoped:
+                                void
+
+                        if flow.returned:
+                            if immediate:
+                                res = union_expr(res, arg)
+
+                            if arg.has_mixed_record:
+                                res = { res |
+                                    has_mixed_record = True,
+                                    mixed_record_span = arg.mixed_record_span
+                                }
+
+                        if flow.result_returned:
+                            if immediate:
+                                res = union_expr(res, arg.callback_result())
+                            else if flow.returned.not():
+                                res = accrue_wrapped_return(res, arg, False)
+
+                        if flow.wrapped_returned.or(flow.returned.and(immediate.not())):
+                            res = accrue_wrapped_return(res, arg, True)
+                    None:
+                        void
+
+            index = index + 1
+
+        match failure:
+            Some(error): ErrorOutcome(error)
+            None: finish_eval(res, current)
+
+
+private pure func mark_indirect_arg_invoked(
+    state: BodyState,
+    arg: ExprSummary,
+    bound: ScopeBound,
+    track_params: Bool
+) -> BodyState:
+    var current = state
+
+    if track_params:
+        current = current.mark_params_invoked(arg.direct_params, bound, False)
+        current = current.mark_params_invoked(arg.direct_params, bound, True)
+        current = current.mark_params_invoked(arg.result_params, bound, True)
+        current = current.mark_params_invoked(arg.wrapped_params, bound, False)
+
+    current.record_trait_refs_invoked(both_trait_refs(arg.trait_refs), bound)
+
+
+-- Shared indirect-argument checking for `CallableParameter`, `ValueCall`, and generic traits.
+private pure func check_indirect_args(
+    args: List[ExprSummary],
+    callee_arg_scope: ScopeBound,
+    call_span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    var current = state
+    var failure: Option[CheckError] = None
+    bound = scope_bound_of(scope)
+
+    for arg in args:
+        arg_total = union_pair(arg.value.invoked, arg.value.nested)
+
+        match callee_arg_scope:
+            ScopedTo(inner_bound):
+                current = current.mark_indirect_arg_invoked(
+                    arg,
+                    ScopedTo(inner_bound),
+                    context.track_params
+                )
+
+                match check_callback_scope(context, call_span, arg_total, inner_bound, arg):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(_):
+                        void
+            Unscoped:
+                void
+
+        match check_required_in_scope(
+            context,
+            scope,
+            call_span,
+            CallbackPermissionCallee,
+            arg_total.direct,
+            arg_total.internal_allows,
+            mixed_record_notes(arg),
+            None
+        ):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(_):
+                void
+
+        current = current
+            .record_ambient_effects(
+                context.verify,
+                scope,
+                context.env.active_mocks.length() > 0,
+                arg_total.direct,
+                arg_total.internal_allows
+            )
+            .mark_indirect_arg_invoked(arg, bound, context.track_params)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(current)
+
+
+-- Expression, call, statement, and body evaluators.
+
+private pure func eval_exprs(
+    exprs: List[CheckedExpr],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[(List[ExprSummary], BodyState), CheckError]:
+    var current = state
+    var items: List[ExprSummary] = []
+    var failure: Option[CheckError] = None
+
+    for expr in exprs:
+        match eval_expr(expr, context, scope, current):
+            ErrorOutcome(error):
+                failure = Some(error)
+                break
+            EmptyOutcome(next):
+                current = next
+                items = items.append(EMPTY_EXPR)
+            SummaryOutcome(step):
+                current = step.state
+                items = items.append(step.summary)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((items, current))
+
+
+private pure func eval_and_merge_exprs(
+    exprs: List[CheckedExpr],
+    keep: Bool,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var current = state
+    var merged = EMPTY_EXPR
+    var failure: Option[CheckError] = None
+
+    for expr in exprs:
+        match eval_expr(expr, context, scope, current):
+            ErrorOutcome(error):
+                failure = Some(error)
+                break
+            EmptyOutcome(next):
+                current = next
+            SummaryOutcome(step):
+                current = step.state
+
+                if keep:
+                    merged = union_expr(merged, step.summary)
+
+    match failure:
+        Some(error): ErrorOutcome(error)
+        None: finish_eval(merged, current)
+
+
+private pure func needs_deferred_generic_mock(
+    env: ProgramEnv,
+    fn_id: FunctionId,
+    type_args: List[TypeRef]
+) -> Bool:
+    if env.has_generic_mocks:
+        if is_generic_mocked_fn(env.mock_catalog, env.active_mocks, fn_id):
+            type_args.any(contains_parameter)
+        else:
+            False
+    else:
+        False
+
+
+private pure func instantiate_if_needed(
+    context: BodyContext,
+    fn_id: FunctionId,
+    type_args: List[TypeRef],
+    arg_summaries: List[ExprSummary],
+    span: Span,
+    summary: FunctionPermissions
+) -> InstantiatedTraits:
+    if (
+        summary.direct_trait_calls
+            .is_empty()
+            .and(summary.returned_trait_calls.is_empty())
+    ):
+        EMPTY_INSTANTIATED_TRAITS
+    else:
+        instantiate_trait_calls(
+            context.env,
+            fn_id,
+            type_args,
+            arg_summaries,
+            span,
+            context.verify,
+            []
+        )
+
+
+private pure func deferred_choice_outcome(
+    target: DeferredCallTarget,
+    span: Span,
+    mocks: List[Int],
+    state: BodyState
+) -> EvalOutcome:
+    call: GenericTraitCall = {
+        target = target,
+        scope = Unscoped,
+        from_result = False,
+        args = EMPTY_ARG_BUNDLE,
+        mocks = mocks,
+        span = span
+    }
+
+    SummaryOutcome({ summary = { EMPTY_EXPR | trait_refs = [call] }, state = state })
+
+
+private pure func eval_choice(
+    choice: CallableChoice,
+    span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match choice:
+        NamedCallable(fn_id, type_args):
+            fn_num = fn_id.function_number()
+
+            if is_instantiation_mocked(
+                context.env.mock_catalog,
+                context.env.active_mocks,
+                fn_id,
+                type_args
+            ):
+                EmptyOutcome(state)
+            else if needs_deferred_generic_mock(context.env, fn_id, type_args):
+                deferred_choice_outcome(
+                    DeferredMockFunctionTarget(fn_id, type_args),
+                    span,
+                    context.env.active_mocks,
+                    state.activate_function(context, fn_num)
+                )
+            else:
+                match context.env.functions.get(fn_num):
+                    Some(function):
+                        match function.elaboration:
+                            BodyNotReached:
+                                ErrorOutcome(
+                                    checker_invariant(span, UnreachedBodyInPermissionCheck(fn_id))
+                                )
+                            _:
+                                activated = state.activate_function(context, fn_num)
+
+                                summary = context.env.fn_perms.get_or(
+                                    fn_num,
+                                    EMPTY_FUNCTION_PERMISSIONS
+                                )
+
+                                inst = instantiate_if_needed(
+                                    context,
+                                    fn_id,
+                                    type_args,
+                                    [],
+                                    span,
+                                    summary
+                                )
+
+                                match inst.scoped_failure:
+                                    Some(failure):
+                                        ErrorOutcome(materialize_deferred_failure(failure))
+                                    None:
+                                        ret_val = union_value(summary.returned, inst.returned)
+
+                                        val = callable_value_from_summary(
+                                            union_permissions(summary.direct, inst.direct),
+                                            union_permissions(
+                                                summary.internal_allows,
+                                                inst.internal_allows
+                                            ),
+                                            ret_val,
+                                            summary.param_flows,
+                                            summary.param_flows.length()
+                                        )
+
+                                        refs = merge_trait_calls(
+                                            inst.direct_remaining,
+                                            inst.returned_remaining
+                                        )
+
+                                        if (val == EMPTY_VALUE).and(refs.is_empty()):
+                                            EmptyOutcome(activated)
+                                        else:
+                                            SummaryOutcome({
+                                                summary = { EMPTY_EXPR |
+                                                    value = val,
+                                                    trait_refs = refs
+                                                },
+                                                state = activated
+                                            })
+                    None:
+                        EmptyOutcome(state)
+        MethodCallable(call):
+            match context.env.traits.method_body(call):
+                Some(selected):
+                    match selected.body:
+                        DeclaredBody(impl_id):
+                            eval_choice(
+                                NamedCallable(impl_id, selected.arguments),
+                                span,
+                                context,
+                                scope,
+                                state
+                            )
+                        DerivedEqualityBody(_) | DerivedTupleEquality(_) | _:
+                            EmptyOutcome(state)
+                None:
+                    deferred_choice_outcome(
+                        DeferredTraitTarget(call.method_identity(), call.method_receiver()),
+                        span,
+                        context.env.active_mocks,
+                        state
+                    )
+        VariantCallable(_, _):
+            EmptyOutcome(state)
+        ForwardedCallable(param_id):
+            if context.track_params:
+                SummaryOutcome({
+                    summary = { EMPTY_EXPR | direct_params = [param_id.callable_position()] },
+                    state = state
+                })
+            else:
+                EmptyOutcome(state)
+        LambdaCallable(lambda_id, capture_exprs):
+            eval_lambda_creation(lambda_id, capture_exprs, span, context, scope, state)
+        StoredCallable(inner):
+            eval_expr(inner, context, scope, state)
+
+
+private pure func eval_lambda_creation(
+    lambda_id: LambdaId,
+    capture_exprs: List[CheckedExpr],
+    span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match eval_exprs(capture_exprs, context, scope, state):
+        Err(error):
+            ErrorOutcome(error)
+        Ok((cap_summaries, after_caps)):
+            lambda_num = lambda_id.lambda_number()
+
+            match context.env.lambdas.get(lambda_num):
+                Some(lambda):
+                    l_summary = context.env.lambda_perms.get_or(
+                        lambda_num,
+                        EMPTY_FUNCTION_PERMISSIONS
+                    )
+
+                    any_non_empty = cap_summaries.any(
+                        pure func(item: ExprSummary) -> Bool: is_empty_expr(item).not()
+                    )
+
+                    should_activate = or(
+                        any_non_empty,
+                        type_may_carry_callable(
+                            context.env.callable_facts,
+                            lambda.return_type.value_type
+                        )
+                    )
+
+                    activated = if should_activate:
+                        after_caps.activate_lambda(context, lambda_num)
+                    else:
+                        after_caps
+
+                    param_count = lambda.parameters.length()
+
+                    val = callable_value_from_summary(
+                        l_summary.direct,
+                        l_summary.internal_allows,
+                        l_summary.returned,
+                        l_summary.param_flows,
+                        param_count
+                    )
+
+                    raw_refs = merge_trait_calls(
+                        l_summary.direct_trait_calls,
+                        l_summary.returned_trait_calls
+                    )
+
+                    refs: List[GenericTraitCall] = if raw_refs.is_empty():
+                        []
+                    else:
+                        shifted_caps = repeat(EMPTY_EXPR, param_count).concat(cap_summaries)
+
+                        translate_lambda_trait_refs(
+                            raw_refs,
+                            shifted_caps,
+                            context.env.active_mocks
+                        )
+
+                    seed = if (val == EMPTY_VALUE).and(refs.is_empty()):
+                        EMPTY_EXPR
+                    else:
+                        { EMPTY_EXPR | value = val, trait_refs = refs }
+
+                    apply_param_flows(
+                        l_summary.param_flows,
+                        param_count,
+                        cap_summaries,
+                        False,
+                        span,
+                        CallbackPermissionCallee,
+                        seed,
+                        context,
+                        scope,
+                        activated
+                    )
+                None:
+                    EmptyOutcome(after_caps)
+
+
+private pure func flatten_arg_summaries(arg_summaries: List[ExprSummary]) -> TranslatedArgBundle:
+    var arg_val = EMPTY_VALUE
+    var direct_params: List[Int] = []
+    var result_params: List[Int] = []
+    var wrapped_params: List[Int] = []
+    var trait_refs: List[GenericTraitCall] = []
+
+    for arg in arg_summaries:
+        if is_empty_expr(arg).not():
+            arg_val = union_value(arg_val, flatten_value(arg.value))
+            direct_params = append_unique(direct_params, arg.direct_params)
+            result_params = append_unique(result_params, arg.result_params)
+            wrapped_params = append_unique(wrapped_params, arg.wrapped_params)
+            trait_refs = merge_trait_calls(trait_refs, arg.trait_refs)
+
+    {
+        value = arg_val,
+        direct_params = direct_params,
+        result_params = result_params,
+        wrapped_params = wrapped_params,
+        trait_refs = trait_refs
+    }
+
+
+private pure func emit_deferred_call(
+    target: DeferredCallTarget,
+    arg_summaries: List[ExprSummary],
+    result_type: TypeRef,
+    include_flattened_args: Bool,
+    call_span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    deferred = make_deferred_trait_call(
+        target,
+        scope_bound_of(scope),
+        False,
+        flatten_arg_summaries(arg_summaries),
+        context.env.active_mocks,
+        call_span
+    )
+
+    next = { state |
+        direct_trait_calls = state.direct_trait_calls.append_unique_trait_call(deferred)
+    }
+
+    if type_may_carry_callable(context.env.callable_facts, result_type):
+        seed: ExprSummary = { EMPTY_EXPR |
+            trait_refs = [{ deferred | scope = Unscoped, from_result = True }]
+        }
+
+        summary = if include_flattened_args:
+            merge_flattened_args(seed, arg_summaries)
+        else:
+            seed
+
+        SummaryOutcome({ summary = summary, state = next })
+    else:
+        EmptyOutcome(next)
+
+
+private pure func eval_direct_function_call(
+    callee_id: FunctionId,
+    type_args: List[TypeRef],
+    result_type: TypeRef,
+    arg_summaries: List[ExprSummary],
+    any_non_empty_arg: Bool,
+    call_span: Span,
+    callee_label: PermissionCallee,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    if is_instantiation_mocked(
+        context.env.mock_catalog,
+        context.env.active_mocks,
+        callee_id,
+        type_args
+    ):
+        EmptyOutcome(state)
+    else:
+        fn_num = callee_id.function_number()
+
+        match context.env.functions.get(fn_num):
+            Some(callee):
+                match callee.elaboration:
+                    BodyNotReached:
+                        ErrorOutcome(
+                            checker_invariant(call_span, UnreachedBodyInPermissionCheck(callee_id))
+                        )
+                    _:
+                        if needs_deferred_generic_mock(context.env, callee_id, type_args):
+                            emit_deferred_call(
+                                DeferredMockFunctionTarget(callee_id, type_args),
+                                arg_summaries,
+                                result_type,
+                                False,
+                                call_span,
+                                context,
+                                scope,
+                                state.activate_function(context, fn_num)
+                            )
+                        else:
+                            var current = if any_non_empty_arg:
+                                state.activate_function(context, fn_num)
+                            else:
+                                state
+
+                            summary = context.env.fn_perms.get_or(
+                                fn_num,
+                                EMPTY_FUNCTION_PERMISSIONS
+                            )
+
+                            inst = instantiate_if_needed(
+                                context,
+                                callee_id,
+                                type_args,
+                                arg_summaries,
+                                call_span,
+                                summary
+                            )
+
+                            match inst.scoped_failure:
+                                Some(failure):
+                                    ErrorOutcome(materialize_deferred_failure(failure))
+                                None:
+                                    if context.track_params:
+                                        bound = scope_bound_of(scope)
+
+                                        current = current
+                                            .mark_params_invoked(inst.ambient_params, bound, False)
+                                            .mark_params_invoked(
+                                                inst.result_ambient_params,
+                                                bound,
+                                                True
+                                            )
+
+                                        for item in inst.scoped_param_bounds:
+                                            current = current.mark_param_invoked(
+                                                item.param,
+                                                intersect_bound(ScopedTo(item.bound), bound),
+                                                False
+                                            )
+
+                                        for item in inst.result_scoped_param_bounds:
+                                            current = current.mark_param_invoked(
+                                                item.param,
+                                                intersect_bound(ScopedTo(item.bound), bound),
+                                                True
+                                            )
+
+                                    eff_direct = union_permissions(summary.direct, inst.direct)
+
+                                    eff_allows = union_permissions(
+                                        summary.internal_allows,
+                                        inst.internal_allows
+                                    )
+
+                                    no_effects = (eff_direct == EMPTY_PERMISSIONS).and(
+                                        eff_allows == EMPTY_PERMISSIONS
+                                    )
+
+                                    checked: Result[Void, CheckError] = if no_effects:
+                                        Ok(void)
+                                    else:
+                                        check_required_in_scope(
+                                            context,
+                                            scope,
+                                            call_span,
+                                            callee_label,
+                                            eff_direct,
+                                            eff_allows,
+                                            [],
+                                            Some((callee_id, type_args))
+                                        )
+
+                                    match checked:
+                                        Err(error):
+                                            ErrorOutcome(error)
+                                        Ok(_):
+                                            if no_effects.not():
+                                                current = current.record_ambient_effects(
+                                                    context.verify,
+                                                    scope,
+                                                    context.env.active_mocks
+                                                        .is_empty()
+                                                        .not(),
+                                                    eff_direct,
+                                                    eff_allows
+                                                )
+
+                                            if (
+                                                inst.direct_remaining
+                                                    .is_empty()
+                                                    .not()
+                                            ):
+                                                current = current.record_trait_refs_invoked(
+                                                    inst.direct_remaining,
+                                                    scope_bound_of(scope)
+                                                )
+
+                                            ret_val = union_value(summary.returned, inst.returned)
+
+                                            seed = if (
+                                                (ret_val == EMPTY_VALUE)
+                                                    .and(inst.returned_remaining.is_empty())
+                                                    .and(inst.returned_direct_params.is_empty())
+                                                    .and(inst.returned_result_params.is_empty())
+                                                    .and(inst.returned_wrapped_params.is_empty())
+                                            ):
+                                                EMPTY_EXPR
+                                            else:
+                                                { EMPTY_EXPR |
+                                                    value = ret_val,
+                                                    direct_params = inst.returned_direct_params,
+                                                    result_params = inst.returned_result_params,
+                                                    wrapped_params = inst.returned_wrapped_params,
+                                                    trait_refs = inst.returned_remaining
+                                                }
+
+                                            if (
+                                                summary.param_flows
+                                                    .is_empty()
+                                                    .or(arg_summaries.is_empty())
+                                            ):
+                                                finish_eval(seed, current)
+                                            else:
+                                                apply_param_flows(
+                                                    summary.param_flows,
+                                                    0,
+                                                    arg_summaries,
+                                                    True,
+                                                    call_span,
+                                                    callee_label,
+                                                    seed,
+                                                    context,
+                                                    scope,
+                                                    current
+                                                )
+            None:
+                EmptyOutcome(state)
+
+
+-- A block's task, walked where the block is (FIBERS_PLAN.md, decision 14 B):
+-- its lines are the block's, in the block's permission scope, so what it calls
+-- is held to that scope and its `allow` and `disallow` nest in it. A capture
+-- reads the summary of the value the block captured, and the task's bindings
+-- are its own. Pure-task scope refusal runs in Pass 0 (`permission/structure`),
+-- and a rest, which only joins tasks, is walked as a task is. `run_lambda` skips both.
+private pure func eval_block_task(
+    task: BlockTask,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match (
+        eval_exprs(task.captures, context, scope, state),
+        context.env.lambdas.get(task.lambda.lambda_number())
+    ):
+        (Err(error), _):
+            ErrorOutcome(error)
+        (Ok((captured, after_captures)), Some(lambda)):
+            task_context = { context |
+                captures = CapturedValues(task.lambda, captured),
+                definitions = lambda.bindings
+            }
+
+            own = initial_body_state(
+                lambda.bindings,
+                0,
+                context.track_params,
+                context.env.callable_facts
+            )
+
+            enclosing = after_captures.bindings
+
+            match (
+                eval_statements(
+                    lambda.statements,
+                    task_context,
+                    scope,
+                    { after_captures | bindings = own.bindings }
+                ),
+                lambda.body
+            ):
+                (Err(error), _):
+                    ErrorOutcome(error)
+                (Ok(walked), CheckedValueBody(ReturnExpression(value))):
+                    match eval_expr(value, task_context, scope, walked):
+                        ErrorOutcome(error):
+                            ErrorOutcome(error)
+                        EmptyOutcome(after):
+                            EmptyOutcome({ after | bindings = enclosing })
+                        SummaryOutcome(step):
+                            SummaryOutcome({
+                                summary = step.summary,
+                                state = { step.state | bindings = enclosing }
+                            })
+                _:
+                    ErrorOutcome(checker_invariant(task.span, InvalidBlockTask))
+        (Ok(_), None):
+            ErrorOutcome(checker_invariant(task.span, InvalidBlockTask))
+
+
+-- A block's tasks in its call's order: the call's value carries each one's.
+private pure func eval_block_tasks(
+    tasks: List[BlockTask],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var current = state
+    var merged = EMPTY_EXPR
+    var failure: Option[CheckError] = None
+
+    for task in tasks:
+        match eval_block_task(task, context, scope, current):
+            ErrorOutcome(error):
+                failure = Some(error)
+                break
+            EmptyOutcome(next):
+                current = next
+            SummaryOutcome(step):
+                merged = union_expr(merged, step.summary)
+                current = step.state
+
+    match failure:
+        Some(error): ErrorOutcome(error)
+        None: finish_eval(merged, current)
+
+
+private pure func summary_needs_args(summary: FunctionPermissions) -> Bool:
+    summary.param_flows
+        .is_empty()
+        .not()
+        .or(
+            summary.direct_trait_calls
+                .is_empty()
+                .not()
+        )
+        .or(
+            summary.returned_trait_calls
+                .is_empty()
+                .not()
+        )
+
+
+private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyContext) -> Bool:
+    if call.operands.is_empty():
+        False
+    else:
+        match call.target:
+            UserFunction(fn_id, type_args):
+                if needs_deferred_generic_mock(context.env, fn_id, type_args):
+                    True
+                else:
+                    summary_needs_args(
+                        context.env.fn_perms.get_or(
+                            fn_id.function_number(),
+                            EMPTY_FUNCTION_PERMISSIONS
+                        )
+                    )
+            TraitMethod(method_call):
+                match context.env.traits.method_body(method_call):
+                    Some(selected):
+                        match selected.body:
+                            DeclaredBody(impl_id):
+                                summary_needs_args(
+                                    context.env.fn_perms.get_or(
+                                        impl_id.function_number(),
+                                        EMPTY_FUNCTION_PERMISSIONS
+                                    )
+                                )
+                            _:
+                                False
+                    None:
+                        True
+            RuntimeFunction(operation):
+                match operation.runtime_effect():
+                    ImpureEffect(RuntimeScheduler):
+                        True
+                    _:
+                        match operation:
+                            ListRepeat(_) | ListGet(_, _) | ListSlice(_) | ListAppend(_) | ListConcat(_) | ListSet(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
+                                True
+                            _:
+                                False
+            CallableParameter(_) | ValueCall(_):
+                True
+            RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
+                False
+
+
+-- The first operand of a call when that operand is itself a call, used to walk
+-- deep left-nested chains (such as long `+` or string interpolation chains)
+-- without recursing once per link. Returning the existing `CheckedExpr` avoids
+-- allocating a wrapper record per link.
+private pure func chained_operand(call: CheckedCall) -> Option[CheckedExpr]:
+    match call.target:
+        ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
+            None
+        TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
+            match call.operands:
+                [ValueOperand(first), ..._]:
+                    match first.form:
+                        InvokeFunction(_): Some(first)
+                        _: None
+                _:
+                    None
+
+
+private pure func expr_chained_operand(expr: CheckedExpr) -> Option[CheckedExpr]:
+    match expr.form:
+        InvokeFunction(call): call.chained_operand()
+        _: None
+
+
+private pure func eval_chained_expr_base(
+    expr: CheckedExpr,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match expr.form:
+        InvokeFunction(call):
+            eval_call_from_index(
+                call,
+                expr.value_type,
+                0,
+                call_needs_arg_summaries(call, context),
+                [],
+                False,
+                context,
+                scope,
+                state
+            )
+        _:
+            eval_expr(expr, context, scope, state)
+
+
+private pure func eval_chained_expr_after_first(
+    expr: CheckedExpr,
+    first_step: EvalOutcome,
+    context: BodyContext,
+    scope: ActiveScope
+) -> EvalOutcome:
+    match expr.form:
+        InvokeFunction(call):
+            eval_call_after_first(call, expr.value_type, first_step, context, scope)
+        _:
+            first_step
+
+
+private pure func eval_call_from_index(
+    call: CheckedCall,
+    result_type: TypeRef,
+    start_index: Int,
+    collect: Bool,
+    initial_summaries: List[ExprSummary],
+    initial_non_empty: Bool,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var current = state
+    var arg_summaries = initial_summaries
+    var any_non_empty = initial_non_empty
+    var failure: Option[CheckError] = None
+    var index = start_index
+    total = call.operands.length()
+
+    while index < total:
+        match call.operands.get(index):
+            Some(operand):
+                step = match operand:
+                    ValueOperand(arg):
+                        eval_expr(arg, context, scope, current)
+                    CallableOperand(_, choice, span):
+                        eval_choice(choice, span, context, scope, current)
+
+                match step:
+                    ErrorOutcome(error):
+                        failure = Some(error)
+                        break
+                    EmptyOutcome(next):
+                        current = next
+
+                        if collect:
+                            arg_summaries = arg_summaries.append(EMPTY_EXPR)
+                    SummaryOutcome(evaled):
+                        current = evaled.state
+                        any_non_empty = True
+
+                        if collect:
+                            arg_summaries = arg_summaries.append(evaled.summary)
+            None:
+                break
+
+        index = index + 1
+
+    match failure:
+        Some(error):
+            ErrorOutcome(error)
+        None:
+            eval_call_target(
+                call,
+                result_type,
+                arg_summaries,
+                any_non_empty,
+                context,
+                scope,
+                current
+            )
+
+
+private pure func eval_call_after_first(
+    call: CheckedCall,
+    result_type: TypeRef,
+    first_step: EvalOutcome,
+    context: BodyContext,
+    scope: ActiveScope
+) -> EvalOutcome:
+    match first_step:
+        ErrorOutcome(error):
+            ErrorOutcome(error)
+        _:
+            var first_summary = EMPTY_EXPR
+            var non_empty = False
+            var next_state = EMPTY_BODY_STATE
+
+            match first_step:
+                EmptyOutcome(next):
+                    next_state = next
+                SummaryOutcome(evaled):
+                    first_summary = evaled.summary
+                    non_empty = True
+                    next_state = evaled.state
+                ErrorOutcome(_):
+                    void
+
+            collect = call_needs_arg_summaries(call, context)
+
+            initial: List[ExprSummary] = if collect:
+                [first_summary]
+            else:
+                []
+
+            eval_call_from_index(
+                call,
+                result_type,
+                1,
+                collect,
+                initial,
+                non_empty,
+                context,
+                scope,
+                next_state
+            )
+
+
+private pure func eval_call_chain(
+    call: CheckedCall,
+    result_type: TypeRef,
+    first: CheckedExpr,
+    second: CheckedExpr,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    -- Links between `first` and `innermost`, outermost first.
+    -- 2- and 3-call chains leave `links` empty (zero allocations).
+    var links: List[CheckedExpr] = []
+    var innermost = second
+
+    while True:
+        match expr_chained_operand(innermost):
+            None:
+                break
+            Some(next):
+                links = links.append(innermost)
+                innermost = next
+
+    var current = eval_chained_expr_base(innermost, context, scope, state)
+    var position = links.length()
+
+    while position > 0:
+        match current:
+            ErrorOutcome(_):
+                break
+            _:
+                position = position - 1
+
+                match links.get(position):
+                    Some(link):
+                        current = eval_chained_expr_after_first(link, current, context, scope)
+                    None:
+                        break
+
+    after_first = eval_chained_expr_after_first(first, current, context, scope)
+    eval_call_after_first(call, result_type, after_first, context, scope)
+
+
+private pure func eval_call(
+    call: CheckedCall,
+    result_type: TypeRef,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match call.chained_operand():
+        Some(first):
+            match expr_chained_operand(first):
+                Some(second):
+                    eval_call_chain(call, result_type, first, second, context, scope, state)
+                None:
+                    first_step = eval_chained_expr_base(first, context, scope, state)
+                    eval_call_after_first(call, result_type, first_step, context, scope)
+        None:
+            eval_call_from_index(
+                call,
+                result_type,
+                0,
+                call_needs_arg_summaries(call, context),
+                [],
+                False,
+                context,
+                scope,
+                state
+            )
+
+
+private pure func merge_flattened_args(
+    seed: ExprSummary,
+    arg_summaries: List[ExprSummary]
+) -> ExprSummary:
+    var res = seed
+
+    for arg in arg_summaries:
+        if is_empty_expr(arg).not():
+            res = union_expr(res, flatten_expr(arg))
+
+    res
+
+
+private pure func eval_call_target(
+    call: CheckedCall,
+    result_type: TypeRef,
+    arg_summaries: List[ExprSummary],
+    any_non_empty_arg: Bool,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match call.target:
+        UserFunction(fn_id, type_args):
+            eval_direct_function_call(
+                fn_id,
+                type_args,
+                result_type,
+                arg_summaries,
+                any_non_empty_arg,
+                call.span,
+                NamedPermissionCallee(fn_id),
+                context,
+                scope,
+                state
+            )
+        TraitMethod(method_call):
+            match context.env.traits.method_body(method_call):
+                Some(selected):
+                    match selected.body:
+                        DeclaredBody(impl_id):
+                            eval_direct_function_call(
+                                impl_id,
+                                selected.arguments,
+                                result_type,
+                                arg_summaries,
+                                any_non_empty_arg,
+                                call.span,
+                                MethodPermissionCallee(method_call.method_identity()),
+                                context,
+                                scope,
+                                state
+                            )
+                        DerivedEqualityBody(_) | DerivedTupleEquality(_) | _:
+                            EmptyOutcome(state)
+                None:
+                    method_id = method_call.method_identity()
+
+                    after_args: Result[BodyState, CheckError] = if trait_method_is_impure(
+                        context.env.traits,
+                        method_id
+                    ):
+                        check_indirect_args(
+                            arg_summaries,
+                            Unscoped,
+                            call.span,
+                            context,
+                            scope,
+                            state
+                        )
+                    else:
+                        Ok(state)
+
+                    match after_args:
+                        Err(error):
+                            ErrorOutcome(error)
+                        Ok(checked_state):
+                            emit_deferred_call(
+                                DeferredTraitTarget(method_id, method_call.method_receiver()),
+                                arg_summaries,
+                                result_type,
+                                True,
+                                call.span,
+                                context,
+                                scope,
+                                checked_state
+                            )
+        CallableParameter(param_id):
+            pos = param_id.callable_position()
+
+            callee_is_impure: Bool = match binding_type_at(context, pos):
+                Some(CallableType(Pure, _, _)): False
+                _: True
+
+            after_args: Result[BodyState, CheckError] = if callee_is_impure:
+                marked = if context.track_params:
+                    state.mark_param_invoked(pos, scope_bound_of(scope), False)
+                else:
+                    state
+
+                check_indirect_args(arg_summaries, Unscoped, call.span, context, scope, marked)
+            else:
+                Ok(state)
+
+            match after_args:
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(next):
+                    res = if type_may_carry_callable(context.env.callable_facts, result_type):
+                        seed = if context.track_params:
+                            { EMPTY_EXPR | result_params = [pos] }
+                        else:
+                            EMPTY_EXPR
+
+                        merge_flattened_args(seed, arg_summaries)
+                    else:
+                        EMPTY_EXPR
+
+                    finish_eval(res, next)
+        ValueCall(callee_expr):
+            eval_value_call(
+                callee_expr,
+                call.span,
+                result_type,
+                arg_summaries,
+                context,
+                scope,
+                state
+            )
+        RuntimeFunction(operation):
+            eval_runtime_call(operation, call.span, arg_summaries, context, scope, state)
+        RunTask(task):
+            eval_block_task(task, context, scope, state)
+        JoinTasks(left, right):
+            eval_block_tasks([left, right], context, scope, state)
+        StartFibers(block):
+            eval_block_tasks(block.fiber_block_tasks(), context, scope, state)
+        RaceTasks(race):
+            required = if call.operands.is_empty():
+                EMPTY_PERMISSIONS
+            else:
+                single_permission(Clock)
+
+            match check_required_in_scope(
+                context,
+                scope,
+                call.span,
+                DeadlinePermissionCallee,
+                required,
+                EMPTY_PERMISSIONS,
+                [],
+                None
+            ):
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(_):
+                    eval_block_tasks(
+                        [race.first].concat(race.more),
+                        context,
+                        scope,
+                        state.record_ambient_effects(
+                            context.verify,
+                            scope,
+                            context.env.active_mocks.length() > 0,
+                            required,
+                            EMPTY_PERMISSIONS
+                        )
+                    )
+
+
+-- `state` once `callee` runs at the call: the scope must allow what it needs,
+-- and a parameter it reads is invoked.
+private pure func invoked_at(
+    callee: ExprSummary,
+    arg_summaries: List[ExprSummary],
+    call_span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    _ ?= check_required_in_scope(
+        context,
+        scope,
+        call_span,
+        CallbackPermissionCallee,
+        callee.value.invoked.direct,
+        callee.value.invoked.internal_allows,
+        mixed_record_notes(callee),
+        None
+    )
+
+    bound = scope_bound_of(scope)
+
+    var current = state.record_ambient_effects(
+        context.verify,
+        scope,
+        context.env.active_mocks.length() > 0,
+        callee.value.invoked.direct,
+        callee.value.invoked.internal_allows
+    )
+
+    if context.track_params:
+        current = current
+            .mark_params_invoked(callee.direct_params, bound, False)
+            .mark_params_invoked(callee.result_params, bound, True)
+
+    if callee.trait_refs.is_empty():
+        Ok(current)
+    else:
+        attached_refs: List[GenericTraitCall] = if arg_summaries.is_empty():
+            callee.trait_refs
+        else:
+            arg_bundle = flatten_arg_summaries(arg_summaries)
+
+            if arg_bundle_is_empty(arg_bundle):
+                callee.trait_refs
+            else:
+                callee.trait_refs.map(pure func(item: GenericTraitCall) -> GenericTraitCall:
+                    attach_arg_bundle_to_trait_call(item, arg_bundle)
+                )
+
+        Ok(current.record_trait_refs_invoked(attached_refs, bound))
+
+
+-- What a call's value carries from a callback whose result it returns.
+private pure func callback_result(callback: ExprSummary) -> ExprSummary:
+    { EMPTY_EXPR |
+        value = shift_nested(callback.value),
+        direct_params = callback.wrapped_params,
+        result_params = append_unique(callback.direct_params, callback.result_params),
+        wrapped_params = callback.wrapped_params,
+        trait_refs = mark_trait_refs_from_result(callback.trait_refs)
+    }
+
+
+private pure func eval_value_call(
+    callee_expr: CheckedExpr,
+    call_span: Span,
+    result_type: TypeRef,
+    arg_summaries: List[ExprSummary],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var callee_opt: Option[ExprSummary] = None
+    var after_callee = state
+    var failure: Option[CheckError] = None
+
+    match eval_expr(callee_expr, context, scope, state):
+        ErrorOutcome(error):
+            failure = Some(error)
+        EmptyOutcome(next):
+            after_callee = next
+        SummaryOutcome(step):
+            callee_opt = Some(step.summary)
+            after_callee = step.state
+
+    match failure:
+        Some(error):
+            ErrorOutcome(error)
+        None:
+            callee_is_impure: Bool = match callee_expr.value_type:
+                CallableType(Pure, _, _): False
+                _: True
+
+            after_args: Result[BodyState, CheckError] = if callee_is_impure:
+                match callee_opt:
+                    Some(callee):
+                        match callee.invoked_at(
+                            arg_summaries,
+                            call_span,
+                            context,
+                            scope,
+                            after_callee
+                        ):
+                            Err(error):
+                                Err(error)
+                            Ok(current):
+                                check_indirect_args(
+                                    arg_summaries,
+                                    callee.value.arg_scope,
+                                    call_span,
+                                    context,
+                                    scope,
+                                    current
+                                )
+                    None:
+                        check_indirect_args(
+                            arg_summaries,
+                            Unscoped,
+                            call_span,
+                            context,
+                            scope,
+                            after_callee
+                        )
+            else:
+                Ok(after_callee)
+
+            match after_args:
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(next):
+                    res = if type_may_carry_callable(context.env.callable_facts, result_type):
+                        seed = match callee_opt:
+                            Some(callee): callee.callback_result()
+                            None: EMPTY_EXPR
+
+                        merge_flattened_args(seed, arg_summaries)
+                    else:
+                        EMPTY_EXPR
+
+                    finish_eval(res, next)
+
+
+private pure func eval_runtime_call(
+    operation: RuntimeOperation[VariantId, TypeRef],
+    call_span: Span,
+    arg_summaries: List[ExprSummary],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match operation.runtime_effect():
+        ImpureEffect(Requires(permissions)):
+            label: PermissionCallee = match operation.runtime_op_as_parsed():
+                Some(parsed_op): BuiltinPermissionCallee(parsed_op)
+                None: CallbackPermissionCallee
+
+            match check_required_in_scope(
+                context,
+                scope,
+                call_span,
+                label,
+                permissions,
+                EMPTY_PERMISSIONS,
+                [],
+                None
+            ):
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(_):
+                    EmptyOutcome(
+                        state.record_ambient_effects(
+                            context.verify,
+                            scope,
+                            context.env.active_mocks
+                                .is_empty()
+                                .not(),
+                            permissions,
+                            EMPTY_PERMISSIONS
+                        )
+                    )
+        -- The exhaustive builtin summary states which scheduler operands run
+        -- here and which results they return. A new scheduler operation must
+        -- declare those flows instead of inheriting simulate's body position.
+        ImpureEffect(RuntimeScheduler):
+            apply_param_flows(
+                seed_builtin_permissions(operation).param_flows,
+                0,
+                arg_summaries,
+                True,
+                call_span,
+                CallbackPermissionCallee,
+                EMPTY_EXPR,
+                context,
+                scope,
+                state
+            )
+        PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault):
+            res = match operation:
+                ListRepeat(_) | ListGet(_, _) | ListSlice(_) | ConcurrencyParallelFilter(_, _):
+                    arg_summaries.get_or(0, EMPTY_EXPR)
+                ListAppend(_) | ListConcat(_):
+                    union_expr(
+                        arg_summaries.get_or(0, EMPTY_EXPR),
+                        arg_summaries.get_or(1, EMPTY_EXPR)
+                    )
+                ListSet(_):
+                    union_expr(
+                        arg_summaries.get_or(0, EMPTY_EXPR),
+                        arg_summaries.get_or(2, EMPTY_EXPR)
+                    )
+                ConcurrencyParallelMap(_):
+                    items_arg = arg_summaries.get_or(0, EMPTY_EXPR)
+                    fn_arg = arg_summaries.get_or(1, EMPTY_EXPR)
+
+                    if is_empty_expr(fn_arg):
+                        items_arg
+                    else:
+                        union_expr(items_arg, fn_arg.callback_result())
+                _:
+                    EMPTY_EXPR
+
+            finish_eval(res, state)
+
+
+private pure func eval_expr(
+    expr: CheckedExpr,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match expr.form:
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_):
+            EmptyOutcome(state)
+        ReadBinding(id):
+            if state.bindings.is_empty():
+                EmptyOutcome(state)
+            else:
+                finish_eval(state.bindings.get_or(id.binding_number(), EMPTY_EXPR), state)
+        ReadCapture(id):
+            match context.captures:
+                -- A task reads only its own captures, which its block made.
+                CapturedValues(task, captured):
+                    found: Option[ExprSummary] = if (
+                        id
+                            .capture_owner()
+                            .lambda_number()
+                        == task.lambda_number()
+                    ):
+                        captured.get(id.capture_number())
+                    else:
+                        None
+
+                    match found:
+                        Some(summary): finish_eval(summary, state)
+                        None: ErrorOutcome(checker_invariant(expr.span, InvalidBlockTask))
+                CapturePositions(base):
+                    if context.track_params:
+                        SummaryOutcome({
+                            summary = { EMPTY_EXPR | direct_params = [base + id.capture_number()] },
+                            state = state
+                        })
+                    else:
+                        EmptyOutcome(state)
+        ReadConstant(id):
+            val = context.env.const_perms.get_or(id.constant_number(), EMPTY_VALUE)
+
+            if val == EMPTY_VALUE:
+                EmptyOutcome(state)
+            else:
+                SummaryOutcome({ summary = { EMPTY_EXPR | value = val }, state = state })
+        MakeCallable(choice):
+            eval_choice(choice, expr.span, context, scope, state)
+        InvokeFunction(call):
+            eval_call(call, expr.value_type, context, scope, state)
+        PermissionScope(block):
+            match enter_scope_nesting(block.info, scope, False):
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(inner_scope):
+                    (entered, outer_scoped_used) = begin_allow_scope(state, context, block.info)
+
+                    match eval_statements(block.statements, context, inner_scope, entered):
+                        Err(error):
+                            ErrorOutcome(error)
+                        Ok(after_stmts):
+                            match eval_expr(block.value, context, inner_scope, after_stmts):
+                                ErrorOutcome(error):
+                                    ErrorOutcome(error)
+                                EmptyOutcome(done):
+                                    EmptyOutcome(
+                                        finish_allow_scope(
+                                            done,
+                                            outer_scoped_used,
+                                            context,
+                                            block.info
+                                        )
+                                    )
+                                SummaryOutcome(step):
+                                    SummaryOutcome({
+                                        summary = step.summary,
+                                        state = finish_allow_scope(
+                                            step.state,
+                                            outer_scoped_used,
+                                            context,
+                                            block.info
+                                        )
+                                    })
+        MockScope(block):
+            eval_mock_scope(block, expr.value_type, context, scope, state)
+        ConstructVariant(_, args) | ConstructList(args) | ConstructTuple(args):
+            keep = type_may_carry_callable(context.env.callable_facts, expr.value_type)
+            eval_and_merge_exprs(args, keep, context, scope, state)
+        ConstructRecord(_, fields):
+            var current = state
+            var merged = EMPTY_EXPR
+            keep = type_may_carry_callable(context.env.callable_facts, expr.value_type)
+            var first_invoked = EMPTY_PAIR
+            var saw_invoked: Bool = False
+            var mixed: Bool = False
+            var failure: Option[CheckError] = None
+
+            for field in fields:
+                field_is_callable = if keep:
+                    type_may_carry_callable(context.env.callable_facts, field.value.value_type)
+                else:
+                    False
+
+                var field_invoked = EMPTY_PAIR
+
+                match eval_expr(field.value, context, scope, current):
+                    ErrorOutcome(error):
+                        failure = Some(error)
+                        break
+                    EmptyOutcome(next):
+                        current = next
+                    SummaryOutcome(step):
+                        current = step.state
+
+                        if keep:
+                            field_invoked = step.summary.value.invoked
+                            merged = union_expr(merged, step.summary)
+
+                if field_is_callable:
+                    if saw_invoked.and(field_invoked != first_invoked):
+                        mixed = True
+                    else:
+                        first_invoked = field_invoked
+                        saw_invoked = True
+
+            match failure:
+                Some(error):
+                    ErrorOutcome(error)
+                None:
+                    if mixed:
+                        merged = { merged | has_mixed_record = True, mixed_record_span = expr.span }
+
+                    finish_eval(merged, current)
+        UpdateRecord(_, update):
+            keep = type_may_carry_callable(context.env.callable_facts, expr.value_type)
+            var current = state
+            var merged = EMPTY_EXPR
+            var failure: Option[CheckError] = None
+
+            match eval_expr(update.base, context, scope, state):
+                ErrorOutcome(error):
+                    failure = Some(error)
+                EmptyOutcome(base_state):
+                    current = base_state
+                SummaryOutcome(base_step):
+                    current = base_step.state
+
+                    if keep:
+                        if update.inherited.any(
+                            pure func(kept) -> Bool: type_may_carry_callable(
+                                context.env.callable_facts,
+                                kept.value_type
+                            )
+                        ):
+                            merged = base_step.summary
+
+            if failure.is_none():
+                for field in update.replacements:
+                    match eval_expr(field.value, context, scope, current):
+                        ErrorOutcome(error):
+                            failure = Some(error)
+                            break
+                        EmptyOutcome(next):
+                            current = next
+                        SummaryOutcome(step):
+                            current = step.state
+
+                            if keep:
+                                merged = union_expr(merged, step.summary)
+
+            match failure:
+                Some(error): ErrorOutcome(error)
+                None: finish_eval(merged, current)
+        ReadRecordField(inner, _) | ReadTupleElement(inner, _):
+            match eval_expr(inner, context, scope, state):
+                ErrorOutcome(error):
+                    ErrorOutcome(error)
+                EmptyOutcome(next):
+                    EmptyOutcome(next)
+                SummaryOutcome(step):
+                    if type_may_carry_callable(context.env.callable_facts, expr.value_type):
+                        SummaryOutcome(step)
+                    else:
+                        EmptyOutcome(step.state)
+        Match(joined):
+            eval_join(joined, expr.value_type, context, scope, state)
+
+
+private pure func eval_expr_state(
+    expr: CheckedExpr,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    match eval_expr(expr, context, scope, state):
+        ErrorOutcome(error): Err(error)
+        EmptyOutcome(next): Ok(next)
+        SummaryOutcome(step): Ok(step.state)
+
+
+private pure func bind_arm_inputs(
+    state: BodyState,
+    inputs: List[BindingId],
+    scrutinee: ExprSummary,
+    context: BodyContext
+) -> BodyState:
+    skip = inputs
+        .is_empty()
+        .or(is_empty_expr(scrutinee))
+        .or(state.bindings.is_empty())
+
+    if skip:
+        state
+    else:
+        var bindings = state.bindings
+        var updated: Bool = False
+
+        for input_id in inputs:
+            num = input_id.binding_number()
+
+            if binding_may_carry_callable(context, num):
+                existing = bindings.get_or(num, EMPTY_EXPR)
+                bindings = bindings.set(num, union_expr(existing, scrutinee))
+                updated = True
+
+        if updated:
+            { state | bindings = bindings }
+        else:
+            state
+
+
+private pure func eval_join(
+    joined: CheckedJoin,
+    result_type: TypeRef,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var scrut_summary = EMPTY_EXPR
+    var current = state
+    var failure: Option[CheckError] = None
+
+    match eval_expr(joined.scrutinee, context, scope, state):
+        ErrorOutcome(error):
+            failure = Some(error)
+        EmptyOutcome(after_scrut):
+            current = after_scrut
+        SummaryOutcome(scrut):
+            scrut_summary = scrut.summary
+            current = scrut.state
+
+    var merged = EMPTY_EXPR
+
+    if failure.is_none():
+        keep = type_may_carry_callable(context.env.callable_facts, result_type)
+
+        for arm in joined.arms:
+            current = current.bind_arm_inputs(arm.inputs, scrut_summary, context)
+
+            match eval_statements(arm.statements, context, scope, current):
+                Err(error):
+                    failure = Some(error)
+                    break
+                Ok(after_stmts):
+                    match eval_expr(arm.value, context, scope, after_stmts):
+                        ErrorOutcome(error):
+                            failure = Some(error)
+                            break
+                        EmptyOutcome(next):
+                            current = next
+                        SummaryOutcome(arm_val):
+                            current = arm_val.state
+
+                            if keep:
+                                merged = union_expr(merged, arm_val.summary)
+
+    match failure:
+        Some(error): ErrorOutcome(error)
+        None: finish_eval(merged, current)
+
+
+private pure func binding_changed(
+    before: List[ExprSummary],
+    after: List[ExprSummary],
+    carried: List[BindingId]
+) -> Bool:
+    carried.any(pure func(id: BindingId) -> Bool:
+        num = id.binding_number()
+        prev = before.get_or(num, EMPTY_EXPR)
+        next = after.get_or(num, EMPTY_EXPR)
+
+        (prev.value != next.value)
+            .or(prev.direct_params.length() != next.direct_params.length())
+            .or(prev.result_params.length() != next.result_params.length())
+            .or(prev.wrapped_params.length() != next.wrapped_params.length())
+            .or(prev.trait_refs != next.trait_refs)
+    )
+
+
+private pure func needs_loop_fixpoint(carried: List[BindingId], context: BodyContext) -> Bool:
+    carried.any(pure func(id: BindingId) -> Bool:
+        binding_may_carry_callable(context, id.binding_number())
+    )
+
+
+private pure func update_binding_summary(
+    state: BodyState,
+    num: Int,
+    value: ExprSummary,
+    context: BodyContext
+) -> BodyState:
+    if is_empty_expr(value).or(state.bindings.is_empty()):
+        state
+    else if binding_may_carry_callable(context, num):
+        existing = state.bindings.get_or(num, EMPTY_EXPR)
+        { state | bindings = state.bindings.set(num, union_expr(existing, value)) }
+    else:
+        state
+
+
+private pure func run_carried_loop(
+    body: List[CheckedStatement],
+    condition: Option[CheckedExpr],
+    carried: CarriedBindings,
+    context: BodyContext,
+    scope: ActiveScope,
+    initial: BodyState
+) -> Result[BodyState, CheckError]:
+    var loop_state = initial
+    iterate = needs_loop_fixpoint(carried.bindings, context)
+    var keep_going: Bool = True
+    var failure: Option[CheckError] = None
+
+    while keep_going:
+        before = loop_state.bindings
+
+        match eval_statements(body, context, scope, loop_state):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(after_body):
+                next_step: Result[BodyState, CheckError] = match condition:
+                    Some(cond): eval_expr_state(cond, context, scope, after_body)
+                    None: Ok(after_body)
+
+                match next_step:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(next_state):
+                        loop_state = next_state
+
+                        keep_going = iterate.and(
+                            binding_changed(before, loop_state.bindings, carried.bindings)
+                        )
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(loop_state)
+
+
+private pure func eval_statement(
+    statement: CheckedStatement,
+    context: BodyContext,
+    scope: ActiveScope,
+    current: BodyState
+) -> Result[BodyState, CheckError]:
+    match statement:
+        InitializeBinding(id, expr) | ReassignBinding(id, expr):
+            match eval_expr(expr, context, scope, current):
+                ErrorOutcome(error):
+                    Err(error)
+                EmptyOutcome(next):
+                    Ok(next)
+                SummaryOutcome(step):
+                    Ok(
+                        step.state.update_binding_summary(
+                            id.binding_number(),
+                            step.summary,
+                            context
+                        )
+                    )
+        DiscardExpression(expr):
+            eval_expr_state(expr, context, scope, current)
+        ScopedStatements(block):
+            match enter_scope_nesting(block.info, scope, False):
+                Err(error):
+                    Err(error)
+                Ok(inner_scope):
+                    (entered, outer_scoped_used) = begin_allow_scope(current, context, block.info)
+
+                    match eval_statements(block.statements, context, inner_scope, entered):
+                        Err(error):
+                            Err(error)
+                        Ok(done):
+                            Ok(finish_allow_scope(done, outer_scoped_used, context, block.info))
+        MockStatements(block):
+            eval_mock_statements(block, context, scope, current)
+        RunWhile(loop):
+            match eval_expr_state(loop.condition, context, scope, current):
+                Err(error):
+                    Err(error)
+                Ok(after_cond):
+                    run_carried_loop(
+                        loop.body,
+                        Some(loop.condition),
+                        loop.carried,
+                        context,
+                        scope,
+                        after_cond
+                    )
+        RunFor(loop):
+            match loop.iteration:
+                ListIteration(iterable, _, _):
+                    seeded_res: Result[BodyState, CheckError] = match eval_expr(
+                        iterable,
+                        context,
+                        scope,
+                        current
+                    ):
+                        ErrorOutcome(error):
+                            Err(error)
+                        EmptyOutcome(after_iter):
+                            Ok(after_iter)
+                        SummaryOutcome(iter_summary):
+                            seeded = match loop.item:
+                                Some(item_id):
+                                    iter_summary.state.update_binding_summary(
+                                        item_id.binding_number(),
+                                        iter_summary.summary,
+                                        context
+                                    )
+                                None:
+                                    iter_summary.state
+
+                            Ok(seeded)
+
+                    match seeded_res:
+                        Err(error):
+                            Err(error)
+                        Ok(seeded):
+                            run_carried_loop(loop.body, None, loop.carried, context, scope, seeded)
+                AscendingIntRange(start, end, _):
+                    match eval_expr_state(start, context, scope, current):
+                        Err(error):
+                            Err(error)
+                        Ok(after_start):
+                            match eval_expr_state(end, context, scope, after_start):
+                                Err(error):
+                                    Err(error)
+                                Ok(after_end):
+                                    run_carried_loop(
+                                        loop.body,
+                                        None,
+                                        loop.carried,
+                                        context,
+                                        scope,
+                                        after_end
+                                    )
+        BreakSourceLoop(_) | ContinueSourceLoop(_):
+            Ok(current)
+
+
+private pure func eval_statements(
+    statements: List[CheckedStatement],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    var current = state
+    var failure: Option[CheckError] = None
+
+    for statement in statements:
+        match eval_statement(statement, context, scope, current):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(next):
+                current = next
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(current)
+
+
+private pure func eval_exit(
+    exit: CheckedExit,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    match exit:
+        ReturnExpression(expr):
+            match eval_expr(expr, context, scope, state):
+                ErrorOutcome(error): Err(error)
+                EmptyOutcome(next): Ok(next)
+                SummaryOutcome(step): Ok(step.state.mark_returned_summary(step.summary))
+        RecurWith(args, span):
+            match eval_exprs(args, context, scope, state):
+                Err(error):
+                    Err(error)
+                Ok((arg_summaries, after_args)):
+                    match context.current_function:
+                        Some(self_id):
+                            (type_args, self_ret_type) = match (context.env.functions.get(
+                                self_id.function_number()
+                            )):
+                                Some(fn):
+                                    (
+                                        fn.signature.type_parameters.map(
+                                            pure func(p: TypeParameterId) -> TypeRef: ParameterType(
+                                                p
+                                            )
+                                        ),
+                                        fn.signature.return_type.value_type
+                                    )
+                                None:
+                                    ([], VoidType)
+
+                            any_non_empty = arg_summaries.any(
+                                pure func(item: ExprSummary) -> Bool: is_empty_expr(item).not()
+                            )
+
+                            match eval_direct_function_call(
+                                self_id,
+                                type_args,
+                                self_ret_type,
+                                arg_summaries,
+                                any_non_empty,
+                                span,
+                                NamedPermissionCallee(self_id),
+                                context,
+                                scope,
+                                after_args
+                            ):
+                                ErrorOutcome(error):
+                                    Err(error)
+                                EmptyOutcome(next):
+                                    Ok(next)
+                                SummaryOutcome(step):
+                                    Ok(step.state.mark_returned_summary(step.summary))
+                        None:
+                            Ok(after_args)
+
+
+private pure func initial_body_state(
+    definitions: List[BindingDefinition],
+    param_flow_count: Int,
+    track_params: Bool,
+    callable_facts: NominalCallableFacts
+) -> BodyState:
+    if track_params:
+        bindings = definitions.map(pure func(definition: BindingDefinition) -> ExprSummary:
+            match definition.origin:
+                ParameterBinding(pos):
+                    { EMPTY_EXPR | direct_params = [pos] }
+                CallableParameterBinding(param_id):
+                    { EMPTY_EXPR | direct_params = [param_id.callable_position()] }
+                BodyLocal | MatchCapture:
+                    EMPTY_EXPR
+        )
+
+        { EMPTY_BODY_STATE |
+            param_flows = repeat(EMPTY_FLOW, param_flow_count),
+            bindings = bindings
+        }
+    else:
+        any_callable_binding = definitions.any(
+            pure func(definition: BindingDefinition) -> Bool: type_may_carry_callable(
+                callable_facts,
+                definition.value_type
+            )
+        )
+
+        if any_callable_binding:
+            { EMPTY_BODY_STATE | bindings = repeat(EMPTY_EXPR, definitions.length()) }
+        else:
+            EMPTY_BODY_STATE
+
+
+private pure func run_body(
+    definitions: List[BindingDefinition],
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    param_count: Int,
+    capture_count: Int,
+    current_function: Option[FunctionId],
+    is_entrypoint: Bool,
+    existing: FunctionPermissions,
+    verify: Bool,
+    env: ProgramEnv
+) -> RunOutcome:
+    var track_params: Bool = capture_count > 0
+
+    if track_params.not():
+        var index = 0
+
+        while index < param_count:
+            match definitions.get(index):
+                Some(definition):
+                    if type_may_carry_callable(env.callable_facts, definition.value_type):
+                        track_params = True
+                        break
+                None:
+                    break
+
+            index = index + 1
+
+    context: BodyContext = {
+        env = env,
+        current_function = current_function,
+        captures = CapturePositions(param_count),
+        track_params = track_params,
+        is_entrypoint = is_entrypoint,
+        verify = verify,
+        ignore_mocks = False,
+        definitions = definitions
+    }
+
+    init = initial_body_state(
+        definitions,
+        param_count + capture_count,
+        track_params,
+        env.callable_facts
+    )
+
+    body_result: Result[BodyState, CheckError] = match eval_statements(
+        statements,
+        context,
+        NoActiveScope,
+        init
+    ):
+        Err(error):
+            Err(error)
+        Ok(after_stmts):
+            match body:
+                CheckedValueBody(exit):
+                    eval_exit(exit, context, NoActiveScope, after_stmts)
+                CheckedMatchBody(matched):
+                    var scrut_summary = EMPTY_EXPR
+                    var current = after_stmts
+                    var failure: Option[CheckError] = None
+
+                    match eval_expr(matched.scrutinee, context, NoActiveScope, after_stmts):
+                        ErrorOutcome(error):
+                            failure = Some(error)
+                        EmptyOutcome(next):
+                            current = next
+                        SummaryOutcome(scrut):
+                            scrut_summary = scrut.summary
+                            current = scrut.state
+
+                    if failure.is_none():
+                        for arm in matched.arms:
+                            current = current.bind_arm_inputs(arm.inputs, scrut_summary, context)
+
+                            match eval_statements(arm.statements, context, NoActiveScope, current):
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+                                Ok(arm_after):
+                                    match eval_exit(arm.body, context, NoActiveScope, arm_after):
+                                        Err(error):
+                                            failure = Some(error)
+                                            break
+                                        Ok(next):
+                                            current = next
+
+                    match failure:
+                        Some(error): Err(error)
+                        None: Ok(current)
+
+    match body_result:
+        Err(error):
+            RunError(error)
+        Ok(final_state):
+            if verify:
+                RunUnchanged
+            else:
+                unchanged = same_state_as_summary(existing, final_state)
+
+                no_activations = final_state.activated_functions
+                    .is_empty()
+                    .and(final_state.activated_lambdas.is_empty())
+
+                if unchanged.and(no_activations):
+                    RunUnchanged
+                else:
+                    summary: Option[FunctionPermissions] = if unchanged:
+                        None
+                    else:
+                        Some({
+                            direct = final_state.direct,
+                            internal_allows = final_state.internal_allows,
+                            returned = final_state.returned,
+                            param_flows = final_state.param_flows,
+                            direct_trait_calls = final_state.direct_trait_calls,
+                            returned_trait_calls = final_state.returned_trait_calls
+                        })
+
+                    match (no_activations, summary):
+                        (True, Some(updated)):
+                            RunUpdated(updated)
+                        _:
+                            RunWithActivations({
+                                updated_permissions = summary,
+                                activated_functions = final_state.activated_functions,
+                                activated_lambdas = final_state.activated_lambdas
+                            })
+
+
+private pure func merge_binding_summaries(
+    left: List[ExprSummary],
+    right: List[ExprSummary]
+) -> List[ExprSummary]:
+    if right.is_empty():
+        left
+    else if left.is_empty():
+        right
+    else:
+        var merged = left
+        var index = 0
+
+        for item in right:
+            if is_empty_expr(item).not():
+                existing = merged.get_or(index, EMPTY_EXPR)
+                merged = merged.set(index, union_expr(existing, item))
+
+            index = index + 1
+
+        merged
+
+
+private pure func merge_escape_state(mocked: BodyState, escaped: BodyState) -> BodyState:
+    { mocked |
+        bindings = merge_binding_summaries(mocked.bindings, escaped.bindings),
+        activated_functions = append_unique(
+            mocked.activated_functions,
+            escaped.activated_functions
+        ),
+        activated_lambdas = append_unique(mocked.activated_lambdas, escaped.activated_lambdas)
+    }
+
+
+-- B2 escape soundness: any callable returned from a `mock` block, assigned to
+-- an outer `var`, or propagated via `?=` may be invoked after `mock` exits, so
+-- re-summarize its value/bindings under the outer unmocked env (discarding
+-- direct/internal_allows effects) and merge its activations.
+private pure func eval_mock_scope(
+    block: CheckedMockScope,
+    result_type: TypeRef,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match eval_statements(block.setup, context, scope, state):
+        Err(error):
+            ErrorOutcome(error)
+        Ok(after_setup):
+            if context.ignore_mocks:
+                match eval_statements(block.statements, context, scope, after_setup):
+                    Err(error): ErrorOutcome(error)
+                    Ok(after_stmts): eval_expr(block.value, context, scope, after_stmts)
+            else:
+                match enter_mock_env(context.env, block.bindings):
+                    Err(error):
+                        ErrorOutcome(error)
+                    Ok(inner_env):
+                        inner_ctx = { context | env = inner_env }
+                        var mocked_summary = EMPTY_EXPR
+                        var mocked_state = after_setup
+                        var failure: Option[CheckError] = None
+
+                        match eval_statements(block.statements, inner_ctx, scope, after_setup):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(after_stmts):
+                                match eval_expr(block.value, inner_ctx, scope, after_stmts):
+                                    ErrorOutcome(error):
+                                        failure = Some(error)
+                                    EmptyOutcome(done):
+                                        mocked_state = done
+                                    SummaryOutcome(step):
+                                        mocked_summary = step.summary
+                                        mocked_state = step.state
+
+                        match failure:
+                            Some(error):
+                                ErrorOutcome(error)
+                            None:
+                                needs_escape = if after_setup.bindings.length() > 0:
+                                    True
+                                else:
+                                    type_may_carry_callable(context.env.callable_facts, result_type)
+
+                                if needs_escape.not():
+                                    finish_eval(mocked_summary, mocked_state)
+                                else:
+                                    escape_ctx = { context | verify = False, ignore_mocks = True }
+
+                                    match eval_statements(
+                                        block.statements,
+                                        escape_ctx,
+                                        scope,
+                                        after_setup
+                                    ):
+                                        Err(error):
+                                            ErrorOutcome(error)
+                                        Ok(esc_stmts):
+                                            match eval_expr(
+                                                block.value,
+                                                escape_ctx,
+                                                scope,
+                                                esc_stmts
+                                            ):
+                                                ErrorOutcome(error):
+                                                    ErrorOutcome(error)
+                                                EmptyOutcome(esc_state):
+                                                    finish_eval(
+                                                        mocked_summary,
+                                                        merge_escape_state(mocked_state, esc_state)
+                                                    )
+                                                SummaryOutcome(esc_step):
+                                                    finish_eval(
+                                                        union_expr(
+                                                            mocked_summary,
+                                                            esc_step.summary
+                                                        ),
+                                                        merge_escape_state(
+                                                            mocked_state,
+                                                            esc_step.state
+                                                        )
+                                                    )
+
+
+private pure func eval_mock_statements(
+    block: CheckedMockStatements,
+    context: BodyContext,
+    scope: ActiveScope,
+    current: BodyState
+) -> Result[BodyState, CheckError]:
+    after_setup ?= eval_statements(block.setup, context, scope, current)
+
+    if context.ignore_mocks:
+        eval_statements(block.statements, context, scope, after_setup)
+    else:
+        match enter_mock_env(context.env, block.bindings):
+            Err(error):
+                Err(error)
+            Ok(inner_env):
+                inner_ctx = { context | env = inner_env }
+
+                match eval_statements(block.statements, inner_ctx, scope, after_setup):
+                    Err(error):
+                        Err(error)
+                    Ok(mocked_state):
+                        if after_setup.bindings.is_empty():
+                            Ok(mocked_state)
+                        else:
+                            escape_ctx = { context | verify = False, ignore_mocks = True }
+
+                            match eval_statements(block.statements, escape_ctx, scope, after_setup):
+                                Err(error): Err(error)
+                                Ok(esc_state): Ok(merge_escape_state(mocked_state, esc_state))
+
+
+pure func run_function(
+    function: CheckedFunction,
+    is_entry: Bool,
+    verify: Bool,
+    env: ProgramEnv
+) -> RunOutcome:
+    match function.elaboration:
+        ElaboratedBody(body):
+            existing = if verify:
+                EMPTY_FUNCTION_PERMISSIONS
+            else:
+                env.fn_perms.get_or(function.id.function_number(), EMPTY_FUNCTION_PERMISSIONS)
+
+            run_body(
+                body.bindings,
+                body.statements,
+                body.body,
+                function.signature.parameters.length(),
+                0,
+                Some(function.id),
+                is_entry,
+                existing,
+                verify,
+                env
+            )
+        _:
+            RunUnchanged
+
+
+-- A written lambda's walk. A block's task and rest are walked where the block
+-- is, by `eval_block_task`, so a walk of their own would hold them to no
+-- scope: it would refuse an impure task's `disallow` and report each error
+-- twice.
+pure func run_lambda(
+    lambda: CheckedLambda,
+    existing: FunctionPermissions,
+    verify: Bool,
+    env: ProgramEnv
+) -> RunOutcome:
+    match lambda.origin:
+        BlockTask | BlockRest:
+            RunUnchanged
+        WrittenLambda:
+            run_body(
+                lambda.bindings,
+                lambda.statements,
+                lambda.body,
+                lambda.parameters.length(),
+                lambda.captures.length(),
+                None,
+                False,
+                existing,
+                verify,
+                env
+            )
+
+
+pure func run_constant(constant: CheckedConstant, verify: Bool, env: ProgramEnv) -> EvalOutcome:
+    const_ctx: BodyContext = {
+        env = env,
+        current_function = None,
+        captures = CapturePositions(0),
+        track_params = False,
+        is_entrypoint = False,
+        verify = verify,
+        ignore_mocks = False,
+        definitions = constant.bindings
+    }
+
+    init = initial_body_state(constant.bindings, 0, False, env.callable_facts)
+    eval_expr(constant.value, const_ctx, NoActiveScope, init)

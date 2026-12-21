@@ -1,0 +1,926 @@
+---
+Permission checking data model, lattice operations, builtin summary seeding,
+and module-role lookups shared across `check/permission/`.
+---
+import:
+    bool: or
+    ../../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Console),
+        PermissionSet,
+        intersect_permissions,
+        single_permission,
+        union_permissions
+    ../../../syntax/source: ModuleKind(UserModule), module_number
+    ../../../syntax/syntax:
+        AudioOperation(DirectAudio, IsConnected, OpenOutput, WaitOutput),
+        ParsedRuntimeOperation(
+            AudioBuiltin,
+            StringPrintBuiltin,
+            StringPrintErrorBuiltin,
+            SystemBuiltin
+        ),
+        Purity(Impure),
+        Span,
+        COMPILER_SPAN
+    ../../assemble: ParsedContents, ParsedModuleRow
+    ../../ids:
+        ConstantId,
+        FunctionId,
+        TraitMethodId,
+        VariantId,
+        constant_number,
+        function_number,
+        inventory_constants,
+        inventory_functions,
+        trait_method_number,
+        trait_method_owner,
+        trait_number
+    ../../namespace/builtins:
+        OperationAuthority(LentResource, Requires, RuntimeFault, RuntimeScheduler),
+        RuntimeEffect(ImpureEffect, PureEffect),
+        RuntimeOperation(
+            AudioCall,
+            AudioIsConnected,
+            AudioOpenOutput,
+            AudioWaitOutput,
+            BytesToText,
+            ConcurrencyCancelled,
+            ConcurrencyFiberEach,
+            ConcurrencyFiberMap,
+            ConcurrencyParallelFilter,
+            ConcurrencyParallelMap,
+            ConcurrencySimulate,
+            DebugLog,
+            DebugLogLine,
+            DebugQuoteString,
+            DebugToString,
+            FloatAdd,
+            FloatBinary,
+            FloatConvert,
+            FloatCopySign,
+            FloatDivide,
+            FloatEquals,
+            FloatFromBits,
+            FloatLessThan,
+            FloatMultiply,
+            FloatRemainder,
+            FloatSubtract,
+            FloatToBits,
+            FloatToInt,
+            FloatToString,
+            FloatUnary,
+            IntToFloat,
+            IntegerAdd,
+            IntegerBitwise,
+            IntegerConvert,
+            IntegerDivide,
+            IntegerEquals,
+            IntegerLessThan,
+            IntegerMultiply,
+            IntegerRemainder,
+            IntegerSubtract,
+            IntegerToString,
+            ListAppend,
+            ListConcat,
+            ListGet,
+            ListLength,
+            ListRepeat,
+            ListSet,
+            ListSlice,
+            StringAppendInt,
+            StringByteAtUInt8,
+            StringByteLength,
+            StringByteSlice,
+            StringCodepointAt,
+            StringCodepointLength,
+            StringCodepointSlice,
+            StringConcat,
+            StringEquals,
+            StringFromCodepoint,
+            StringParseFloat,
+            StringParseInt,
+            StringPrint,
+            StringPrintError,
+            StringToBytes,
+            SystemCall,
+            TcpAcceptEach
+        ),
+        runtime_effect
+    ../callable_types: NominalCallableFacts
+    ../errors: CheckError, PermissionCallee, PermissionNote(MixedCallbackRecordNote)
+    ../model:
+        AcceptedTraits,
+        BindingDefinition,
+        BodyRoot(FunctionRoot, InitializerRoot),
+        CheckedFunction,
+        CheckedLambda,
+        LambdaId,
+        TypeParameterId,
+        TypeRef(
+            CallableType,
+            FloatType,
+            IntegerType,
+            ListType,
+            NominalType,
+            ParameterType,
+            StringType,
+            TupleType,
+            VoidType
+        )
+
+
+-- Compact per-function summary published on `Analysis` for whole-library audit and LSP hover.
+fixed record FunctionPermissionSummary {
+    direct: PermissionSet,
+    internal_allows: PermissionSet
+}
+
+
+fixed record PermissionPair {
+    direct: PermissionSet,
+    internal_allows: PermissionSet
+}
+
+
+fixed union ScopeBound:
+    Unscoped
+    ScopedTo(PermissionSet)
+
+
+fixed record ValuePermissions {
+    invoked: PermissionPair,
+    nested: PermissionPair,
+    arg_scope: ScopeBound,
+    nested_arg_scope: ScopeBound
+}
+
+
+fixed record ParamPermissionFlow {
+    invoked_ambient: Bool,
+    invoked_in_scope: ScopeBound,
+    result_invoked_ambient: Bool,
+    result_invoked_in_scope: ScopeBound,
+    returned: Bool,
+    result_returned: Bool,
+    wrapped_returned: Bool
+}
+
+
+record ActiveMock {
+    function: FunctionId,
+    arguments: List[TypeRef]
+}
+
+
+union DeferredCallTarget:
+    DeferredTraitTarget(TraitMethodId, TypeRef)
+    DeferredMockFunctionTarget(FunctionId, List[TypeRef])
+
+
+record GenericTraitCall {
+    target: DeferredCallTarget,
+    scope: ScopeBound,
+    from_result: Bool,
+    args: TranslatedArgBundle,
+    mocks: List[Int],
+    span: Span
+}
+
+
+record TranslatedArgBundle {
+    value: ValuePermissions,
+    direct_params: List[Int],
+    result_params: List[Int],
+    wrapped_params: List[Int],
+    trait_refs: List[GenericTraitCall]
+}
+
+
+record FunctionPermissions {
+    direct: PermissionSet,
+    internal_allows: PermissionSet,
+    returned: ValuePermissions,
+    param_flows: List[ParamPermissionFlow],
+    direct_trait_calls: List[GenericTraitCall],
+    returned_trait_calls: List[GenericTraitCall]
+}
+
+
+record DisallowRecord {
+    permissions: PermissionSet,
+    span: Span
+}
+
+
+record ActiveAllow {
+    allowed: PermissionSet,
+    effective: PermissionSet,
+    disallowed: PermissionSet,
+    allow_span: Span,
+    disallow_spans: List[DisallowRecord]
+}
+
+
+union ActiveScope:
+    NoActiveScope
+    InAllowScope(ActiveAllow)
+
+
+record ExprSummary {
+    value: ValuePermissions,
+    direct_params: List[Int],
+    result_params: List[Int],
+    wrapped_params: List[Int],
+    trait_refs: List[GenericTraitCall],
+    has_mixed_record: Bool,
+    mixed_record_span: Span
+}
+
+
+record CachedMockSummary {
+    mocks: List[Int],
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions]
+}
+
+
+record ProgramEnv {
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions],
+    fn_active: List[Bool],
+    lambda_active: List[Bool],
+    -- Dense catalog of mock targets in the build (empty when no `mock` exists).
+    mock_catalog: List[ActiveMock],
+    -- Sorted unique active mock catalog indices (empty outside `mock`).
+    active_mocks: List[Int],
+    -- True iff `active_mocks` contains at least one generic instantiation.
+    has_generic_mocks: Bool,
+    -- Precomputed static mock-set summaries shared across Pass 1 and Pass 2.
+    mock_cache: List[CachedMockSummary]
+}
+
+
+-- How a walk reads a capture.
+union CaptureReads:
+    -- A lambda's own walk: capture `n` is the flow position `base + n`, which
+    -- the creating call's flows resolve.
+    CapturePositions(Int)
+    -- A block's task, walked where the block is: capture `n` of the task's
+    -- lambda is the summary of the value the block captured for it.
+    CapturedValues(LambdaId, List[ExprSummary])
+
+
+record BodyContext {
+    env: ProgramEnv,
+    current_function: Option[FunctionId],
+    captures: CaptureReads,
+    track_params: Bool,
+    is_entrypoint: Bool,
+    verify: Bool,
+    ignore_mocks: Bool,
+    definitions: List[BindingDefinition]
+}
+
+
+record BodyState {
+    direct: PermissionSet,
+    internal_allows: PermissionSet,
+    scoped_used: PermissionSet,
+    returned: ValuePermissions,
+    param_flows: List[ParamPermissionFlow],
+    direct_trait_calls: List[GenericTraitCall],
+    returned_trait_calls: List[GenericTraitCall],
+    bindings: List[ExprSummary],
+    activated_functions: List[Int],
+    activated_lambdas: List[Int]
+}
+
+
+record BodyRunResult {
+    updated_permissions: Option[FunctionPermissions],
+    activated_functions: List[Int],
+    activated_lambdas: List[Int]
+}
+
+
+union RunOutcome:
+    RunUnchanged
+    RunUpdated(FunctionPermissions)
+    RunWithActivations(BodyRunResult)
+    RunError(CheckError)
+
+
+record SummaryAndState {
+    summary: ExprSummary,
+    state: BodyState
+}
+
+
+-- Inline union (each variant carries one counted value) so empty expression
+-- steps allocate nothing on the heap.
+union EvalOutcome:
+    EmptyOutcome(BodyState)
+    SummaryOutcome(SummaryAndState)
+    ErrorOutcome(CheckError)
+
+
+pure func finish_eval(summary: ExprSummary, state: BodyState) -> EvalOutcome:
+    if is_empty_expr(summary):
+        EmptyOutcome(state)
+    else:
+        SummaryOutcome({ summary = summary, state = state })
+
+
+fixed record ScopedParamBound {
+    param: Int,
+    bound: PermissionSet
+}
+
+
+record DeferredTraceTarget {
+    env: ProgramEnv,
+    function: FunctionId,
+    type_args: List[TypeRef]
+}
+
+
+union DeferredFailure:
+    DeferredCheckError(CheckError)
+    DeferredCallbackViolation(
+        Span,
+        PermissionCallee,
+        PermissionSet,
+        PermissionSet,
+        List[PermissionNote],
+        Option[DeferredTraceTarget]
+    )
+
+
+record InstantiatedTraits {
+    direct: PermissionSet,
+    internal_allows: PermissionSet,
+    returned: ValuePermissions,
+    direct_remaining: List[GenericTraitCall],
+    returned_remaining: List[GenericTraitCall],
+    ambient_params: List[Int],
+    result_ambient_params: List[Int],
+    scoped_param_bounds: List[ScopedParamBound],
+    result_scoped_param_bounds: List[ScopedParamBound],
+    returned_direct_params: List[Int],
+    returned_result_params: List[Int],
+    returned_wrapped_params: List[Int],
+    scoped_failure: Option[DeferredFailure]
+}
+
+
+record VisitedInstantiation {
+    function: FunctionId,
+    arguments: List[TypeRef]
+}
+
+
+EMPTY_INSTANTIATED_TRAITS: InstantiatedTraits = {
+    direct = EMPTY_PERMISSIONS,
+    internal_allows = EMPTY_PERMISSIONS,
+    returned = EMPTY_VALUE,
+    direct_remaining = [],
+    returned_remaining = [],
+    ambient_params = [],
+    result_ambient_params = [],
+    scoped_param_bounds = [],
+    result_scoped_param_bounds = [],
+    returned_direct_params = [],
+    returned_result_params = [],
+    returned_wrapped_params = [],
+    scoped_failure = None
+}
+
+
+EMPTY_PAIR: PermissionPair = { direct = EMPTY_PERMISSIONS, internal_allows = EMPTY_PERMISSIONS }
+
+
+EMPTY_VALUE: ValuePermissions = {
+    invoked = EMPTY_PAIR,
+    nested = EMPTY_PAIR,
+    arg_scope = Unscoped,
+    nested_arg_scope = Unscoped
+}
+
+
+EMPTY_FLOW: ParamPermissionFlow = {
+    invoked_ambient = False,
+    invoked_in_scope = Unscoped,
+    result_invoked_ambient = False,
+    result_invoked_in_scope = Unscoped,
+    returned = False,
+    result_returned = False,
+    wrapped_returned = False
+}
+
+
+EMPTY_FUNCTION_PERMISSIONS: FunctionPermissions = {
+    direct = EMPTY_PERMISSIONS,
+    internal_allows = EMPTY_PERMISSIONS,
+    returned = EMPTY_VALUE,
+    param_flows = [],
+    direct_trait_calls = [],
+    returned_trait_calls = []
+}
+
+
+EMPTY_ARG_BUNDLE: TranslatedArgBundle = {
+    value = EMPTY_VALUE,
+    direct_params = [],
+    result_params = [],
+    wrapped_params = [],
+    trait_refs = []
+}
+
+
+EMPTY_EXPR: ExprSummary = {
+    value = EMPTY_VALUE,
+    direct_params = [],
+    result_params = [],
+    wrapped_params = [],
+    trait_refs = [],
+    has_mixed_record = False,
+    mixed_record_span = COMPILER_SPAN
+}
+
+
+EMPTY_BODY_STATE: BodyState = {
+    direct = EMPTY_PERMISSIONS,
+    internal_allows = EMPTY_PERMISSIONS,
+    scoped_used = EMPTY_PERMISSIONS,
+    returned = EMPTY_VALUE,
+    param_flows = [],
+    direct_trait_calls = [],
+    returned_trait_calls = [],
+    bindings = [],
+    activated_functions = [],
+    activated_lambdas = []
+}
+
+
+pure func union_pair(left: PermissionPair, right: PermissionPair) -> PermissionPair:
+    {
+        direct = union_permissions(left.direct, right.direct),
+        internal_allows = union_permissions(left.internal_allows, right.internal_allows)
+    }
+
+
+pure func intersect_bound(left: ScopeBound, right: ScopeBound) -> ScopeBound:
+    match (left, right):
+        (Unscoped, other): other
+        (other, Unscoped): other
+        (ScopedTo(a), ScopedTo(b)): ScopedTo(intersect_permissions(a, b))
+
+
+pure func union_value(left: ValuePermissions, right: ValuePermissions) -> ValuePermissions:
+    {
+        invoked = union_pair(left.invoked, right.invoked),
+        nested = union_pair(left.nested, right.nested),
+        arg_scope = intersect_bound(left.arg_scope, right.arg_scope),
+        nested_arg_scope = intersect_bound(left.nested_arg_scope, right.nested_arg_scope)
+    }
+
+
+pure func shift_nested(value: ValuePermissions) -> ValuePermissions:
+    {
+        invoked = value.nested,
+        nested = value.nested,
+        arg_scope = value.nested_arg_scope,
+        nested_arg_scope = value.nested_arg_scope
+    }
+
+
+pure func flatten_value(value: ValuePermissions) -> ValuePermissions:
+    combined = union_pair(value.invoked, value.nested)
+    bound = intersect_bound(value.arg_scope, value.nested_arg_scope)
+    { invoked = combined, nested = combined, arg_scope = bound, nested_arg_scope = bound }
+
+
+pure func flatten_expr(arg: ExprSummary) -> ExprSummary:
+    { arg |
+        value = flatten_value(arg.value),
+        direct_params = append_unique(arg.direct_params, arg.wrapped_params),
+        trait_refs = both_trait_refs(arg.trait_refs)
+    }
+
+
+pure func pair_total(pair: PermissionPair) -> PermissionSet:
+    union_permissions(pair.direct, pair.internal_allows)
+
+
+pure func scope_bound_of(scope: ActiveScope) -> ScopeBound:
+    match scope:
+        NoActiveScope: Unscoped
+        InAllowScope(active): ScopedTo(active.effective)
+
+
+pure func append_unique[item: Equatable](first: List[item], second: List[item]) -> List[item]:
+    if second.is_empty():
+        first
+    else if first.is_empty():
+        second
+    else:
+        var merged = first
+
+        for entry in second:
+            if (
+                merged
+                    .contains(entry)
+                    .not()
+            ):
+                merged = merged.append(entry)
+
+        merged
+
+
+pure func mark_trait_refs_from_result(refs: List[GenericTraitCall]) -> List[GenericTraitCall]:
+    if refs.is_empty():
+        refs
+    else:
+        refs.map(pure func(item: GenericTraitCall) -> GenericTraitCall:
+            if item.from_result:
+                item
+            else:
+                { item | from_result = True }
+        )
+
+
+pure func trait_method_is_impure(traits: AcceptedTraits, method: TraitMethodId) -> Bool:
+    match traits.declarations.get(
+        method
+            .trait_method_owner()
+            .trait_number()
+    ):
+        Some(declared):
+            match declared.methods.get(method.trait_method_number()):
+                Some(entry): entry.signature.purity == Impure
+                None: True
+        None:
+            True
+
+
+pure func both_trait_refs(refs: List[GenericTraitCall]) -> List[GenericTraitCall]:
+    if refs.is_empty():
+        []
+    else:
+        merge_trait_calls(refs, mark_trait_refs_from_result(refs))
+
+
+pure func arg_bundle_is_empty(bundle: TranslatedArgBundle) -> Bool:
+    bundle == EMPTY_ARG_BUNDLE
+
+
+pure func union_arg_bundles(
+    left: TranslatedArgBundle,
+    right: TranslatedArgBundle
+) -> TranslatedArgBundle:
+    if right == EMPTY_ARG_BUNDLE:
+        left
+    else if left == EMPTY_ARG_BUNDLE:
+        right
+    else:
+        {
+            value = union_value(left.value, right.value),
+            direct_params = append_unique(left.direct_params, right.direct_params),
+            result_params = append_unique(left.result_params, right.result_params),
+            wrapped_params = append_unique(left.wrapped_params, right.wrapped_params),
+            trait_refs = merge_trait_calls(left.trait_refs, right.trait_refs)
+        }
+
+
+pure func append_unique_trait_call(
+    items: List[GenericTraitCall],
+    call: GenericTraitCall
+) -> List[GenericTraitCall]:
+    var found: Option[(Int, GenericTraitCall)] = None
+    var idx = 0
+
+    for item in items:
+        if (
+            (item.target == call.target)
+                .and(item.scope == call.scope)
+                .and(item.from_result == call.from_result)
+                .and(item.mocks == call.mocks)
+        ):
+            found = Some((idx, item))
+            break
+
+        idx = idx + 1
+
+    match found:
+        Some((match_idx, existing)):
+            merged_args = union_arg_bundles(existing.args, call.args)
+
+            if merged_args == existing.args:
+                items
+            else:
+                items.set(match_idx, { existing | args = merged_args })
+        None:
+            items.append(call)
+
+
+pure func merge_trait_calls(
+    left: List[GenericTraitCall],
+    right: List[GenericTraitCall]
+) -> List[GenericTraitCall]:
+    if right.is_empty():
+        left
+    else if left.is_empty():
+        right
+    else:
+        var merged = left
+
+        for item in right:
+            merged = merged.append_unique_trait_call(item)
+
+        merged
+
+
+pure func is_empty_expr(item: ExprSummary) -> Bool:
+    (item.value == EMPTY_VALUE)
+        .and(item.direct_params.is_empty())
+        .and(item.result_params.is_empty())
+        .and(item.wrapped_params.is_empty())
+        .and(item.trait_refs.is_empty())
+        .and(item.has_mixed_record.not())
+
+
+pure func union_expr(left: ExprSummary, right: ExprSummary) -> ExprSummary:
+    if is_empty_expr(right):
+        left
+    else if is_empty_expr(left):
+        right
+    else:
+        has_mixed = or(left.has_mixed_record, right.has_mixed_record)
+
+        mixed_span = if left.has_mixed_record:
+            left.mixed_record_span
+        else:
+            right.mixed_record_span
+
+        {
+            value = union_value(left.value, right.value),
+            direct_params = append_unique(left.direct_params, right.direct_params),
+            result_params = append_unique(left.result_params, right.result_params),
+            wrapped_params = append_unique(left.wrapped_params, right.wrapped_params),
+            trait_refs = merge_trait_calls(left.trait_refs, right.trait_refs),
+            has_mixed_record = has_mixed,
+            mixed_record_span = mixed_span
+        }
+
+
+pure func same_state_as_summary(previous: FunctionPermissions, state: BodyState) -> Bool:
+    (previous.direct == state.direct)
+        .and(previous.internal_allows == state.internal_allows)
+        .and(previous.returned == state.returned)
+        .and(previous.param_flows == state.param_flows)
+        .and(previous.direct_trait_calls == state.direct_trait_calls)
+        .and(previous.returned_trait_calls == state.returned_trait_calls)
+
+
+private pure func substitute_type_list(
+    types: List[TypeRef],
+    parameters: List[TypeParameterId],
+    arguments: List[TypeRef]
+) -> List[TypeRef]:
+    types.map(pure func(t: TypeRef) -> TypeRef: substitute_type_args(t, parameters, arguments))
+
+
+pure func substitute_type_args(
+    value_type: TypeRef,
+    parameters: List[TypeParameterId],
+    arguments: List[TypeRef]
+) -> TypeRef:
+    match value_type:
+        ParameterType(id):
+            match parameters.index_of(id):
+                Some(index): arguments.get_or(index, value_type)
+                None: value_type
+        ListType(element):
+            ListType(substitute_type_args(element, parameters, arguments))
+        TupleType(elements):
+            TupleType(substitute_type_list(elements, parameters, arguments))
+        NominalType(owner, args):
+            NominalType(owner, substitute_type_list(args, parameters, arguments))
+        CallableType(purity, params, returned):
+            CallableType(
+                purity,
+                substitute_type_list(params, parameters, arguments),
+                substitute_type_args(returned, parameters, arguments)
+            )
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            value_type
+
+
+pure func runtime_op_as_parsed(
+    operation: RuntimeOperation[VariantId, TypeRef]
+) -> Option[ParsedRuntimeOperation]:
+    match operation:
+        StringPrint: Some(StringPrintBuiltin)
+        StringPrintError: Some(StringPrintErrorBuiltin)
+        SystemCall(system, _): Some(SystemBuiltin(system))
+        AudioOpenOutput(_): Some(AudioBuiltin(OpenOutput))
+        AudioIsConnected(_): Some(AudioBuiltin(IsConnected))
+        AudioWaitOutput(_): Some(AudioBuiltin(WaitOutput))
+        AudioCall(audio): Some(AudioBuiltin(DirectAudio(audio)))
+        _: None
+
+
+pure func summary_arg_scope(flows: List[ParamPermissionFlow], count: Int) -> ScopeBound:
+    var bound: ScopeBound = Unscoped
+    var index = 0
+
+    while index < count:
+        match flows.get(index):
+            Some(flow):
+                bound = intersect_bound(bound, flow.invoked_in_scope)
+                bound = intersect_bound(bound, flow.result_invoked_in_scope)
+            None:
+                break
+
+        index = index + 1
+
+    bound
+
+
+pure func callable_value_from_summary(
+    direct: PermissionSet,
+    internal_allows: PermissionSet,
+    returned: ValuePermissions,
+    param_flows: List[ParamPermissionFlow],
+    param_count: Int
+) -> ValuePermissions:
+    {
+        invoked = { direct = direct, internal_allows = internal_allows },
+        nested = union_pair(returned.invoked, returned.nested),
+        arg_scope = summary_arg_scope(param_flows, param_count),
+        nested_arg_scope = intersect_bound(returned.arg_scope, returned.nested_arg_scope)
+    }
+
+
+pure func mixed_record_notes(summary: ExprSummary) -> List[PermissionNote]:
+    if summary.has_mixed_record:
+        [MixedCallbackRecordNote(summary.mixed_record_span)]
+    else:
+        []
+
+
+-- Builtin summary seeding.
+
+private RETURNED_FLOW: ParamPermissionFlow = { EMPTY_FLOW | returned = True }
+
+private RESULT_RETURNED_FLOW: ParamPermissionFlow = { EMPTY_FLOW | result_returned = True }
+
+
+private BUILTIN_RETURN_FIRST: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [RETURNED_FLOW, EMPTY_FLOW]
+}
+
+
+private BUILTIN_RETURN_BOTH: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [RETURNED_FLOW, RETURNED_FLOW]
+}
+
+
+private BUILTIN_LIST_SET: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [RETURNED_FLOW, EMPTY_FLOW, RETURNED_FLOW]
+}
+
+
+private BUILTIN_PARALLEL_MAP: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [RETURNED_FLOW, RESULT_RETURNED_FLOW]
+}
+
+
+-- simulate runs its body at the call, so it needs what the body needs, and
+-- returns the body's value.
+private BUILTIN_SIMULATE: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [EMPTY_FLOW, { EMPTY_FLOW | invoked_ambient = True, result_returned = True }]
+}
+
+
+-- fiber_map runs its transform at the call and returns its results; if the
+-- input List holds callables, transform may invoke, unwrap, wrap, or return
+-- them, so param 0 flattens invoked and nested permissions into both slots.
+private BUILTIN_FIBER_MAP: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [
+        { EMPTY_FLOW |
+            invoked_ambient = True,
+            result_invoked_ambient = True,
+            returned = True,
+            result_returned = True,
+            wrapped_returned = True
+        },
+        EMPTY_FLOW,
+        { EMPTY_FLOW | invoked_ambient = True, result_returned = True }
+    ]
+}
+
+
+-- fiber_each runs its action at the call and returns Void; if the input List
+-- holds callables, action may invoke them.
+private BUILTIN_FIBER_EACH: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [
+        { EMPTY_FLOW | invoked_ambient = True, result_invoked_ambient = True },
+        EMPTY_FLOW,
+        { EMPTY_FLOW | invoked_ambient = True }
+    ]
+}
+
+
+-- tcp.accept_each runs its handler on each connection's fiber, within the call,
+-- and returns Void; the listener and limit are plain Ints.
+private BUILTIN_ACCEPT_EACH: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [EMPTY_FLOW, EMPTY_FLOW, { EMPTY_FLOW | invoked_ambient = True }]
+}
+
+
+private BUILTIN_CONSOLE_ONLY: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    direct = single_permission(Console)
+}
+
+
+-- Exhaustive: adding a runtime operation requires an explicit permission-flow
+-- decision, including the scheduler callbacks it invokes and returns.
+pure func seed_builtin_permissions(
+    operation: RuntimeOperation[VariantId, TypeRef]
+) -> FunctionPermissions:
+    match operation:
+        ListRepeat(_) | ListGet(_, _) | ListSlice(_) | ConcurrencyParallelFilter(_, _):
+            BUILTIN_RETURN_FIRST
+        ListAppend(_) | ListConcat(_):
+            BUILTIN_RETURN_BOTH
+        ListSet(_):
+            BUILTIN_LIST_SET
+        ConcurrencyParallelMap(_):
+            BUILTIN_PARALLEL_MAP
+        ConcurrencySimulate(_):
+            BUILTIN_SIMULATE
+        ConcurrencyFiberMap(_):
+            BUILTIN_FIBER_MAP
+        ConcurrencyFiberEach(_):
+            BUILTIN_FIBER_EACH
+        ConcurrencyCancelled(_):
+            EMPTY_FUNCTION_PERMISSIONS
+        TcpAcceptEach:
+            BUILTIN_ACCEPT_EACH
+        StringPrint | StringPrintError:
+            BUILTIN_CONSOLE_ONLY
+        IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_) | ListLength(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
+            match operation.runtime_effect():
+                ImpureEffect(Requires(permissions)):
+                    { EMPTY_FUNCTION_PERMISSIONS | direct = permissions }
+                PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault) | ImpureEffect(RuntimeScheduler):
+                    EMPTY_FUNCTION_PERMISSIONS
+
+
+-- Module role lookups.
+
+pure func function_module_row(parsed: ParsedContents, id: FunctionId) -> Option[ParsedModuleRow]:
+    match (
+        parsed.declarations
+            .inventory_functions()
+            .get(id.function_number())
+    ):
+        Some(row): parsed.modules.get(row.declaration.module.module_number())
+        None: None
+
+
+pure func constant_module_row(parsed: ParsedContents, id: ConstantId) -> Option[ParsedModuleRow]:
+    match (
+        parsed.declarations
+            .inventory_constants()
+            .get(id.constant_number())
+    ):
+        Some(row): parsed.modules.get(row.declaration.module.module_number())
+        None: None
+
+
+pure func function_module_role(parsed: ParsedContents, id: FunctionId) -> ModuleKind:
+    match function_module_row(parsed, id):
+        Some(module): module.role
+        None: UserModule
+
+
+pure func constant_module_role(parsed: ParsedContents, id: ConstantId) -> ModuleKind:
+    match constant_module_row(parsed, id):
+        Some(module): module.role
+        None: UserModule
+
+
+pure func lambda_module_role(parsed: ParsedContents, root: BodyRoot) -> ModuleKind:
+    match root:
+        FunctionRoot(id): function_module_role(parsed, id)
+        InitializerRoot(id): constant_module_role(parsed, id)

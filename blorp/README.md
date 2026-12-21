@@ -3736,11 +3736,12 @@ the output may already be new.
    Every record and union declaration is published with whether it contains
    itself, records first.
    Operators become trait calls, Dict literals calls, and interpolation String
-   concatenation. [`permissions.brp`](src/common/analysis/check/permissions.brp)
+   concatenation. [`permission/solve.brp`](src/common/analysis/check/permission/solve.brp)
+   (with sibling modules under `src/common/analysis/check/permission/`)
    enforces default-deny permissions, non-escalation, and placement rules over
    checked bodies before permission scopes are erased for specialization.
    [`render.brp`](src/common/analysis/check/render.brp) and
-   [`render_permissions.brp`](src/common/analysis/check/render_permissions.brp)
+   [`permission/render.brp`](src/common/analysis/check/permission/render.brp)
    turn a failure into diagnostics.
 6. **Specialize** ([`specialize`](src/common/codegen/specialize/specialize.brp)) expands the
    call graph reachable from `main` and from every user module's constant into

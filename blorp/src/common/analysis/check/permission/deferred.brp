@@ -1,0 +1,1178 @@
+---
+Deferred generic-trait and generic-mock call resolution for permission checking.
+Instantiates `GenericTraitCall` worklists to concrete trait implementations or
+generic function instantiations and records cold-path scope violations as typed
+`DeferredFailure` values (materialized by `permission/trace`, keeping the module
+graph strictly acyclic).
+---
+import:
+    bool: or
+    list: repeat
+    ../../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        PermissionSet,
+        intersect_permissions,
+        subtract_permissions,
+        union_permissions
+    ../../../syntax/syntax: Span
+    ../../ids: FunctionId, function_number
+    ../errors:
+        CheckError,
+        PermissionCallee(MethodPermissionCallee, NamedPermissionCallee),
+        PermissionNote(GenericTraitReceiverNote)
+    ../model:
+        BodyOwner(DeclaredBody, DerivedEqualityBody, DerivedTupleEquality),
+        TypeParameterId,
+        TypeRef,
+        accepted_method,
+        contains_parameter,
+        method_body
+    ./mocks: is_instantiation_mocked, merge_active_mocks, mock_env_for
+    ./model:
+        EMPTY_ARG_BUNDLE,
+        EMPTY_EXPR,
+        EMPTY_FLOW,
+        EMPTY_FUNCTION_PERMISSIONS,
+        EMPTY_INSTANTIATED_TRAITS,
+        DeferredCallTarget(DeferredMockFunctionTarget, DeferredTraitTarget),
+        DeferredFailure(DeferredCallbackViolation, DeferredCheckError),
+        DeferredTraceTarget,
+        ExprSummary,
+        FunctionPermissions,
+        GenericTraitCall,
+        InstantiatedTraits,
+        ParamPermissionFlow,
+        PermissionPair,
+        ProgramEnv,
+        ScopeBound(ScopedTo, Unscoped),
+        ScopedParamBound,
+        TranslatedArgBundle,
+        VisitedInstantiation,
+        append_unique,
+        append_unique_trait_call,
+        arg_bundle_is_empty,
+        both_trait_refs,
+        callable_value_from_summary,
+        flatten_value,
+        intersect_bound,
+        is_empty_expr,
+        mark_trait_refs_from_result,
+        merge_trait_calls,
+        pair_total,
+        shift_nested,
+        substitute_type_args,
+        union_arg_bundles,
+        union_pair,
+        union_value
+
+
+private MAX_DEFERRED_ARG_DEPTH: Int = 8
+
+
+private record DeferredCycleKey {
+    target: DeferredCallTarget,
+    mocks: List[Int]
+}
+
+
+private record ResolvedTraitImpl {
+    impl_id: FunctionId,
+    type_args: List[TypeRef],
+    summary: FunctionPermissions,
+    nested: InstantiatedTraits
+}
+
+
+private fixed union DeferredArgLevel:
+    DirectArgLevel
+    ResultArgLevel
+    WrappedArgLevel
+
+
+private record DeferredArgContext {
+    call: GenericTraitCall,
+    has_active_mocks: Bool,
+    verify: Bool,
+    call_span: Span
+}
+
+
+private record DirectTraitAcc {
+    direct: PermissionSet,
+    internal_allows: PermissionSet,
+    ambient_params: List[Int],
+    result_ambient_params: List[Int],
+    scoped_param_bounds: List[ScopedParamBound],
+    result_scoped_param_bounds: List[ScopedParamBound],
+    scoped_failure: Option[DeferredFailure],
+    queue: List[GenericTraitCall]
+}
+
+
+private EMPTY_DIRECT_ACC: DirectTraitAcc = {
+    direct = EMPTY_PERMISSIONS,
+    internal_allows = EMPTY_PERMISSIONS,
+    ambient_params = [],
+    result_ambient_params = [],
+    scoped_param_bounds = [],
+    result_scoped_param_bounds = [],
+    scoped_failure = None,
+    queue = []
+}
+
+
+private union PreparedDeferredCall:
+    PreparedDeferredError(CheckError)
+    PreparedStillGeneric(GenericTraitCall)
+    PreparedConcrete(ProgramEnv, ResolvedTraitImpl)
+    PreparedUnresolved
+
+
+private pure func append_truncated_trait_call(
+    result: List[GenericTraitCall],
+    call: GenericTraitCall,
+    ancestors: List[DeferredCycleKey]
+) -> List[GenericTraitCall]:
+    sub_refs = call.args.trait_refs
+
+    leaf: GenericTraitCall = if sub_refs.is_empty():
+        call
+    else:
+        { call | args = { call.args | trait_refs = [] } }
+
+    with_leaf = result.append_unique_trait_call(leaf)
+
+    if sub_refs.is_empty():
+        with_leaf
+    else:
+        merge_trait_calls(
+            with_leaf,
+            fold_trait_refs_against_ancestors(both_trait_refs(sub_refs), ancestors, call.scope)
+        )
+
+
+private pure func fold_trait_refs_against_ancestors(
+    refs: List[GenericTraitCall],
+    ancestors: List[DeferredCycleKey],
+    outer_scope: ScopeBound
+) -> List[GenericTraitCall]:
+    if refs.is_empty():
+        []
+    else:
+        var result: List[GenericTraitCall] = []
+
+        for sub in refs:
+            scoped_sub = match outer_scope:
+                Unscoped: sub
+                ScopedTo(_): { sub | scope = intersect_bound(sub.scope, outer_scope) }
+
+            key: DeferredCycleKey = { target = scoped_sub.target, mocks = scoped_sub.mocks }
+            sub_refs = scoped_sub.args.trait_refs
+
+            if (
+                ancestors
+                    .contains(key)
+                    .or(ancestors.length() >= MAX_DEFERRED_ARG_DEPTH)
+            ):
+                result = append_truncated_trait_call(result, scoped_sub, ancestors)
+            else if sub_refs.is_empty():
+                result = result.append_unique_trait_call(scoped_sub)
+            else:
+                cleaned = fold_trait_refs_against_ancestors(
+                    sub_refs,
+                    ancestors.append(key),
+                    Unscoped
+                )
+
+                result = result.append_unique_trait_call(
+                    { scoped_sub | args = { scoped_sub.args | trait_refs = cleaned } }
+                )
+
+        result
+
+
+pure func make_deferred_trait_call(
+    target: DeferredCallTarget,
+    scope: ScopeBound,
+    from_result: Bool,
+    arg_bundle: TranslatedArgBundle,
+    mocks: List[Int],
+    span: Span
+) -> GenericTraitCall:
+    folded_refs = fold_trait_refs_against_ancestors(
+        arg_bundle.trait_refs,
+        [{ target = target, mocks = mocks }],
+        Unscoped
+    )
+
+    {
+        target = target,
+        scope = scope,
+        from_result = from_result,
+        args = { arg_bundle | trait_refs = folded_refs },
+        mocks = mocks,
+        span = span
+    }
+
+
+pure func attach_arg_bundle_to_trait_call(
+    item: GenericTraitCall,
+    arg_bundle: TranslatedArgBundle
+) -> GenericTraitCall:
+    folded_refs = fold_trait_refs_against_ancestors(
+        arg_bundle.trait_refs,
+        [{ target = item.target, mocks = item.mocks }],
+        Unscoped
+    )
+
+    { item | args = union_arg_bundles(item.args, { arg_bundle | trait_refs = folded_refs }) }
+
+
+private pure func resolve_deferred_function(
+    env: ProgramEnv,
+    fn_id: FunctionId,
+    concrete_args: List[TypeRef],
+    arg_bundle: TranslatedArgBundle,
+    call_span: Span,
+    verify: Bool,
+    visited: List[VisitedInstantiation]
+) -> Option[ResolvedTraitImpl]:
+    if is_instantiation_mocked(env.mock_catalog, env.active_mocks, fn_id, concrete_args):
+        None
+    else:
+        fn_summary = env.fn_perms.get_or(fn_id.function_number(), EMPTY_FUNCTION_PERMISSIONS)
+
+        nested = if (
+            fn_summary.direct_trait_calls
+                .is_empty()
+                .and(fn_summary.returned_trait_calls.is_empty())
+        ):
+            EMPTY_INSTANTIATED_TRAITS
+        else:
+            nested_args: List[ExprSummary] = if arg_bundle_is_empty(arg_bundle):
+                []
+            else:
+                fn_param_count = match env.functions.get(fn_id.function_number()):
+                    Some(fn_row): fn_row.signature.parameters.length()
+                    None: 0
+
+                repeat(
+                    { EMPTY_EXPR |
+                        value = arg_bundle.value,
+                        direct_params = arg_bundle.direct_params,
+                        result_params = arg_bundle.result_params,
+                        wrapped_params = arg_bundle.wrapped_params,
+                        trait_refs = arg_bundle.trait_refs
+                    },
+                    fn_param_count
+                )
+
+            instantiate_trait_calls(
+                env,
+                fn_id,
+                concrete_args,
+                nested_args,
+                call_span,
+                verify,
+                visited
+            )
+
+        Some({ impl_id = fn_id, type_args = concrete_args, summary = fn_summary, nested = nested })
+
+
+private pure func summarize_param_flows(flows: List[ParamPermissionFlow]) -> ParamPermissionFlow:
+    var out = EMPTY_FLOW
+
+    for flow in flows:
+        out = {
+            invoked_ambient = or(out.invoked_ambient, flow.invoked_ambient),
+            invoked_in_scope = intersect_bound(out.invoked_in_scope, flow.invoked_in_scope),
+            result_invoked_ambient = or(out.result_invoked_ambient, flow.result_invoked_ambient),
+            result_invoked_in_scope = intersect_bound(
+                out.result_invoked_in_scope,
+                flow.result_invoked_in_scope
+            ),
+            returned = or(out.returned, flow.returned),
+            result_returned = or(out.result_returned, flow.result_returned),
+            wrapped_returned = or(out.wrapped_returned, flow.wrapped_returned)
+        }
+
+    out
+
+
+private pure func deferred_callee_label(target: DeferredCallTarget) -> PermissionCallee:
+    match target:
+        DeferredTraitTarget(method, _): MethodPermissionCallee(method)
+        DeferredMockFunctionTarget(fn_id, _): NamedPermissionCallee(fn_id)
+
+
+private pure func deferred_receiver_notes(
+    target: DeferredCallTarget,
+    call_span: Span
+) -> List[PermissionNote]:
+    match target:
+        DeferredTraitTarget(method, concrete):
+            [GenericTraitReceiverNote(call_span, method, concrete)]
+        DeferredMockFunctionTarget(_, _):
+            []
+
+
+private pure func append_scoped_bounds(
+    bounds: List[ScopedParamBound],
+    params: List[Int],
+    bound: PermissionSet
+) -> List[ScopedParamBound]:
+    var next = bounds
+
+    for p in params:
+        next = next.append({ param = p, bound = bound })
+
+    next
+
+
+private pure func substitute_arg_trait_refs(
+    refs: List[GenericTraitCall],
+    caller_args: List[ExprSummary],
+    type_params: List[TypeParameterId],
+    type_arguments: List[TypeRef],
+    effective_mocks: List[Int],
+    ancestors: List[DeferredCycleKey]
+) -> List[GenericTraitCall]:
+    if refs.is_empty():
+        []
+    else:
+        var result: List[GenericTraitCall] = []
+
+        for sub in refs:
+            sub_mocks = merge_active_mocks(effective_mocks, sub.mocks)
+            sub_target = substitute_deferred_target(sub.target, type_params, type_arguments)
+            sub_key: DeferredCycleKey = { target = sub_target, mocks = sub_mocks }
+
+            sub_bundle = translate_trait_call_args_for_target(
+                sub,
+                sub_target,
+                caller_args,
+                type_params,
+                type_arguments,
+                sub_mocks,
+                ancestors
+            )
+
+            updated: GenericTraitCall = { sub |
+                target = sub_target,
+                args = sub_bundle,
+                mocks = sub_mocks
+            }
+
+            if (
+                ancestors
+                    .contains(sub_key)
+                    .or(ancestors.length() >= MAX_DEFERRED_ARG_DEPTH)
+            ):
+                result = append_truncated_trait_call(result, updated, ancestors)
+            else:
+                result = result.append_unique_trait_call(updated)
+
+        result
+
+
+private pure func shift_bundle_for_level(
+    src: TranslatedArgBundle,
+    level: DeferredArgLevel
+) -> TranslatedArgBundle:
+    match level:
+        DirectArgLevel:
+            src
+        ResultArgLevel:
+            {
+                value = shift_nested(src.value),
+                direct_params = src.wrapped_params,
+                result_params = append_unique(src.direct_params, src.result_params),
+                wrapped_params = src.wrapped_params,
+                trait_refs = mark_trait_refs_from_result(src.trait_refs)
+            }
+        WrappedArgLevel:
+            {
+                value = flatten_value(src.value),
+                direct_params = [],
+                result_params = [],
+                wrapped_params = append_unique(
+                    append_unique(src.direct_params, src.result_params),
+                    src.wrapped_params
+                ),
+                trait_refs = both_trait_refs(src.trait_refs)
+            }
+
+
+private pure func merge_caller_params_at_level(
+    acc: TranslatedArgBundle,
+    indices: List[Int],
+    caller_args: List[ExprSummary],
+    level: DeferredArgLevel,
+    child_ancestors: List[DeferredCycleKey]
+) -> TranslatedArgBundle:
+    var out = acc
+
+    for param_idx in indices:
+        arg = caller_args.get_or(param_idx, EMPTY_EXPR)
+
+        if is_empty_expr(arg).not():
+            shifted = shift_bundle_for_level(
+                {
+                    value = arg.value,
+                    direct_params = arg.direct_params,
+                    result_params = arg.result_params,
+                    wrapped_params = arg.wrapped_params,
+                    trait_refs = arg.trait_refs
+                },
+                level
+            )
+
+            folded_refs = fold_trait_refs_against_ancestors(
+                shifted.trait_refs,
+                child_ancestors,
+                Unscoped
+            )
+
+            out = union_arg_bundles(out, { shifted | trait_refs = folded_refs })
+
+    out
+
+
+private pure func translate_trait_call_args_for_target(
+    call: GenericTraitCall,
+    resolved_target: DeferredCallTarget,
+    caller_args: List[ExprSummary],
+    type_params: List[TypeParameterId],
+    type_arguments: List[TypeRef],
+    effective_mocks: List[Int],
+    ancestors: List[DeferredCycleKey]
+) -> TranslatedArgBundle:
+    call_key: DeferredCycleKey = { target = resolved_target, mocks = effective_mocks }
+
+    child_ancestors = if ancestors.contains(call_key):
+        ancestors
+    else:
+        ancestors.append(call_key)
+
+    init_refs = substitute_arg_trait_refs(
+        call.args.trait_refs,
+        caller_args,
+        type_params,
+        type_arguments,
+        effective_mocks,
+        child_ancestors
+    )
+
+    seed: TranslatedArgBundle = { EMPTY_ARG_BUNDLE |
+        value = call.args.value,
+        trait_refs = init_refs
+    }
+
+    seed
+        .merge_caller_params_at_level(
+            call.args.direct_params,
+            caller_args,
+            DirectArgLevel,
+            child_ancestors
+        )
+        .merge_caller_params_at_level(
+            call.args.result_params,
+            caller_args,
+            ResultArgLevel,
+            child_ancestors
+        )
+        .merge_caller_params_at_level(
+            call.args.wrapped_params,
+            caller_args,
+            WrappedArgLevel,
+            child_ancestors
+        )
+
+
+private pure func substitute_deferred_target(
+    target: DeferredCallTarget,
+    type_params: List[TypeParameterId],
+    type_arguments: List[TypeRef]
+) -> DeferredCallTarget:
+    if type_params.is_empty():
+        target
+    else:
+        match target:
+            DeferredTraitTarget(method, receiver):
+                DeferredTraitTarget(
+                    method,
+                    substitute_type_args(receiver, type_params, type_arguments)
+                )
+            DeferredMockFunctionTarget(fn_id, call_args):
+                DeferredMockFunctionTarget(
+                    fn_id,
+                    call_args.map(
+                        pure func(arg: TypeRef) -> TypeRef: substitute_type_args(
+                            arg,
+                            type_params,
+                            type_arguments
+                        )
+                    )
+                )
+
+
+private pure func translate_deferred_calls(
+    calls: List[GenericTraitCall],
+    caller_args: List[ExprSummary],
+    type_params: List[TypeParameterId],
+    type_arguments: List[TypeRef],
+    active_mocks: List[Int],
+    dedup: Bool
+) -> List[GenericTraitCall]:
+    if calls.is_empty():
+        []
+    else:
+        var translated: List[GenericTraitCall] = []
+
+        for call in calls:
+            effective_mocks = merge_active_mocks(active_mocks, call.mocks)
+            resolved_target = substitute_deferred_target(call.target, type_params, type_arguments)
+
+            arg_bundle = translate_trait_call_args_for_target(
+                call,
+                resolved_target,
+                caller_args,
+                type_params,
+                type_arguments,
+                effective_mocks,
+                []
+            )
+
+            entry = { call | target = resolved_target, args = arg_bundle, mocks = effective_mocks }
+
+            translated = if dedup:
+                translated.append_unique_trait_call(entry)
+            else:
+                translated.append(entry)
+
+        translated
+
+
+pure func translate_lambda_trait_refs(
+    refs: List[GenericTraitCall],
+    shifted_caps: List[ExprSummary],
+    active_mocks: List[Int]
+) -> List[GenericTraitCall]:
+    translate_deferred_calls(refs, shifted_caps, [], [], active_mocks, True)
+
+
+private pure func queue_replayed_refs(
+    queue: List[GenericTraitCall],
+    refs: List[GenericTraitCall],
+    outer_scope: ScopeBound
+) -> List[GenericTraitCall]:
+    var next = queue
+
+    for sub in refs:
+        candidate: GenericTraitCall = { sub | scope = intersect_bound(sub.scope, outer_scope) }
+
+        if (
+            next
+                .contains(candidate)
+                .not()
+        ):
+            next = next.append(candidate)
+
+    next
+
+
+private pure func prepare_deferred_call(
+    env: ProgramEnv,
+    call: GenericTraitCall,
+    call_span: Span,
+    verify: Bool,
+    next_visited: List[VisitedInstantiation]
+) -> PreparedDeferredCall:
+    env_res: Result[ProgramEnv, CheckError] = if (
+        call.mocks
+            .is_empty()
+            .or(call.mocks == env.active_mocks)
+    ):
+        Ok(env)
+    else:
+        mock_env_for(env, merge_active_mocks(env.active_mocks, call.mocks))
+
+    match env_res:
+        Err(error):
+            PreparedDeferredError(error)
+        Ok(call_env):
+            still_generic: Bool = match call.target:
+                DeferredTraitTarget(_, receiver): receiver.contains_parameter()
+                DeferredMockFunctionTarget(_, call_args): call_args.any(contains_parameter)
+
+            if still_generic:
+                if call.mocks == call_env.active_mocks:
+                    PreparedStillGeneric(call)
+                else:
+                    PreparedStillGeneric({ call | mocks = call_env.active_mocks })
+            else:
+                resolved: Option[ResolvedTraitImpl] = match call.target:
+                    DeferredTraitTarget(method, concrete):
+                        match call_env.traits.method_body(accepted_method(method, concrete)):
+                            Some(selected):
+                                match selected.body:
+                                    DeclaredBody(impl_id):
+                                        resolve_deferred_function(
+                                            call_env,
+                                            impl_id,
+                                            selected.arguments,
+                                            call.args,
+                                            call_span,
+                                            verify,
+                                            next_visited
+                                        )
+                                    DerivedEqualityBody(_) | DerivedTupleEquality(_) | _:
+                                        None
+                            None:
+                                None
+                    DeferredMockFunctionTarget(fn_id, concrete_args):
+                        resolve_deferred_function(
+                            call_env,
+                            fn_id,
+                            concrete_args,
+                            call.args,
+                            call_span,
+                            verify,
+                            next_visited
+                        )
+
+                match resolved:
+                    Some(found): PreparedConcrete(call_env, found)
+                    None: PreparedUnresolved
+
+
+private pure func check_deferred_scoped_pair(
+    current_allows: PermissionSet,
+    current_failure: Option[DeferredFailure],
+    pair: PermissionPair,
+    bound: PermissionSet,
+    call: GenericTraitCall,
+    has_active_mocks: Bool,
+    verify: Bool,
+    call_span: Span,
+    trace_target: Option[DeferredTraceTarget]
+) -> (PermissionSet, Option[DeferredFailure]):
+    total = pair_total(pair)
+
+    next_allows = if has_active_mocks:
+        union_permissions(current_allows, intersect_permissions(bound, total))
+    else:
+        current_allows
+
+    next_failure: Option[DeferredFailure] = if verify.and(current_failure.is_none()):
+        missing = subtract_permissions(total, bound)
+
+        if missing != EMPTY_PERMISSIONS:
+            Some(
+                DeferredCallbackViolation(
+                    call_span,
+                    deferred_callee_label(call.target),
+                    missing,
+                    bound,
+                    deferred_receiver_notes(call.target, call.span),
+                    trace_target
+                )
+            )
+        else:
+            None
+    else:
+        current_failure
+
+    (next_allows, next_failure)
+
+
+private pure func apply_deferred_arg_invocation(
+    acc: DirectTraitAcc,
+    ctx: DeferredArgContext,
+    eff_scope: ScopeBound,
+    level: DeferredArgLevel
+) -> DirectTraitAcc:
+    arg_bundle = ctx.call.args
+
+    val_pair = match level:
+        DirectArgLevel | WrappedArgLevel:
+            union_pair(arg_bundle.value.invoked, arg_bundle.value.nested)
+        ResultArgLevel:
+            arg_bundle.value.nested
+
+    all_params = append_unique(
+        append_unique(arg_bundle.direct_params, arg_bundle.result_params),
+        arg_bundle.wrapped_params
+    )
+
+    direct_targets: List[Int] = match level:
+        DirectArgLevel: append_unique(arg_bundle.direct_params, arg_bundle.wrapped_params)
+        ResultArgLevel: arg_bundle.wrapped_params
+        WrappedArgLevel: all_params
+
+    result_targets: List[Int] = match level:
+        DirectArgLevel: append_unique(arg_bundle.result_params, arg_bundle.wrapped_params)
+        ResultArgLevel | WrappedArgLevel: all_params
+
+    next_queue = if arg_bundle.trait_refs.is_empty():
+        acc.queue
+    else:
+        replay_refs = match level:
+            DirectArgLevel: arg_bundle.trait_refs
+            ResultArgLevel: mark_trait_refs_from_result(arg_bundle.trait_refs)
+            WrappedArgLevel: both_trait_refs(arg_bundle.trait_refs)
+
+        queue_replayed_refs(acc.queue, replay_refs, eff_scope)
+
+    match eff_scope:
+        Unscoped:
+            { acc |
+                direct = union_permissions(acc.direct, val_pair.direct),
+                internal_allows = union_permissions(acc.internal_allows, val_pair.internal_allows),
+                ambient_params = append_unique(acc.ambient_params, direct_targets),
+                result_ambient_params = append_unique(acc.result_ambient_params, result_targets),
+                queue = next_queue
+            }
+        ScopedTo(bound):
+            (next_allows, next_failure) = check_deferred_scoped_pair(
+                acc.internal_allows,
+                acc.scoped_failure,
+                val_pair,
+                bound,
+                ctx.call,
+                ctx.has_active_mocks,
+                ctx.verify,
+                ctx.call_span,
+                None
+            )
+
+            { acc |
+                internal_allows = next_allows,
+                scoped_param_bounds = append_scoped_bounds(
+                    acc.scoped_param_bounds,
+                    direct_targets,
+                    bound
+                ),
+                result_scoped_param_bounds = append_scoped_bounds(
+                    acc.result_scoped_param_bounds,
+                    result_targets,
+                    bound
+                ),
+                scoped_failure = next_failure,
+                queue = next_queue
+            }
+
+
+private pure func apply_scoped_arg_flow(
+    acc: DirectTraitAcc,
+    ctx: DeferredArgContext,
+    flow_scope: ScopeBound,
+    call_scope: ScopeBound,
+    level: DeferredArgLevel
+) -> DirectTraitAcc:
+    match flow_scope:
+        ScopedTo(inner_bound):
+            apply_deferred_arg_invocation(
+                acc,
+                ctx,
+                intersect_bound(ScopedTo(inner_bound), call_scope),
+                level
+            )
+        Unscoped:
+            acc
+
+
+private pure func merge_nested_acc(
+    acc: DirectTraitAcc,
+    nested: InstantiatedTraits
+) -> DirectTraitAcc:
+    next_failure = match acc.scoped_failure:
+        Some(_): acc.scoped_failure
+        None: nested.scoped_failure
+
+    next_scoped = if nested.scoped_param_bounds.is_empty():
+        acc.scoped_param_bounds
+    else:
+        acc.scoped_param_bounds.concat(nested.scoped_param_bounds)
+
+    next_res_scoped = if nested.result_scoped_param_bounds.is_empty():
+        acc.result_scoped_param_bounds
+    else:
+        acc.result_scoped_param_bounds.concat(nested.result_scoped_param_bounds)
+
+    { acc |
+        ambient_params = append_unique(acc.ambient_params, nested.ambient_params),
+        result_ambient_params = append_unique(
+            acc.result_ambient_params,
+            nested.result_ambient_params
+        ),
+        scoped_param_bounds = next_scoped,
+        result_scoped_param_bounds = next_res_scoped,
+        scoped_failure = next_failure
+    }
+
+
+private pure func apply_deferred_direct_step(
+    acc: DirectTraitAcc,
+    call_env: ProgramEnv,
+    call: GenericTraitCall,
+    resolved: ResolvedTraitImpl,
+    call_span: Span,
+    verify: Bool
+) -> DirectTraitAcc:
+    has_active_mocks = call_env.active_mocks.length() > 0
+
+    impl_pair: PermissionPair = if call.from_result:
+        ret_val = union_value(resolved.summary.returned, resolved.nested.returned)
+        union_pair(ret_val.invoked, ret_val.nested)
+    else:
+        {
+            direct = union_permissions(resolved.summary.direct, resolved.nested.direct),
+            internal_allows = union_permissions(
+                resolved.summary.internal_allows,
+                resolved.nested.internal_allows
+            )
+        }
+
+    var current = acc
+
+    if arg_bundle_is_empty(call.args).not():
+        ctx: DeferredArgContext = {
+            call = call,
+            has_active_mocks = has_active_mocks,
+            verify = verify,
+            call_span = call_span
+        }
+
+        flags = summarize_param_flows(resolved.summary.param_flows)
+
+        if call.from_result:
+            if flags.returned:
+                current = apply_deferred_arg_invocation(current, ctx, call.scope, DirectArgLevel)
+
+            if flags.result_returned:
+                current = apply_deferred_arg_invocation(current, ctx, call.scope, ResultArgLevel)
+
+            if flags.wrapped_returned:
+                current = apply_deferred_arg_invocation(current, ctx, call.scope, WrappedArgLevel)
+        else:
+            if flags.invoked_ambient:
+                current = apply_deferred_arg_invocation(current, ctx, call.scope, DirectArgLevel)
+
+            current = apply_scoped_arg_flow(
+                current,
+                ctx,
+                flags.invoked_in_scope,
+                call.scope,
+                DirectArgLevel
+            )
+
+            if flags.result_invoked_ambient:
+                current = apply_deferred_arg_invocation(current, ctx, call.scope, ResultArgLevel)
+
+            current = apply_scoped_arg_flow(
+                current,
+                ctx,
+                flags.result_invoked_in_scope,
+                call.scope,
+                ResultArgLevel
+            )
+
+    match call.scope:
+        Unscoped:
+            { current |
+                direct = union_permissions(current.direct, impl_pair.direct),
+                internal_allows = union_permissions(
+                    current.internal_allows,
+                    impl_pair.internal_allows
+                )
+            }
+        ScopedTo(bound):
+            (next_allows, next_failure) = check_deferred_scoped_pair(
+                current.internal_allows,
+                current.scoped_failure,
+                impl_pair,
+                bound,
+                call,
+                has_active_mocks,
+                verify,
+                call_span,
+                Some({
+                    env = call_env,
+                    function = resolved.impl_id,
+                    type_args = resolved.type_args
+                })
+            )
+
+            { current | internal_allows = next_allows, scoped_failure = next_failure }
+
+
+private pure func apply_returned_level(
+    acc: TranslatedArgBundle,
+    queue: List[GenericTraitCall],
+    arg_bundle: TranslatedArgBundle,
+    level: DeferredArgLevel
+) -> (TranslatedArgBundle, List[GenericTraitCall]):
+    shifted = shift_bundle_for_level(arg_bundle, level)
+
+    next_queue = if shifted.trait_refs.is_empty():
+        queue
+    else:
+        queue_replayed_refs(queue, shifted.trait_refs, Unscoped)
+
+    (union_arg_bundles(acc, { shifted | trait_refs = [] }), next_queue)
+
+
+private pure func apply_returned_from_result(
+    base: TranslatedArgBundle,
+    initial_queue: List[GenericTraitCall],
+    arg_bundle: TranslatedArgBundle,
+    resolved: ResolvedTraitImpl
+) -> (TranslatedArgBundle, List[GenericTraitCall]):
+    carried = flatten_value(union_value(resolved.summary.returned, resolved.nested.returned))
+    var acc: TranslatedArgBundle = { base | value = union_value(base.value, carried) }
+    var queue = initial_queue
+    flags = summarize_param_flows(resolved.summary.param_flows)
+
+    if flags.returned:
+        (next_acc, next_queue) = apply_returned_level(acc, queue, arg_bundle, DirectArgLevel)
+        acc = next_acc
+        queue = next_queue
+
+    if flags.result_returned:
+        (next_acc, next_queue) = apply_returned_level(acc, queue, arg_bundle, ResultArgLevel)
+        acc = next_acc
+        queue = next_queue
+
+    if flags.wrapped_returned:
+        (next_acc, next_queue) = apply_returned_level(acc, queue, arg_bundle, WrappedArgLevel)
+        acc = next_acc
+        queue = next_queue
+
+    (acc, queue)
+
+
+pure func instantiate_trait_calls(
+    env: ProgramEnv,
+    callee_id: FunctionId,
+    type_arguments: List[TypeRef],
+    caller_args: List[ExprSummary],
+    call_span: Span,
+    verify: Bool,
+    visited: List[VisitedInstantiation]
+) -> InstantiatedTraits:
+    visit_key: VisitedInstantiation = { function = callee_id, arguments = type_arguments }
+
+    if visited.contains(visit_key):
+        EMPTY_INSTANTIATED_TRAITS
+    else:
+        match (
+            env.functions.get(callee_id.function_number()),
+            env.fn_perms.get(callee_id.function_number())
+        ):
+            (Some(callee), Some(summary)):
+                if (
+                    summary.direct_trait_calls
+                        .is_empty()
+                        .and(summary.returned_trait_calls.is_empty())
+                ):
+                    EMPTY_INSTANTIATED_TRAITS
+                else:
+                    next_visited = visited.append(visit_key)
+                    type_params = callee.signature.type_parameters
+                    var direct_remaining: List[GenericTraitCall] = []
+                    var returned_remaining: List[GenericTraitCall] = []
+
+                    var acc: DirectTraitAcc = { EMPTY_DIRECT_ACC |
+                        queue = translate_deferred_calls(
+                            summary.direct_trait_calls,
+                            caller_args,
+                            type_params,
+                            type_arguments,
+                            env.active_mocks,
+                            False
+                        )
+                    }
+
+                    var direct_idx = 0
+
+                    while direct_idx < acc.queue.length():
+                        match acc.queue.get(direct_idx):
+                            None:
+                                break
+                            Some(call):
+                                match (prepare_deferred_call(
+                                    env,
+                                    call,
+                                    call_span,
+                                    verify,
+                                    next_visited
+                                )):
+                                    PreparedDeferredError(error):
+                                        if acc.scoped_failure.is_none():
+                                            acc = { acc |
+                                                scoped_failure = Some(DeferredCheckError(error))
+                                            }
+
+                                        break
+                                    PreparedStillGeneric(updated):
+                                        direct_remaining = direct_remaining.append_unique_trait_call(
+                                            updated
+                                        )
+                                    PreparedUnresolved:
+                                        void
+                                    PreparedConcrete(call_env, resolved):
+                                        acc = merge_nested_acc(acc, resolved.nested)
+
+                                        acc = apply_deferred_direct_step(
+                                            acc,
+                                            call_env,
+                                            call,
+                                            resolved,
+                                            call_span,
+                                            verify
+                                        )
+
+                                        direct_remaining = merge_trait_calls(
+                                            direct_remaining,
+                                            resolved.nested.direct_remaining
+                                        )
+
+                        direct_idx = direct_idx + 1
+
+                    var ret_bundle = EMPTY_ARG_BUNDLE
+
+                    if summary.returned_trait_calls.length() > 0:
+                        var returned_queue = translate_deferred_calls(
+                            summary.returned_trait_calls,
+                            caller_args,
+                            type_params,
+                            type_arguments,
+                            env.active_mocks,
+                            False
+                        )
+
+                        var ret_idx = 0
+
+                        while ret_idx < returned_queue.length():
+                            match returned_queue.get(ret_idx):
+                                None:
+                                    break
+                                Some(call):
+                                    match (prepare_deferred_call(
+                                        env,
+                                        call,
+                                        call_span,
+                                        verify,
+                                        next_visited
+                                    )):
+                                        PreparedDeferredError(error):
+                                            if acc.scoped_failure.is_none():
+                                                acc = { acc |
+                                                    scoped_failure = Some(
+                                                        DeferredCheckError(error)
+                                                    )
+                                                }
+
+                                            break
+                                        PreparedStillGeneric(updated):
+                                            returned_remaining = returned_remaining.append_unique_trait_call(
+                                                updated
+                                            )
+                                        PreparedUnresolved:
+                                            void
+                                        PreparedConcrete(call_env, resolved):
+                                            impl_summary = resolved.summary
+                                            nested = resolved.nested
+                                            acc = merge_nested_acc(acc, nested)
+
+                                            ret_bundle = union_arg_bundles(
+                                                ret_bundle,
+                                                { EMPTY_ARG_BUNDLE |
+                                                    direct_params = nested.returned_direct_params,
+                                                    result_params = nested.returned_result_params,
+                                                    wrapped_params = nested.returned_wrapped_params
+                                                }
+                                            )
+
+                                            if call.from_result:
+                                                (next_ret, next_queue) = apply_returned_from_result(
+                                                    ret_bundle,
+                                                    returned_queue,
+                                                    call.args,
+                                                    resolved
+                                                )
+
+                                                ret_bundle = next_ret
+                                                returned_queue = next_queue
+                                            else:
+                                                step_acc = apply_deferred_direct_step(
+                                                    { EMPTY_DIRECT_ACC |
+                                                        scoped_param_bounds = acc.scoped_param_bounds,
+                                                        result_scoped_param_bounds = acc.result_scoped_param_bounds,
+                                                        scoped_failure = acc.scoped_failure,
+                                                        queue = returned_queue
+                                                    },
+                                                    call_env,
+                                                    call,
+                                                    resolved,
+                                                    call_span,
+                                                    verify
+                                                )
+
+                                                returned_queue = step_acc.queue
+
+                                                acc = { acc |
+                                                    scoped_param_bounds = step_acc.scoped_param_bounds,
+                                                    result_scoped_param_bounds = step_acc.result_scoped_param_bounds,
+                                                    scoped_failure = step_acc.scoped_failure
+                                                }
+
+                                                impl_val = callable_value_from_summary(
+                                                    step_acc.direct,
+                                                    step_acc.internal_allows,
+                                                    union_value(
+                                                        impl_summary.returned,
+                                                        nested.returned
+                                                    ),
+                                                    impl_summary.param_flows,
+                                                    impl_summary.param_flows.length()
+                                                )
+
+                                                ret_bundle = union_arg_bundles(
+                                                    ret_bundle,
+                                                    { EMPTY_ARG_BUNDLE |
+                                                        value = impl_val,
+                                                        direct_params = step_acc.ambient_params,
+                                                        result_params = step_acc.result_ambient_params
+                                                    }
+                                                )
+
+                                            returned_remaining = merge_trait_calls(
+                                                returned_remaining,
+                                                merge_trait_calls(
+                                                    nested.direct_remaining,
+                                                    nested.returned_remaining
+                                                )
+                                            )
+
+                            ret_idx = ret_idx + 1
+
+                    {
+                        direct = acc.direct,
+                        internal_allows = acc.internal_allows,
+                        returned = ret_bundle.value,
+                        direct_remaining = direct_remaining,
+                        returned_remaining = returned_remaining,
+                        ambient_params = acc.ambient_params,
+                        result_ambient_params = acc.result_ambient_params,
+                        scoped_param_bounds = acc.scoped_param_bounds,
+                        result_scoped_param_bounds = acc.result_scoped_param_bounds,
+                        returned_direct_params = ret_bundle.direct_params,
+                        returned_result_params = ret_bundle.result_params,
+                        returned_wrapped_params = ret_bundle.wrapped_params,
+                        scoped_failure = acc.scoped_failure
+                    }
+            _:
+                EMPTY_INSTANTIATED_TRAITS

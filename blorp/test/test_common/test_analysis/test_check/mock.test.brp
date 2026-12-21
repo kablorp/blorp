@@ -28,13 +28,21 @@ import:
     files/write: write_text
     path: Path, join, parent, to_path
     ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
-    ../../../../src/common/analysis/check/bodies: resolve_functions
+    ../../../../src/common/analysis/check/bodies: CheckedBodies, resolve_functions
     ../../../../src/common/analysis/check/callable_types: nominal_callable_facts
     ../../../../src/common/analysis/check/check: analyze, check
     ../../../../src/common/analysis/check/constants: constant_annotations, constant_headers
     ../../../../src/common/analysis/check/declarations: validate_declarations
-    ../../../../src/common/analysis/check/errors: CheckError, namespace_rejection
+    ../../../../src/common/analysis/check/errors:
+        CheckError,
+        CheckErrorKind(InternalInvariant),
+        CheckerInvariant(InvalidInferenceWorklist),
+        namespace_rejection
     ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/permission/mocks:
+        build_mock_catalog,
+        build_mock_plans,
+        merge_active_mocks
     ../../../../src/common/analysis/check/receiver_clashes: admit_receivers
     ../../../../src/common/analysis/check/recursion: finalize_trait_instances
     ../../../../src/common/analysis/check/render: render_check_error, render_failure
@@ -3275,3 +3283,249 @@ test "D2 review soundness regressions for from_result, arg_trait_refs, result_pa
     )
 
     assert and(and(r1_ok, r2_ok), r3_ok)
+
+
+private pure func check_mock_plans_dedup_and_miss(
+    parsed: ParsedProgram
+) -> Result[Bool, CheckError]:
+    contents = parsed_contents(parsed)
+
+    namespace ?= build_namespace(parsed).map_err(
+        pure func(problem) -> CheckError: namespace_rejection(
+            namespace_problem_span(problem),
+            problem
+        )
+    )
+
+    declared ?= validate_declarations(contents, namespace)
+    declarations = declared.declarations
+    prepared ?= prepare_signatures(parsed, namespace)
+    availability ?= accepted_traits(parsed, namespace, prepared, declarations)
+    annotations ?= constant_annotations(contents, namespace)
+    accepted = traits.accepted_traits(availability)
+
+    receivers ?= admit_receivers(
+        namespace,
+        prepared.signatures.functions,
+        contents.modules.length(),
+        contents.dependency_order,
+        contents.implicit_sources,
+        accepted
+    )
+
+    headers ?= constant_headers(contents, annotations.types)
+    callable_facts = declarations.nominal_callable_facts()
+
+    entrypoint_id: Option[FunctionId] = prepared.signatures.entrypoint.map(
+        pure func(entry) -> FunctionId: entry.entry_function()
+    )
+
+    synthesized_entry: Option[FunctionId] = if contents.synthesized_entry:
+        entrypoint_id
+    else:
+        None
+
+    bodies: CheckedBodies ?= resolve_functions(
+        prepared.signatures.functions,
+        contents.modules,
+        False,
+        False,
+        False,
+        True,
+        declarations,
+        callable_facts,
+        contents.declarations,
+        namespace,
+        receivers,
+        headers,
+        availability,
+        prepared.designated.result,
+        prepared.designated.boolean,
+        prepared.designated.option,
+        None,
+        None,
+        None,
+        [],
+        entrypoint_id,
+        synthesized_entry,
+        None
+    )
+
+    catalog = build_mock_catalog(bodies.mocked_targets)
+    plans ?= build_mock_plans(catalog, bodies, accepted, callable_facts)
+
+    first_is_pair = match plans.get(0):
+        Some(first): first.mocks == [0, 1]
+        None: False
+
+    missing_fails = match build_mock_plans([], bodies, accepted, callable_facts):
+        Err(error): error.kind == InternalInvariant(InvalidInferenceWorklist)
+        Ok(_): False
+
+    Ok(and(and(catalog.length() == 2, plans.length() == 3), and(first_is_pair, missing_fails)))
+
+
+private func verifies_mock_plan_catalog(source: String) -> Bool:
+    allow Console, FileRead, Environment:
+        match load_test_program_with_sources(ROOT, [], LibraryDirectory(LIBRARY_ROOT), NoPackages, [
+            { path = ROOT, contents = source }
+        ]):
+            Err(_):
+                False
+            Ok(loaded):
+                match check_mock_plans_dedup_and_miss(loaded.program):
+                    Ok(ok): ok
+                    Err(_): False
+
+
+test "opposite-order nested concrete and generic mocks share canonical catalog indices":
+    opposite_order_nested_ok =
+        |func concrete_io() -> Int:
+        |    print("concrete")
+        |    1
+        |func generic_io(x: t) -> t:
+        |    print("generic")
+        |    x
+        |func use_both(n: Int) -> Int:
+        |    concrete_io() + generic_io(n)
+        |test func test_case() -> Bool:
+        |    a = mock concrete_io = pure func(): 10:
+        |        mock generic_io[Int] = pure func(x): x:
+        |            use_both(1)
+        |    b = mock generic_io[Int] = pure func(x): x:
+        |        mock concrete_io = pure func(): 10:
+        |            use_both(2)
+        |    a + b == 23
+        |test "t":
+        |    if test_case():
+        |        void
+        |    else:
+        |        void
+        |
+
+    reject_a_then_b =
+        |func concrete_io() -> Int:
+        |    print("concrete")
+        |    1
+        |func generic_io(x: t) -> t:
+        |    print("generic")
+        |    x
+        |func unmocked_io() -> Int:
+        |    print("unmocked")
+        |    1
+        |func use_all(n: Int) -> Int:
+        |    concrete_io() + generic_io(n) + unmocked_io()
+        |test func test_case() -> Bool:
+        |    a = mock concrete_io = pure func(): 10:
+        |        mock generic_io[Int] = pure func(x): x:
+        |            use_all(1)
+        |    a == 12
+        |test "t":
+        |    assert test_case()
+        |
+
+    reject_b_then_a =
+        |func concrete_io() -> Int:
+        |    print("concrete")
+        |    1
+        |func generic_io(x: t) -> t:
+        |    print("generic")
+        |    x
+        |func unmocked_io() -> Int:
+        |    print("unmocked")
+        |    1
+        |func use_all(n: Int) -> Int:
+        |    concrete_io() + generic_io(n) + unmocked_io()
+        |test func test_case() -> Bool:
+        |    b = mock generic_io[Int] = pure func(x): x:
+        |        mock concrete_io = pure func(): 10:
+        |            use_all(2)
+        |    b == 13
+        |test "t":
+        |    assert test_case()
+        |
+
+    merge_ok = and(
+        merge_active_mocks([2, 0], [1, 2]) == [0, 1, 2],
+        merge_active_mocks([0, 1], [0, 1]) == [0, 1]
+    )
+
+    assert and(
+        and(merge_ok, verifies_mock_plan_catalog(opposite_order_nested_ok)),
+        and(
+            accepts_test(opposite_order_nested_ok, []),
+            and(
+                rejects_test(reject_a_then_b, [
+                    "requires permission `Console`, which is not allowed here",
+                    "calls `unmocked_io`"
+                ]),
+                rejects_test(reject_b_then_a, [
+                    "requires permission `Console`, which is not allowed here",
+                    "calls `unmocked_io`"
+                ])
+            )
+        )
+    )
+
+
+test "replayed generic callback from outer scope inherits active mock on still-generic step":
+    -- `cb` calls trait method `x.trigger()` outside `mock` (`call.mocks = []`),
+    -- then `host[e]` passes `cb` through deferred `wrapper(1, cb)` inside
+    -- `mock apply_cb[String], trigger[Int]`. `wrapper` defers `apply_cb[t]` with
+    -- empty `param_flows`; resolving `apply_cb[Int]` replays `cb`'s still-generic
+    -- `trigger[e]` whose active mock set must inherit `trigger[Int]` when `host`
+    -- is later instantiated at `Int` outside `mock`.
+    replayed_still_generic_mocked =
+        |trait Effect:
+        |    func trigger(self: Self) -> Void
+        |implements Effect for Int:
+        |    func trigger(self: Self) -> Void:
+        |        print("int")
+        |implements Effect for String:
+        |    func trigger(self: Self) -> Void:
+        |        print("str")
+        |func apply_cb(tag: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrapper(tag: t, cb: () -> Void) -> Void:
+        |    apply_cb(tag, cb)
+        |test func host[e: Effect](x: e) -> Void:
+        |    cb = func() -> Void: x.trigger()
+        |    mock apply_cb[String] = pure func(_, _): void, trigger[Int] = pure func(_): void:
+        |        wrapper(1, cb)
+        |test func test_case() -> Bool:
+        |    host(1)
+        |    True
+        |test "t":
+        |    assert test_case()
+        |
+
+    replayed_still_generic_unmocked =
+        |trait Effect:
+        |    func trigger(self: Self) -> Void
+        |implements Effect for Int:
+        |    func trigger(self: Self) -> Void:
+        |        print("int")
+        |implements Effect for String:
+        |    func trigger(self: Self) -> Void:
+        |        print("str")
+        |func apply_cb(tag: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrapper(tag: t, cb: () -> Void) -> Void:
+        |    apply_cb(tag, cb)
+        |test func host[e: Effect](x: e) -> Void:
+        |    cb = func() -> Void: x.trigger()
+        |    mock apply_cb[String] = pure func(_, _): void, trigger[Int] = pure func(_): void:
+        |        wrapper(1, cb)
+        |test func test_case() -> Bool:
+        |    host("s")
+        |    True
+        |test "t":
+        |    assert test_case()
+        |
+
+    assert and(
+        accepts_test(replayed_still_generic_mocked, []),
+        rejects_test(replayed_still_generic_unmocked, [
+            "requires permission `Console`, which is not allowed here"
+        ])
+    )

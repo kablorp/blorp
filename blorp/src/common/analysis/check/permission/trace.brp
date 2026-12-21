@@ -1,0 +1,551 @@
+---
+Cold-path error call-chain tracer and deferred-violation materializer for
+permission diagnostics. Walks elaborated bodies iteratively on an explicit
+stack (safe at `-O0`) to locate up to 8 causal hops (`CallStepNote`,
+`BuiltinCallStepNote`, `InternalAllowStepNote`).
+---
+import:
+    ../../../syntax/permissions: ALL_PERMISSIONS, Permission, PermissionSet, has_permission
+    ../../../syntax/syntax: PermissionScopeKind(AllowScope), Span
+    ../../../utils/stack: push_at
+    ../../ids: FunctionId, function_number
+    ../errors:
+        CheckError,
+        PermissionError(CallbackScopeViolation),
+        PermissionNote(BuiltinCallStepNote, CallStepNote, InternalAllowStepNote),
+        permission_error
+    ../model:
+        BodyOwner(DeclaredBody),
+        CallTarget(TraitMethod, UserFunction),
+        CheckedBody(CheckedMatchBody, CheckedValueBody),
+        CheckedExit(RecurWith, ReturnExpression),
+        CheckedExpr,
+        CheckedForm(InvokeFunction, Match, MockScope, PermissionScope),
+        CheckedFunctionBody,
+        CheckedIteration(AscendingIntRange, ListIteration),
+        CheckedMockBinding,
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            MockStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FunctionElaboration(ElaboratedBody, ElaboratedBuiltin),
+        PermissionScopeInfo,
+        TypeParameterId,
+        TypeRef,
+        accepted_method,
+        child_expressions,
+        method_body,
+        method_identity,
+        method_receiver
+    ./deferred: instantiate_trait_calls
+    ./mocks: enter_mock_env, is_instantiation_mocked
+    ./model:
+        EMPTY_FUNCTION_PERMISSIONS,
+        DeferredFailure(DeferredCallbackViolation, DeferredCheckError),
+        ProgramEnv,
+        VisitedInstantiation,
+        runtime_op_as_parsed,
+        substitute_type_args
+
+
+private MAX_TRACE_NOTES: Int = 8
+
+
+private record TraceQuery {
+    env: ProgramEnv,
+    type_params: List[TypeParameterId],
+    type_args: List[TypeRef],
+    target: Permission,
+    want_allow: Bool
+}
+
+
+private union TraceHit:
+    AllowHit(Span, PermissionSet)
+    CallHit(Span, FunctionId, List[TypeRef], ProgramEnv)
+
+
+private union TraceWork:
+    TraceExpr(CheckedExpr)
+    TraceStmt(CheckedStatement)
+
+
+private record TraceStack {
+    items: List[TraceWork],
+    depth: Int
+}
+
+
+private union TraceScopeStep:
+    ScopeHit(TraceHit)
+    ScopeContinue(TraceStack)
+
+
+private pure func push_trace_expr(stack: TraceStack, expr: CheckedExpr) -> TraceStack:
+    depth = stack.depth
+    { items = stack.items.push_at(depth, TraceExpr(expr)), depth = depth + 1 }
+
+
+private pure func push_trace_rev(
+    stack: TraceStack,
+    values: List[item],
+    wrap: pure (item) -> TraceWork
+) -> TraceStack:
+    var depth = stack.depth
+    var items = stack.items
+    var index = values.length()
+
+    while index > 0:
+        index = index - 1
+
+        match values.get(index):
+            Some(value):
+                items = items.push_at(depth, wrap(value))
+                depth = depth + 1
+            None:
+                break
+
+    { items = items, depth = depth }
+
+
+private pure func push_trace_exprs(stack: TraceStack, exprs: List[CheckedExpr]) -> TraceStack:
+    push_trace_rev(stack, exprs, pure func(e): TraceExpr(e))
+
+
+private pure func push_trace_statements(
+    stack: TraceStack,
+    statements: List[CheckedStatement]
+) -> TraceStack:
+    push_trace_rev(stack, statements, pure func(s): TraceStmt(s))
+
+
+private pure func push_trace_exit(stack: TraceStack, exit: CheckedExit) -> TraceStack:
+    match exit:
+        ReturnExpression(expr): stack.push_trace_expr(expr)
+        RecurWith(args, _): stack.push_trace_exprs(args)
+
+
+private pure func scope_stack(
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr]
+) -> TraceStack:
+    base: TraceStack = { items = [], depth = 0 }
+
+    with_val = match value:
+        Some(expr): base.push_trace_expr(expr)
+        None: base
+
+    with_val.push_trace_statements(statements)
+
+
+private pure func select_trace_set(
+    want_allow: Bool,
+    direct: PermissionSet,
+    internal_allows: PermissionSet
+) -> PermissionSet:
+    if want_allow:
+        internal_allows
+    else:
+        direct
+
+
+private pure func trace_callee_hit(
+    query: TraceQuery,
+    call_span: Span,
+    callee_id: FunctionId,
+    callee_args: List[TypeRef]
+) -> Option[TraceHit]:
+    env = query.env
+
+    if is_instantiation_mocked(env.mock_catalog, env.active_mocks, callee_id, callee_args):
+        None
+    else:
+        summary = env.fn_perms.get_or(callee_id.function_number(), EMPTY_FUNCTION_PERMISSIONS)
+
+        if select_trace_set(query.want_allow, summary.direct, summary.internal_allows).has_permission(
+            query.target
+        ):
+            Some(CallHit(call_span, callee_id, callee_args, env))
+        else if summary.direct_trait_calls.length() > 0:
+            inst = instantiate_trait_calls(env, callee_id, callee_args, [], call_span, False, [])
+
+            if select_trace_set(query.want_allow, inst.direct, inst.internal_allows).has_permission(
+                query.target
+            ):
+                Some(CallHit(call_span, callee_id, callee_args, env))
+            else:
+                None
+        else:
+            None
+
+
+private pure func allow_block_requires_target(
+    query: TraceQuery,
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr]
+) -> Bool:
+    if query.env.active_mocks.is_empty():
+        True
+    else:
+        inner = scope_stack(statements, value)
+
+        match find_trace_in_stack({ query | want_allow = False }, inner):
+            Some(_): True
+            None: find_trace_in_stack({ query | want_allow = True }, inner).is_some()
+
+
+private pure func trace_permission_scope(
+    query: TraceQuery,
+    info: PermissionScopeInfo,
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr],
+    stack: TraceStack
+) -> TraceScopeStep:
+    if (
+        query.want_allow
+            .and(info.kind == AllowScope)
+            .and(info.permission_set.has_permission(query.target))
+            .and(allow_block_requires_target(query, statements, value))
+    ):
+        ScopeHit(AllowHit(info.header_span, info.permission_set))
+    else if (info.kind == AllowScope).and(query.want_allow.not()):
+        ScopeContinue(stack)
+    else:
+        with_value = match value:
+            Some(expr): stack.push_trace_expr(expr)
+            None: stack
+
+        ScopeContinue(with_value.push_trace_statements(statements))
+
+
+private pure func trace_mock_scope(
+    query: TraceQuery,
+    setup: List[CheckedStatement],
+    bindings: List[CheckedMockBinding],
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr],
+    stack: TraceStack
+) -> TraceScopeStep:
+    match enter_mock_env(query.env, bindings):
+        Err(_):
+            ScopeContinue(stack.push_trace_statements(setup))
+        Ok(inner_env):
+            match find_trace_in_stack({ query | env = inner_env }, scope_stack(statements, value)):
+                Some(hit): ScopeHit(hit)
+                None: ScopeContinue(stack.push_trace_statements(setup))
+
+
+private pure func find_trace_in_stack(query: TraceQuery, initial: TraceStack) -> Option[TraceHit]:
+    var stack = initial
+    var found: Option[TraceHit] = None
+
+    no_subst = query.type_params
+        .is_empty()
+        .or(query.type_args.is_empty())
+
+    while stack.depth > 0:
+        next_depth = stack.depth - 1
+        stack = { stack | depth = next_depth }
+
+        match stack.items.get(next_depth):
+            None:
+                break
+            Some(TraceExpr(expr)):
+                match expr.form:
+                    PermissionScope(block):
+                        match trace_permission_scope(
+                            query,
+                            block.info,
+                            block.statements,
+                            Some(block.value),
+                            stack
+                        ):
+                            ScopeHit(hit):
+                                found = Some(hit)
+                                break
+                            ScopeContinue(next_stack):
+                                stack = next_stack
+                    MockScope(block):
+                        match trace_mock_scope(
+                            query,
+                            block.setup,
+                            block.bindings,
+                            block.statements,
+                            Some(block.value),
+                            stack
+                        ):
+                            ScopeHit(hit):
+                                found = Some(hit)
+                                break
+                            ScopeContinue(next_stack):
+                                stack = next_stack
+                    InvokeFunction(call):
+                        direct_hit: Option[TraceHit] = match call.target:
+                            UserFunction(callee_id, call_args):
+                                concrete_args = if no_subst:
+                                    call_args
+                                else:
+                                    call_args.map(
+                                        pure func(arg: TypeRef) -> TypeRef: substitute_type_args(
+                                            arg,
+                                            query.type_params,
+                                            query.type_args
+                                        )
+                                    )
+
+                                trace_callee_hit(query, call.span, callee_id, concrete_args)
+                            TraitMethod(method_call):
+                                receiver = if no_subst:
+                                    method_call.method_receiver()
+                                else:
+                                    substitute_type_args(
+                                        method_call.method_receiver(),
+                                        query.type_params,
+                                        query.type_args
+                                    )
+
+                                resolved_method = accepted_method(
+                                    method_call.method_identity(),
+                                    receiver
+                                )
+
+                                match query.env.traits.method_body(resolved_method):
+                                    Some(selected):
+                                        match selected.body:
+                                            DeclaredBody(callee_id):
+                                                trace_callee_hit(
+                                                    query,
+                                                    call.span,
+                                                    callee_id,
+                                                    selected.arguments
+                                                )
+                                            _:
+                                                None
+                                    None:
+                                        None
+                            _:
+                                None
+
+                        match direct_hit:
+                            Some(hit):
+                                found = Some(hit)
+                                break
+                            None:
+                                stack = stack.push_trace_exprs(expr.form.child_expressions())
+                    Match(joined):
+                        var arm_index = joined.arms.length()
+
+                        while arm_index > 0:
+                            arm_index = arm_index - 1
+
+                            match joined.arms.get(arm_index):
+                                Some(arm):
+                                    stack = stack
+                                        .push_trace_expr(arm.value)
+                                        .push_trace_statements(arm.statements)
+                                None:
+                                    break
+
+                        stack = stack.push_trace_expr(joined.scrutinee)
+                    _:
+                        stack = stack.push_trace_exprs(expr.form.child_expressions())
+            Some(TraceStmt(statement)):
+                match statement:
+                    ScopedStatements(block):
+                        match trace_permission_scope(
+                            query,
+                            block.info,
+                            block.statements,
+                            None,
+                            stack
+                        ):
+                            ScopeHit(hit):
+                                found = Some(hit)
+                                break
+                            ScopeContinue(next_stack):
+                                stack = next_stack
+                    MockStatements(block):
+                        match trace_mock_scope(
+                            query,
+                            block.setup,
+                            block.bindings,
+                            block.statements,
+                            None,
+                            stack
+                        ):
+                            ScopeHit(hit):
+                                found = Some(hit)
+                                break
+                            ScopeContinue(next_stack):
+                                stack = next_stack
+                    RunWhile(loop):
+                        stack = stack
+                            .push_trace_statements(loop.body)
+                            .push_trace_expr(loop.condition)
+                    RunFor(loop):
+                        stack = stack.push_trace_statements(loop.body)
+
+                        stack = match loop.iteration:
+                            ListIteration(iterable, _, _): stack.push_trace_expr(iterable)
+                            AscendingIntRange(start, end, _): stack.push_trace_exprs([start, end])
+                    InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                        stack = stack.push_trace_expr(value)
+                    BreakSourceLoop(_) | ContinueSourceLoop(_):
+                        void
+
+    found
+
+
+private pure func find_trace_in_body(
+    query: TraceQuery,
+    body: CheckedFunctionBody
+) -> Option[TraceHit]:
+    var stack: TraceStack = { items = [], depth = 0 }
+
+    match body.body:
+        CheckedValueBody(exit):
+            stack = stack.push_trace_exit(exit)
+        CheckedMatchBody(matched):
+            var arm_index = matched.arms.length()
+
+            while arm_index > 0:
+                arm_index = arm_index - 1
+
+                match matched.arms.get(arm_index):
+                    Some(arm):
+                        stack = stack
+                            .push_trace_exit(arm.body)
+                            .push_trace_statements(arm.statements)
+                    None:
+                        break
+
+            stack = stack.push_trace_expr(matched.scrutinee)
+
+    find_trace_in_stack(query, stack.push_trace_statements(body.statements))
+
+
+pure func trace_function_notes(
+    env: ProgramEnv,
+    start_id: FunctionId,
+    missing: PermissionSet,
+    want_allow: Bool
+) -> List[PermissionNote]:
+    trace_function_notes_with_args(env, start_id, [], missing, want_allow)
+
+
+pure func trace_function_notes_with_args(
+    env: ProgramEnv,
+    start_id: FunctionId,
+    start_args: List[TypeRef],
+    missing: PermissionSet,
+    want_allow: Bool
+) -> List[PermissionNote]:
+    match ALL_PERMISSIONS.find(pure func(p: Permission) -> Bool: missing.has_permission(p)):
+        None:
+            []
+        Some(target):
+            var notes: List[PermissionNote] = []
+            var visited: List[VisitedInstantiation] = []
+            var current = start_id
+            var current_args = start_args
+            var current_env = env
+            var steps = 0
+
+            while steps < MAX_TRACE_NOTES:
+                visit_key: VisitedInstantiation = { function = current, arguments = current_args }
+
+                if visited.contains(visit_key):
+                    break
+
+                visited = visited.append(visit_key)
+                steps = steps + 1
+
+                match current_env.functions.get(current.function_number()):
+                    Some(function):
+                        match function.elaboration:
+                            ElaboratedBody(body):
+                                query: TraceQuery = {
+                                    env = current_env,
+                                    type_params = function.signature.type_parameters,
+                                    type_args = current_args,
+                                    target = target,
+                                    want_allow = want_allow
+                                }
+
+                                match find_trace_in_body(query, body):
+                                    Some(AllowHit(allow_span, allowed)):
+                                        notes = notes.append(
+                                            InternalAllowStepNote(allow_span, current, allowed)
+                                        )
+
+                                        break
+                                    Some(CallHit(hop_span, next_id, next_args, next_env)):
+                                        match next_env.functions.get(next_id.function_number()):
+                                            Some(next_fn):
+                                                match next_fn.elaboration:
+                                                    ElaboratedBuiltin(op, _):
+                                                        match op.runtime_op_as_parsed():
+                                                            Some(parsed_op):
+                                                                notes = notes.append(
+                                                                    BuiltinCallStepNote(
+                                                                        hop_span,
+                                                                        current,
+                                                                        parsed_op,
+                                                                        target
+                                                                    )
+                                                                )
+                                                            None:
+                                                                void
+
+                                                        break
+                                                    _:
+                                                        notes = notes.append(
+                                                            CallStepNote(
+                                                                hop_span,
+                                                                current,
+                                                                next_id
+                                                            )
+                                                        )
+
+                                                        current = next_id
+                                                        current_args = next_args
+                                                        current_env = next_env
+                                            None:
+                                                break
+                                    None:
+                                        break
+                            _:
+                                break
+                    None:
+                        break
+
+            notes
+
+
+pure func materialize_deferred_failure(failure: DeferredFailure) -> CheckError:
+    match failure:
+        DeferredCheckError(error):
+            error
+        DeferredCallbackViolation(span, callee_label, missing, bound, recv_notes, trace_target):
+            notes = match trace_target:
+                Some(target):
+                    recv_notes.concat(
+                        trace_function_notes_with_args(
+                            target.env,
+                            target.function,
+                            target.type_args,
+                            missing,
+                            False
+                        )
+                    )
+                None:
+                    recv_notes
+
+            permission_error(span, CallbackScopeViolation(callee_label, missing, bound, notes))
