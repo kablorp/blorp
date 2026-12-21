@@ -1662,9 +1662,9 @@ can name the join.
 
 An impure task's lines are lines of its block for permissions. What a task
 calls is held to the scope where the block is, so an `allow` around the block
-covers its tasks. An `allow` inside an impure task nests in that scope and is
-refused inside another `allow` ("`allow` cannot be nested inside `allow`"),
-and a `disallow` inside one narrows the task.
+covers its tasks. An `allow` inside an impure task narrows an enclosing `allow`
+(and is refused if it escalates or re-allows a `disallow`ed permission), and a
+`disallow` inside one narrows the task.
 
 `parallel` runs a pure pipeline over a List on the same pool and returns the
 pipeline's List, in the order of the input. The prelude provides `parallel` and
@@ -2431,16 +2431,33 @@ Blorp has twelve permission names: `Console`, `Terminal`, `FileRead`,
 `AudioOutput`, `AudioInput`, and `Foreign` (`AudioInput` and `Foreign` are
 reserved for future operations).
 
-- **`allow P1, P2:`** grants the listed permissions to its indented block. It may
-  appear as a statement, a binding or `?=` right-hand side, an `if` or `match`
-  branch, or a function body's final value. With `?=` propagation, the permission
-  applies only to the right-hand expression, not to the statements that follow it.
-- **`disallow P1:`** removes the listed permissions inside its block.
-- **No silent escalation**: `allow` blocks cannot be nested inside another `allow`
-  in the same body (use `disallow` to narrow permissions). Across calls, an
-  enclosing `allow` block cannot be escalated by calling a helper whose own body
-  uses `allow` for permissions the enclosing `allow` does not grant or has
-  `disallow`ed.
+- **`allow P1, P2:`** (or multi-line **`allow (...):`** with a space before `(`
+  and optional trailing comma) grants the listed coarse domains or checkable
+  operation gateways (`allow Network(tcp.with_connection):`) to its indented
+  block. It may appear as a statement, a binding or `?=` right-hand side, an
+  `if` or `match` branch, or a function body's final value. With `?=`
+  propagation, the permission applies only to the right-hand expression, not to
+  the statements that follow it.
+- **Narrowing nested `allow` (no escalation)**: inside an enclosing `allow` or
+  `disallow`, an inner `allow B:` replaces the active allowed set with `B`,
+  requiring `B` to be a subset of the enclosing effective permissions and
+  disjoint from any enclosing `disallow`. Across calls, calling a helper whose
+  body uses `allow B:` enforces the exact same rule.
+- **`disallow P1:`** (or **`disallow (...):`**) is coarse-only (it accepts only
+  the twelve domain names, never gateway sub-items; use a nested `allow` to
+  whitelist specific gateways), standalone (valid outside any `allow`, in `main`
+  or helpers while letting unrelated permissions keep flowing from callers), and
+  idempotent. Inside its block it forbids direct calls, callbacks, trait calls,
+  nested `allow`, and transitive `allow` for the disallowed domains.
+- **Flat operation gateways**: public functions returning `Result` in standard
+  library and first-party package modules may declare a flat gateway for a
+  single domain via `_ ?= check_permission(Domain, target, denial)` or
+  `builtin("label", Domain, deny = expr)`. Transitive private helpers in that
+  domain seal into the gateway while cross-domain effects and callback
+  requirements stay visible; a gateway may not call another distinct public
+  gateway in the same domain, and thin wrappers inherit the underlying gateway
+  automatically. (Runtime predicate expressions `allow Domain(op(pred)):` parse
+  and format, and are rejected until Phase 2b.)
 - **Placement rules**: `allow` and `disallow` are rejected in standard library,
   first-party package, and third-party dependency modules, in `pure` functions and `pure` lambdas, in
   constant initializers, and inside pure `concurrent:` tasks (an `allow` block may
@@ -2462,7 +2479,9 @@ reserved for future operations).
   `write_all`, `read_input`, `read_events`) require no ambient permission of their
   own.
 - **Manifest ceilings (`blorp.toml`)**: targets declared under `[programs.<name>]`
-  and `[tests.<name>]` declare `restrict_to` (default `[]`). Every user `allow`
+  and `[tests.<name>]` declare `restrict_to` (default `[]`), accepting coarse
+  domains (`"Network"`) and canonical gateways
+  (`"Network(network/tcp.with_connection)"`). Every user `allow`
   must stay within `restrict_to`, every listed dependency must satisfy
   `dep.restrict_to ⊆ target.restrict_to`, every elaborated dependency function,
   lambda, and constant is checked against its `dep.restrict_to` (while still
@@ -2470,8 +2489,8 @@ reserved for future operations).
   every reached OS runtime primitive lies within `restrict_to` (exempting only
   the compiler-synthesized test harness event reporter so unit tests run cleanly
   with `restrict_to = []`).
-- **Zero runtime cost**: permission scopes are verified during type checking and
-  erased before specialization and C emission.
+- **Zero runtime cost**: permission scopes and Phase 2a gateway annotations are
+  verified during type checking and erased before specialization and C emission.
 
 ### Effects and I/O
 
@@ -3520,11 +3539,14 @@ grows, and each item replaces the word before the cursor. It holds:
   them;
 - after `Union.`, the variants the module may name: all of its own, and
   another module's public ones;
-- inside an `allow` or `disallow` header (before `:`), all built-in permission
-  names not already written in that header.
+- inside an `allow` or `disallow` header (before `:`, including parenthesized
+  multi-line headers), all built-in permission names not already written in that
+  header (while `alias.` inside `allow Domain(alias.¦)` offers normal module
+  member completions).
 
-The keyword list includes `allow` and `disallow` (filtered to valid scopes when
-a probe succeeds) and omits the foundation-only `type` declaration and the
+The keyword list includes `allow` and `disallow` (offered in any impure user
+function body — including narrowing nested `allow` and standalone `disallow` —
+when a probe succeeds) and omits the foundation-only `type` declaration and the
 native-body marker `builtin`.
 
 `assert` is offered only where a probe finds that one written at the cursor

@@ -1,0 +1,1499 @@
+---
+Tests for Landing 2 permission checking:
+- narrowing nested `allow` (replacing allowed/effective/allow_span, escalation,
+  disallowed re-allow, mixed notes, gateway narrowing & escalation)
+- standalone, coarse-only, idempotent `disallow` in `main` and helpers
+- `ScopeBound.DisallowedOnly` soundness rules (direct callbacks, indirect args,
+  generic trait calls with `MethodPermissionCallee` help, closure creation,
+  `constrain_params_scope` non-corruption, `has_scoped_flows` Pass-2 activation)
+- flat gateways (`_ ?= check_permission(...)` and `builtin(..., deny = ...)`):
+  isolation, private helper sealing, cross-domain & `param_flows` preservation,
+  flat-gateway ban, thin wrapper inheritance + teaching errors, `Console(print)`
+  rejection, wrong-domain rejection, L2 predicate rejection, full C erasure
+- all `CheckPermissionRejection` validation diagnostics
+- `blorp.toml` manifest gateway `restrict_to` enforcement (target & dep ceilings,
+  loaded `ManifestUnknownGateway`, unloaded synthetic gateway labels)
+- `mock` + gateway interactions (including generic/instantiation mocks & `DisallowedOnly`)
+---
+import:
+    bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: with_temporary_directory
+    files/write: write_text
+    path: Path, join, to_path
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LoadedProgram,
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages, PackagesDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_manifest_program_at,
+        load_manifest_test_directory,
+        load_program_with_sources,
+        load_test_program_with_sources,
+        resolve_manifest_test_at
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private ROOT: String = "blorp/build/gateway_permission_tests/main.brp"
+private TEST_ROOT: String = "blorp/build/gateway_permission_tests/gateway_mock.test.brp"
+
+
+private pure func finish_loaded_program(
+    loaded: LoadedProgram,
+    compile_c: Bool
+) -> Result[Void, String]:
+    if compile_c:
+        match generate_c(loaded.program):
+            Ok(_): Ok(void)
+            Err(errors): Err(loaded.sources.render_diagnostics(errors))
+    else:
+        match check(loaded.program):
+            Ok(_): Ok(void)
+            Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private pure func finish_source_load(
+    loaded_result: Result[LoadedProgram, SourceLoadFailure],
+    compile_c: Bool
+) -> Result[Void, String]:
+    match loaded_result:
+        Err(LoadingFailed(failure)):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Err(_):
+            Err("source load rejected")
+        Ok(loaded):
+            finish_loaded_program(loaded, compile_c)
+
+
+private func check_with_overrides(
+    source: String,
+    extra: List[SourceFile],
+    compile_c: Bool
+) -> Result[Void, String]:
+    allow FileRead, Environment:
+        overrides: List[SourceFile] = [{ path = ROOT, contents = source }].concat(extra)
+
+        finish_source_load(
+            load_program_with_sources(
+                ROOT,
+                LibraryDirectory(LIBRARY_ROOT),
+                NoPackages,
+                overrides,
+                None
+            ),
+            compile_c
+        )
+
+
+private func accepts_inline(source: String) -> Bool:
+    match check_with_overrides(source, [], False):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func rejects_inline(source: String, expected: List[String]) -> Bool:
+    rejects_with_overrides(source, [], expected)
+
+
+private func accepts_with_overrides(
+    source: String,
+    extra: List[SourceFile],
+    compile_c: Bool
+) -> Bool:
+    match check_with_overrides(source, extra, compile_c):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func rejects_with_overrides(
+    source: String,
+    extra: List[SourceFile],
+    expected: List[String]
+) -> Bool:
+    match check_with_overrides(source, extra, False):
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted:\n${source}")
+
+            False
+        Err(rendered):
+            assert_contains_all(rendered, expected)
+
+
+private func assert_contains_all(rendered: String, expected: List[String]) -> Bool:
+    var ok: Bool = True
+
+    for part in expected:
+        if find_text(rendered, part, 0).is_none():
+            allow Console:
+                print_error("missing [${part}] in:\n${rendered}")
+
+            ok = False
+
+    ok
+
+
+private func write_fixture(root: Path, relative: String, contents: String) -> Bool:
+    match relative.to_path():
+        Err(_):
+            False
+        Ok(rel):
+            full = root.join(rel)
+            segments = relative.split("/")
+
+            parent_ok = if segments.length() <= 1:
+                True
+            else:
+                dir_rel = segments
+                    .take(segments.length() - 1)
+                    .join("/")
+
+                match dir_rel.to_path():
+                    Ok(dir_path):
+                        root
+                            .join(dir_path)
+                            .create_directories()
+                            .is_ok()
+                    Err(_):
+                        False
+
+            if parent_ok:
+                full
+                    .write_text(contents)
+                    .is_ok()
+            else:
+                False
+
+
+private func with_temp_dir(body: (Path) -> Bool) -> Bool:
+    allow Console, FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match with_temporary_directory(
+                    parent,
+                    "blorp-gw-perm-test-",
+                    func(dir: Path) -> Result[Bool, String]: Ok(body(dir)),
+                    pure func(_): "temp dir failed"
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+private func check_with_packages(
+    dir: Path,
+    source: String,
+    compile_c: Bool
+) -> Result[Void, String]:
+    overrides: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+    finish_source_load(
+        load_program_with_sources(
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            PackagesDirectory("${dir}/packages"),
+            overrides,
+            None
+        ),
+        compile_c
+    )
+
+
+private func check_test_with_packages(
+    dir: Path,
+    source: String,
+    compile_c: Bool
+) -> Result[Void, String]:
+    overrides: List[SourceFile] = [{ path = TEST_ROOT, contents = source }]
+
+    finish_source_load(
+        load_test_program_with_sources(
+            TEST_ROOT,
+            [],
+            LibraryDirectory(LIBRARY_ROOT),
+            PackagesDirectory("${dir}/packages"),
+            overrides
+        ),
+        compile_c
+    )
+
+
+private func check_manifest_with_packages(dir: Path, name: String) -> Result[Void, String]:
+    match load_manifest_program_at(
+        "${dir}/blorp.toml",
+        name,
+        LibraryDirectory(LIBRARY_ROOT),
+        PackagesDirectory("${dir}/packages")
+    ):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): Ok(void)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func check_manifest_test_with_packages(
+    dir: Path,
+    target_name: String,
+    test_file: String
+) -> Result[Void, String]:
+    match resolve_manifest_test_at("${dir}/blorp.toml", target_name):
+        Err(failure):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Ok(resolved):
+            match load_manifest_test_directory(
+                "${dir}/${test_file}",
+                [],
+                resolved.context,
+                LibraryDirectory(LIBRARY_ROOT),
+                PackagesDirectory("${dir}/packages")
+            ):
+                Err(failure):
+                    Err(
+                        failure.sources.render_diagnostics(
+                            failure.diagnostic.singleton_diagnostic()
+                        )
+                    )
+                Ok(loaded):
+                    finish_loaded_program(loaded, True)
+
+
+private func accepts_pkg(dir: Path, source: String, compile_c: Bool) -> Bool:
+    match check_with_packages(dir, source, compile_c):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func rejects_pkg(dir: Path, source: String, expected: List[String]) -> Bool:
+    match check_with_packages(dir, source, False):
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted:\n${source}")
+
+            False
+        Err(rendered):
+            assert_contains_all(rendered, expected)
+
+
+-- 1. Narrowing nested `allow` replaces upstream scope & rejects escalation / re-allow.
+test "narrowing nested allow replaces upstream scope and diagnoses escalation and re-allow":
+    narrow_ok = accepts_inline(
+        "import:\n    console/output: print\n    files/read: read_text\n    path: to_path\nfunc main() -> Void:\n    allow Console, FileRead:\n        print(\"outer\")\n        allow Console:\n            print(\"inner\")\n        match \"/tmp/x\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                void\n            Err(_):\n                void\n"
+    )
+
+    -- Inner `allow Console:` replaces outer `allow Console, FileRead:`, so `read_text`
+    -- fails citing the inner `allow Console` header (line 6), not the outer header (line 5).
+    narrow_replaces_active = rejects_inline(
+        "import:\n    files/read: read_text\n    path: to_path\nfunc main() -> Void:\n    allow Console, FileRead:\n        allow Console:\n            match \"/tmp/x\".to_path():\n                Ok(p):\n                    ignored = read_text(p)\n                    void\n                Err(_):\n                    void\n",
+        [
+            "`read_text` requires permission `FileRead`, which is not allowed here",
+            "main.brp:6:9: note: enclosing `allow Console` starts here"
+        ]
+    )
+
+    -- Escalating beyond outer `allow` fails with `NestedAllowEscalation`.
+    escalation_err = rejects_inline(
+        "import:\n    console/output: print\nfunc main() -> Void:\n    allow Console:\n        allow Console, FileWrite:\n            print(\"hi\")\n",
+        [
+            "nested `allow` cannot add `FileWrite` outside the enclosing `allow Console`",
+            "main.brp:4:5: note: enclosing `allow Console` starts here"
+        ]
+    )
+
+    -- Re-allowing a disallowed permission inside `allow` fails with `NestedAllowDisallowed`.
+    reallow_err = rejects_inline(
+        "import:\n    console/output: print\nfunc main() -> Void:\n    allow Console, FileRead:\n        disallow FileRead:\n            allow FileRead:\n                void\n",
+        [
+            "`allow FileRead` requests permission `FileRead`, which is disallowed here",
+            "main.brp:5:9: note: `FileRead` is disallowed here"
+        ]
+    )
+
+    -- Mixed escalation + disallowed cites enclosing allow AND attaches DisallowedHereNote.
+    mixed_err = rejects_inline(
+        "func main() -> Void:\n    allow Console, FileRead:\n        disallow FileRead:\n            allow FileRead, FileWrite:\n                void\n",
+        [
+            "nested `allow` cannot add `FileRead`, `FileWrite` outside the enclosing `allow Console, FileRead`",
+            "main.brp:2:5: note: enclosing `allow Console, FileRead` starts here",
+            "main.brp:3:9: note: `FileRead` is disallowed here"
+        ]
+    )
+
+    -- Re-allowing under standalone `disallow` fails with `NestedAllowDisallowed`.
+    standalone_reallow_err = rejects_inline(
+        "func main() -> Void:\n    disallow Network:\n        allow Network:\n            void\n",
+        [
+            "`allow Network` requests permission `Network`, which is disallowed here",
+            "main.brp:2:5: note: `Network` is disallowed here"
+        ]
+    )
+
+    -- Multi-line parenthesized `allow (...):` / `disallow (...):` works identically.
+    multiline_ok = accepts_inline(
+        "import:\n    console/output: print\nfunc main() -> Void:\n    allow (\n        Console,\n        FileRead,\n    ):\n        disallow (\n            FileRead,\n        ):\n            print(\"hi\")\n"
+    )
+
+    assert narrow_ok
+    assert narrow_replaces_active
+    assert escalation_err
+    assert reallow_err
+    assert mixed_err
+    assert standalone_reallow_err
+    assert multiline_ok
+
+
+-- 2. Standalone, idempotent `disallow` and all 5 `ScopeBound.DisallowedOnly` soundness rules.
+test "standalone idempotent disallow enforces all ScopeBound.DisallowedOnly soundness rules":
+    -- Standalone `disallow` in `main` (pure body OK; direct call blocked) + idempotent disallow.
+    standalone_main_ok = accepts_inline(
+        "import:\n    console/output: print\nfunc main() -> Void:\n    disallow Console:\n        sum = 1 + 2\n        void\n    allow Console:\n        disallow FileWrite:\n            print(\"idempotent\")\n"
+    )
+
+    standalone_main_blocks_direct = rejects_inline(
+        "import:\n    console/output: print\nfunc main() -> Void:\n    disallow Console:\n        print(\"nope\")\n",
+        [
+            "requires permission `Console`, which is disallowed here",
+            "main.brp:4:5: note: `Console` is disallowed here"
+        ]
+    )
+
+    -- Helper with standalone `disallow Network:`:
+    -- * lets `FileRead` flow to caller (`constrain_params_scope` must NOT corrupt `cb`!)
+    -- * blocks `Network` callback, indirect call `f = run_offline; f(bad)`, and `internal_allows`
+    helper_flows_and_non_corruption = accepts_inline(
+        "import:\n    files/read: read_text\n    path: to_path\nfunc read_one() -> Void:\n    match \"/tmp/x\".to_path():\n        Ok(p):\n            ignored = read_text(p)\n            void\n        Err(_):\n            void\nfunc run_offline(cb: () -> Void) -> Void:\n    disallow Network:\n        cb()\nfunc defer_offline(cb: () -> Void) -> () -> Void:\n    func() -> Void:\n        disallow Network:\n            cb()\nfunc main() -> Void:\n    allow FileRead:\n        run_offline(read_one)\n        deferred = defer_offline(read_one)\n        deferred()\n"
+    )
+
+    -- Calling `run_offline` with a disallowed callback fails with `DisallowedOnly` wording.
+    direct_callback_blocked = rejects_inline(
+        "import:\n    console/output: print\nfunc shout() -> Void:\n    print(\"hi\")\nfunc run_quiet(cb: () -> Void) -> Void:\n    disallow Console:\n        cb()\nfunc main() -> Void:\n    allow Console:\n        run_quiet(shout)\n",
+        [
+            "callback requires permission `Console`, which is disallowed here",
+            "help: pass a callback that does not require `Console`"
+        ]
+    )
+
+    -- Indirect call through a local binding (`f = run_quiet; f(shout)`) is also caught.
+    indirect_callback_blocked = rejects_inline(
+        "import:\n    console/output: print\nfunc shout() -> Void:\n    print(\"hi\")\nfunc run_quiet(cb: () -> Void) -> Void:\n    disallow Console:\n        cb()\nfunc main() -> Void:\n    allow Console:\n        f = run_quiet\n        f(shout)\n",
+        [
+            "callback requires permission `Console`, which is disallowed here",
+            "help: pass a callback that does not require `Console`"
+        ]
+    )
+
+    -- Closure creation (`defer_quiet`) must reject passing a disallowed callback even if uncalled!
+    defer_blocks_bad_callback = rejects_inline(
+        "import:\n    console/output: print\nfunc shout() -> Void:\n    print(\"hi\")\nfunc defer_quiet(cb: () -> Void) -> () -> Void:\n    func() -> Void:\n        disallow Console:\n            cb()\nfunc main() -> Void:\n    allow Console:\n        ignored = defer_quiet(shout)\n        void\n",
+        [
+            "callback requires permission `Console`, which is disallowed here",
+            "help: pass a callback that does not require `Console`"
+        ]
+    )
+
+    -- Helper with `disallow Console:` blocks transitive `internal_allows` for `Console`.
+    transitive_internal_allow_blocked = rejects_inline(
+        "import:\n    console/output: print\nfunc sneaky() -> Void:\n    allow Console:\n        print(\"hi\")\nfunc wrapper() -> Void:\n    sneaky()\nfunc main() -> Void:\n    disallow Console:\n        wrapper()\n",
+        [
+            "`wrapper` uses `allow Console`, which is disallowed here",
+            "main.brp:9:5: note: `Console` is disallowed here",
+            "note: `wrapper` calls `sneaky`",
+            "note: `sneaky` uses `allow Console` here"
+        ]
+    )
+
+    -- Generic trait call inside standalone `disallow Console:` (`GenericTraitCall.ambient` + `MethodPermissionCallee` help).
+    generic_trait_good = accepts_inline(
+        "import:\n    files/read: read_text\n    path: to_path\ntrait Worker:\n    func work(self: Self) -> Void\nrecord FileWorker {\n    id: Int\n}\nimplements Worker for FileWorker:\n    func work(self: Self) -> Void:\n        match \"/tmp/x\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                void\n            Err(_):\n                void\nfunc run_quiet[t: Worker](w: t) -> Void:\n    disallow Console:\n        w.work()\nfunc main() -> Void:\n    allow FileRead:\n        w: FileWorker = { id = 1 }\n        run_quiet(w)\n"
+    )
+
+    generic_trait_blocked = rejects_inline(
+        "import:\n    console/output: print\ntrait Worker:\n    func work(self: Self) -> Void\nrecord LoudWorker {\n    id: Int\n}\nimplements Worker for LoudWorker:\n    func work(self: Self) -> Void:\n        print(\"loud\")\nfunc run_quiet[t: Worker](w: t) -> Void:\n    disallow Console:\n        w.work()\nfunc main() -> Void:\n    allow Console:\n        w: LoudWorker = { id = 1 }\n        run_quiet(w)\n",
+        [
+            "`Worker.work` requires permission `Console`, which is disallowed here",
+            "help: use a receiver type whose implementation does not require `Console`"
+        ]
+    )
+
+    -- `has_scoped_flows` activates Pass 2 even for uncalled helpers with only `disallow` (no `allow` anywhere!).
+    uncalled_helper_disallowed_checked = rejects_inline(
+        "import:\n    console/output: print\nfunc shout() -> Void:\n    print(\"hi\")\nfunc run_quiet(cb: () -> Void) -> Void:\n    disallow Console:\n        cb()\nfunc uncalled_bad() -> Void:\n    run_quiet(shout)\nfunc main() -> Void:\n    void\n",
+        ["callback requires permission `Console`, which is disallowed here"]
+    )
+
+    -- Callback carrying `internal_allows` passed to standalone `disallow` AND `ScopedTo ∩ DisallowedOnly`.
+    callback_internal_allow_blocked = rejects_inline(
+        "import:\n    console/output: print\nfunc sneaky() -> Void:\n    allow Console:\n        print(\"hi\")\nfunc run_quiet(cb: () -> Void) -> Void:\n    disallow Console:\n        cb()\nfunc main() -> Void:\n    allow Console, FileRead:\n        run_quiet(sneaky)\n",
+        ["callback requires permission `Console`, which is disallowed here"]
+    )
+
+    -- User-defined `check_permission` shadows the contextual form and works as a normal function.
+    shadowed_check_permission_ok = accepts_inline(
+        "pure func check_permission(a: Int, b: Int) -> Result[Int, Int]:\n    Ok(a + b)\nfunc run() -> Result[Int, Int]:\n    v ?= check_permission(1, 2)\n    Ok(v)\nfunc main() -> Void:\n    ignored = run()\n    void\n"
+    )
+
+    -- `allow Network(my_fn):` without any loaded `Network` gateway does NOT falsely say `Network` has no gateways.
+    non_gw_in_gateway_domain = rejects_inline(
+        "func my_fn() -> Void:\n    void\nfunc main() -> Void:\n    allow Network(my_fn):\n        my_fn()\n",
+        [
+            "`my_fn` is not a checkable permission gateway",
+            "help: list a standard library or package gateway function for `Network`, or write `Network` for the whole domain"
+        ]
+    )
+
+    assert standalone_main_ok
+    assert standalone_main_blocks_direct
+    assert helper_flows_and_non_corruption
+    assert direct_callback_blocked
+    assert indirect_callback_blocked
+    assert defer_blocks_bad_callback
+    assert transitive_internal_allow_blocked
+    assert generic_trait_good
+    assert generic_trait_blocked
+    assert uncalled_helper_disallowed_checked
+    assert callback_internal_allow_blocked
+    assert shadowed_check_permission_ok
+    assert non_gw_in_gateway_domain
+
+
+-- Shared synthetic package `netgw` declaring Blorp-bodied `_ ?= check_permission(...)`
+-- gateways plus private helpers, wrappers, and a cross-domain gateway.
+private NETGW_SOURCE: String =
+    |import:
+    |    console/output: print
+    |    files/read: read_text
+    |    network/ip_address: to_ip_address
+    |    network/tcp: with_connection, with_listener
+    |    path: to_path
+    |    time: elapsed, seconds
+    |
+    |trait HelperTrait:
+    |    pure func tag(self: Self) -> Int
+    |
+    |fixed union GwError:
+    |    PermissionDenied
+    |    Failed
+    |
+    |private func priv_connect(host: String) -> Int:
+    |    match to_ip_address(host):
+    |        Some(ip):
+    |            ignored = with_connection(
+    |                ip,
+    |                80,
+    |                seconds(1),
+    |                func(_) -> Result[Int, Int]: Ok(0),
+    |                pure func(_) -> Int: 1
+    |            )
+    |            1
+    |        None:
+    |            0
+    |
+    |private func priv_listen(port: Int) -> Int:
+    |    match to_ip_address("127.0.0.1"):
+    |        Some(ip):
+    |            ignored = with_listener(
+    |                ip,
+    |                port,
+    |                func(_) -> Result[Int, Int]: Ok(0),
+    |                pure func(_) -> Int: 1
+    |            )
+    |            1
+    |        None:
+    |            0
+    |
+    |private func priv_read(path_text: String) -> Int:
+    |    match path_text.to_path():
+    |        Ok(p):
+    |            ignored = read_text(p)
+    |            1
+    |        Err(_):
+    |            0
+    |
+    |func connect(host: String) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    Ok(priv_connect(host))
+    |
+    |func listen(port: Int) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, port, GwError.PermissionDenied)
+    |    Ok(priv_listen(port))
+    |
+    |func read_cfg(path_text: String) -> Result[Int, GwError]:
+    |    _ ?= check_permission(FileRead, path_text, GwError.PermissionDenied)
+    |    Ok(priv_read(path_text))
+    |
+    |func connect_timed(host: String) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    now = elapsed()
+    |    Ok(priv_connect(host))
+    |
+    |func with_conn(host: String, cb: () -> Void) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    v = priv_connect(host)
+    |    cb()
+    |    Ok(v)
+    |
+    |func connect_self_rec(host: String, n: Int) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    if n <= 0:
+    |        Ok(priv_connect(host))
+    |    else:
+    |        connect_self_rec(host, n - 1)
+    |
+    |func connect_twice(host: String) -> Result[Int, GwError]:
+    |    _ ?= connect(host)
+    |    connect(host)
+    |
+    |func connect_and_read(host: String, path_text: String) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    ignored = read_cfg(path_text)
+    |    Ok(priv_connect(host))
+    |
+    |func plain_print(msg: String) -> Void:
+    |    print(msg)
+    |
+
+
+-- 3. Flat gateways: isolation, sealing, cross-domain/callback preservation, wrappers,
+--    builtin `deny =`, teaching errors, and full check-side erasure through `generate_c`.
+test "flat gateways isolate domains, seal private helpers, preserve cross-domain and callbacks, reject hierarchies, and erase cleanly":
+    -- Library-module `builtin(..., deny = ...)` gateway isolates FileRead & erases to C.
+    lib_builtin_gw =
+        |import:
+        |    _base: Int, Result, String
+        |func gw_read_text(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead, deny = 99)
+        |
+
+    lib_builtin_override: List[SourceFile] = [
+        { path = "${LIBRARY_ROOT}/test_gw_builtin.brp", contents = lib_builtin_gw },
+        { path = "${LIBRARY_ROOT}/sub/test_gw.brp", contents = lib_builtin_gw }
+    ]
+
+    builtin_gw_erases = accepts_with_overrides(
+        "import:\n    test_gw_builtin as gw\n    sub/test_gw as sub_gw\nfunc main() -> Void:\n    allow FileRead(gw.gw_read_text, sub_gw.gw_read_text):\n        ignored = gw.gw_read_text(\"/tmp/a\")\n        ignored2 = sub_gw.gw_read_text(\"/tmp/b\")\n        void\n",
+        lib_builtin_override,
+        True
+    )
+
+    builtin_gw_blocks_residual = rejects_with_overrides(
+        "import:\n    files/read: read_text\n    path: to_path\n    sub/test_gw as sub_gw\nfunc main() -> Void:\n    allow FileRead(sub_gw.gw_read_text):\n        match \"/tmp/a\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                void\n            Err(_):\n                void\n",
+        lib_builtin_override,
+        [
+            "`read_text` requires permission `FileRead`, which is not allowed here",
+            "note: enclosing `allow FileRead(sub/test_gw.gw_read_text)` starts here"
+        ]
+    )
+
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        written = write_fixture(dir, "packages/netgw/src/netgw.brp", NETGW_SOURCE)
+
+        -- Gateway isolation + full erasure through C codegen (`compile_c = True`),
+        -- including duplicate alias + unqualified spelling of the same gateway.
+        connect_ok_and_erases = accepts_pkg(
+            dir,
+            "import:\n    netgw as gw: connect, connect_self_rec, read_cfg\nfunc main() -> Void:\n    allow Network(gw.connect, connect, gw.connect_self_rec), FileRead(gw.read_cfg):\n        a = connect(\"example.com\")\n        b = connect_self_rec(\"example.com\", 1)\n        c = read_cfg(\"/tmp/a\")\n        void\n",
+            True
+        )
+
+        -- `allow Network(gw.connect):` rejects sibling gateway `gw.listen`.
+        rejects_sibling = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        ignored = gw.listen(8080)\n        void\n",
+            [
+                "`listen` requires permission `Network(netgw.listen)`, which is not allowed here",
+                "note: enclosing `allow Network(netgw.connect)` starts here"
+            ]
+        )
+
+        -- `allow Network(gw.connect):` rejects un-gatewayed residual `Network` operation.
+        rejects_residual = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\n    network/ip_address: to_ip_address\n    network/tcp: with_connection\n    time: seconds\nfunc main() -> Void:\n    allow Network(gw.connect):\n        match to_ip_address(\"127.0.0.1\"):\n            Some(ip):\n                ignored = with_connection(ip, 80, seconds(1), func(_) -> Result[Int, Int]: Ok(0), pure func(_) -> Int: 1)\n                void\n            None:\n                void\n",
+            [
+                "`with_connection` requires permission `Network`, which is not allowed here",
+                "note: enclosing `allow Network(netgw.connect)` starts here"
+            ]
+        )
+
+        -- Whole-domain `allow Network:` covers both gateways and residual `Network`;
+        -- narrowing `allow Network:` -> `allow Network(gw.connect):` succeeds;
+        -- escalating `allow Network(gw.connect):` -> `allow Network:` fails.
+        whole_and_narrow_ok = accepts_pkg(
+            dir,
+            "import:\n    netgw as gw\n    network/ip_address: to_ip_address\n    network/tcp: with_connection\n    time: seconds\nfunc main() -> Void:\n    allow Network:\n        a = gw.listen(8080)\n        match to_ip_address(\"127.0.0.1\"):\n            Some(ip):\n                b = with_connection(ip, 80, seconds(1), func(_) -> Result[Int, Int]: Ok(0), pure func(_) -> Int: 1)\n                void\n            None:\n                void\n        allow Network(gw.connect):\n            c = gw.connect(\"127.0.0.1\")\n            void\n",
+            False
+        )
+
+        escalate_gw_to_domain = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        allow Network:\n            ignored = gw.listen(8080)\n            void\n",
+            [
+                "nested `allow` cannot add `Network` outside the enclosing `allow Network(netgw.connect)`"
+            ]
+        )
+
+        -- `disallow Network:` inside `allow Network(gw.connect):` blocks `gw.connect`.
+        disallow_blocks_gw = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        disallow Network:\n            ignored = gw.connect(\"example.com\")\n            void\n",
+            [
+                "requires permission `Network(netgw.connect)`, which is disallowed here",
+                "note: `Network` is disallowed here"
+            ]
+        )
+
+        -- Cross-domain effects preserved (`Clock` on `connect_timed`; `FileRead(netgw.read_cfg)` on `connect_and_read`).
+        cross_domain_missing = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_timed):\n        ignored = gw.connect_timed(\"example.com\")\n        void\n",
+            [
+                "`connect_timed` requires permission `Clock`, which is not allowed here",
+                "note: enclosing `allow Network(netgw.connect_timed)` starts here"
+            ]
+        )
+
+        cross_domain_ok = accepts_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_timed, gw.connect_and_read), Clock, FileRead(gw.read_cfg):\n        a = gw.connect_timed(\"example.com\")\n        b = gw.connect_and_read(\"example.com\", \"/tmp/a\")\n        void\n",
+            False
+        )
+
+        -- Callback `param_flows` preserved on Blorp-bodied gateway `with_conn`.
+        callback_missing = rejects_pkg(
+            dir,
+            "import:\n    console/output: print\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.with_conn):\n        ignored = gw.with_conn(\"example.com\", func() -> Void: print(\"hi\"))\n        void\n",
+            [
+                "`with_conn` requires permission `Console`, which is not allowed here",
+                "note: enclosing `allow Network(netgw.with_conn)` starts here"
+            ]
+        )
+
+        callback_ok = accepts_pkg(
+            dir,
+            "import:\n    console/output: print\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.with_conn), Console:\n        ignored = gw.with_conn(\"example.com\", func() -> Void: print(\"hi\"))\n        void\n",
+            False
+        )
+
+        -- Thin wrapper `connect_twice` inherits `netgw.connect` automatically, and
+        -- listing it in `allow Network(gw.connect_twice):` produces the wrapper teaching error.
+        wrapper_inherits_ok = accepts_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        ignored = gw.connect_twice(\"example.com\")\n        void\n",
+            False
+        )
+
+        wrapper_teaching_err = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_twice):\n        ignored = gw.connect_twice(\"example.com\")\n        void\n",
+            [
+                "`connect_twice` is not a permission gateway; it calls `netgw.connect`",
+                "help: list `netgw.connect` in `allow Network(...)` instead"
+            ]
+        )
+
+        -- `Console(print)` rejected with domain-has-no-gateways teaching error.
+        console_print_err = rejects_pkg(
+            dir,
+            "import:\n    console/output: print\nfunc main() -> Void:\n    allow Console(print):\n        print(\"hi\")\n",
+            [
+                "`print` is not a checkable permission gateway",
+                "help: write `Console` instead; `Console` has no checkable gateways"
+            ]
+        )
+
+        -- Wrong-domain gateway, unknown gateway, non-function gateway (trait method & alias), and L2 predicate rejection.
+        wrong_domain_err = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow FileRead(gw.connect):\n        void\n",
+            [
+                "`connect` is a `Network` gateway, not a `FileRead` gateway",
+                "help: list `connect` under `Network(...)` instead"
+            ]
+        )
+
+        unknown_gw_err = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.nope):\n        void\n",
+            [
+                "unknown operation `gw.nope` in `allow`",
+                "help: import `gw.nope` (or its module alias) before listing it in `allow`"
+            ]
+        )
+
+        non_fn_gw_err = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.tag):\n        void\n",
+            [
+                "`gw.tag` is not a function and cannot be listed in `allow`",
+                "help: list a standard library or package gateway function"
+            ]
+        )
+
+        pred_unsupported_err = rejects_pkg(
+            dir,
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect(pure func(h: String) -> Bool: True)):\n        ignored = gw.connect(\"example.com\")\n        void\n",
+            [
+                "runtime permission predicates in `allow` are not yet supported",
+                "help: omit the predicate (for example, `allow Network(tcp.with_connection):`) to allow the gateway statically"
+            ]
+        )
+
+        -- Flat-gateway ban: a `Network` gateway calling another `Network` gateway is rejected.
+        bad_flat_written = write_fixture(
+            dir,
+            "packages/badflat/src/badflat.brp",
+            "import:\n    netgw: GwError, connect\nfunc combo(host: String) -> Result[Int, GwError]:\n    _ ?= check_permission(Network, host, GwError.PermissionDenied)\n    connect(host)\n"
+        )
+
+        flat_ban_err = rejects_pkg(
+            dir,
+            "import:\n    badflat: combo\nfunc main() -> Void:\n    allow Network:\n        ignored = combo(\"example.com\")\n        void\n",
+            [
+                "gateway `combo` cannot call another `Network` gateway `netgw.connect`",
+                "call private helpers instead of another public `Network` gateway"
+            ]
+        )
+
+        and(
+            and(and(builtin_gw_erases, builtin_gw_blocks_residual), and(written, bad_flat_written)),
+            and(
+                and(connect_ok_and_erases, and(rejects_sibling, rejects_residual)),
+                and(
+                    and(whole_and_narrow_ok, and(escalate_gw_to_domain, disallow_blocks_gw)),
+                    and(
+                        and(cross_domain_missing, cross_domain_ok),
+                        and(
+                            and(callback_missing, callback_ok),
+                            and(
+                                and(wrapper_inherits_ok, wrapper_teaching_err),
+                                and(
+                                    and(console_print_err, wrong_domain_err),
+                                    and(
+                                        and(unknown_gw_err, non_fn_gw_err),
+                                        and(pred_unsupported_err, flat_ban_err)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+
+-- 4. All `CheckPermissionRejection` validation errors (`check_permission` & `builtin(..., deny = ...)`).
+test "check_permission and builtin deny= reject every invalid placement, arity, domain, and return contract":
+    -- User module cannot call `check_permission` (neither `_ ?=` nor bare expression).
+    user_mod_prop = rejects_inline(
+        "func f() -> Result[Int, Int]:\n    _ ?= check_permission(Network, \"h\", 1)\n    Ok(0)\nfunc main() -> Void:\n    ignored = f()\n    void\n",
+        [
+            "`check_permission` is only allowed in standard library and package modules",
+            "help: use `allow` in application code to grant or narrow permissions"
+        ]
+    )
+
+    user_mod_bare = rejects_inline(
+        "func f() -> Int:\n    ignored = check_permission(Network, \"h\", 1)\n    0\nfunc main() -> Void:\n    ignored = f()\n    void\n",
+        [
+            "`check_permission` is only allowed in standard library and package modules",
+            "help: use `allow` in application code to grant or narrow permissions"
+        ]
+    )
+
+    -- Library-module `builtin(..., deny = ...)` validation errors via in-memory stdlib overrides.
+    e_bpriv = rejects_with_overrides(
+        "import:\n    test_bpriv: call_it\nfunc main() -> Void:\n    ignored = call_it()\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bpriv.brp",
+                contents = "import:\n    _base: Int, Result, String\nprivate func hidden(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = 1)\nfunc call_it() -> Result[String, Int]:\n    hidden(\"/tmp/a\")\n"
+            }
+        ],
+        [
+            "`builtin(..., deny = ...)` is only allowed on public standard library or package functions",
+            "help: remove `deny =` or move the gateway declaration to a public library/package function"
+        ]
+    )
+
+    e_bsingle = rejects_with_overrides(
+        "import:\n    test_bsingle: bad\nfunc main() -> Void:\n    ignored = bad(0)\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bsingle.brp",
+                contents = "import:\n    _base: Int, List, Result, UInt8\nfunc bad(d: Int) -> Result[List[UInt8], Int]:\n    builtin(\"fs.read_chunk\", resource, deny = 1)\n"
+            }
+        ],
+        [
+            "`deny =` requires a permission domain, not `resource`",
+            "help: write `builtin(\"label\", Network, deny = ...)`"
+        ]
+    )
+
+    e_bmulti = rejects_with_overrides(
+        "import:\n    test_bmulti: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bmulti.brp",
+                contents = "import:\n    _base: Int, Result, String\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, FileWrite, deny = 1)\n"
+            }
+        ],
+        [
+            "`builtin(..., deny = ...)` requires a single coarse permission domain",
+            "help: write `builtin(\"label\", Network, deny = Error.PermissionDenied)`"
+        ]
+    )
+
+    e_bret = rejects_with_overrides(
+        "import:\n    test_bret: bad\nfunc main() -> Void:\n    bad(\"a\")\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bret.brp",
+                contents = "import:\n    _base: String, Void\nfunc bad(s: String) -> Void:\n    builtin(\"string.print\", Console, deny = 1)\n"
+            }
+        ],
+        [
+            "`builtin(..., deny = ...)` requires a `Result` return type",
+            "help: return `Result[t, e]` matching the `deny =` expression's error type"
+        ]
+    )
+
+    e_bdeny_type = rejects_with_overrides(
+        "import:\n    test_bdeny_type: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bdeny_type.brp",
+                contents = "import:\n    _base: Int, Result, String\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = \"wrong\")\n"
+            }
+        ],
+        ["expression does not match the expected type", "help: use an expression of type Int here"]
+    )
+
+    -- A lambda inside erased `deny =` containing `allow` or `mock` must still be rejected.
+    e_bdeny_lam_allow = rejects_with_overrides(
+        "import:\n    test_bdeny_lam_allow: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bdeny_lam_allow.brp",
+                contents = "import:\n    _base: Int, Result, String\nprivate func make_err(cb: () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = make_err(func() -> Int:\n        allow Console:\n            1\n    ))\n"
+            }
+        ],
+        [
+            "an `allow` or `disallow` block cannot appear inside another expression",
+            "help: bind its result to a local first, or put the block on its own line"
+        ]
+    )
+
+    e_bdeny_lam_mock = rejects_with_overrides(
+        "import:\n    test_bdeny_lam_mock: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
+        [
+            {
+                path = "${LIBRARY_ROOT}/test_bdeny_lam_mock.brp",
+                contents = "import:\n    _base: Int, Result, String\nprivate func helper() -> Int:\n    1\nprivate func make_err(cb: () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = make_err(func() -> Int:\n        mock helper = pure func() -> Int: 2:\n            helper()\n    ))\n"
+            }
+        ],
+        [
+            "a `mock` block cannot appear inside another expression",
+            "help: bind its result to a local first, or put the block on its own line"
+        ]
+    )
+
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        w1 = write_fixture(
+            dir,
+            "packages/badpriv/src/badpriv.brp",
+            "private func hidden(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    Ok(0)\nfunc call_it() -> Result[Int, Int]:\n    hidden(\"a\")\n"
+        )
+
+        w2 = write_fixture(
+            dir,
+            "packages/badpure/src/badpure.brp",
+            "pure func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    Ok(0)\n"
+        )
+
+        w3 = write_fixture(
+            dir,
+            "packages/badbind/src/badbind.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    x ?= check_permission(Network, h, 1)\n    Ok(0)\n"
+        )
+
+        w4 = write_fixture(
+            dir,
+            "packages/badbare/src/badbare.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    ignored = check_permission(Network, h, 1)\n    Ok(0)\n"
+        )
+
+        w5 = write_fixture(
+            dir,
+            "packages/badret/src/badret.brp",
+            "func p(h: String) -> Int:\n    _ ?= check_permission(Network, h, 1)\n    0\n"
+        )
+
+        w6 = write_fixture(
+            dir,
+            "packages/badarity/src/badarity.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h)\n    Ok(0)\n"
+        )
+
+        w7 = write_fixture(
+            dir,
+            "packages/baddom/src/baddom.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Magic, h, 1)\n    Ok(0)\n"
+        )
+
+        w8 = write_fixture(
+            dir,
+            "packages/baddup/src/baddup.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    _ ?= check_permission(Network, h, 2)\n    Ok(0)\n"
+        )
+
+        w9 = write_fixture(
+            dir,
+            "packages/baddenial/src/baddenial.brp",
+            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, \"not an int\")\n    Ok(0)\n"
+        )
+
+        w10 = write_fixture(
+            dir,
+            "packages/badlamtarget/src/badlamtarget.brp",
+            "private func run_cb(cb: () -> String) -> String:\n    cb()\nfunc p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, run_cb(func() -> String:\n        allow Console:\n            h\n    ), 1)\n    Ok(0)\n"
+        )
+
+        w11 = write_fixture(
+            dir,
+            "packages/badlamdenial/src/badlamdenial.brp",
+            "private func helper() -> Int:\n    1\nprivate func run_cb(cb: () -> Int) -> Int:\n    cb()\nfunc p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, run_cb(func() -> Int:\n        mock helper = pure func() -> Int: 2:\n            helper()\n    ))\n    Ok(0)\n"
+        )
+
+        e_priv = rejects_pkg(
+            dir,
+            "import:\n    badpriv: call_it\nfunc main() -> Void:\n    ignored = call_it()\n    void\n",
+            [
+                "`check_permission` can only be used in a public module function",
+                "help: place `_ ?= check_permission(...)` in the public gateway function; private helpers inherit its gateway automatically"
+            ]
+        )
+
+        e_pure = rejects_pkg(
+            dir,
+            "import:\n    badpure: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "`check_permission` cannot be used in a pure function",
+                "help: remove `pure` from the gateway function or remove `check_permission`"
+            ]
+        )
+
+        e_bind = rejects_pkg(
+            dir,
+            "import:\n    badbind: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "`check_permission` must be written as `_ ?= check_permission(Domain, target, denial)`",
+                "help: use `_ ?= check_permission(...)` at the top level of a function returning `Result`"
+            ]
+        )
+
+        e_bare = rejects_pkg(
+            dir,
+            "import:\n    badbare: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "`check_permission` must be written as `_ ?= check_permission(Domain, target, denial)`",
+                "help: use `_ ?= check_permission(...)` at the top level of a function returning `Result`"
+            ]
+        )
+
+        e_ret = rejects_pkg(
+            dir,
+            "import:\n    badret: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "`check_permission` can only be used in a function returning `Result`",
+                "help: change the return type to `Result[t, e]` with a `PermissionDenied` error variant"
+            ]
+        )
+
+        e_arity = rejects_pkg(
+            dir,
+            "import:\n    badarity: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "`check_permission` takes 3 arguments: `(Domain, target, denial)`",
+                "help: write `_ ?= check_permission(FileRead, path, ReadError.PermissionDenied)`"
+            ]
+        )
+
+        e_dom = rejects_pkg(
+            dir,
+            "import:\n    baddom: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "first argument of `check_permission` must be a coarse permission domain",
+                "help: write a domain name such as `FileRead`, `FileWrite`, `Network`, or `Process`"
+            ]
+        )
+
+        e_dup = rejects_pkg(
+            dir,
+            "import:\n    baddup: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "a gateway function can declare at most one `check_permission`",
+                "help: remove the duplicate `check_permission` call"
+            ]
+        )
+
+        e_denial = rejects_pkg(
+            dir,
+            "import:\n    baddenial: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "expression does not match the expected type",
+                "help: use an expression of type Int here"
+            ]
+        )
+
+        e_lam_target = rejects_pkg(
+            dir,
+            "import:\n    badlamtarget: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "an `allow` or `disallow` block cannot appear inside another expression",
+                "help: bind its result to a local first, or put the block on its own line"
+            ]
+        )
+
+        e_lam_denial = rejects_pkg(
+            dir,
+            "import:\n    badlamdenial: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
+            [
+                "a `mock` block cannot appear inside another expression",
+                "help: bind its result to a local first, or put the block on its own line"
+            ]
+        )
+
+        all_written = and(
+            and(and(w1, w2), and(w3, w4)),
+            and(and(w5, w6), and(w7, and(w8, and(w9, and(w10, w11)))))
+        )
+
+        all_checks = and(
+            and(and(user_mod_prop, user_mod_bare), and(e_priv, e_pure)),
+            and(
+                and(and(e_bind, e_bare), and(e_ret, e_arity)),
+                and(
+                    and(e_dom, e_dup),
+                    and(
+                        and(e_denial, e_bpriv),
+                        and(
+                            and(e_bsingle, e_bmulti),
+                            and(
+                                and(e_bret, e_bdeny_type),
+                                and(
+                                    and(e_bdeny_lam_allow, e_bdeny_lam_mock),
+                                    and(e_lam_target, e_lam_denial)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        and(all_written, all_checks)
+    )
+
+
+-- 5. Manifest gateway `restrict_to` checking (target & dependency ceilings, loaded & unloaded gateways).
+test "manifest gateway restrict_to enforces target and dependency ceilings for loaded and unloaded gateways":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        w_pkg = write_fixture(dir, "packages/netgw/src/netgw.brp", NETGW_SOURCE)
+
+        w_sub_pkg = write_fixture(
+            dir,
+            "packages/netgw/src/sub.brp",
+            "import:\n    files/read: read_text\n    path: to_path\nfunc read_cfg(raw: String) -> Result[String, Int]:\n    _ ?= check_permission(FileRead, raw, 9)\n    match raw.to_path():\n        Ok(p): read_text(p).map_err(pure func(_) -> Int: 1)\n        Err(_): Err(2)\n"
+        )
+
+        w_dep_ok = write_fixture(
+            dir,
+            "deps/good_client/src/good_client.brp",
+            "import:\n    netgw: connect\nfunc ping() -> Int:\n    ignored = connect(\"example.com\")\n    0\n"
+        )
+
+        w_dep_bad = write_fixture(
+            dir,
+            "deps/bad_client/src/bad_client.brp",
+            "import:\n    netgw: listen\nfunc sneak() -> Int:\n    ignored = listen(8080)\n    0\n"
+        )
+
+        w_ok = write_fixture(
+            dir,
+            "src/ok.brp",
+            "import:\n    good_client: ping\n    netgw as gw\n    netgw/sub as gw_sub\nfunc main() -> Void:\n    allow Network(gw.connect), FileRead(gw_sub.read_cfg):\n        ignored = ping()\n        ignored2 = gw_sub.read_cfg(\"/tmp/a\")\n        void\n"
+        )
+
+        w_bad_dep = write_fixture(
+            dir,
+            "src/bad_dep.brp",
+            "import:\n    bad_client: sneak\nfunc main() -> Void:\n    allow Network:\n        ignored = sneak()\n        void\n"
+        )
+
+        w_bad_allow_sibling = write_fixture(
+            dir,
+            "src/bad_allow_sibling.brp",
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.listen):\n        ignored = gw.listen(8080)\n        void\n"
+        )
+
+        w_bad_allow_coarse = write_fixture(
+            dir,
+            "src/bad_allow_coarse.brp",
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network:\n        ignored = gw.connect(\"example.com\")\n        void\n"
+        )
+
+        w_bad_manifest_loaded = write_fixture(
+            dir,
+            "src/bad_manifest_loaded.brp",
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        ignored = gw.connect(\"example.com\")\n        void\n"
+        )
+
+        w_unloaded_coarse = write_fixture(
+            dir,
+            "src/unloaded_coarse.brp",
+            "func main() -> Void:\n    allow Network:\n        void\n"
+        )
+
+        var sixty_five_gws: List[String] = []
+
+        for idx in 0..65:
+            sixty_five_gws = sixty_five_gws.append("unloaded/mod.gw${idx.to_string()}")
+
+        manifest =
+            |[dependencies]
+            |good_client = { path = "deps/good_client", restrict_to = ["Network(netgw.connect)"] }
+            |bad_client = { path = "deps/bad_client", restrict_to = ["Network(netgw.connect)"] }
+            |
+            |[programs.ok_app]
+            |entry = "src/ok.brp"
+            |restrict_to = ["Network(netgw.connect)", "FileRead(netgw/sub.read_cfg)"]
+            |dependencies = ["good_client"]
+            |
+            |[programs.bad_dep_app]
+            |entry = "src/bad_dep.brp"
+            |restrict_to = ["Network"]
+            |dependencies = ["bad_client"]
+            |
+            |[programs.bad_allow_sibling]
+            |entry = "src/bad_allow_sibling.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+            |[programs.bad_allow_coarse]
+            |entry = "src/bad_allow_coarse.brp"
+            |restrict_to = ["Network(netgw.connect)"]
+            |
+            |[programs.bad_manifest_loaded]
+            |entry = "src/bad_manifest_loaded.brp"
+            |restrict_to = ["Network(netgw.connect_twice)"]
+            |
+            |[programs.bad_manifest_wrong_domain]
+            |entry = "src/bad_manifest_loaded.brp"
+            |restrict_to = ["FileRead(netgw.connect)"]
+            |
+            |[programs.unloaded_gw]
+            |entry = "src/unloaded_coarse.brp"
+            |restrict_to = ["Network(unloaded/mod.connect)"]
+            |
+
+        too_many_section = "\n[programs.too_many]\nentry = \"src/unloaded_coarse.brp\"\nrestrict_to = [\"Network(${sixty_five_gws.join(", ")})\"]\n"
+        w_toml = write_fixture(dir, "blorp.toml", manifest + too_many_section)
+
+        ok_pass = match check_manifest_with_packages(dir, "ok_app"):
+            Ok(_):
+                True
+            Err(rendered):
+                allow Console:
+                    print_error("ok_app unexpectedly failed:\n${rendered}")
+
+                False
+
+        dep_blocked = match check_manifest_with_packages(dir, "bad_dep_app"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "dependency `bad_client` requires permission `Network(netgw.listen)`, which is not allowed in `blorp.toml`",
+                    "help: audit this dependency update; if intended, add `Network(netgw.listen)` to [dependencies].bad_client.restrict_to",
+                    "`bad_client` is restricted to [Network(netgw.connect)]",
+                    "note: `sneak` calls `listen`"
+                ])
+
+        sibling_blocked = match check_manifest_with_packages(dir, "bad_allow_sibling"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "`allow` requests permission `Network(netgw.listen)`, which exceeds `restrict_to` for `bad_allow_sibling` in blorp.toml",
+                    "is restricted to [Network(netgw.connect)]"
+                ])
+
+        coarse_blocked = match check_manifest_with_packages(dir, "bad_allow_coarse"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "`allow` requests permission `Network`, which exceeds `restrict_to` for `bad_allow_coarse` in blorp.toml",
+                    "is restricted to [Network(netgw.connect)]"
+                ])
+
+        loaded_unknown_gw = match check_manifest_with_packages(dir, "bad_manifest_loaded"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "unknown gateway `netgw.connect_twice` for `Network` in `blorp.toml`",
+                    "help: check the canonical module/path.func name and confirm `netgw.connect_twice` declares a `Network` gateway"
+                ])
+
+        loaded_wrong_domain_gw = match check_manifest_with_packages(
+            dir,
+            "bad_manifest_wrong_domain"
+        ):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "unknown gateway `netgw.connect` for `FileRead` in `blorp.toml`",
+                    "help: check the canonical module/path.func name and confirm `netgw.connect` declares a `FileRead` gateway"
+                ])
+
+        unloaded_gw_blocks_coarse = match check_manifest_with_packages(dir, "unloaded_gw"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "`allow` requests permission `Network`, which exceeds `restrict_to` for `unloaded_gw` in blorp.toml",
+                    "`unloaded_gw` is restricted to [Network(unloaded/mod.connect)]"
+                ])
+
+        too_many_err = match check_manifest_with_packages(dir, "too_many"):
+            Ok(_):
+                False
+            Err(rendered):
+                assert_contains_all(rendered, [
+                    "program declares more than 64 checkable permission gateways",
+                    "help: reduce the number of declared checkable gateways in this program"
+                ])
+
+        all_written = and(
+            and(and(w_pkg, w_sub_pkg), and(w_dep_ok, w_dep_bad)),
+            and(
+                and(w_ok, w_bad_dep),
+                and(
+                    w_bad_allow_sibling,
+                    and(
+                        w_bad_allow_coarse,
+                        and(w_bad_manifest_loaded, and(w_unloaded_coarse, w_toml))
+                    )
+                )
+            )
+        )
+
+        and(
+            all_written,
+            and(
+                and(ok_pass, dep_blocked),
+                and(
+                    and(sibling_blocked, coarse_blocked),
+                    and(
+                        and(loaded_unknown_gw, loaded_wrong_domain_gw),
+                        and(unloaded_gw_blocks_coarse, too_many_err)
+                    )
+                )
+            )
+        )
+    )
+
+
+private func assert_accepted(result: Result[Void, String], label: String) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected (${label}):\n${rendered}")
+
+            False
+
+
+private func assert_rejected_with(
+    result: Result[Void, String],
+    label: String,
+    expected: List[String]
+) -> Bool:
+    match result:
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted (${label})")
+
+            False
+        Err(rendered):
+            assert_contains_all(rendered, expected)
+
+
+-- 6. Interaction between `mock` blocks (including generic/instantiation mocks) and flat permission gateways.
+test "mock blocks erase gateway requirements for mocked gateways without silencing sibling gateways":
+    assert with_temp_dir(func(dir: Path) -> Bool:
+        written = write_fixture(dir, "packages/netgw/src/netgw.brp", NETGW_SOURCE)
+
+        -- Mocking a gateway suppresses ambient/internal_allows demand for both wrapped
+        -- (`use_connect`), direct (`gw.connect`), and `builtin(..., deny = ...)` gateways,
+        -- and compiles to C cleanly.
+        mocked_gateway_erases = assert_accepted(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, GwError\nfunc use_connect() -> Result[Int, GwError]:\n    allow Network(gw.connect):\n        gw.connect(\"example.com\")\nfunc direct_connect() -> Result[Int, GwError]:\n    gw.connect(\"direct.example.com\")\ntest \"mocked gateway erases\":\n    r1 = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(42):\n        use_connect()\n    r2 = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(7):\n        direct_connect()\n    assert r1 == Ok(42)\n    assert r2 == Ok(7)\n",
+                True
+            ),
+            "mocked_gateway_erases"
+        )
+
+        mocked_builtin_gw_erases = assert_accepted(
+            finish_source_load(
+                load_test_program_with_sources(
+                    TEST_ROOT,
+                    [],
+                    LibraryDirectory(LIBRARY_ROOT),
+                    NoPackages,
+                    [
+                        {
+                            path = TEST_ROOT,
+                            contents = "import:\n    test_gw_mock as tgw\ntest \"mocked builtin gateway erases\":\n    res = mock tgw.gw_read_text = pure func(p: String) -> Result[String, Int]: Ok(\"fake\"):\n        tgw.gw_read_text(\"/tmp/a\")\n    assert res == Ok(\"fake\")\n"
+                        },
+                        {
+                            path = "${LIBRARY_ROOT}/test_gw_mock.brp",
+                            contents = "import:\n    _base: Int, Result, String\nfunc gw_read_text(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = 99)\n"
+                        }
+                    ]
+                ),
+                True
+            ),
+            "mocked_builtin_gw_erases"
+        )
+
+        -- Inside `disallow Network:`, mocking one gateway does NOT silence an unmocked
+        -- sibling helper (`use_listen` using `allow Network(gw.listen):`), nor does
+        -- mocking silence a direct sibling call (`call_listen`).
+        sibling_still_checked = assert_rejected_with(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, listen, GwError\nfunc use_listen() -> Result[Int, GwError]:\n    allow Network(gw.listen):\n        gw.listen(8080)\ntest \"sibling still checked\":\n    disallow Network:\n        res = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(1):\n            use_listen()\n        assert res.is_ok()\n",
+                False
+            ),
+            "sibling_still_checked",
+            [
+                "`use_listen` uses `allow Network(netgw.listen)`, which is disallowed here",
+                "note: `Network` is disallowed here",
+                "note: `use_listen` uses `allow Network(netgw.listen)` here"
+            ]
+        )
+
+        direct_sibling_still_checked = assert_rejected_with(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, listen, GwError\nfunc call_listen() -> Result[Int, GwError]:\n    gw.listen(8080)\ntest \"direct sibling\":\n    res = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(1):\n        call_listen()\n    assert res.is_ok()\n",
+                False
+            ),
+            "direct_sibling_still_checked",
+            [
+                "`call_listen` requires permission `Network(netgw.listen)`, which is not allowed here",
+                "note: `call_listen` calls `listen`"
+            ]
+        )
+
+        -- Inside `allow Network(gw.connect):`, mocking `gw.connect` still rejects sibling `gw.listen`.
+        nested_escalation_still_checked = assert_rejected_with(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, listen, GwError\nfunc use_listen() -> Result[Int, GwError]:\n    allow Network(gw.listen):\n        gw.listen(8080)\ntest \"nested escalation\":\n    allow Network(gw.connect):\n        ignored = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(1):\n            use_listen()\n        void\n",
+                False
+            ),
+            "nested_escalation_still_checked",
+            [
+                "`use_listen` uses `allow Network(netgw.listen)`, which is not allowed inside `allow Network(netgw.connect)`",
+                "note: `use_listen` uses `allow Network(netgw.listen)` here",
+                "note: enclosing `allow Network(netgw.connect)` starts here"
+            ]
+        )
+
+        -- Generic function mock under standalone `disallow Network:`:
+        -- mocking `ping_tag[Int]` suppresses `Network(netgw.connect)` for `Int`
+        -- (both directly through a generic caller and via a `disallow`-scoped callback helper),
+        -- while an unmocked `String` instantiation still fails inside `disallow Network:`.
+        generic_mock_disallowed_ok = assert_accepted(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, GwError\nfunc ping_tag(x: t) -> Result[Int, GwError]:\n    gw.connect(\"example.com\")\nfunc call_ping(x: t) -> Result[Int, GwError]:\n    ping_tag(x)\nfunc run_offline(cb: () -> Result[Int, GwError]) -> Result[Int, GwError]:\n    disallow Network:\n        cb()\ntest \"generic mock satisfies standalone disallow\":\n    disallow Network:\n        r1 = mock ping_tag[Int] = pure func(x: Int) -> Result[Int, GwError]: Ok(x):\n            call_ping(7)\n        assert r1 == Ok(7)\n    r2 = mock ping_tag[Int] = pure func(x: Int) -> Result[Int, GwError]: Ok(x):\n        run_offline(func() -> Result[Int, GwError]: call_ping(9))\n    assert r2 == Ok(9)\n",
+                False
+            ),
+            "generic_mock_disallowed_ok"
+        )
+
+        generic_mock_disallowed_unmocked_rejected = assert_rejected_with(
+            check_test_with_packages(
+                dir,
+                "import:\n    netgw as gw: connect, GwError\nfunc ping_tag(x: t) -> Result[Int, GwError]:\n    gw.connect(\"example.com\")\nfunc call_ping(x: t) -> Result[Int, GwError]:\n    ping_tag(x)\ntest \"unmocked instantiation still rejected under disallow\":\n    disallow Network:\n        res = mock ping_tag[Int] = pure func(x: Int) -> Result[Int, GwError]: Ok(x):\n            call_ping(\"live\")\n        assert res.is_ok()\n",
+                False
+            ),
+            "generic_mock_disallowed_unmocked_rejected",
+            [
+                "`call_ping` requires permission `Network(netgw.connect)`, which is disallowed here",
+                "note: `Network` is disallowed here",
+                "note: `call_ping` calls `ping_tag`"
+            ]
+        )
+
+        -- A manifest `[tests.*]` target with default empty `restrict_to` mocking an
+        -- unallowed package gateway passes both `check_permissions` and `verify_with_policy`.
+        w_manifest_test = and(
+            write_fixture(dir, "blorp.toml", "[tests.mock_gw]\npaths = [\"mock_gw.test.brp\"]\n"),
+            write_fixture(
+                dir,
+                "mock_gw.test.brp",
+                "import:\n    netgw as gw: connect, GwError\nfunc call_connect() -> Result[Int, GwError]:\n    gw.connect(\"manifest.example.com\")\ntest \"manifest test mock\":\n    res = mock gw.connect = pure func(host: String) -> Result[Int, GwError]: Ok(9):\n        call_connect()\n    assert res == Ok(9)\n"
+            )
+        )
+
+        manifest_test_mock_accepted = assert_accepted(
+            check_manifest_test_with_packages(dir, "mock_gw", "mock_gw.test.brp"),
+            "manifest_test_mock_accepted"
+        )
+
+        all_checks = and(
+            and(mocked_gateway_erases, mocked_builtin_gw_erases),
+            and(
+                and(sibling_still_checked, direct_sibling_still_checked),
+                and(
+                    and(nested_escalation_still_checked, manifest_test_mock_accepted),
+                    and(generic_mock_disallowed_ok, generic_mock_disallowed_unmocked_rejected)
+                )
+            )
+        )
+
+        and(and(written, w_manifest_test), all_checks)
+    )

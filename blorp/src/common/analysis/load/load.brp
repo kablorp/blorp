@@ -63,6 +63,7 @@ import:
         ParsedProgram,
         SealFailure(MalformedBundle, ImportCycle),
         EMPTY_ASSEMBLY,
+        append_module_with_canonical_path,
         append_tests,
         designate_homes,
         designate_manifest_policy,
@@ -1650,12 +1651,16 @@ private func link_module(
     else:
         None
 
-    appended ?= state.assembly.append_module(
+    path_text = current.path.to_string()
+    canonical_path = module_canonical_path(state.layout, current.role, path_text)
+
+    appended ?= state.assembly.append_module_with_canonical_path(
         parsed,
         resolved.targets,
         current.role,
         owner_package,
-        current.path.to_string()
+        path_text,
+        canonical_path
     )
 
     assembly: ParsedAssembly ?= if parsed.holds_test_code(current.role):
@@ -1664,6 +1669,81 @@ private func link_module(
         Ok(appended)
 
     Ok({ state | requests = resolved.requests, assembly = assembly })
+
+
+private pure func has_slash_between(text: String, start: Int, end: Int) -> Bool:
+    var index = start
+    var found = False
+
+    while (index < end).and(found.not()):
+        found = match text.byte_at(index):
+            Some(byte): byte.to_int() == SLASH_BYTE
+            None: False
+
+        index = index + 1
+
+    found
+
+
+private pure func strip_brp_extension(text: String) -> String:
+    text
+        .strip_suffix(LIBRARY_SUFFIX)
+        .get_or(text)
+
+
+private pure func module_canonical_path(
+    layout: LibraryLayout,
+    role: ModuleKind,
+    path_text: String
+) -> Option[String]:
+    match role:
+        LibraryModule:
+            prefix = layout_contents(layout).prefix
+
+            if path_text.starts_with(prefix):
+                start = prefix.byte_length()
+                has_suffix = path_text.ends_with(LIBRARY_SUFFIX)
+
+                end = if has_suffix:
+                    path_text.byte_length() - LIBRARY_SUFFIX.byte_length()
+                else:
+                    path_text.byte_length()
+
+                -- Single-segment library files share their canonical path with `row.stem`;
+                -- omit the duplicate String so `module_row_canonical_path` reuses `row.stem`.
+                if has_suffix.and(has_slash_between(path_text, start, end).not()):
+                    None
+                else:
+                    path_text.byte_slice(start, end)
+            else:
+                None
+        PackageModule:
+            match packages_prefix(layout_packages(layout)):
+                Some(prefix):
+                    if path_text.starts_with(prefix):
+                        match split_slash(path_text, prefix.byte_length()):
+                            [pkg, "src", first_rest, ...tail]:
+                                if tail.is_empty():
+                                    stem = strip_brp_extension(first_rest)
+
+                                    if stem == pkg:
+                                        None
+                                    else:
+                                        Some("${pkg}/${stem}")
+                                else:
+                                    rel = [first_rest]
+                                        .concat(tail)
+                                        .join("/")
+
+                                    Some("${pkg}/${strip_brp_extension(rel)}")
+                            _:
+                                None
+                    else:
+                        None
+                None:
+                    None
+        _:
+            None
 
 
 -- Readable bytes stay in the failure's sources even when parsing fails, so the

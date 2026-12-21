@@ -1,24 +1,50 @@
 ---
 Diagnostics for permission checking: default-deny, enclosing `allow`/`disallow`
-violations, Option 2 non-escalation, nesting, pure/library bans, and located
+violations, narrowing nested `allow`, flat gateway sealing and `check_permission`
+validation, `blorp.toml` ceiling/gateway errors, pure/library bans, and located
 call-chain notes.
 ---
 import:
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
-        PermissionSet,
+        ALL_PERMISSIONS,
+        CapabilitySet,
+        DomainGatewayMasks,
+        EMPTY_CAPABILITIES,
+        GatewayId,
+        NO_DOMAIN_GATEWAYS,
+        add_gateway_to_masks,
+        capabilities_to_coarse,
+        domain_gateway_mask,
+        has_gateway_capability,
+        has_residual_permission,
         permission_name,
-        permission_set_names
+        permission_set_names,
+        permission_supports_gateways
     ../../../syntax/syntax:
         Diagnostic,
         DiagnosticNote(NoteLines),
         NoteLine,
         PermissionScopeKind(AllowScope, DisallowScope),
         Span,
+        WrittenName,
         parsed_runtime_operation_label
     ../../../utils/results: translated_list
     ../errors:
+        CheckPermissionRejection(
+            BuiltinDenyNeedsResultReturn,
+            BuiltinDenyRequiresPublicLibrary,
+            BuiltinDenyRequiresSinglePermission,
+            CheckPermissionInPrivateOrNested,
+            CheckPermissionInPureFunction,
+            CheckPermissionInUserModule,
+            CheckPermissionInvalidDomain,
+            CheckPermissionNeedsResultReturn,
+            CheckPermissionRequiresDiscardPropagation,
+            CheckPermissionWrongArity,
+            DuplicateCheckPermission
+        ),
         CheckerInvariant(InvalidFunctionContract),
+        GatewayLabel,
         PermissionCallee(
             BuiltinPermissionCallee,
             CallbackPermissionCallee,
@@ -29,23 +55,31 @@ import:
         PermissionError(
             AllowExceedsRestrictTo,
             CallbackScopeViolation,
+            CheckPermissionInvalid,
             DependencyPermissionDenied,
-            DisallowInactivePermission,
-            DisallowOutsideAllow,
+            GatewayCallsOtherGateway,
             InternalAllowDisallowed,
             InternalAllowEscalation,
+            ManifestUnknownGateway,
             MockInDependencyModule,
             MockInLibraryModule,
             MockInPackageModule,
             MockInPureBody,
-            NestedAllow,
+            NestedAllowDisallowed,
+            NestedAllowEscalation,
+            NonFunctionGateway,
+            NotPermissionGateway,
             PermissionDeniedInAllow,
             PermissionDeniedOutsideAllow,
             PermissionDisallowed,
             PermissionInDependencyModule,
             PermissionInLibraryModule,
             PermissionInPackageModule,
-            PermissionInPureBody
+            PermissionInPureBody,
+            PermissionPredicateUnsupported,
+            TooManyGateways,
+            UnknownGateway,
+            WrongGatewayDomain
         ),
         PermissionNote(
             BuiltinCallStepNote,
@@ -57,13 +91,15 @@ import:
             ManifestRestrictNote,
             MixedCallbackRecordNote
         ),
-        PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope)
+        PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope),
+        ScopeBound(DisallowedOnly, ScopedTo, Unscoped)
     ../render_spelling:
         RenderContext,
         function_spelling,
         method_label,
         noted,
         or_render_fault,
+        parsed_spelling,
         quoted_permission_names,
         rendered,
         type_spelling
@@ -100,18 +136,72 @@ private pure func callee_subject(
             Ok("`timeout(...)`")
 
 
-private pure func permission_list_text(set: PermissionSet) -> String:
-    set
+private record CapabilityFormat {
+    masks: DomainGatewayMasks,
+    gateways: List[GatewayLabel]
+}
+
+
+private pure func make_capability_format(gateways: List[GatewayLabel]) -> CapabilityFormat:
+    var masks = NO_DOMAIN_GATEWAYS
+
+    for entry in gateways:
+        masks = masks.add_gateway_to_masks(entry.id)
+
+    { masks = masks, gateways = gateways }
+
+
+private pure func capability_display_names(
+    caps: CapabilitySet,
+    format: CapabilityFormat
+) -> List[String]:
+    var names: List[String] = []
+
+    for permission in ALL_PERMISSIONS:
+        if caps.has_residual_permission(permission):
+            names = names.append(permission.permission_name())
+        else:
+            domain_bits = caps.gateways.bit_and(domain_gateway_mask(format.masks, permission))
+
+            if domain_bits != 0:
+                var gw_names: List[String] = []
+
+                for entry in format.gateways:
+                    if (entry.id.permission == permission).and(
+                        caps.has_gateway_capability(entry.id)
+                    ):
+                        gw_names = gw_names.append(entry.canonical_name)
+
+                if (
+                    gw_names
+                        .is_empty()
+                        .not()
+                ):
+                    names = names.append("${permission.permission_name()}(${gw_names.join(", ")})")
+
+    names
+
+
+private pure func capability_list_text(caps: CapabilitySet, format: CapabilityFormat) -> String:
+    capability_display_names(caps, format).join(", ")
+
+
+private pure func coarse_list_text(caps: CapabilitySet, format: CapabilityFormat) -> String:
+    capabilities_to_coarse(caps, format.masks)
         .permission_set_names()
         .join(", ")
 
 
-private pure func quoted_permissions(set: PermissionSet) -> String:
-    quoted_permission_names(set.permission_set_names())
+private pure func quoted_coarse(caps: CapabilitySet, format: CapabilityFormat) -> String:
+    quoted_permission_names(capabilities_to_coarse(caps, format.masks).permission_set_names())
 
 
-private pure func permission_phrase(set: PermissionSet) -> String:
-    names = set.permission_set_names()
+private pure func quoted_capabilities(caps: CapabilitySet, format: CapabilityFormat) -> String:
+    quoted_permission_names(capability_display_names(caps, format))
+
+
+private pure func capability_phrase(caps: CapabilitySet, format: CapabilityFormat) -> String:
+    names = capability_display_names(caps, format)
     quoted = quoted_permission_names(names)
 
     if names.length() == 1:
@@ -130,23 +220,24 @@ private pure func plain(
 
 private pure func render_note(
     context: RenderContext,
+    format: CapabilityFormat,
     note: PermissionNote
 ) -> Result[NoteLine, Diagnostic]:
     match note:
         EnclosingAllowNote(span, allowed):
             Ok({
                 span = span,
-                text = "enclosing `allow ${permission_list_text(allowed)}` starts here"
+                text = "enclosing `allow ${capability_list_text(allowed, format)}` starts here"
             })
         DisallowedHereNote(span, denied):
-            names = denied.permission_set_names()
+            names = capabilities_to_coarse(denied, format.masks).permission_set_names()
 
             verb = if names.length() == 1:
                 "is"
             else:
                 "are"
 
-            Ok({ span = span, text = "${quoted_permission_names(names)} ${verb} disallowed here" })
+            Ok({ span = span, text = "${quoted_coarse(denied, format)} ${verb} disallowed here" })
         CallStepNote(span, caller, callee):
             match (
                 caller.function_spelling(context, span),
@@ -176,7 +267,7 @@ private pure func render_note(
                 .map(
                     pure func(owner_name: String) -> NoteLine: {
                         span = span,
-                        text = "`${owner_name}` uses `allow ${permission_list_text(allowed)}` here"
+                        text = "`${owner_name}` uses `allow ${capability_list_text(allowed, format)}` here"
                     }
                 )
         MixedCallbackRecordNote(span):
@@ -194,17 +285,18 @@ private pure func render_note(
                 (Err(error), _) | (_, Err(error)):
                     Err(error)
         ManifestRestrictNote(span, subject, allowed):
-            if allowed == EMPTY_PERMISSIONS:
+            if allowed == EMPTY_CAPABILITIES:
                 Ok({ span = span, text = "${subject} is restricted to no permissions ([])" })
             else:
                 Ok({
                     span = span,
-                    text = "${subject} is restricted to [${permission_list_text(allowed)}]"
+                    text = "${subject} is restricted to [${capability_list_text(allowed, format)}]"
                 })
 
 
 private pure func with_notes(
     context: RenderContext,
+    format: CapabilityFormat,
     span: Span,
     message: String,
     help: String,
@@ -217,6 +309,7 @@ private pure func with_notes(
             .translated_list(
                 pure func(item: PermissionNote) -> Result[NoteLine, Diagnostic]: render_note(
                     context,
+                    format,
                     item
                 )
             )
@@ -232,6 +325,7 @@ private pure func with_notes(
 
 private pure func with_callee_notes(
     context: RenderContext,
+    format: CapabilityFormat,
     span: Span,
     callee: PermissionCallee,
     suffix: String,
@@ -239,8 +333,39 @@ private pure func with_callee_notes(
     notes: List[PermissionNote]
 ) -> Result[Diagnostic, Diagnostic]:
     callee_subject(context, span, callee).and_then(
-        pure func(subject: String): with_notes(context, span, "${subject}${suffix}", help, notes)
+        pure func(subject: String): with_notes(
+            context,
+            format,
+            span,
+            "${subject}${suffix}",
+            help,
+            notes
+        )
     )
+
+
+private pure func gateway_label_for(gateways: List[GatewayLabel], id: GatewayId) -> String:
+    match gateways.find(pure func(entry: GatewayLabel) -> Bool: entry.id == id):
+        Some(entry): entry.canonical_name
+        None: "<gateway>"
+
+
+private pure func written_gateway_name(
+    context: RenderContext,
+    span: Span,
+    qualifier: Option[WrittenName],
+    name: WrittenName
+) -> Result[String, Diagnostic]:
+    match qualifier:
+        Some(q):
+            match (
+                q.id.parsed_spelling(context.parsed.names, span),
+                name.id.parsed_spelling(context.parsed.names, span)
+            ):
+                (Ok(q_name), Ok(n_name)): Ok("${q_name}.${n_name}")
+                (Err(error), _) | (_, Err(error)): Err(error)
+        None:
+            name.id.parsed_spelling(context.parsed.names, span)
 
 
 private pure func permission_move_subject(callee: PermissionCallee) -> String:
@@ -286,100 +411,139 @@ private pure func render_in_pure_body(
 private pure func render_permission_result(
     context: RenderContext,
     span: Span,
-    rejection: PermissionError
+    rejection: PermissionError,
+    gateways: List[GatewayLabel]
 ) -> Result[Diagnostic, Diagnostic]:
+    format = make_capability_format(gateways)
+
     match rejection:
         PermissionDeniedOutsideAllow(callee, missing, notes):
             help = match callee:
                 DeadlinePermissionCallee: "wrap this first: block in `allow Clock:`"
-                _: "wrap this call in `allow ${permission_list_text(missing)}:`"
+                _: "wrap this call in `allow ${capability_list_text(missing, format)}:`"
 
             with_callee_notes(
                 context,
+                format,
                 span,
                 callee,
-                " requires ${permission_phrase(missing)}, which is not allowed here",
+                " requires ${capability_phrase(missing, format)}, which is not allowed here",
                 help,
                 notes
             )
         PermissionDeniedInAllow(callee, missing, allow_span, allowed, notes):
             with_callee_notes(
                 context,
+                format,
                 span,
                 callee,
-                " requires ${permission_phrase(missing)}, which is not allowed here",
-                "add ${quoted_permissions(missing)} to the enclosing `allow`, or move ${callee.permission_move_subject()} outside it",
+                " requires ${capability_phrase(missing, format)}, which is not allowed here",
+                "add ${quoted_capabilities(missing, format)} to the enclosing `allow`, or move ${callee.permission_move_subject()} outside it",
                 [EnclosingAllowNote(allow_span, allowed)].concat(notes)
             )
         PermissionDisallowed(callee, missing, disallow_span, notes):
             with_callee_notes(
                 context,
+                format,
                 span,
                 callee,
-                " requires ${permission_phrase(missing)}, which is disallowed here",
-                "remove ${quoted_permissions(missing)} from `disallow`, or move ${callee.permission_move_subject()} outside it",
+                " requires ${capability_phrase(missing, format)}, which is disallowed here",
+                "remove ${quoted_coarse(missing, format)} from `disallow`, or move ${callee.permission_move_subject()} outside it",
                 [DisallowedHereNote(disallow_span, missing)].concat(notes)
             )
         InternalAllowEscalation(callee, missing, allow_span, allowed, notes):
             with_callee_notes(
                 context,
+                format,
                 span,
                 callee,
-                " uses `allow ${permission_list_text(missing)}`, which is not allowed inside `allow ${permission_list_text(allowed)}`",
-                "move this call outside `allow ${permission_list_text(allowed)}`, or add ${quoted_permissions(missing)} to the enclosing `allow`",
+                " uses `allow ${capability_list_text(missing, format)}`, which is not allowed inside `allow ${capability_list_text(allowed, format)}`",
+                "move this call outside `allow ${capability_list_text(allowed, format)}`, or add ${quoted_capabilities(missing, format)} to the enclosing `allow`",
                 notes.append(EnclosingAllowNote(allow_span, allowed))
             )
         InternalAllowDisallowed(callee, missing, disallow_span, notes):
             with_callee_notes(
                 context,
+                format,
                 span,
                 callee,
-                " uses `allow ${permission_list_text(missing)}`, which is disallowed here",
-                "remove ${quoted_permissions(missing)} from `disallow`, or move this call outside it",
+                " uses `allow ${capability_list_text(missing, format)}`, which is disallowed here",
+                "remove ${quoted_coarse(missing, format)} from `disallow`, or move this call outside it",
                 [DisallowedHereNote(disallow_span, missing)].concat(notes)
             )
-        CallbackScopeViolation(callee, missing, allowed, notes):
-            if allowed == EMPTY_PERMISSIONS:
-                with_callee_notes(
-                    context,
-                    span,
-                    callee,
-                    " requires ${permission_phrase(missing)}, which is disallowed here",
-                    "pass a callback that does not require ${quoted_permissions(missing)}",
-                    notes
-                )
+        CallbackScopeViolation(callee, missing, bound, notes):
+            match bound:
+                ScopedTo(allowed):
+                    if allowed == EMPTY_CAPABILITIES:
+                        help = match callee:
+                            MethodPermissionCallee(_):
+                                "use a receiver type whose implementation does not require ${quoted_capabilities(missing, format)}"
+                            _:
+                                "pass a callback that does not require ${quoted_capabilities(missing, format)}"
+
+                        with_callee_notes(
+                            context,
+                            format,
+                            span,
+                            callee,
+                            " requires ${capability_phrase(missing, format)}, which is disallowed here",
+                            help,
+                            notes
+                        )
+                    else:
+                        help = match callee:
+                            MethodPermissionCallee(_):
+                                "use a receiver type whose implementation only uses `allow ${capability_list_text(allowed, format)}`, or widen the callee's `allow`"
+                            _:
+                                "pass a callback that only uses `allow ${capability_list_text(allowed, format)}`, or widen the callee's `allow`"
+
+                        with_callee_notes(
+                            context,
+                            format,
+                            span,
+                            callee,
+                            " requires ${capability_phrase(missing, format)}, which is not allowed inside `allow ${capability_list_text(allowed, format)}`",
+                            help,
+                            notes
+                        )
+                DisallowedOnly(_) | Unscoped:
+                    help = match callee:
+                        MethodPermissionCallee(_):
+                            "use a receiver type whose implementation does not require ${quoted_capabilities(missing, format)}"
+                        _:
+                            "pass a callback that does not require ${quoted_capabilities(missing, format)}"
+
+                    with_callee_notes(
+                        context,
+                        format,
+                        span,
+                        callee,
+                        " requires ${capability_phrase(missing, format)}, which is disallowed here",
+                        help,
+                        notes
+                    )
+        NestedAllowEscalation(missing, outer_span, outer_allowed, notes):
+            pronoun = if capability_display_names(missing, format).length() == 1:
+                "it"
             else:
-                with_callee_notes(
-                    context,
-                    span,
-                    callee,
-                    " requires ${permission_phrase(missing)}, which is not allowed inside `allow ${permission_list_text(allowed)}`",
-                    "pass a callback that only uses `allow ${permission_list_text(allowed)}`, or widen the callee's `allow`",
-                    notes
-                )
-        NestedAllow(outer_span, outer_allowed):
-            with_notes(
-                context,
-                span,
-                "`allow` cannot be nested inside `allow`",
-                "add the permission to the enclosing `allow`, move this block outside it, or use `disallow` to narrow permissions",
-                [EnclosingAllowNote(outer_span, outer_allowed)]
-            )
-        DisallowOutsideAllow:
-            plain(
-                span,
-                "`disallow` can only be used inside an `allow` block",
-                "remove `disallow`; permissions are denied by default outside `allow`"
-            )
-        DisallowInactivePermission(permission, outer_span, outer_allowed):
-            name = permission.permission_name()
+                "them"
 
             with_notes(
                 context,
+                format,
                 span,
-                "`${name}` is not allowed in the enclosing block, so it cannot be disallowed",
-                "remove `${name}` from `disallow`",
-                [EnclosingAllowNote(outer_span, outer_allowed)]
+                "nested `allow` cannot add ${quoted_capabilities(missing, format)} outside the enclosing `allow ${capability_list_text(outer_allowed, format)}`",
+                "add ${quoted_capabilities(missing, format)} to the enclosing `allow` or remove ${pronoun} from the nested `allow`",
+                [EnclosingAllowNote(outer_span, outer_allowed)].concat(notes)
+            )
+        NestedAllowDisallowed(requested, missing, disallow_span, notes):
+            with_notes(
+                context,
+                format,
+                span,
+                "`allow ${capability_list_text(requested, format)}` requests ${capability_phrase(missing, format)}, which is disallowed here",
+                "remove ${quoted_capabilities(missing, format)} from `allow` or move the block outside `disallow ${coarse_list_text(missing, format)}`",
+                [DisallowedHereNote(disallow_span, missing)].concat(notes)
             )
         PermissionInPureBody(kind, pure_context):
             render_in_pure_body(span, scope_keyword(kind), False, pure_context)
@@ -430,26 +594,187 @@ private pure func render_permission_result(
         AllowExceedsRestrictTo(missing, target, ceiling, target_span):
             with_notes(
                 context,
+                format,
                 span,
-                "`allow` requests ${permission_phrase(missing)}, which exceeds `restrict_to` for `${target}` in blorp.toml",
-                "add ${quoted_permissions(missing)} to `restrict_to` for `${target}` in blorp.toml, or remove it from `allow`",
+                "`allow` requests ${capability_phrase(missing, format)}, which exceeds `restrict_to` for `${target}` in blorp.toml",
+                "add ${quoted_capabilities(missing, format)} to `restrict_to` for `${target}` in blorp.toml, or remove it from `allow`",
                 [ManifestRestrictNote(target_span, "`${target}`", ceiling)]
             )
         DependencyPermissionDenied(dep_name, missing, dep_span, dep_ceiling, notes):
             with_notes(
                 context,
+                format,
                 span,
-                "dependency `${dep_name}` requires ${permission_phrase(missing)}, which is not allowed in `blorp.toml`",
-                "audit this dependency update; if intended, add ${quoted_permissions(missing)} to [dependencies].${dep_name}.restrict_to",
+                "dependency `${dep_name}` requires ${capability_phrase(missing, format)}, which is not allowed in `blorp.toml`",
+                "audit this dependency update; if intended, add ${quoted_capabilities(missing, format)} to [dependencies].${dep_name}.restrict_to",
                 [ManifestRestrictNote(dep_span, "`${dep_name}`", dep_ceiling)].concat(notes)
             )
+        PermissionPredicateUnsupported:
+            plain(
+                span,
+                "runtime permission predicates in `allow` are not yet supported",
+                "omit the predicate (for example, `allow Network(tcp.with_connection):`) to allow the gateway statically"
+            )
+        UnknownGateway(qualifier, name):
+            written_gateway_name(context, span, qualifier, name).and_then(
+                pure func(label: String): plain(
+                    span,
+                    "unknown operation `${label}` in `allow`",
+                    "import `${label}` (or its module alias) before listing it in `allow`"
+                )
+            )
+        NonFunctionGateway(qualifier, name):
+            written_gateway_name(context, span, qualifier, name).and_then(
+                pure func(label: String): plain(
+                    span,
+                    "`${label}` is not a function and cannot be listed in `allow`",
+                    "list a standard library or package gateway function"
+                )
+            )
+        NotPermissionGateway(fn_id, domain, called_gateways):
+            domain_label = domain.permission_name()
+
+            fn_id
+                .function_spelling(context, span)
+                .and_then(pure func(fn_label: String):
+                    if (
+                        called_gateways
+                            .is_empty()
+                            .not()
+                    ):
+                        called_names = called_gateways.map(
+                            pure func(gid: GatewayId) -> String: "`${gateway_label_for(gateways, gid)}`"
+                        )
+
+                        plain(
+                            span,
+                            "`${fn_label}` is not a permission gateway; it calls ${called_names.join(", ")}",
+                            "list ${called_names.join(", ")} in `allow ${domain_label}(...)` instead"
+                        )
+                    else if (
+                        domain
+                            .permission_supports_gateways()
+                            .not()
+                    ):
+                        plain(
+                            span,
+                            "`${fn_label}` is not a checkable permission gateway",
+                            "write `${domain_label}` instead; `${domain_label}` has no checkable gateways"
+                        )
+                    else:
+                        plain(
+                            span,
+                            "`${fn_label}` is not a checkable permission gateway",
+                            "list a standard library or package gateway function for `${domain_label}`, or write `${domain_label}` for the whole domain"
+                        )
+                )
+        WrongGatewayDomain(fn_id, expected_domain, actual_domain):
+            expected_label = expected_domain.permission_name()
+            actual_label = actual_domain.permission_name()
+
+            fn_id
+                .function_spelling(context, span)
+                .and_then(
+                    pure func(fn_label: String): plain(
+                        span,
+                        "`${fn_label}` is a `${actual_label}` gateway, not a `${expected_label}` gateway",
+                        "list `${fn_label}` under `${actual_label}(...)` instead"
+                    )
+                )
+        GatewayCallsOtherGateway(fn_id, other_id, domain):
+            domain_label = domain.permission_name()
+            other_label = gateway_label_for(gateways, other_id)
+
+            fn_id
+                .function_spelling(context, span)
+                .and_then(
+                    pure func(fn_label: String): plain(
+                        span,
+                        "gateway `${fn_label}` cannot call another `${domain_label}` gateway `${other_label}`",
+                        "call private helpers instead of another public `${domain_label}` gateway, or make `${fn_label}` a thin wrapper without `check_permission`"
+                    )
+                )
+        TooManyGateways:
+            plain(
+                span,
+                "program declares more than 64 checkable permission gateways",
+                "reduce the number of declared checkable gateways in this program"
+            )
+        ManifestUnknownGateway(canonical, domain):
+            domain_label = domain.permission_name()
+
+            plain(
+                span,
+                "unknown gateway `${canonical}` for `${domain_label}` in `blorp.toml`",
+                "check the canonical module/path.func name and confirm `${canonical}` declares a `${domain_label}` gateway"
+            )
+        CheckPermissionInvalid(reason):
+            (msg, help) = match reason:
+                CheckPermissionInUserModule:
+                    (
+                        "`check_permission` is only allowed in standard library and package modules",
+                        "use `allow` in application code to grant or narrow permissions"
+                    )
+                CheckPermissionInPrivateOrNested:
+                    (
+                        "`check_permission` can only be used in a public module function",
+                        "place `_ ?= check_permission(...)` in the public gateway function; private helpers inherit its gateway automatically"
+                    )
+                CheckPermissionInPureFunction:
+                    (
+                        "`check_permission` cannot be used in a pure function",
+                        "remove `pure` from the gateway function or remove `check_permission`"
+                    )
+                CheckPermissionRequiresDiscardPropagation:
+                    (
+                        "`check_permission` must be written as `_ ?= check_permission(Domain, target, denial)`",
+                        "use `_ ?= check_permission(...)` at the top level of a function returning `Result`"
+                    )
+                CheckPermissionWrongArity:
+                    (
+                        "`check_permission` takes 3 arguments: `(Domain, target, denial)`",
+                        "write `_ ?= check_permission(FileRead, path, ReadError.PermissionDenied)`"
+                    )
+                CheckPermissionInvalidDomain:
+                    (
+                        "first argument of `check_permission` must be a coarse permission domain",
+                        "write a domain name such as `FileRead`, `FileWrite`, `Network`, or `Process`"
+                    )
+                CheckPermissionNeedsResultReturn:
+                    (
+                        "`check_permission` can only be used in a function returning `Result`",
+                        "change the return type to `Result[t, e]` with a `PermissionDenied` error variant"
+                    )
+                DuplicateCheckPermission:
+                    (
+                        "a gateway function can declare at most one `check_permission`",
+                        "remove the duplicate `check_permission` call"
+                    )
+                BuiltinDenyRequiresSinglePermission:
+                    (
+                        "`builtin(..., deny = ...)` requires a single coarse permission domain",
+                        "write `builtin(\"label\", Network, deny = Error.PermissionDenied)`"
+                    )
+                BuiltinDenyRequiresPublicLibrary:
+                    (
+                        "`builtin(..., deny = ...)` is only allowed on public standard library or package functions",
+                        "remove `deny =` or move the gateway declaration to a public library/package function"
+                    )
+                BuiltinDenyNeedsResultReturn:
+                    (
+                        "`builtin(..., deny = ...)` requires a `Result` return type",
+                        "return `Result[t, e]` matching the `deny =` expression's error type"
+                    )
+
+            plain(span, msg, help)
 
 
 pure func render_permission_error(
     context: RenderContext,
     span: Span,
-    rejection: PermissionError
+    rejection: PermissionError,
+    gateways: List[GatewayLabel]
 ) -> Diagnostic:
-    match render_permission_result(context, span, rejection):
+    match render_permission_result(context, span, rejection, gateways):
         Ok(problem): problem
         Err(fault): fault

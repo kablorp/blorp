@@ -132,11 +132,13 @@ import:
         ParsedBuiltin,
         ParsedBuiltinAuthority(
             DeclaredPermissions,
+            DeclaredPermissionGateway,
             DeclaredLentResource,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
         ParsedPermissionBlock,
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         ParsedMockBinding,
         ParsedMockBlock,
         ParsedMockTarget,
@@ -148,6 +150,7 @@ import:
         ),
         mock_target_name_span,
         PermissionScopeKind(AllowScope, DisallowScope),
+        WrittenGateway,
         WrittenPermission,
         ParsedBuiltinTypeDeclaration,
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
@@ -3172,6 +3175,16 @@ private pure func consume_permission_name(
             Err(missing)
 
 
+private pure func at_deny_assignment(state: ParserState) -> Bool:
+    state
+        .at_word(state.recognized_words().deny_word)
+        .and(
+            state
+                .shifted(1)
+                .at_equals()
+        )
+
+
 private pure func consume_permission_list(
     start: ParserState,
     site: PermissionListSite
@@ -3188,15 +3201,12 @@ private pure func consume_permission_list(
             comma_span = cursor.parser_span()
             after_comma = cursor.shifted(1)
 
-            at_trailing = match site:
-                PermissionBlockSite(_):
-                    after_comma
-                        .at_colon()
-                        .or(after_comma.at_newline())
-                BuiltinAuthoritySite:
-                    after_comma
-                        .at_right_paren()
-                        .or(after_comma.at_newline())
+            if after_comma.at_deny_assignment():
+                break
+
+            at_trailing = after_comma
+                .at_right_paren()
+                .or(after_comma.at_newline())
 
             if at_trailing:
                 failure = Some(
@@ -3236,7 +3246,464 @@ private pure func consume_permission_list(
         None: Ok({ permissions = items, span = { first.item.span | end = end }, next = cursor })
 
 
--- `start` is at `allow` or `disallow`: `<kw> Perm, ...:\n<INDENT>block<DEDENT>`.
+private record PermissionItemsResult {
+    items: List[ParsedPermissionItem],
+    next: ParserState
+}
+
+
+private pure func gateway_spelling(names: NameTable, gateway: WrittenGateway) -> String:
+    match gateway.qualifier:
+        Some(qualifier): "${names.spelling_of(qualifier.id)}.${names.spelling_of(gateway.name.id)}"
+        None: names.spelling_of(gateway.name.id)
+
+
+private pure func same_written_gateway(left: WrittenGateway, right: WrittenGateway) -> Bool:
+    qual_same = match (left.qualifier, right.qualifier):
+        (Some(a), Some(b)): a.id == b.id
+        (None, None): True
+        _: False
+
+    qual_same.and(left.name.id == right.name.id)
+
+
+private pure func consume_lower_operation_name(
+    state: ParserState,
+    expected_msg: String
+) -> Result[ParsedItem[WrittenName], Diagnostic]:
+    parsed ?= state.consume_used_name(expected_msg)
+
+    if parsed.form == LowerSnake:
+        Ok({ item = parsed.name, next = parsed.next })
+    else:
+        Err(
+            diagnostic(
+                parsed.name.span,
+                "operation names are lower_snake_case",
+                "write a function name such as `read_text` or `http.send`"
+            )
+        )
+
+
+private pure func consume_gateway_predicate(
+    after_name: ParserState,
+    outer: ParserState,
+    gw_label: String,
+    qualifier: Option[WrittenName],
+    name: WrittenName,
+    start_span: Span
+) -> Result[ParsedItem[WrittenGateway], Diagnostic]:
+    pred_open = after_name.parser_span()
+
+    inside = after_name
+        .shifted(1)
+        .with_enclosure(Bracketed)
+        .as_nested_value()
+        .with_header(False)
+
+    _: Void ?= if inside.at_right_paren():
+        Err(
+            diagnostic(
+                inside.parser_span(),
+                "expected a predicate inside `${gw_label}(...)`",
+                "pass a pure predicate such as `${gw_label}(pure func(x): ...)`, or omit `()` to allow without a predicate"
+            )
+        )
+    else:
+        Ok(void)
+
+    pred ?= inside.consume_value()
+
+    after_pred: ParserState ?= if pred.next.at_comma():
+        after_comma = pred.next.shifted(1)
+
+        if after_comma.at_right_paren():
+            Ok(after_comma)
+        else:
+            Err(
+                diagnostic(
+                    pred.next.parser_span(),
+                    "`${gw_label}(...)` takes a single predicate",
+                    "combine checks inside one pure predicate function or lambda"
+                )
+            )
+    else:
+        Ok(pred.next)
+
+    pred_close = after_pred.parser_span()
+
+    closed ?= after_pred.expect(
+        after_pred.at_right_paren(),
+        "expected `)` after predicate for `${gw_label}`",
+        "close the predicate with `)`"
+    )
+
+    restored = closed
+        .with_context(outer.context)
+        .with_enclosure(outer.enclosure)
+
+    Ok({
+        item = {
+            qualifier = qualifier,
+            name = name,
+            predicate = Some(pred.body),
+            predicate_parens = Some({ pred_open | end = pred_close.end }),
+            span = { start_span | end = pred_close.end }
+        },
+        next = restored
+    })
+
+
+private pure func consume_written_gateway(
+    state: ParserState,
+    domain_name: String
+) -> Result[ParsedItem[WrittenGateway], Diagnostic]:
+    first ?= state.consume_lower_operation_name(
+        "expected an operation name inside `${domain_name}(...)`"
+    )
+
+    qualified: (Option[WrittenName], WrittenName, ParserState) ?= if first.next.at_symbol(Dot):
+        dot_span = first.next.parser_span()
+
+        if dot_span.start != first.item.span.end:
+            Err(
+                diagnostic(
+                    dot_span,
+                    "unexpected space before `.` in operation name",
+                    "write `module.operation` with no spaces around `.`"
+                )
+            )
+        else:
+            after_dot = first.next.shifted(1)
+
+            if after_dot.parser_span().start != dot_span.end:
+                Err(
+                    diagnostic(
+                        after_dot.parser_span(),
+                        "unexpected space after `.` in operation name",
+                        "write `module.operation` with no spaces around `.`"
+                    )
+                )
+            else:
+                match after_dot.consume_lower_operation_name(
+                    "expected an operation name after `.`"
+                ):
+                    Err(error): Err(error)
+                    Ok(member): Ok((Some(first.item), member.item, member.next))
+    else:
+        Ok((None, first.item, first.next))
+
+    (qualifier, name, after_name) = qualified
+
+    gw_label = match qualifier:
+        Some(q):
+            "${state.input.lexed.names.spelling_of(q.id)}.${state.input.lexed.names.spelling_of(name.id)}"
+        None:
+            state.input.lexed.names.spelling_of(name.id)
+
+    if after_name.at_left_paren():
+        if after_name.parser_span().start != name.span.end:
+            Err(
+                diagnostic(
+                    after_name.parser_span(),
+                    "unexpected space before `(` in `${gw_label}(...)`",
+                    "write `${gw_label}(...)` with no space before `(`"
+                )
+            )
+        else:
+            consume_gateway_predicate(after_name, state, gw_label, qualifier, name, first.item.span)
+    else:
+        Ok({
+            item = {
+                qualifier = qualifier,
+                name = name,
+                predicate = None,
+                predicate_parens = None,
+                span = { first.item.span | end = name.span.end }
+            },
+            next = after_name
+        })
+
+
+private pure func consume_domain_gateways(
+    open_state: ParserState,
+    outer: ParserState,
+    domain: WrittenPermission,
+    domain_name: String
+) -> Result[ParsedItem[ParsedPermissionItem], Diagnostic]:
+    open_span = open_state.parser_span()
+
+    inside = open_state
+        .shifted(1)
+        .with_enclosure(Bracketed)
+
+    _: Void ?= if inside.at_right_paren():
+        Err(
+            diagnostic(
+                open_span,
+                "`${domain_name}()` requires at least one operation",
+                "list one or more operations such as `${domain_name}(...)`, or write `${domain_name}` for the whole domain"
+            )
+        )
+    else:
+        Ok(void)
+
+    first_gw ?= inside.consume_written_gateway(domain_name)
+    var gateways: List[WrittenGateway] = [first_gw.item]
+    var cursor = first_gw.next
+    var failure: Option[Diagnostic] = None
+
+    while failure.is_none():
+        match cursor.list_separator():
+            ListEnds(after_list):
+                cursor = after_list
+                break
+            ListContinues(next_item):
+                match next_item.consume_written_gateway(domain_name):
+                    Err(error):
+                        failure = Some(error)
+                    Ok(parsed_gw):
+                        duplicate = gateways.any(
+                            pure func(existing: WrittenGateway) -> Bool: same_written_gateway(
+                                existing,
+                                parsed_gw.item
+                            )
+                        )
+
+                        if duplicate:
+                            label = outer.input.lexed.names.gateway_spelling(parsed_gw.item)
+
+                            failure = Some(
+                                diagnostic(
+                                    parsed_gw.item.span,
+                                    "duplicate operation `${label}` in `${domain_name}(...)`",
+                                    "remove the repeated `${label}`"
+                                )
+                            )
+                        else:
+                            gateways = gateways.append(parsed_gw.item)
+                            cursor = parsed_gw.next
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    close_span = cursor.parser_span()
+
+    closed ?= cursor.expect(
+        cursor.at_right_paren(),
+        "expected `)` after operations for `${domain_name}`",
+        "separate operations with `,` and close `${domain_name}(...)` with `)`"
+    )
+
+    Ok({
+        item = GatewayPermissionItem(domain, gateways, { open_span | end = close_span.end }),
+        next = closed.with_enclosure(outer.enclosure)
+    })
+
+
+private pure func consume_permission_item(
+    state: ParserState,
+    kind: PermissionScopeKind
+) -> Result[ParsedItem[ParsedPermissionItem], Diagnostic]:
+    domain ?= state.consume_permission_name(PermissionBlockSite(kind))
+    domain_name = domain.item.permission.permission_name()
+
+    if domain.next.at_left_paren():
+        match kind:
+            DisallowScope:
+                Err(
+                    diagnostic(
+                        domain.next.parser_span(),
+                        "`disallow` only accepts coarse permission domains, not individual operations",
+                        "use a narrowing nested `allow` (such as `allow Network(http.send):`) to whitelist specific operations"
+                    )
+                )
+            AllowScope:
+                if domain.next.parser_span().start != domain.item.span.end:
+                    Err(
+                        diagnostic(
+                            domain.next.parser_span(),
+                            "unexpected space before `(` in `${domain_name}(...)`",
+                            "write `${domain_name}(...)` with no space before `(`"
+                        )
+                    )
+                else:
+                    consume_domain_gateways(domain.next, state, domain.item, domain_name)
+    else:
+        Ok({ item = CoarsePermissionItem(domain.item), next = domain.next })
+
+
+private pure func duplicate_domain_error(
+    domain: WrittenPermission,
+    is_gateway: Bool,
+    had_gateway: Bool
+) -> Diagnostic:
+    name = domain.permission.permission_name()
+
+    if is_gateway.and(had_gateway):
+        diagnostic(
+            domain.span,
+            "duplicate permission `${name}`",
+            "combine operations under one `${name}(...)` entry"
+        )
+    else if is_gateway.or(had_gateway):
+        diagnostic(
+            domain.span,
+            "overlapping permission `${name}`",
+            "write either `${name}` for the whole domain or `${name}(...)` for specific operations"
+        )
+    else:
+        diagnostic(domain.span, "duplicate permission `${name}`", "remove the repeated `${name}`")
+
+
+private pure func consume_permission_items(
+    start: ParserState,
+    kind: PermissionScopeKind,
+    parenthesized: Bool
+) -> Result[PermissionItemsResult, Diagnostic]:
+    first ?= start.consume_permission_item(kind)
+
+    first_domain = match first.item:
+        CoarsePermissionItem(written): written
+        GatewayPermissionItem(written, _, _): written
+
+    first_is_gw = match first.item:
+        CoarsePermissionItem(_): False
+        GatewayPermissionItem(_, _, _): True
+
+    var items: List[ParsedPermissionItem] = [first.item]
+    var seen: PermissionSet = EMPTY_PERMISSIONS.add_permission(first_domain.permission)
+
+    var seen_gateways: PermissionSet = if first_is_gw:
+        EMPTY_PERMISSIONS.add_permission(first_domain.permission)
+    else:
+        EMPTY_PERMISSIONS
+
+    var cursor = first.next
+    var failure: Option[Diagnostic] = None
+
+    while failure.is_none():
+        if cursor.at_comma():
+            comma_span = cursor.parser_span()
+            after_comma = cursor.shifted(1)
+
+            if parenthesized.and(after_comma.at_right_paren()):
+                cursor = after_comma
+                break
+            else if (
+                parenthesized
+                    .not()
+                    .and(
+                        after_comma
+                            .at_colon()
+                            .or(after_comma.at_newline())
+                    )
+            ):
+                failure = Some(
+                    diagnostic(
+                        comma_span,
+                        "trailing comma in permission list",
+                        "remove the trailing `,`"
+                    )
+                )
+            else:
+                match after_comma.consume_permission_item(kind):
+                    Err(error):
+                        failure = Some(error)
+                    Ok(parsed):
+                        domain = match parsed.item:
+                            CoarsePermissionItem(written): written
+                            GatewayPermissionItem(written, _, _): written
+
+                        is_gw = match parsed.item:
+                            CoarsePermissionItem(_): False
+                            GatewayPermissionItem(_, _, _): True
+
+                        if seen.has_permission(domain.permission):
+                            failure = Some(
+                                duplicate_domain_error(
+                                    domain,
+                                    is_gw,
+                                    seen_gateways.has_permission(domain.permission)
+                                )
+                            )
+                        else:
+                            seen = seen.add_permission(domain.permission)
+
+                            if is_gw:
+                                seen_gateways = seen_gateways.add_permission(domain.permission)
+
+                            items = items.append(parsed.item)
+                            cursor = parsed.next
+        else if cursor.at_symbol(Plus):
+            failure = Some(permission_plus_error(cursor.parser_span(), PermissionBlockSite(kind)))
+        else:
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ items = items, next = cursor })
+
+
+private pure func consume_parenthesized_permissions(
+    open_state: ParserState,
+    outer: ParserState,
+    kind: PermissionScopeKind,
+    word: String
+) -> Result[(List[ParsedPermissionItem], Option[Span], ParserState), Diagnostic]:
+    _: Void ?= if (
+        open_state
+            .at_spaced_token()
+            .not()
+    ):
+        Err(
+            diagnostic(
+                open_state.parser_span(),
+                "expected a space between `${word}` and `(`",
+                "write `${word} (...):` with a space, or `${word} Console:` without parentheses"
+            )
+        )
+    else:
+        Ok(void)
+
+    open_span = open_state.parser_span()
+
+    inside = open_state
+        .shifted(1)
+        .with_enclosure(Bracketed)
+
+    _: Void ?= if inside.at_right_paren():
+        Err(
+            diagnostic(
+                open_span,
+                "`${word}` requires at least one permission",
+                "list one or more permissions, such as `${word} Console:`"
+            )
+        )
+    else:
+        Ok(void)
+
+    listed ?= inside.consume_permission_items(kind, True)
+    close_span = listed.next.parser_span()
+
+    closed ?= listed.next.expect(
+        listed.next.at_right_paren(),
+        "expected `)` after permissions",
+        "separate multiple permissions with `,` and close `(` with `)`"
+    )
+
+    Ok(
+        (
+            listed.items,
+            Some({ open_span | end = close_span.end }),
+            closed.with_enclosure(outer.enclosure)
+        )
+    )
+
+
+-- `start` is at `allow` or `disallow`: `<kw> Perm, ...:\n<INDENT>block<DEDENT>`
+-- or `<kw> (Perm, ...):\n<INDENT>block<DEDENT>`.
 -- Preserves the context (so top-level `allow`/`disallow` admit `?=`); callers
 -- in nested value positions enter via `as_nested_value` or `as_value_position`.
 private pure func consume_permission_block(start: ParserState) -> Result[ParsedValue, Diagnostic]:
@@ -3249,14 +3716,8 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
     word = kind.scope_word()
     after_keyword = start.shifted(1)
 
-    _: Void ?= if after_keyword.at_left_paren():
-        Err(
-            diagnostic(
-                after_keyword.parser_span(),
-                "permission blocks do not use parentheses",
-                "write `${word} Console:` without `(` and `)`"
-            )
-        )
+    header: (List[ParsedPermissionItem], Option[Span], ParserState) ?= if after_keyword.at_left_paren():
+        consume_parenthesized_permissions(after_keyword, start, kind, word)
     else if (
         after_keyword
             .at_colon()
@@ -3270,13 +3731,15 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
             )
         )
     else:
-        Ok(void)
+        match after_keyword.consume_permission_items(kind, False):
+            Err(error): Err(error)
+            Ok(listed): Ok((listed.items, None, listed.next))
 
-    listed ?= after_keyword.consume_permission_list(PermissionBlockSite(kind))
-    header_end = listed.next.parser_span().end
+    (items, outer_parens, after_items) = header
+    header_end = after_items.parser_span().end
 
-    after_colon ?= listed.next.expect(
-        listed.next.at_colon(),
+    after_colon ?= after_items.expect(
+        after_items.at_colon(),
         "expected `:` after permissions",
         "separate multiple permissions with `,` and end the header with `:`"
     )
@@ -3301,7 +3764,8 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
 
     form: ParsedPermissionBlock = {
         kind = kind,
-        permissions = listed.permissions,
+        items = items,
+        outer_parens = outer_parens,
         body = body.block,
         header_end = header_end,
         span = span
@@ -6625,6 +7089,14 @@ private pure func finish_builtin_marker(
                     "remove the trailing `,`"
                 )
             )
+        else if after_comma.at_deny_assignment():
+            Err(
+                diagnostic(
+                    after_comma.parser_span(),
+                    "`deny =` requires a permission domain, not `${marker}`",
+                    "write `builtin(\"label\", Network, deny = ...)`"
+                )
+            )
         else:
             Err(permission_marker_error(after.parser_span(), marker, BuiltinAuthoritySite))
     else:
@@ -6675,6 +7147,14 @@ private pure func consume_builtin_authority(
                             "scheduler",
                             DeclaredRuntimeScheduler(token.span)
                         )
+                    else if start.at_deny_assignment():
+                        Err(
+                            diagnostic(
+                                token.span,
+                                "builtin `deny =` requires a permission domain",
+                                "write `builtin(\"label\", Network, deny = ...)`"
+                            )
+                        )
                     else:
                         start.consume_builtin_permissions()
                 _:
@@ -6687,6 +7167,7 @@ private pure func finish_builtin_body(
     operation: ParsedRuntimeOperation,
     authority: Option[ParsedBuiltinAuthority],
     cursor: ParserState,
+    outer_enclosure: Enclosure,
     close_message: String,
     close_help: String
 ) -> Result[BodyResult, Diagnostic]:
@@ -6700,39 +7181,93 @@ private pure func finish_builtin_body(
         span = { keyword | end = right_paren.end }
     }
 
-    Ok({ body = ParsedBuiltinBody(parsed), next = closed })
+    Ok({ body = ParsedBuiltinBody(parsed), next = closed.with_enclosure(outer_enclosure) })
+
+
+private pure func finish_builtin_with_deny(
+    keyword: Span,
+    label_span: Span,
+    operation: ParsedRuntimeOperation,
+    permissions: List[WrittenPermission],
+    comma_state: ParserState,
+    outer_enclosure: Enclosure
+) -> Result[BodyResult, Diagnostic]:
+    deny_start = comma_state
+        .shifted(3)
+        .with_enclosure(Bracketed)
+        .as_nested_value()
+        .with_header(False)
+
+    deny_value ?= deny_start.consume_value()
+
+    after_deny = deny_value.next
+        .with_context(comma_state.context)
+        .with_enclosure(Bracketed)
+
+    finish_builtin_body(
+        keyword,
+        label_span,
+        operation,
+        Some(DeclaredPermissionGateway({ permissions = permissions, deny = deny_value.body })),
+        after_deny,
+        outer_enclosure,
+        "expected ')' after builtin deny expression",
+        "close the builtin declaration with ')'"
+    )
 
 
 private pure func finish_builtin_with_authority(
     keyword: Span,
     label_span: Span,
-    operation: BuiltinOperationResult
+    operation: BuiltinOperationResult,
+    outer_enclosure: Enclosure
 ) -> Result[BodyResult, Diagnostic]:
     parsed_authority ?= operation.next
         .shifted(1)
         .consume_builtin_authority()
 
-    finish_builtin_body(
-        keyword,
-        label_span,
-        operation.operation,
-        Some(parsed_authority.item),
-        parsed_authority.next,
-        "expected ')' after builtin authority",
-        "close the builtin declaration with ')'"
-    )
+    is_deny = parsed_authority.next
+        .at_comma()
+        .and(
+            parsed_authority.next
+                .shifted(1)
+                .at_deny_assignment()
+        )
+
+    match (parsed_authority.item, is_deny):
+        (DeclaredPermissions(permissions, _), True):
+            finish_builtin_with_deny(
+                keyword,
+                label_span,
+                operation.operation,
+                permissions,
+                parsed_authority.next,
+                outer_enclosure
+            )
+        _:
+            finish_builtin_body(
+                keyword,
+                label_span,
+                operation.operation,
+                Some(parsed_authority.item),
+                parsed_authority.next,
+                outer_enclosure,
+                "expected ')' after builtin authority",
+                "close the builtin declaration with ')'"
+            )
 
 
 private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult, Diagnostic]:
     keyword = start.parser_span()
     after_builtin ?= start.expect(start.at_builtin(), "expected 'builtin'", DECLARATION_WORD_HELP)
 
-    opened ?= after_builtin.expect(
+    opened_raw ?= after_builtin.expect(
         after_builtin.at_left_paren(),
         "expected '(' after builtin",
         "write builtin(\"int.add\") with one quoted operation label"
     )
 
+    opened = opened_raw.with_enclosure(Bracketed)
     label_span = opened.parser_span()
 
     operation ?= match opened.current_token():
@@ -6766,7 +7301,7 @@ private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult,
             )
 
     if operation.next.at_comma():
-        finish_builtin_with_authority(keyword, label_span, operation)
+        finish_builtin_with_authority(keyword, label_span, operation, start.enclosure)
     else:
         finish_builtin_body(
             keyword,
@@ -6774,6 +7309,7 @@ private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult,
             operation.operation,
             None,
             operation.next,
+            start.enclosure,
             "expected ')' after the builtin label",
             "give the builtin one quoted label; Bool and Option results use the foundation's unions"
         )

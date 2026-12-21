@@ -5,12 +5,19 @@ and module-role lookups shared across `check/permission/`.
 import:
     bool: or
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
+        CapabilitySet,
+        DomainGatewayMasks,
+        EMPTY_CAPABILITIES,
+        GatewayId,
+        NO_DOMAIN_GATEWAYS,
         Permission(Console),
         PermissionSet,
-        intersect_permissions,
-        single_permission,
-        union_permissions
+        capabilities_to_coarse,
+        intersect_capabilities,
+        residual_set_capabilities,
+        single_residual_capability,
+        subtract_capabilities,
+        union_capabilities
     ../../../syntax/source: ModuleKind(UserModule), module_number
     ../../../syntax/syntax:
         AudioOperation(DirectAudio, IsConnected, OpenOutput, WaitOutput),
@@ -108,7 +115,14 @@ import:
         ),
         runtime_effect
     ../callable_types: NominalCallableFacts
-    ../errors: CheckError, PermissionCallee, PermissionNote(MixedCallbackRecordNote)
+    ../errors:
+        CheckError,
+        GatewayLabel,
+        PermissionCallee,
+        PermissionError,
+        PermissionNote(MixedCallbackRecordNote),
+        ScopeBound(DisallowedOnly, ScopedTo, Unscoped),
+        permission_error
     ../model:
         AcceptedTraits,
         BindingDefinition,
@@ -130,22 +144,74 @@ import:
         )
 
 
--- Compact per-function summary published on `Analysis` for whole-library audit and LSP hover.
+-- Per-function capability summary (coarse residual + checkable gateway bits).
 fixed record FunctionPermissionSummary {
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet
+}
+
+
+-- Coarse-domain projection published for whole-library audit and LSP hover.
+fixed record CoarsePermissionSummary {
     direct: PermissionSet,
     internal_allows: PermissionSet
+}
+
+
+record PermissionCheckResult {
+    summaries: List[FunctionPermissionSummary],
+    gateway_masks: DomainGatewayMasks
+}
+
+
+pure func coarse_permission_summary(
+    summary: FunctionPermissionSummary,
+    masks: DomainGatewayMasks
+) -> CoarsePermissionSummary:
+    {
+        direct = capabilities_to_coarse(summary.direct, masks),
+        internal_allows = capabilities_to_coarse(summary.internal_allows, masks)
+    }
+
+
+record GatewayEntry {
+    function: FunctionId,
+    id: GatewayId,
+    span: Span
+}
+
+
+record ResolvedDepCeiling {
+    name: String,
+    ceiling: CapabilitySet
+}
+
+
+record GatewayCatalog {
+    masks: DomainGatewayMasks,
+    labels: List[GatewayLabel],
+    entries: List[GatewayEntry],
+    -- Dense lookup by FunctionId when non-empty; empty when there are no declared gateways.
+    fn_gateways: List[Option[GatewayId]],
+    target_ceiling: Option[CapabilitySet],
+    dep_ceilings: List[ResolvedDepCeiling]
+}
+
+
+EMPTY_GATEWAY_CATALOG: GatewayCatalog = {
+    masks = NO_DOMAIN_GATEWAYS,
+    labels = [],
+    entries = [],
+    fn_gateways = [],
+    target_ceiling = None,
+    dep_ceilings = []
 }
 
 
 fixed record PermissionPair {
-    direct: PermissionSet,
-    internal_allows: PermissionSet
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet
 }
-
-
-fixed union ScopeBound:
-    Unscoped
-    ScopedTo(PermissionSet)
 
 
 fixed record ValuePermissions {
@@ -181,6 +247,7 @@ union DeferredCallTarget:
 record GenericTraitCall {
     target: DeferredCallTarget,
     scope: ScopeBound,
+    ambient: Bool,
     from_result: Bool,
     args: TranslatedArgBundle,
     mocks: List[Int],
@@ -198,8 +265,8 @@ record TranslatedArgBundle {
 
 
 record FunctionPermissions {
-    direct: PermissionSet,
-    internal_allows: PermissionSet,
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet,
     returned: ValuePermissions,
     param_flows: List[ParamPermissionFlow],
     direct_trait_calls: List[GenericTraitCall],
@@ -208,23 +275,35 @@ record FunctionPermissions {
 
 
 record DisallowRecord {
-    permissions: PermissionSet,
+    permissions: CapabilitySet,
     span: Span
 }
 
 
+record DisallowedState {
+    disallowed: CapabilitySet,
+    disallow_spans: List[DisallowRecord]
+}
+
+
 record ActiveAllow {
-    allowed: PermissionSet,
-    effective: PermissionSet,
-    disallowed: PermissionSet,
+    allowed: CapabilitySet,
+    effective: CapabilitySet,
+    disallowed: CapabilitySet,
     allow_span: Span,
     disallow_spans: List[DisallowRecord]
 }
 
 
 union ActiveScope:
-    NoActiveScope
+    NoActiveAllow(DisallowedState)
     InAllowScope(ActiveAllow)
+
+
+EMPTY_DISALLOWED: DisallowedState = { disallowed = EMPTY_CAPABILITIES, disallow_spans = [] }
+
+
+UNSCOPED_ACTIVE: ActiveScope = NoActiveAllow(EMPTY_DISALLOWED)
 
 
 record ExprSummary {
@@ -264,8 +343,13 @@ record ProgramEnv {
     -- True iff `active_mocks` contains at least one generic instantiation.
     has_generic_mocks: Bool,
     -- Precomputed static mock-set summaries shared across Pass 1 and Pass 2.
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    catalog: GatewayCatalog
 }
+
+
+pure func perm_error(env: ProgramEnv, span: Span, error: PermissionError) -> CheckError:
+    permission_error(span, error, env.catalog.labels)
 
 
 -- How a walk reads a capture.
@@ -291,9 +375,9 @@ record BodyContext {
 
 
 record BodyState {
-    direct: PermissionSet,
-    internal_allows: PermissionSet,
-    scoped_used: PermissionSet,
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet,
+    scoped_used: CapabilitySet,
     returned: ValuePermissions,
     param_flows: List[ParamPermissionFlow],
     direct_trait_calls: List[GenericTraitCall],
@@ -341,14 +425,15 @@ pure func finish_eval(summary: ExprSummary, state: BodyState) -> EvalOutcome:
 
 fixed record ScopedParamBound {
     param: Int,
-    bound: PermissionSet
+    bound: ScopeBound
 }
 
 
 record DeferredTraceTarget {
     env: ProgramEnv,
     function: FunctionId,
-    type_args: List[TypeRef]
+    type_args: List[TypeRef],
+    want_allow: Bool
 }
 
 
@@ -357,16 +442,17 @@ union DeferredFailure:
     DeferredCallbackViolation(
         Span,
         PermissionCallee,
-        PermissionSet,
-        PermissionSet,
+        CapabilitySet,
+        ScopeBound,
         List[PermissionNote],
-        Option[DeferredTraceTarget]
+        Option[DeferredTraceTarget],
+        List[GatewayLabel]
     )
 
 
 record InstantiatedTraits {
-    direct: PermissionSet,
-    internal_allows: PermissionSet,
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet,
     returned: ValuePermissions,
     direct_remaining: List[GenericTraitCall],
     returned_remaining: List[GenericTraitCall],
@@ -388,8 +474,8 @@ record VisitedInstantiation {
 
 
 EMPTY_INSTANTIATED_TRAITS: InstantiatedTraits = {
-    direct = EMPTY_PERMISSIONS,
-    internal_allows = EMPTY_PERMISSIONS,
+    direct = EMPTY_CAPABILITIES,
+    internal_allows = EMPTY_CAPABILITIES,
     returned = EMPTY_VALUE,
     direct_remaining = [],
     returned_remaining = [],
@@ -404,7 +490,7 @@ EMPTY_INSTANTIATED_TRAITS: InstantiatedTraits = {
 }
 
 
-EMPTY_PAIR: PermissionPair = { direct = EMPTY_PERMISSIONS, internal_allows = EMPTY_PERMISSIONS }
+EMPTY_PAIR: PermissionPair = { direct = EMPTY_CAPABILITIES, internal_allows = EMPTY_CAPABILITIES }
 
 
 EMPTY_VALUE: ValuePermissions = {
@@ -427,8 +513,8 @@ EMPTY_FLOW: ParamPermissionFlow = {
 
 
 EMPTY_FUNCTION_PERMISSIONS: FunctionPermissions = {
-    direct = EMPTY_PERMISSIONS,
-    internal_allows = EMPTY_PERMISSIONS,
+    direct = EMPTY_CAPABILITIES,
+    internal_allows = EMPTY_CAPABILITIES,
     returned = EMPTY_VALUE,
     param_flows = [],
     direct_trait_calls = [],
@@ -457,9 +543,9 @@ EMPTY_EXPR: ExprSummary = {
 
 
 EMPTY_BODY_STATE: BodyState = {
-    direct = EMPTY_PERMISSIONS,
-    internal_allows = EMPTY_PERMISSIONS,
-    scoped_used = EMPTY_PERMISSIONS,
+    direct = EMPTY_CAPABILITIES,
+    internal_allows = EMPTY_CAPABILITIES,
+    scoped_used = EMPTY_CAPABILITIES,
     returned = EMPTY_VALUE,
     param_flows = [],
     direct_trait_calls = [],
@@ -472,8 +558,8 @@ EMPTY_BODY_STATE: BodyState = {
 
 pure func union_pair(left: PermissionPair, right: PermissionPair) -> PermissionPair:
     {
-        direct = union_permissions(left.direct, right.direct),
-        internal_allows = union_permissions(left.internal_allows, right.internal_allows)
+        direct = union_capabilities(left.direct, right.direct),
+        internal_allows = union_capabilities(left.internal_allows, right.internal_allows)
     }
 
 
@@ -481,7 +567,10 @@ pure func intersect_bound(left: ScopeBound, right: ScopeBound) -> ScopeBound:
     match (left, right):
         (Unscoped, other): other
         (other, Unscoped): other
-        (ScopedTo(a), ScopedTo(b)): ScopedTo(intersect_permissions(a, b))
+        (DisallowedOnly(d1), DisallowedOnly(d2)): DisallowedOnly(union_capabilities(d1, d2))
+        (DisallowedOnly(d), ScopedTo(e)): ScopedTo(subtract_capabilities(e, d))
+        (ScopedTo(e), DisallowedOnly(d)): ScopedTo(subtract_capabilities(e, d))
+        (ScopedTo(a), ScopedTo(b)): ScopedTo(intersect_capabilities(a, b))
 
 
 pure func union_value(left: ValuePermissions, right: ValuePermissions) -> ValuePermissions:
@@ -516,14 +605,32 @@ pure func flatten_expr(arg: ExprSummary) -> ExprSummary:
     }
 
 
-pure func pair_total(pair: PermissionPair) -> PermissionSet:
-    union_permissions(pair.direct, pair.internal_allows)
+pure func pair_total(pair: PermissionPair) -> CapabilitySet:
+    union_capabilities(pair.direct, pair.internal_allows)
+
+
+pure func violated_in_bound(required: CapabilitySet, bound: ScopeBound) -> CapabilitySet:
+    match bound:
+        Unscoped: EMPTY_CAPABILITIES
+        DisallowedOnly(denied): intersect_capabilities(required, denied)
+        ScopedTo(allowed): subtract_capabilities(required, allowed)
 
 
 pure func scope_bound_of(scope: ActiveScope) -> ScopeBound:
     match scope:
-        NoActiveScope: Unscoped
-        InAllowScope(active): ScopedTo(active.effective)
+        NoActiveAllow(state):
+            if state.disallowed == EMPTY_CAPABILITIES:
+                Unscoped
+            else:
+                DisallowedOnly(state.disallowed)
+        InAllowScope(active):
+            ScopedTo(active.effective)
+
+
+pure func scope_is_ambient(scope: ActiveScope) -> Bool:
+    match scope:
+        NoActiveAllow(_): True
+        InAllowScope(_): False
 
 
 pure func append_unique[item: Equatable](first: List[item], second: List[item]) -> List[item]:
@@ -611,6 +718,7 @@ pure func append_unique_trait_call(
         if (
             (item.target == call.target)
                 .and(item.scope == call.scope)
+                .and(item.ambient == call.ambient)
                 .and(item.from_result == call.from_result)
                 .and(item.mocks == call.mocks)
         ):
@@ -756,8 +864,8 @@ pure func summary_arg_scope(flows: List[ParamPermissionFlow], count: Int) -> Sco
 
 
 pure func callable_value_from_summary(
-    direct: PermissionSet,
-    internal_allows: PermissionSet,
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet,
     returned: ValuePermissions,
     param_flows: List[ParamPermissionFlow],
     param_count: Int
@@ -848,7 +956,7 @@ private BUILTIN_ACCEPT_EACH: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS 
 
 
 private BUILTIN_CONSOLE_ONLY: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
-    direct = single_permission(Console)
+    direct = single_residual_capability(Console)
 }
 
 
@@ -881,7 +989,7 @@ pure func seed_builtin_permissions(
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_) | ListLength(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
             match operation.runtime_effect():
                 ImpureEffect(Requires(permissions)):
-                    { EMPTY_FUNCTION_PERMISSIONS | direct = permissions }
+                    { EMPTY_FUNCTION_PERMISSIONS | direct = residual_set_capabilities(permissions) }
                 PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault) | ImpureEffect(RuntimeScheduler):
                     EMPTY_FUNCTION_PERMISSIONS
 

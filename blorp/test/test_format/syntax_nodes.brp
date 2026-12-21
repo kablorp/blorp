@@ -82,17 +82,18 @@ import:
         ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
         ParsedBuiltin,
         ParsedBuiltinAuthority(
-            DeclaredPermissions,
             DeclaredLentResource,
+            DeclaredPermissionGateway,
+            DeclaredPermissions,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
+        builtin_authority_permissions,
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
         ParsedFunction,
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
         ParsedIf,
         ParsedMatch,
-        ParsedPermissionBlock,
         ParsedMockBinding,
         ParsedMockBlock,
         ParsedMockTargetName(
@@ -101,7 +102,10 @@ import:
             MockTargetNameHole,
             MockTargetMemberHole
         ),
+        ParsedPermissionBlock,
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         PermissionScopeKind(AllowScope, DisallowScope),
+        WrittenGateway,
         WrittenPermission,
         ParsedField,
         ParsedParameter,
@@ -835,9 +839,48 @@ private pure func base_nodes(
                 AllowScope: "allow"
                 DisallowScope: "disallow"
 
-            nodes
-                .append(located("${word} ${block.permissions.permissions_label()}"))
-                .block_nodes(names, block.body)
+            var gathered = nodes.append(
+                located("${word} ${count_label("items", block.items.length())}")
+            )
+
+            for item in block.items:
+                match item:
+                    CoarsePermissionItem(written):
+                        gathered = gathered.append(
+                            node(
+                                "perm ${written.permission.permission_name()}",
+                                written.span.start,
+                                NameFirst
+                            )
+                        )
+                    GatewayPermissionItem(written, gateways, _):
+                        gathered = gathered.append(
+                            node(
+                                count_label(
+                                    "perm ${written.permission.permission_name()}",
+                                    gateways.length()
+                                ),
+                                written.span.start,
+                                NameFirst
+                            )
+                        )
+
+                        for gw in gateways:
+                            gw_label = match gw.qualifier:
+                                Some(q): "${names.spelled(q)}.${names.spelled(gw.name)}"
+                                None: names.spelled(gw.name)
+
+                            gathered = gathered.append(
+                                node("gw ${gw_label}", gw.span.start, NameFirst)
+                            )
+
+                            match gw.predicate:
+                                Some(predicate):
+                                    gathered = gathered.whole_value_nodes(names, predicate)
+                                None:
+                                    void
+
+            gathered.block_nodes(names, block.body)
         MockExpression(block):
             var gathered = nodes.append(located(count_label("mock", block.bindings.length())))
 
@@ -1205,9 +1248,15 @@ private pure func function_nodes(
 
     match function.body:
         ParsedBuiltinBody(parsed):
-            gathered.append(
+            with_builtin = gathered.append(
                 node(parsed.builtin_label(), parsed.span.start, KeywordFirst(BuiltinKeyword))
             )
+
+            match parsed.authority:
+                Some(DeclaredPermissionGateway(gateway)):
+                    with_builtin.whole_value_nodes(names, gateway.deny)
+                _:
+                    with_builtin
         ParsedValueBody(value):
             gathered
                 .append(unlocated("value body"))
@@ -1234,11 +1283,22 @@ private pure func permissions_label(permissions: List[WrittenPermission]) -> Str
 
 private pure func builtin_label(parsed: ParsedBuiltin) -> String:
     match parsed.authority:
-        None: "builtin body"
-        Some(DeclaredPermissions(permissions, _)): "builtin body ${permissions.permissions_label()}"
-        Some(DeclaredLentResource(_)): "builtin body resource"
-        Some(DeclaredRuntimeFault(_)): "builtin body fault"
-        Some(DeclaredRuntimeScheduler(_)): "builtin body scheduler"
+        None:
+            "builtin body"
+        Some(authority):
+            match authority:
+                DeclaredPermissions(_, _) | DeclaredPermissionGateway(_):
+                    permissions = authority
+                        .builtin_authority_permissions()
+                        .get_or([])
+
+                    "builtin body ${permissions.permissions_label()}"
+                DeclaredLentResource(_):
+                    "builtin body resource"
+                DeclaredRuntimeFault(_):
+                    "builtin body fault"
+                DeclaredRuntimeScheduler(_):
+                    "builtin body scheduler"
 
 
 private pure func selection_nodes(

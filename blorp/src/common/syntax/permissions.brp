@@ -48,20 +48,34 @@ EMPTY_PERMISSIONS: PermissionSet = PermissionSet.Underlying(0)
 
 
 -- Distinct power-of-two bit position for each permission.
-private pure func permission_bit(permission: Permission) -> Int:
+private CONSOLE_BIT: Int = 1
+private TERMINAL_BIT: Int = 2
+private FILE_READ_BIT: Int = 4
+private FILE_WRITE_BIT: Int = 8
+private NETWORK_BIT: Int = 16
+private PROCESS_BIT: Int = 32
+private ENVIRONMENT_BIT: Int = 64
+private CLOCK_BIT: Int = 128
+private RANDOM_BIT: Int = 256
+private AUDIO_OUTPUT_BIT: Int = 512
+private AUDIO_INPUT_BIT: Int = 1024
+private FOREIGN_BIT: Int = 2048
+
+
+pure func permission_bit(permission: Permission) -> Int:
     match permission:
-        Console: 1
-        Terminal: 2
-        FileRead: 4
-        FileWrite: 8
-        Network: 16
-        Process: 32
-        Environment: 64
-        Clock: 128
-        Random: 256
-        AudioOutput: 512
-        AudioInput: 1024
-        Foreign: 2048
+        Console: CONSOLE_BIT
+        Terminal: TERMINAL_BIT
+        FileRead: FILE_READ_BIT
+        FileWrite: FILE_WRITE_BIT
+        Network: NETWORK_BIT
+        Process: PROCESS_BIT
+        Environment: ENVIRONMENT_BIT
+        Clock: CLOCK_BIT
+        Random: RANDOM_BIT
+        AudioOutput: AUDIO_OUTPUT_BIT
+        AudioInput: AUDIO_INPUT_BIT
+        Foreign: FOREIGN_BIT
 
 
 private pure func permission_bits(set: PermissionSet) -> Int:
@@ -166,3 +180,254 @@ pure func permission_set_names(set: PermissionSet) -> List[String]:
                 names = names.append(permission.permission_name())
 
         names
+
+
+-- Bitwise capability representation for Phase 2+ permission checking:
+-- `residual` holds 12 coarse-domain residual bits (0..11) for un-gatewayed
+-- builtins; `gateways` holds up to 64 checkable gateway bits (0..63).
+-- Whole-domain `D` sets residual bit `D` plus `domain_gateway_mask(masks, D)`,
+-- yielding an exact Boolean algebra with zero heap allocations.
+-- Invariant: only bits 0..11 may be set in `residual`.
+MAX_GATEWAY_BITS: Int = 64
+
+
+fixed record GatewayId {
+    permission: Permission,
+    bit_index: Int
+}
+
+
+fixed record CapabilitySet {
+    residual: Int,
+    gateways: Int
+}
+
+
+EMPTY_CAPABILITIES: CapabilitySet = { residual = 0, gateways = 0 }
+
+
+fixed record DomainGatewayMasks {
+    console: Int,
+    terminal: Int,
+    file_read: Int,
+    file_write: Int,
+    network: Int,
+    process: Int,
+    environment: Int,
+    clock: Int,
+    random: Int,
+    audio_output: Int,
+    audio_input: Int,
+    foreign_code: Int
+}
+
+
+NO_DOMAIN_GATEWAYS: DomainGatewayMasks = {
+    console = 0,
+    terminal = 0,
+    file_read = 0,
+    file_write = 0,
+    network = 0,
+    process = 0,
+    environment = 0,
+    clock = 0,
+    random = 0,
+    audio_output = 0,
+    audio_input = 0,
+    foreign_code = 0
+}
+
+
+pure func domain_gateway_mask(masks: DomainGatewayMasks, permission: Permission) -> Int:
+    match permission:
+        Console: masks.console
+        Terminal: masks.terminal
+        FileRead: masks.file_read
+        FileWrite: masks.file_write
+        Network: masks.network
+        Process: masks.process
+        Environment: masks.environment
+        Clock: masks.clock
+        Random: masks.random
+        AudioOutput: masks.audio_output
+        AudioInput: masks.audio_input
+        Foreign: masks.foreign_code
+
+
+pure func add_gateway_to_masks(masks: DomainGatewayMasks, gateway: GatewayId) -> DomainGatewayMasks:
+    bit = 1.shift_left(gateway.bit_index)
+
+    match gateway.permission:
+        Console: { masks | console = masks.console.bit_or(bit) }
+        Terminal: { masks | terminal = masks.terminal.bit_or(bit) }
+        FileRead: { masks | file_read = masks.file_read.bit_or(bit) }
+        FileWrite: { masks | file_write = masks.file_write.bit_or(bit) }
+        Network: { masks | network = masks.network.bit_or(bit) }
+        Process: { masks | process = masks.process.bit_or(bit) }
+        Environment: { masks | environment = masks.environment.bit_or(bit) }
+        Clock: { masks | clock = masks.clock.bit_or(bit) }
+        Random: { masks | random = masks.random.bit_or(bit) }
+        AudioOutput: { masks | audio_output = masks.audio_output.bit_or(bit) }
+        AudioInput: { masks | audio_input = masks.audio_input.bit_or(bit) }
+        Foreign: { masks | foreign_code = masks.foreign_code.bit_or(bit) }
+
+
+pure func single_domain_capability(
+    permission: Permission,
+    masks: DomainGatewayMasks
+) -> CapabilitySet:
+    { residual = permission_bit(permission), gateways = domain_gateway_mask(masks, permission) }
+
+
+pure func single_residual_capability(permission: Permission) -> CapabilitySet:
+    { residual = permission_bit(permission), gateways = 0 }
+
+
+pure func single_gateway_capability(gateway: GatewayId) -> CapabilitySet:
+    { residual = 0, gateways = 1.shift_left(gateway.bit_index) }
+
+
+pure func coarse_set_capabilities(set: PermissionSet, masks: DomainGatewayMasks) -> CapabilitySet:
+    bits = set.permission_bits()
+
+    if (bits == 0).or(masks == NO_DOMAIN_GATEWAYS):
+        { residual = bits, gateways = 0 }
+    else:
+        var gateways = 0
+
+        if bits.bit_and(CONSOLE_BIT) != 0:
+            gateways = gateways.bit_or(masks.console)
+
+        if bits.bit_and(TERMINAL_BIT) != 0:
+            gateways = gateways.bit_or(masks.terminal)
+
+        if bits.bit_and(FILE_READ_BIT) != 0:
+            gateways = gateways.bit_or(masks.file_read)
+
+        if bits.bit_and(FILE_WRITE_BIT) != 0:
+            gateways = gateways.bit_or(masks.file_write)
+
+        if bits.bit_and(NETWORK_BIT) != 0:
+            gateways = gateways.bit_or(masks.network)
+
+        if bits.bit_and(PROCESS_BIT) != 0:
+            gateways = gateways.bit_or(masks.process)
+
+        if bits.bit_and(ENVIRONMENT_BIT) != 0:
+            gateways = gateways.bit_or(masks.environment)
+
+        if bits.bit_and(CLOCK_BIT) != 0:
+            gateways = gateways.bit_or(masks.clock)
+
+        if bits.bit_and(RANDOM_BIT) != 0:
+            gateways = gateways.bit_or(masks.random)
+
+        if bits.bit_and(AUDIO_OUTPUT_BIT) != 0:
+            gateways = gateways.bit_or(masks.audio_output)
+
+        if bits.bit_and(AUDIO_INPUT_BIT) != 0:
+            gateways = gateways.bit_or(masks.audio_input)
+
+        if bits.bit_and(FOREIGN_BIT) != 0:
+            gateways = gateways.bit_or(masks.foreign_code)
+
+        { residual = bits, gateways = gateways }
+
+
+pure func residual_set_capabilities(set: PermissionSet) -> CapabilitySet:
+    { residual = set.permission_bits(), gateways = 0 }
+
+
+pure func union_capabilities(left: CapabilitySet, right: CapabilitySet) -> CapabilitySet:
+    {
+        residual = left.residual.bit_or(right.residual),
+        gateways = left.gateways.bit_or(right.gateways)
+    }
+
+
+pure func intersect_capabilities(left: CapabilitySet, right: CapabilitySet) -> CapabilitySet:
+    {
+        residual = left.residual.bit_and(right.residual),
+        gateways = left.gateways.bit_and(right.gateways)
+    }
+
+
+pure func subtract_capabilities(left: CapabilitySet, right: CapabilitySet) -> CapabilitySet:
+    {
+        residual = left.residual.bit_and(right.residual.bit_not()),
+        gateways = left.gateways.bit_and(right.gateways.bit_not())
+    }
+
+
+pure func is_subset_capabilities(subset: CapabilitySet, superset: CapabilitySet) -> Bool:
+    subtract_capabilities(subset, superset) == EMPTY_CAPABILITIES
+
+
+pure func has_residual_permission(caps: CapabilitySet, permission: Permission) -> Bool:
+    caps.residual.bit_and(permission_bit(permission)) != 0
+
+
+pure func has_gateway_capability(caps: CapabilitySet, gateway: GatewayId) -> Bool:
+    caps.gateways.bit_and(1.shift_left(gateway.bit_index)) != 0
+
+
+pure func capabilities_to_coarse(caps: CapabilitySet, masks: DomainGatewayMasks) -> PermissionSet:
+    if caps.gateways == 0:
+        PermissionSet.Underlying(caps.residual)
+    else:
+        var bits = caps.residual
+
+        if caps.gateways.bit_and(masks.console) != 0:
+            bits = bits.bit_or(CONSOLE_BIT)
+
+        if caps.gateways.bit_and(masks.terminal) != 0:
+            bits = bits.bit_or(TERMINAL_BIT)
+
+        if caps.gateways.bit_and(masks.file_read) != 0:
+            bits = bits.bit_or(FILE_READ_BIT)
+
+        if caps.gateways.bit_and(masks.file_write) != 0:
+            bits = bits.bit_or(FILE_WRITE_BIT)
+
+        if caps.gateways.bit_and(masks.network) != 0:
+            bits = bits.bit_or(NETWORK_BIT)
+
+        if caps.gateways.bit_and(masks.process) != 0:
+            bits = bits.bit_or(PROCESS_BIT)
+
+        if caps.gateways.bit_and(masks.environment) != 0:
+            bits = bits.bit_or(ENVIRONMENT_BIT)
+
+        if caps.gateways.bit_and(masks.clock) != 0:
+            bits = bits.bit_or(CLOCK_BIT)
+
+        if caps.gateways.bit_and(masks.random) != 0:
+            bits = bits.bit_or(RANDOM_BIT)
+
+        if caps.gateways.bit_and(masks.audio_output) != 0:
+            bits = bits.bit_or(AUDIO_OUTPUT_BIT)
+
+        if caps.gateways.bit_and(masks.audio_input) != 0:
+            bits = bits.bit_or(AUDIO_INPUT_BIT)
+
+        if caps.gateways.bit_and(masks.foreign_code) != 0:
+            bits = bits.bit_or(FOREIGN_BIT)
+
+        PermissionSet.Underlying(bits)
+
+
+pure func domain_capabilities_subset(
+    caps: CapabilitySet,
+    permission: Permission,
+    masks: DomainGatewayMasks
+) -> CapabilitySet:
+    intersect_capabilities(caps, single_domain_capability(permission, masks))
+
+
+-- Domains whose operations take inspectable targets and support checkable gateways.
+pure func permission_supports_gateways(permission: Permission) -> Bool:
+    match permission:
+        FileRead | FileWrite | Network | Process:
+            True
+        Console | Terminal | Environment | Clock | Random | AudioOutput | AudioInput | Foreign:
+            False

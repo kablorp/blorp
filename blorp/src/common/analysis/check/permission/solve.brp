@@ -9,10 +9,11 @@ import:
     bool: or
     list: repeat
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
-        PermissionSet,
-        subtract_permissions,
-        union_permissions
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
+        single_gateway_capability,
+        subtract_capabilities,
+        union_capabilities
     ../../../syntax/syntax: Purity(Impure), Span, COMPILER_SPAN
     ../../assemble:
         DependencyPolicy,
@@ -27,7 +28,7 @@ import:
         CheckError,
         PermissionError(DependencyPermissionDenied),
         PermissionNote,
-        permission_error
+        ScopeBound(DisallowedOnly, ScopedTo, Unscoped)
     ../model:
         AcceptedTrait,
         AcceptedTraits,
@@ -39,6 +40,7 @@ import:
         TypeRef,
         lambda_number
     ./eval: run_constant, run_function, run_lambda
+    ./gateways: build_gateway_catalog, dep_ceiling_caps
     ./mocks:
         MockPlan,
         any_generic_mock,
@@ -54,15 +56,17 @@ import:
         EvalOutcome(EmptyOutcome, ErrorOutcome, SummaryOutcome),
         FunctionPermissionSummary,
         FunctionPermissions,
+        GatewayCatalog,
         GenericTraitCall,
         ParamPermissionFlow,
+        PermissionCheckResult,
         ProgramEnv,
         RunOutcome(RunError, RunUnchanged, RunUpdated, RunWithActivations),
-        ScopeBound(ScopedTo, Unscoped),
         ValuePermissions,
         append_unique,
         constant_module_row,
         function_module_row,
+        perm_error,
         seed_builtin_permissions
     ./structure: verify_scope_structure
     ./trace: trace_function_notes
@@ -84,7 +88,8 @@ private record EnvTemplate {
     mock_catalog: List[ActiveMock],
     active_mocks: List[Int],
     has_generic_mocks: Bool,
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    catalog: GatewayCatalog
 }
 
 
@@ -110,7 +115,8 @@ private pure func make_env(
         mock_catalog = template.mock_catalog,
         active_mocks = template.active_mocks,
         has_generic_mocks = template.has_generic_mocks,
-        mock_cache = template.mock_cache
+        mock_cache = template.mock_cache,
+        catalog = template.catalog
     }
 
 
@@ -158,24 +164,23 @@ private pure func dep_policy_for_module(
 
 
 private pure func dep_ceiling_error(
+    env: ProgramEnv,
     dep: DependencyPolicy,
-    excess: PermissionSet,
+    ceiling: CapabilitySet,
+    excess: CapabilitySet,
     span: Span,
     notes: List[PermissionNote]
 ) -> CheckError:
-    permission_error(
-        span,
-        DependencyPermissionDenied(dep.name, excess, dep.span, dep.restrict_to, notes)
-    )
+    perm_error(env, span, DependencyPermissionDenied(dep.name, excess, dep.span, ceiling, notes))
 
 
 -- Enforces `blorp.toml` dependency ceilings unconditionally over every
 -- elaborated dependency function, lambda, and constant. `param_flows` are not
 -- charged, so dependencies may still accept and invoke application callbacks.
-private pure func own_required_permissions(perm: FunctionPermissions) -> PermissionSet:
-    union_permissions(
+private pure func own_required_permissions(perm: FunctionPermissions) -> CapabilitySet:
+    union_capabilities(
         perm.direct,
-        union_permissions(perm.returned.invoked.direct, perm.returned.nested.direct)
+        union_capabilities(perm.returned.invoked.direct, perm.returned.nested.direct)
     )
 
 
@@ -197,12 +202,10 @@ private pure func verify_dependency_ceilings(
                             EMPTY_FUNCTION_PERMISSIONS
                         )
 
-                        excess = subtract_permissions(
-                            own_required_permissions(perm),
-                            dep.restrict_to
-                        )
+                        ceiling = dep_ceiling_caps(env.catalog, dep.name)
+                        excess = subtract_capabilities(own_required_permissions(perm), ceiling)
 
-                        if excess != EMPTY_PERMISSIONS:
+                        if excess != EMPTY_CAPABILITIES:
                             span = match (
                                 parsed.declarations
                                     .inventory_functions()
@@ -212,7 +215,11 @@ private pure func verify_dependency_ceilings(
                                 None: COMPILER_SPAN
 
                             notes = trace_function_notes(env, function.id, excess, False)
-                            failure = Some(dep_ceiling_error(dep, excess, span, notes))
+
+                            failure = Some(
+                                dep_ceiling_error(env, dep, ceiling, excess, span, notes)
+                            )
+
                             break
                     None:
                         void
@@ -230,10 +237,21 @@ private pure func verify_dependency_ceilings(
             match dep_policy_for_module(policy, row):
                 Some(dep):
                     perm = env.lambda_perms.get_or(lam_index, EMPTY_FUNCTION_PERMISSIONS)
-                    excess = subtract_permissions(own_required_permissions(perm), dep.restrict_to)
+                    ceiling = dep_ceiling_caps(env.catalog, dep.name)
+                    excess = subtract_capabilities(own_required_permissions(perm), ceiling)
 
-                    if excess != EMPTY_PERMISSIONS:
-                        failure = Some(dep_ceiling_error(dep, excess, lambda.return_type.span, []))
+                    if excess != EMPTY_CAPABILITIES:
+                        failure = Some(
+                            dep_ceiling_error(
+                                env,
+                                dep,
+                                ceiling,
+                                excess,
+                                lambda.return_type.span,
+                                []
+                            )
+                        )
+
                         break
                 None:
                     void
@@ -247,14 +265,18 @@ private pure func verify_dependency_ceilings(
             match dep_policy_for_module(policy, constant_module_row(parsed, constant.id)):
                 Some(dep):
                     val_perm = env.const_perms.get_or(const_index, EMPTY_VALUE)
+                    ceiling = dep_ceiling_caps(env.catalog, dep.name)
 
-                    excess = subtract_permissions(
-                        union_permissions(val_perm.invoked.direct, val_perm.nested.direct),
-                        dep.restrict_to
+                    excess = subtract_capabilities(
+                        union_capabilities(val_perm.invoked.direct, val_perm.nested.direct),
+                        ceiling
                     )
 
-                    if excess != EMPTY_PERMISSIONS:
-                        failure = Some(dep_ceiling_error(dep, excess, constant.value.span, []))
+                    if excess != EMPTY_CAPABILITIES:
+                        failure = Some(
+                            dep_ceiling_error(env, dep, ceiling, excess, constant.value.span, [])
+                        )
+
                         break
                 None:
                     void
@@ -271,12 +293,14 @@ private pure func has_scoped_flows(summaries: List[FunctionPermissions]) -> Bool
         or(
             summary.param_flows.any(pure func(flow: ParamPermissionFlow) -> Bool:
                 match (flow.invoked_in_scope, flow.result_invoked_in_scope):
-                    (ScopedTo(_), _) | (_, ScopedTo(_)): True
-                    (Unscoped, Unscoped): False
+                    (ScopedTo(_), _) | (_, ScopedTo(_)) | (DisallowedOnly(_), _) | (_, DisallowedOnly(_)):
+                        True
+                    (Unscoped, Unscoped):
+                        False
             ),
             summary.direct_trait_calls.any(pure func(call: GenericTraitCall) -> Bool:
                 match call.scope:
-                    ScopedTo(_): True
+                    ScopedTo(_) | DisallowedOnly(_): True
                     Unscoped: False
             )
         )
@@ -480,7 +504,8 @@ private pure func infer_summaries(
     mock_catalog: List[ActiveMock],
     active_mocks: List[Int],
     plan_filter: Option[MockPlan],
-    mock_cache: List[CachedMockSummary]
+    mock_cache: List[CachedMockSummary],
+    catalog: GatewayCatalog
 ) -> Result[ProgramEnv, CheckError]:
     functions = bodies.functions
     lambdas = bodies.lambdas
@@ -501,7 +526,8 @@ private pure func infer_summaries(
         mock_catalog = mock_catalog,
         active_mocks = active_mocks,
         has_generic_mocks = any_generic_mock(mock_catalog, active_mocks),
-        mock_cache = mock_cache
+        mock_cache = mock_cache,
+        catalog = catalog
     }
 
     var fn_perms: List[FunctionPermissions] = functions.map(
@@ -516,8 +542,14 @@ private pure func infer_summaries(
                 EMPTY_FUNCTION_PERMISSIONS
             else:
                 match function.elaboration:
-                    ElaboratedBuiltin(operation, _): seed_builtin_permissions(operation)
-                    BodyNotReached | ElaboratedBody(_): EMPTY_FUNCTION_PERMISSIONS
+                    ElaboratedBuiltin(operation, _):
+                        seeded = seed_builtin_permissions(operation)
+
+                        match catalog.fn_gateways.get(function.id.function_number()):
+                            Some(Some(gid)): { seeded | direct = single_gateway_capability(gid) }
+                            _: seeded
+                    BodyNotReached | ElaboratedBody(_):
+                        EMPTY_FUNCTION_PERMISSIONS
     )
 
     var fn_active: List[Bool] = functions.map(pure func(function: CheckedFunction) -> Bool:
@@ -829,7 +861,9 @@ pure func check_permissions(
     bodies: CheckedBodies,
     entrypoint: Option[FunctionId],
     collect_summaries: Bool
-) -> Result[List[FunctionPermissionSummary], CheckError]:
+) -> Result[PermissionCheckResult, CheckError]:
+    catalog ?= build_gateway_catalog(parsed, bodies)
+
     -- Pass 0: structural checks on every body containing `allow`, `disallow`, or `mock`.
     has_mocks = or(
         bodies.mock_scoped_functions.length() > 0,
@@ -850,7 +884,7 @@ pure func check_permissions(
         None
 
     _: Void ?= if has_scoped:
-        verify_scope_structure(parsed, bodies, synthesized_entry)
+        verify_scope_structure(parsed, traits, bodies, catalog, synthesized_entry)
     else:
         Ok(void)
 
@@ -874,7 +908,8 @@ pure func check_permissions(
             mock_catalog,
             plan.mocks,
             Some(plan),
-            mock_cache
+            mock_cache,
+            catalog
         ):
             Err(error):
                 cache_failure = Some(error)
@@ -900,7 +935,8 @@ pure func check_permissions(
         mock_catalog,
         [],
         None,
-        mock_cache
+        mock_cache,
+        catalog
     )
 
     -- A test starts without permissions, as the entrypoint does, and before it, so
@@ -989,14 +1025,14 @@ pure func check_permissions(
         Some(error):
             Err(error)
         None:
-            if collect_summaries:
-                Ok(
-                    final_env.fn_perms.map(
-                        pure func(s: FunctionPermissions) -> FunctionPermissionSummary: {
-                            direct = s.direct,
-                            internal_allows = s.internal_allows
-                        }
-                    )
+            summaries: List[FunctionPermissionSummary] = if collect_summaries:
+                final_env.fn_perms.map(
+                    pure func(s: FunctionPermissions) -> FunctionPermissionSummary: {
+                        direct = s.direct,
+                        internal_allows = s.internal_allows
+                    }
                 )
             else:
-                Ok([])
+                []
+
+            Ok({ summaries = summaries, gateway_masks = catalog.masks })

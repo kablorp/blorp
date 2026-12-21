@@ -1,5 +1,6 @@
 import:
     bool: and, or
+    ../common/syntax/permissions: permission_name
     ../common/syntax/syntax:
         ArithmeticOperator(
             AddOperator,
@@ -45,11 +46,14 @@ import:
         ParsedMatch,
         ParsedMatchArm,
         ParsedPermissionBlock,
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         ParsedMockBinding,
         ParsedMockBlock,
         ParsedRecordField,
         ParsedAssert,
         PermissionScopeKind(AllowScope, DisallowScope),
+        WrittenGateway,
+        permission_item_span,
         statement_end,
         statement_start,
         ParsedStatement(
@@ -78,6 +82,7 @@ import:
         application_end,
         application_text,
         field_text,
+        gateway_name_text,
         arithmetic_text,
         base_text,
         binder_text,
@@ -102,6 +107,7 @@ import:
         name_text,
         negation_prefix,
         pattern_text,
+        permission_item_text,
         permission_list_text,
         purity_text,
         qualified_text,
@@ -109,7 +115,8 @@ import:
         returned_text,
         type_text,
         value_text,
-        variant_text
+        variant_text,
+        written_gateway_text
     ./printer:
         BODY_BLANK_LINES,
         FormatFault(PipeStringAfterCode),
@@ -160,6 +167,8 @@ union ListItem:
     -- An item with only a one-line form, such as a parameter or a type, and
     -- its source: a comment inside it has no line to go to.
     TextItem(String, Span)
+    PermissionListItem(ParsedPermissionItem)
+    GatewayListItem(WrittenGateway)
 
 
 -- A bracketed list: its brackets, whether a space pads them on one line (as
@@ -183,6 +192,8 @@ private pure func item_end(item: ListItem) -> Int:
         EntryItem(entry): entry.value.span.end
         MockBindingItem(binding): binding.span.end
         TextItem(_, span): span.end
+        PermissionListItem(entry): entry.permission_item_span().end
+        GatewayListItem(gw): gw.span.end
 
 
 private pure func item_start(item: ListItem) -> Int:
@@ -192,6 +203,8 @@ private pure func item_start(item: ListItem) -> Int:
         EntryItem(entry): entry.key.span.start
         MockBindingItem(binding): binding.span.start
         TextItem(_, span): span.start
+        PermissionListItem(entry): entry.permission_item_span().start
+        GatewayListItem(gw): gw.span.start
 
 
 private pure func item_text(source: SourceView, item: ListItem) -> Option[String]:
@@ -208,6 +221,10 @@ private pure func item_text(source: SourceView, item: ListItem) -> Option[String
             source.mock_binding_text(binding)
         TextItem(written_text, _):
             Some(written_text)
+        PermissionListItem(entry):
+            source.permission_item_text(entry)
+        GatewayListItem(gw):
+            source.written_gateway_text(gw)
 
 
 -- Whether an item's last line is a block's or a pipe String's, which nothing
@@ -218,7 +235,7 @@ private pure func item_ends_line(source: SourceView, item: ListItem) -> Bool:
         FieldItem(field): source.ends_line(field.value, WholeValue)
         EntryItem(entry): source.ends_line(entry.value, WholeValue)
         MockBindingItem(binding): source.ends_line(binding.replacement, WholeValue)
-        TextItem(_, _): False
+        TextItem(_, _) | PermissionListItem(_) | GatewayListItem(_): False
 
 
 -- Whether nothing may follow `value` on its last line: it ends with a block
@@ -347,6 +364,50 @@ private pure func emit_item(printer: Printer, item: ListItem, indent: Int, reser
             printer
                 .refusing_comments(TypeConstruct, span.start, span.end)
                 .text(written_text)
+        PermissionListItem(entry):
+            match entry:
+                CoarsePermissionItem(domain):
+                    printer.text(domain.permission.permission_name())
+                GatewayPermissionItem(domain, gateways, parens):
+                    gw_items = gateways.map(
+                        pure func(gw: WrittenGateway) -> ListItem: GatewayListItem(gw)
+                    )
+
+                    printer
+                        .text(domain.permission.permission_name())
+                        .emit_list(
+                            {
+                                open = "(",
+                                close = ")",
+                                padded = False,
+                                start = parens.start,
+                                closer = parens.end - 1,
+                                hug = False
+                            },
+                            gw_items,
+                            indent,
+                            reserve
+                        )
+        GatewayListItem(gw):
+            named = printer.text(printer.source.gateway_name_text(gw))
+
+            match (gw.predicate, gw.predicate_parens):
+                (Some(predicate), Some(parens)):
+                    named.emit_list(
+                        {
+                            open = "(",
+                            close = ")",
+                            padded = False,
+                            start = parens.start,
+                            closer = parens.end - 1,
+                            hug = True
+                        },
+                        [ValueItem(predicate, WholeValue)],
+                        indent,
+                        reserve
+                    )
+                _:
+                    named
 
 
 -- A field's or entry's value after its `=` or `=>`. Inside brackets the value
@@ -1664,14 +1725,107 @@ pure func emit_permission_block(
     block: ParsedPermissionBlock,
     indent: Int
 ) -> Printer:
+    source = printer.source
+
     word = match block.kind:
         AllowScope: "allow"
         DisallowScope: "disallow"
 
-    printer
-        .refusing_comments(HeaderConstruct, block.span.start, block.header_end)
-        .text("${word} ${block.permissions.permission_list_text()}:")
-        .emit_block(block.body, indent + 1)
+    flat = block.items
+        .map(
+            pure func(item: ParsedPermissionItem) -> Option[String]: source.permission_item_text(
+                item
+            )
+        )
+        .joined(", ")
+
+    one_line: Option[String] = match flat:
+        Some(listed):
+            if source.has_comment(block.span.start, block.header_end):
+                None
+            else:
+                candidate = "${word} ${listed}:"
+
+                if printer.fits(candidate, 0):
+                    Some(candidate)
+                else:
+                    None
+        None:
+            None
+
+    headed = match one_line:
+        Some(line):
+            printer.text(line)
+        None:
+            closer = match block.outer_parens:
+                Some(outer): outer.end - 1
+                None: block.header_end - 1
+
+            start_pos = match block.outer_parens:
+                Some(outer): outer.start
+                None: block.span.start
+
+            single_gw: Option[ParsedPermissionItem] = match block.items:
+                [GatewayPermissionItem(domain, gateways, parens)]:
+                    item_span = { domain.span | end = parens.end }
+
+                    if or(
+                        source.has_comment(block.span.start, item_span.start),
+                        source.has_comment(item_span.end, block.header_end)
+                    ):
+                        None
+                    else:
+                        Some(GatewayPermissionItem(domain, gateways, parens))
+                _:
+                    None
+
+            match single_gw:
+                Some(entry):
+                    printer
+                        .text("${word} ")
+                        .emit_item(PermissionListItem(entry), indent, 1)
+                        .text(":")
+                None:
+                    list_items = block.items.map(
+                        pure func(entry: ParsedPermissionItem) -> ListItem: PermissionListItem(
+                            entry
+                        )
+                    )
+
+                    before_list = match block.outer_parens:
+                        Some(outer):
+                            printer.refusing_comments(
+                                HeaderConstruct,
+                                block.span.start,
+                                outer.start
+                            )
+                        None:
+                            printer
+
+                    listed = before_list
+                        .text("${word} ")
+                        .emit_broken_list(
+                            {
+                                open = "(",
+                                close = ")",
+                                padded = False,
+                                start = start_pos,
+                                closer = closer,
+                                hug = False
+                            },
+                            list_items,
+                            indent
+                        )
+
+                    after_list = match block.outer_parens:
+                        Some(outer):
+                            listed.refusing_comments(HeaderConstruct, outer.end, block.header_end)
+                        None:
+                            listed
+
+                    after_list.text(":")
+
+    headed.emit_block(block.body, indent + 1)
 
 
 pure func emit_mock_block(printer: Printer, block: ParsedMockBlock, indent: Int) -> Printer:

@@ -5,7 +5,15 @@ stack (safe at `-O0`) to locate up to 8 causal hops (`CallStepNote`,
 `BuiltinCallStepNote`, `InternalAllowStepNote`).
 ---
 import:
-    ../../../syntax/permissions: ALL_PERMISSIONS, Permission, PermissionSet, has_permission
+    ../../../syntax/permissions:
+        ALL_PERMISSIONS,
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
+        Permission(Console),
+        capabilities_to_coarse,
+        domain_capabilities_subset,
+        has_permission,
+        intersect_capabilities
     ../../../syntax/syntax: PermissionScopeKind(AllowScope), Span
     ../../../utils/stack: push_at
     ../../ids: FunctionId, function_number
@@ -45,6 +53,7 @@ import:
         method_identity,
         method_receiver
     ./deferred: instantiate_trait_calls
+    ./gateways: scope_capabilities
     ./mocks: enter_mock_env, is_instantiation_mocked
     ./model:
         EMPTY_FUNCTION_PERMISSIONS,
@@ -62,13 +71,13 @@ private record TraceQuery {
     env: ProgramEnv,
     type_params: List[TypeParameterId],
     type_args: List[TypeRef],
-    target: Permission,
+    target: CapabilitySet,
     want_allow: Bool
 }
 
 
 private union TraceHit:
-    AllowHit(Span, PermissionSet)
+    AllowHit(Span, CapabilitySet)
     CallHit(Span, FunctionId, List[TypeRef], ProgramEnv)
 
 
@@ -147,9 +156,9 @@ private pure func scope_stack(
 
 private pure func select_trace_set(
     want_allow: Bool,
-    direct: PermissionSet,
-    internal_allows: PermissionSet
-) -> PermissionSet:
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet
+) -> CapabilitySet:
     if want_allow:
         internal_allows
     else:
@@ -169,15 +178,23 @@ private pure func trace_callee_hit(
     else:
         summary = env.fn_perms.get_or(callee_id.function_number(), EMPTY_FUNCTION_PERMISSIONS)
 
-        if select_trace_set(query.want_allow, summary.direct, summary.internal_allows).has_permission(
-            query.target
+        if (
+            intersect_capabilities(
+                select_trace_set(query.want_allow, summary.direct, summary.internal_allows),
+                query.target
+            )
+            != EMPTY_CAPABILITIES
         ):
             Some(CallHit(call_span, callee_id, callee_args, env))
         else if summary.direct_trait_calls.length() > 0:
             inst = instantiate_trait_calls(env, callee_id, callee_args, [], call_span, False, [])
 
-            if select_trace_set(query.want_allow, inst.direct, inst.internal_allows).has_permission(
-                query.target
+            if (
+                intersect_capabilities(
+                    select_trace_set(query.want_allow, inst.direct, inst.internal_allows),
+                    query.target
+                )
+                != EMPTY_CAPABILITIES
             ):
                 Some(CallHit(call_span, callee_id, callee_args, env))
             else:
@@ -208,13 +225,25 @@ private pure func trace_permission_scope(
     value: Option[CheckedExpr],
     stack: TraceStack
 ) -> TraceScopeStep:
+    block_caps = match scope_capabilities(
+        query.env.catalog,
+        query.env.functions,
+        query.env.traits,
+        info,
+        False
+    ):
+        Ok(caps): caps
+        Err(_): EMPTY_CAPABILITIES
+
+    overlap = intersect_capabilities(block_caps, query.target)
+
     if (
         query.want_allow
             .and(info.kind == AllowScope)
-            .and(info.permission_set.has_permission(query.target))
-            .and(allow_block_requires_target(query, statements, value))
+            .and(overlap != EMPTY_CAPABILITIES)
+            .and(allow_block_requires_target({ query | target = overlap }, statements, value))
     ):
-        ScopeHit(AllowHit(info.header_span, info.permission_set))
+        ScopeHit(AllowHit(info.header_span, block_caps))
     else if (info.kind == AllowScope).and(query.want_allow.not()):
         ScopeContinue(stack)
     else:
@@ -434,7 +463,7 @@ private pure func find_trace_in_body(
 pure func trace_function_notes(
     env: ProgramEnv,
     start_id: FunctionId,
-    missing: PermissionSet,
+    missing: CapabilitySet,
     want_allow: Bool
 ) -> List[PermissionNote]:
     trace_function_notes_with_args(env, start_id, [], missing, want_allow)
@@ -444,96 +473,100 @@ pure func trace_function_notes_with_args(
     env: ProgramEnv,
     start_id: FunctionId,
     start_args: List[TypeRef],
-    missing: PermissionSet,
+    missing: CapabilitySet,
     want_allow: Bool
 ) -> List[PermissionNote]:
-    match ALL_PERMISSIONS.find(pure func(p: Permission) -> Bool: missing.has_permission(p)):
-        None:
-            []
-        Some(target):
-            var notes: List[PermissionNote] = []
-            var visited: List[VisitedInstantiation] = []
-            var current = start_id
-            var current_args = start_args
-            var current_env = env
-            var steps = 0
+    if missing == EMPTY_CAPABILITIES:
+        []
+    else:
+        missing_coarse = capabilities_to_coarse(missing, env.catalog.masks)
+        var target_perm: Permission = Console
 
-            while steps < MAX_TRACE_NOTES:
-                visit_key: VisitedInstantiation = { function = current, arguments = current_args }
+        for permission in ALL_PERMISSIONS:
+            if missing_coarse.has_permission(permission):
+                target_perm = permission
+                break
 
-                if visited.contains(visit_key):
+        target_caps = domain_capabilities_subset(missing, target_perm, env.catalog.masks)
+        var notes: List[PermissionNote] = []
+        var visited: List[VisitedInstantiation] = []
+        var current = start_id
+        var current_args = start_args
+        var current_env = env
+        var steps = 0
+
+        while steps < MAX_TRACE_NOTES:
+            visit_key: VisitedInstantiation = { function = current, arguments = current_args }
+
+            if visited.contains(visit_key):
+                break
+
+            visited = visited.append(visit_key)
+            steps = steps + 1
+
+            match current_env.functions.get(current.function_number()):
+                Some(function):
+                    match function.elaboration:
+                        ElaboratedBody(body):
+                            query: TraceQuery = {
+                                env = current_env,
+                                type_params = function.signature.type_parameters,
+                                type_args = current_args,
+                                target = target_caps,
+                                want_allow = want_allow
+                            }
+
+                            match find_trace_in_body(query, body):
+                                Some(AllowHit(allow_span, allowed)):
+                                    notes = notes.append(
+                                        InternalAllowStepNote(allow_span, current, allowed)
+                                    )
+
+                                    break
+                                Some(CallHit(hop_span, next_id, next_args, next_env)):
+                                    match next_env.functions.get(next_id.function_number()):
+                                        Some(next_fn):
+                                            match next_fn.elaboration:
+                                                ElaboratedBuiltin(op, _):
+                                                    match op.runtime_op_as_parsed():
+                                                        Some(parsed_op):
+                                                            notes = notes.append(
+                                                                BuiltinCallStepNote(
+                                                                    hop_span,
+                                                                    current,
+                                                                    parsed_op,
+                                                                    target_perm
+                                                                )
+                                                            )
+                                                        None:
+                                                            void
+
+                                                    break
+                                                _:
+                                                    notes = notes.append(
+                                                        CallStepNote(hop_span, current, next_id)
+                                                    )
+
+                                                    current = next_id
+                                                    current_args = next_args
+                                                    current_env = next_env
+                                        None:
+                                            break
+                                None:
+                                    break
+                        _:
+                            break
+                None:
                     break
 
-                visited = visited.append(visit_key)
-                steps = steps + 1
-
-                match current_env.functions.get(current.function_number()):
-                    Some(function):
-                        match function.elaboration:
-                            ElaboratedBody(body):
-                                query: TraceQuery = {
-                                    env = current_env,
-                                    type_params = function.signature.type_parameters,
-                                    type_args = current_args,
-                                    target = target,
-                                    want_allow = want_allow
-                                }
-
-                                match find_trace_in_body(query, body):
-                                    Some(AllowHit(allow_span, allowed)):
-                                        notes = notes.append(
-                                            InternalAllowStepNote(allow_span, current, allowed)
-                                        )
-
-                                        break
-                                    Some(CallHit(hop_span, next_id, next_args, next_env)):
-                                        match next_env.functions.get(next_id.function_number()):
-                                            Some(next_fn):
-                                                match next_fn.elaboration:
-                                                    ElaboratedBuiltin(op, _):
-                                                        match op.runtime_op_as_parsed():
-                                                            Some(parsed_op):
-                                                                notes = notes.append(
-                                                                    BuiltinCallStepNote(
-                                                                        hop_span,
-                                                                        current,
-                                                                        parsed_op,
-                                                                        target
-                                                                    )
-                                                                )
-                                                            None:
-                                                                void
-
-                                                        break
-                                                    _:
-                                                        notes = notes.append(
-                                                            CallStepNote(
-                                                                hop_span,
-                                                                current,
-                                                                next_id
-                                                            )
-                                                        )
-
-                                                        current = next_id
-                                                        current_args = next_args
-                                                        current_env = next_env
-                                            None:
-                                                break
-                                    None:
-                                        break
-                            _:
-                                break
-                    None:
-                        break
-
-            notes
+        notes
 
 
 pure func materialize_deferred_failure(failure: DeferredFailure) -> CheckError:
     match failure:
         DeferredCheckError(error):
             error
-        DeferredCallbackViolation(span, callee_label, missing, bound, recv_notes, trace_target):
+        DeferredCallbackViolation(span, callee_label, missing, bound, recv_notes, trace_target, labels):
             notes = match trace_target:
                 Some(target):
                     recv_notes.concat(
@@ -542,10 +575,14 @@ pure func materialize_deferred_failure(failure: DeferredFailure) -> CheckError:
                             target.function,
                             target.type_args,
                             missing,
-                            False
+                            target.want_allow
                         )
                     )
                 None:
                     recv_notes
 
-            permission_error(span, CallbackScopeViolation(callee_label, missing, bound, notes))
+            permission_error(
+                span,
+                CallbackScopeViolation(callee_label, missing, bound, notes),
+                labels
+            )

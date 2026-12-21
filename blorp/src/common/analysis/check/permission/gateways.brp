@@ -1,0 +1,500 @@
+---
+Gateway catalog construction, scope capability resolution, flat gateway sealing
+(`GatewayCallsOtherGateway` ban), bounded DFS diagnostics for non-gateway calls,
+and manifest dependency ceiling lookups for `check/permission/`.
+---
+import:
+    list: repeat
+    ../../../syntax/names: name_spelling
+    ../../../syntax/permissions:
+        CapabilitySet,
+        DomainGatewayMasks,
+        EMPTY_CAPABILITIES,
+        GatewayId,
+        MAX_GATEWAY_BITS,
+        NO_DOMAIN_GATEWAYS,
+        Permission,
+        add_gateway_to_masks,
+        coarse_set_capabilities,
+        domain_gateway_mask,
+        single_gateway_capability,
+        single_residual_capability,
+        subtract_capabilities,
+        union_capabilities
+    ../../../syntax/source: ModuleKind(LibraryModule, PackageModule), module_number
+    ../../../syntax/syntax: COMPILER_SPAN, Span
+    ../../assemble:
+        ManifestGatewaySpec,
+        ManifestPermissionSpec,
+        ParsedContents,
+        ParsedModuleRow,
+        module_row_canonical_path
+    ../../ids: FunctionId, function_number, inventory_functions
+    ../bodies: CheckedBodies
+    ../errors:
+        CheckError,
+        GatewayLabel,
+        PermissionError(
+            GatewayCallsOtherGateway,
+            ManifestUnknownGateway,
+            NotPermissionGateway,
+            TooManyGateways,
+            WrongGatewayDomain
+        ),
+        permission_error
+    ../model:
+        AcceptedTraits,
+        BodyOwner(DeclaredBody),
+        CallTarget(TraitMethod, UserFunction),
+        CheckedFunction,
+        FunctionElaboration(ElaboratedBody),
+        PermissionScopeInfo,
+        body_calls,
+        method_body
+    ./model: EMPTY_GATEWAY_CATALOG, BodyState, GatewayCatalog, GatewayEntry, ResolvedDepCeiling
+
+
+private record ManifestGatewayBuild {
+    masks: DomainGatewayMasks,
+    labels: List[GatewayLabel],
+    next_bit: Int
+}
+
+
+private MAX_GATEWAY_SCAN_FUNCTIONS: Int = 64
+
+
+private pure func gateway_canonical_name(parsed: ParsedContents, fn_id: FunctionId) -> String:
+    match (
+        parsed.declarations
+            .inventory_functions()
+            .get(fn_id.function_number())
+    ):
+        Some(row):
+            fn_name = parsed.names
+                .name_spelling(row.declaration.function_name.id)
+                .get_or("<unknown>")
+
+            mod_path = match parsed.modules.get(row.declaration.module.module_number()):
+                Some(module): module.module_row_canonical_path()
+                None: "<unknown>"
+
+            "${mod_path}.${fn_name}"
+        None:
+            "<unknown>"
+
+
+private pure func has_loaded_gateway_module(parsed: ParsedContents, module_path: String) -> Bool:
+    parsed.modules.any(pure func(row: ParsedModuleRow) -> Bool:
+        in_gateway_module = match row.role:
+            LibraryModule | PackageModule: True
+            _: False
+
+        in_gateway_module.and(row.module_row_canonical_path() == module_path)
+    )
+
+
+private pure func register_manifest_gateways(
+    specs: List[ManifestGatewaySpec],
+    owner_span: Span,
+    parsed: ParsedContents,
+    state: ManifestGatewayBuild
+) -> Result[ManifestGatewayBuild, CheckError]:
+    var masks = state.masks
+    var labels = state.labels
+    var next_bit = state.next_bit
+    var failure: Option[CheckError] = None
+
+    for spec in specs:
+        var matched: Option[GatewayLabel] = None
+
+        for label in labels:
+            if label.canonical_name == spec.canonical_name:
+                matched = Some(label)
+                break
+
+        match matched:
+            Some(existing):
+                if existing.id.permission != spec.permission:
+                    failure = Some(
+                        permission_error(
+                            owner_span,
+                            ManifestUnknownGateway(spec.canonical_name, spec.permission),
+                            labels
+                        )
+                    )
+
+                    break
+            None:
+                if has_loaded_gateway_module(parsed, spec.module_path):
+                    failure = Some(
+                        permission_error(
+                            owner_span,
+                            ManifestUnknownGateway(spec.canonical_name, spec.permission),
+                            labels
+                        )
+                    )
+
+                    break
+                else if next_bit >= MAX_GATEWAY_BITS:
+                    failure = Some(permission_error(owner_span, TooManyGateways, labels))
+                    break
+                else:
+                    gid: GatewayId = { permission = spec.permission, bit_index = next_bit }
+                    next_bit = next_bit + 1
+                    masks = masks.add_gateway_to_masks(gid)
+                    labels = labels.append({ id = gid, canonical_name = spec.canonical_name })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ masks = masks, labels = labels, next_bit = next_bit })
+
+
+private pure func resolve_manifest_spec_caps(
+    spec: ManifestPermissionSpec,
+    masks: DomainGatewayMasks,
+    labels: List[GatewayLabel]
+) -> CapabilitySet:
+    var caps = coarse_set_capabilities(spec.coarse, masks)
+
+    for gw in spec.gateways:
+        for label in labels:
+            if (label.canonical_name == gw.canonical_name).and(
+                label.id.permission == gw.permission
+            ):
+                caps = union_capabilities(caps, single_gateway_capability(label.id))
+                break
+
+    caps
+
+
+private pure func build_nonempty_gateway_catalog(
+    parsed: ParsedContents,
+    bodies: CheckedBodies
+) -> Result[GatewayCatalog, CheckError]:
+    var masks = NO_DOMAIN_GATEWAYS
+    var labels: List[GatewayLabel] = []
+    var entries: List[GatewayEntry] = []
+    var next_bit = 0
+    var failure: Option[CheckError] = None
+
+    for decl in bodies.declared_gateways:
+        if next_bit >= MAX_GATEWAY_BITS:
+            failure = Some(permission_error(decl.span, TooManyGateways, labels))
+            break
+
+        gid: GatewayId = { permission = decl.domain, bit_index = next_bit }
+        next_bit = next_bit + 1
+        masks = masks.add_gateway_to_masks(gid)
+
+        labels = labels.append({
+            id = gid,
+            canonical_name = gateway_canonical_name(parsed, decl.function)
+        })
+
+        entries = entries.append({ function = decl.function, id = gid, span = decl.span })
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    var fn_gateways: List[Option[GatewayId]] = if entries.is_empty():
+        []
+    else:
+        repeat(None, bodies.functions.length())
+
+    for entry in entries:
+        fn_gateways = fn_gateways.set(entry.function.function_number(), Some(entry.id))
+
+    match parsed.manifest_policy:
+        None:
+            Ok({
+                masks = masks,
+                labels = labels,
+                entries = entries,
+                fn_gateways = fn_gateways,
+                target_ceiling = None,
+                dep_ceilings = []
+            })
+        Some(policy):
+            match register_manifest_gateways(
+                policy.restrict_to.gateways,
+                policy.target_span,
+                parsed,
+                { masks = masks, labels = labels, next_bit = next_bit }
+            ):
+                Err(error):
+                    Err(error)
+                Ok(after_target):
+                    var build = after_target
+
+                    for dep in policy.dependencies:
+                        if (
+                            dep.restrict_to.gateways
+                                .is_empty()
+                                .not()
+                        ):
+                            match register_manifest_gateways(
+                                dep.restrict_to.gateways,
+                                dep.span,
+                                parsed,
+                                build
+                            ):
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+                                Ok(next_build):
+                                    build = next_build
+
+                    match failure:
+                        Some(error):
+                            Err(error)
+                        None:
+                            final_masks = build.masks
+                            final_labels = build.labels
+
+                            target_caps = resolve_manifest_spec_caps(
+                                policy.restrict_to,
+                                final_masks,
+                                final_labels
+                            )
+
+                            var dep_ceilings: List[ResolvedDepCeiling] = []
+
+                            for dep in policy.dependencies:
+                                dep_ceilings = dep_ceilings.append({
+                                    name = dep.name,
+                                    ceiling = resolve_manifest_spec_caps(
+                                        dep.restrict_to,
+                                        final_masks,
+                                        final_labels
+                                    )
+                                })
+
+                            Ok({
+                                masks = final_masks,
+                                labels = final_labels,
+                                entries = entries,
+                                fn_gateways = fn_gateways,
+                                target_ceiling = Some(target_caps),
+                                dep_ceilings = dep_ceilings
+                            })
+
+
+pure func build_gateway_catalog(
+    parsed: ParsedContents,
+    bodies: CheckedBodies
+) -> Result[GatewayCatalog, CheckError]:
+    if (
+        bodies.declared_gateways
+            .is_empty()
+            .and(parsed.manifest_policy.is_none())
+    ):
+        Ok(EMPTY_GATEWAY_CATALOG)
+    else:
+        build_nonempty_gateway_catalog(parsed, bodies)
+
+
+private pure func find_called_domain_gateways(
+    catalog: GatewayCatalog,
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
+    start_id: FunctionId,
+    domain: Permission
+) -> List[GatewayId]:
+    if catalog.fn_gateways.is_empty():
+        []
+    else:
+        var found: List[GatewayId] = []
+        var visited: List[FunctionId] = []
+        var work: List[FunctionId] = [start_id]
+        var work_head = 0
+
+        while (work_head < work.length()).and(visited.length() < MAX_GATEWAY_SCAN_FUNCTIONS):
+            current_opt = work.get(work_head)
+            work_head = work_head + 1
+
+            match current_opt:
+                None:
+                    break
+                Some(current):
+                    if visited.contains(current):
+                        void
+                    else:
+                        visited = visited.append(current)
+
+                        match functions.get(current.function_number()):
+                            Some(function):
+                                match function.elaboration:
+                                    ElaboratedBody(body):
+                                        for call in body_calls(body.statements, body.body):
+                                            callee_opt: Option[FunctionId] = match call.target:
+                                                UserFunction(callee_id, _):
+                                                    Some(callee_id)
+                                                TraitMethod(method_call):
+                                                    match traits.method_body(method_call):
+                                                        Some(selected):
+                                                            match selected.body:
+                                                                DeclaredBody(callee_id):
+                                                                    Some(callee_id)
+                                                                _:
+                                                                    None
+                                                        None:
+                                                            None
+                                                _:
+                                                    None
+
+                                            match callee_opt:
+                                                Some(callee_id):
+                                                    match catalog.fn_gateways.get(
+                                                        callee_id.function_number()
+                                                    ):
+                                                        Some(Some(gid)):
+                                                            if (gid.permission == domain).and(
+                                                                found
+                                                                    .contains(gid)
+                                                                    .not()
+                                                            ):
+                                                                found = found.append(gid)
+                                                        _:
+                                                            if (
+                                                                visited
+                                                                    .contains(callee_id)
+                                                                    .not()
+                                                            ):
+                                                                work = work.append(callee_id)
+                                                None:
+                                                    void
+                                    _:
+                                        void
+                            None:
+                                void
+
+        found
+
+
+pure func scope_capabilities(
+    catalog: GatewayCatalog,
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
+    info: PermissionScopeInfo,
+    validate: Bool
+) -> Result[CapabilitySet, CheckError]:
+    var caps = coarse_set_capabilities(info.coarse_domains, catalog.masks)
+    var failure: Option[CheckError] = None
+
+    for gw in info.gateways:
+        match catalog.fn_gateways.get(gw.function.function_number()):
+            Some(Some(gid)):
+                if gid.permission == gw.domain:
+                    caps = union_capabilities(caps, single_gateway_capability(gid))
+                else if validate:
+                    failure = Some(
+                        permission_error(
+                            gw.span,
+                            WrongGatewayDomain(gw.function, gw.domain, gid.permission),
+                            catalog.labels
+                        )
+                    )
+
+                    break
+            _:
+                if validate:
+                    called = find_called_domain_gateways(
+                        catalog,
+                        functions,
+                        traits,
+                        gw.function,
+                        gw.domain
+                    )
+
+                    failure = Some(
+                        permission_error(
+                            gw.span,
+                            NotPermissionGateway(gw.function, gw.domain, called),
+                            catalog.labels
+                        )
+                    )
+
+                    break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(caps)
+
+
+private pure func first_gateway_in_bits(
+    labels: List[GatewayLabel],
+    bits: Int,
+    domain: Permission
+) -> GatewayId:
+    var found: GatewayId = { permission = domain, bit_index = 0 }
+
+    for label in labels:
+        if (label.id.permission == domain).and(bits.bit_and(1.shift_left(label.id.bit_index)) != 0):
+            found = label.id
+            break
+
+    found
+
+
+private pure func gateway_decl_span(entries: List[GatewayEntry], fn_id: FunctionId) -> Span:
+    var found = COMPILER_SPAN
+
+    for entry in entries:
+        if entry.function == fn_id:
+            found = entry.span
+            break
+
+    found
+
+
+pure func seal_gateway_state(
+    catalog: GatewayCatalog,
+    fn_id: FunctionId,
+    raw_state: BodyState
+) -> Result[BodyState, CheckError]:
+    if catalog.fn_gateways.is_empty():
+        Ok(raw_state)
+    else:
+        match catalog.fn_gateways.get(fn_id.function_number()):
+            Some(Some(gid)):
+                domain_mask = domain_gateway_mask(catalog.masks, gid.permission)
+                own_bit = 1.shift_left(gid.bit_index)
+                other_mask = domain_mask.bit_and(own_bit.bit_not())
+                other_hit = raw_state.direct.gateways.bit_and(other_mask)
+
+                if other_hit != 0:
+                    other_gid = first_gateway_in_bits(catalog.labels, other_hit, gid.permission)
+                    span = gateway_decl_span(catalog.entries, fn_id)
+
+                    Err(
+                        permission_error(
+                            span,
+                            GatewayCallsOtherGateway(fn_id, other_gid, gid.permission),
+                            catalog.labels
+                        )
+                    )
+                else:
+                    sealed_direct = union_capabilities(
+                        subtract_capabilities(
+                            raw_state.direct,
+                            single_residual_capability(gid.permission)
+                        ),
+                        single_gateway_capability(gid)
+                    )
+
+                    Ok({ raw_state | direct = sealed_direct })
+            _:
+                Ok(raw_state)
+
+
+pure func dep_ceiling_caps(catalog: GatewayCatalog, dep_name: String) -> CapabilitySet:
+    var found = EMPTY_CAPABILITIES
+
+    for entry in catalog.dep_ceilings:
+        if entry.name == dep_name:
+            found = entry.ceiling
+            break
+
+    found

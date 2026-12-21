@@ -7,10 +7,11 @@ deep expression chains never overflow C stack limits at `-O0`.
 ---
 import:
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
-        has_permission,
-        subtract_permissions,
-        union_permissions
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
+        intersect_capabilities,
+        subtract_capabilities,
+        union_capabilities
     ../../../syntax/source: ModuleKind, is_dependency_module, is_package_module, is_readonly_module
     ../../../syntax/syntax: PermissionScopeKind(AllowScope, DisallowScope), Purity(Pure), Span
     ../../../utils/stack: push_at
@@ -20,24 +21,26 @@ import:
     ../errors:
         CheckError,
         CheckerInvariant(InvalidBlockTask),
+        GatewayLabel,
         PermissionError(
             AllowExceedsRestrictTo,
-            DisallowInactivePermission,
-            DisallowOutsideAllow,
             MockInDependencyModule,
             MockInLibraryModule,
             MockInPackageModule,
             MockInPureBody,
-            NestedAllow,
+            NestedAllowDisallowed,
+            NestedAllowEscalation,
             PermissionInDependencyModule,
             PermissionInLibraryModule,
             PermissionInPackageModule,
             PermissionInPureBody
         ),
+        PermissionNote(DisallowedHereNote),
         PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope),
         checker_invariant,
         permission_error
     ../model:
+        AcceptedTraits,
         BlockTask,
         BodyRoot(FunctionRoot),
         CallTarget(JoinTasks, RaceTasks, RunTask, StartFibers, ValueCall),
@@ -47,6 +50,7 @@ import:
         CheckedExit(RecurWith, ReturnExpression),
         CheckedExpr,
         CheckedForm(InvokeFunction, Match, MockScope, PermissionScope),
+        CheckedFunction,
         CheckedIteration(AscendingIntRange, ListIteration),
         CheckedLambda,
         CheckedStatement(
@@ -66,102 +70,168 @@ import:
         child_expressions,
         fiber_block_tasks,
         lambda_number
+    ./gateways: scope_capabilities
     ./model:
-        ActiveScope(InAllowScope, NoActiveScope),
+        UNSCOPED_ACTIVE,
+        ActiveScope(InAllowScope, NoActiveAllow),
+        DisallowRecord,
+        GatewayCatalog,
         append_unique,
         function_module_role,
         lambda_module_role
 
 
+pure func find_disallow_span_in(
+    records: List[DisallowRecord],
+    missing: CapabilitySet,
+    fallback: Span
+) -> Span:
+    var found = fallback
+
+    for item in records:
+        if intersect_capabilities(item.permissions, missing) != EMPTY_CAPABILITIES:
+            found = item.span
+
+    found
+
+
 -- Transitions `outer` by `info` (`allow`/`disallow`). When `validate` is True
--- (Pass 0), rejects nested `allow`, `disallow` outside `allow`, and disallowing
--- inactive permissions.
+-- (Pass 0), allows narrowing nested `allow` (`B ⊆ outer.effective`), rejects
+-- escalation/re-allow, and allows standalone idempotent `disallow`.
 pure func enter_scope_nesting(
     info: PermissionScopeInfo,
+    info_caps: CapabilitySet,
     outer: ActiveScope,
+    labels: List[GatewayLabel],
     validate: Bool
 ) -> Result[ActiveScope, CheckError]:
     match info.kind:
         AllowScope:
             match outer:
                 InAllowScope(active):
-                    if validate:
+                    missing = subtract_capabilities(info_caps, active.effective)
+
+                    if validate.and(missing != EMPTY_CAPABILITIES):
+                        disallowed_hit = intersect_capabilities(missing, active.disallowed)
+
+                        if disallowed_hit == missing:
+                            Err(
+                                permission_error(
+                                    info.span,
+                                    NestedAllowDisallowed(
+                                        info_caps,
+                                        missing,
+                                        find_disallow_span_in(
+                                            active.disallow_spans,
+                                            missing,
+                                            active.allow_span
+                                        ),
+                                        []
+                                    ),
+                                    labels
+                                )
+                            )
+                        else:
+                            notes: List[PermissionNote] = if disallowed_hit != EMPTY_CAPABILITIES:
+                                [
+                                    DisallowedHereNote(
+                                        find_disallow_span_in(
+                                            active.disallow_spans,
+                                            disallowed_hit,
+                                            active.allow_span
+                                        ),
+                                        disallowed_hit
+                                    )
+                                ]
+                            else:
+                                []
+
+                            Err(
+                                permission_error(
+                                    info.span,
+                                    NestedAllowEscalation(
+                                        missing,
+                                        active.allow_span,
+                                        active.allowed,
+                                        notes
+                                    ),
+                                    labels
+                                )
+                            )
+                    else:
+                        Ok(
+                            InAllowScope({
+                                allowed = info_caps,
+                                effective = info_caps,
+                                disallowed = active.disallowed,
+                                allow_span = info.header_span,
+                                disallow_spans = active.disallow_spans
+                            })
+                        )
+                NoActiveAllow(state):
+                    disallowed_hit = intersect_capabilities(info_caps, state.disallowed)
+
+                    if validate.and(disallowed_hit != EMPTY_CAPABILITIES):
                         Err(
                             permission_error(
                                 info.span,
-                                NestedAllow(active.allow_span, active.allowed)
+                                NestedAllowDisallowed(
+                                    info_caps,
+                                    disallowed_hit,
+                                    find_disallow_span_in(
+                                        state.disallow_spans,
+                                        disallowed_hit,
+                                        info.header_span
+                                    ),
+                                    []
+                                ),
+                                labels
                             )
                         )
                     else:
-                        Ok(outer)
-                NoActiveScope:
-                    Ok(
-                        InAllowScope({
-                            allowed = info.permission_set,
-                            effective = info.permission_set,
-                            disallowed = EMPTY_PERMISSIONS,
-                            allow_span = info.header_span,
-                            disallow_spans = []
-                        })
-                    )
+                        Ok(
+                            InAllowScope({
+                                allowed = info_caps,
+                                effective = info_caps,
+                                disallowed = state.disallowed,
+                                allow_span = info.header_span,
+                                disallow_spans = state.disallow_spans
+                            })
+                        )
         DisallowScope:
             match outer:
-                NoActiveScope:
-                    if validate:
-                        Err(permission_error(info.span, DisallowOutsideAllow))
-                    else:
-                        Ok(NoActiveScope)
+                NoActiveAllow(state):
+                    Ok(
+                        NoActiveAllow({
+                            disallowed = union_capabilities(state.disallowed, info_caps),
+                            disallow_spans = state.disallow_spans.append({
+                                permissions = info_caps,
+                                span = info.header_span
+                            })
+                        })
+                    )
                 InAllowScope(active):
-                    var missing: Option[CheckError] = None
-
-                    if validate:
-                        for item in info.permissions:
-                            if (
-                                active.effective
-                                    .has_permission(item.permission)
-                                    .not()
-                            ):
-                                missing = Some(
-                                    permission_error(
-                                        item.span,
-                                        DisallowInactivePermission(
-                                            item.permission,
-                                            active.allow_span,
-                                            active.allowed
-                                        )
-                                    )
-                                )
-
-                                break
-
-                    match missing:
-                        Some(error):
-                            Err(error)
-                        None:
-                            Ok(
-                                InAllowScope(
-                                    { active |
-                                        effective = subtract_permissions(
-                                            active.effective,
-                                            info.permission_set
-                                        ),
-                                        disallowed = union_permissions(
-                                            active.disallowed,
-                                            info.permission_set
-                                        ),
-                                        disallow_spans = active.disallow_spans.append({
-                                            permissions = info.permission_set,
-                                            span = info.header_span
-                                        })
-                                    }
-                                )
-                            )
+                    Ok(
+                        InAllowScope({
+                            allowed = active.allowed,
+                            effective = subtract_capabilities(active.effective, info_caps),
+                            disallowed = union_capabilities(active.disallowed, info_caps),
+                            allow_span = active.allow_span,
+                            disallow_spans = active.disallow_spans.append({
+                                permissions = info_caps,
+                                span = info.header_span
+                            })
+                        })
+                    )
 
 
 private record StructureContext {
     module_role: ModuleKind,
     is_synthesized_harness: Bool,
     manifest_policy: Option[ManifestPolicy],
+    catalog: GatewayCatalog,
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
     lambdas: List[CheckedLambda]
 }
 
@@ -295,7 +365,7 @@ private pure func validate_scope_placement(
                 else:
                     MockInLibraryModule
 
-        Err(permission_error(span, rejection))
+        Err(permission_error(span, rejection, context.catalog.labels))
     else:
         match pure_ctx:
             Some(found_pure):
@@ -303,7 +373,7 @@ private pure func validate_scope_placement(
                     Some(kind): PermissionInPureBody(kind, found_pure)
                     None: MockInPureBody(found_pure)
 
-                Err(permission_error(span, rejection))
+                Err(permission_error(span, rejection, context.catalog.labels))
             None:
                 Ok(void)
 
@@ -315,27 +385,30 @@ private pure func validate_permission_scope(
     pure_ctx: Option[PureScopeContext]
 ) -> Result[ActiveScope, CheckError]:
     _ ?= validate_scope_placement(info.span, Some(info.kind), context, pure_ctx)
+    info_caps ?= scope_capabilities(context.catalog, context.functions, context.traits, info, True)
 
     match (info.kind, context.is_synthesized_harness, context.manifest_policy):
         (AllowScope, False, Some(policy)):
-            excess = subtract_permissions(info.permission_set, policy.restrict_to)
+            ceiling = context.catalog.target_ceiling.get_or(EMPTY_CAPABILITIES)
+            excess = subtract_capabilities(info_caps, ceiling)
 
-            if excess != EMPTY_PERMISSIONS:
+            if excess != EMPTY_CAPABILITIES:
                 Err(
                     permission_error(
                         info.span,
                         AllowExceedsRestrictTo(
                             excess,
                             policy.target_name,
-                            policy.restrict_to,
+                            ceiling,
                             policy.target_span
-                        )
+                        ),
+                        context.catalog.labels
                     )
                 )
             else:
-                enter_scope_nesting(info, outer, True)
+                enter_scope_nesting(info, info_caps, outer, context.catalog.labels, True)
         _:
-            enter_scope_nesting(info, outer, True)
+            enter_scope_nesting(info, info_caps, outer, context.catalog.labels, True)
 
 
 private pure func check_body_structure(
@@ -348,7 +421,7 @@ private pure func check_body_structure(
 
     stack = match body:
         CheckedValueBody(exit):
-            stack.push_exit(exit, NoActiveScope, initial_pure)
+            stack.push_exit(exit, UNSCOPED_ACTIVE, initial_pure)
         CheckedMatchBody(matched):
             var with_arms = stack
             var arm_index = matched.arms.length()
@@ -359,14 +432,14 @@ private pure func check_body_structure(
                 match matched.arms.get(arm_index):
                     Some(arm):
                         with_arms = with_arms
-                            .push_exit(arm.body, NoActiveScope, initial_pure)
-                            .push_stmts_rev(arm.statements, NoActiveScope, initial_pure)
+                            .push_exit(arm.body, UNSCOPED_ACTIVE, initial_pure)
+                            .push_stmts_rev(arm.statements, UNSCOPED_ACTIVE, initial_pure)
                     None:
                         break
 
-            with_arms.push_work(WorkExpr(matched.scrutinee, NoActiveScope, initial_pure))
+            with_arms.push_work(WorkExpr(matched.scrutinee, UNSCOPED_ACTIVE, initial_pure))
 
-    stack = stack.push_stmts_rev(statements, NoActiveScope, initial_pure)
+    stack = stack.push_stmts_rev(statements, UNSCOPED_ACTIVE, initial_pure)
     var failure: Option[CheckError] = None
 
     while stack.depth > 0:
@@ -507,12 +580,17 @@ private pure func check_scoped_owner(
     is_synthesized_harness: Bool,
     pure_ctx: Option[PureScopeContext],
     parsed: ParsedContents,
-    bodies: CheckedBodies
+    traits: AcceptedTraits,
+    bodies: CheckedBodies,
+    catalog: GatewayCatalog
 ) -> Option[CheckError]:
     ctx: StructureContext = {
         module_role = module_role,
         is_synthesized_harness = is_synthesized_harness,
         manifest_policy = parsed.manifest_policy,
+        catalog = catalog,
+        functions = bodies.functions,
+        traits = traits,
         lambdas = bodies.lambdas
     }
 
@@ -523,7 +601,9 @@ private pure func check_scoped_owner(
 
 pure func verify_scope_structure(
     parsed: ParsedContents,
+    traits: AcceptedTraits,
     bodies: CheckedBodies,
+    catalog: GatewayCatalog,
     synthesized_entry: Option[FunctionId]
 ) -> Result[Void, CheckError]:
     var failure: Option[CheckError] = None
@@ -546,7 +626,9 @@ pure func verify_scope_structure(
                             synthesized_entry == Some(function.id),
                             pure_ctx,
                             parsed,
-                            bodies
+                            traits,
+                            bodies,
+                            catalog
                         )
 
                         if failure.is_some():
@@ -582,7 +664,9 @@ pure func verify_scope_structure(
                                 is_synthesized,
                                 pure_ctx,
                                 parsed,
-                                bodies
+                                traits,
+                                bodies,
+                                catalog
                             )
 
                             if failure.is_some():

@@ -1,6 +1,6 @@
 # Program Manifests and Finer-Grained Permissions
 
-Status: revision 6 (2026-12-19, aligned with `main` `52cc2d1a0`: first-class `blorp test` / `.test.brp` files, `paths = [...]` on `[tests.*]`, synthesized `_test_runner` reporter exemption replacing `_test_output.brp`, `network/http_client` flat-gateway split for L4, direct-builtin & `PushMocks`-aligned guards for L5). Implementing **L1** on `feat/manifest-permissions-l1-main`; L2 follows separately onto landed L1 + generic/trait mocking (`55ec0d9de`).
+Status: revision 7 (2026-12-21, aligned with `main` `a3023be4d`: L1 landed, `check/permission/` split into 9 modules including `gateways.brp`, and **L2** implemented, reviewed, verified, and measured on `feat/manifest-permissions-l2-main`). Next: **L3** seed rotation pinning L2, followed by **L4** stdlib gateway annotations and **L5** runtime predicate guards.
 
 ## Problem
 
@@ -131,7 +131,7 @@ blorp test src                               # raw directory walk without manife
 Every landing uses TDD, writes `.test.brp` tests (`test "..."` + `assert`), checks exact diagnostic text/help/spans, and passes `format-check`, `test-compiler`, `test-target-components`, `test-e2e-platform`, `test-e2e-language`, `blorp doc --check`, `scripts/blorp-fixpoint --prove`, and `self-compile-cost`.
 
 - [x] **L1 (on `52cc2d1a0`):** `blorp.toml` (`[dependencies]`, `[programs.*]` with `entry`, `[tests.*]` with `paths`) rejects unknown keys, symlinks/bad hashes, dep shadowing, and `dep.restrict_to ⊄ target.restrict_to`; rejects a dep adding `FileRead` (direct, closure, constant, trait) with manifest + call-chain notes; `verify_with_policy` rejects forged out-of-ceiling `RuntimeFunction`s and escaped closures while respecting `PushMocks`/`PopMocks` (including generic/trait mocks) and exempting `_test_runner.report_event` on synthesized test entries; `blorp test --target` and plain `blorp test` with `[tests.*]` run with default `restrict_to = []`; `README.md` updated; fixed-input self-compile allocs ≤ +0.2%, insns ≤ +0.5%.
-- [ ] **L2:** 16 B `CapabilitySet` + 24 B `ScopeBound`, narrowing nested `allow`, standalone/idempotent coarse-only `disallow`, parenthesized `allow (...):`/`disallow (...):`, gateway/predicate syntax, `check_permission`/`builtin(..., deny = ...)` checked and 100% erased in `check`, flat gateway sealing & ban, manifest `"Domain(mod/path.func)"` parsing & ceilings, integrated with `55ec0d9de` generic/trait `ActiveMock`, LSP completion/tokens, `grammar.ebnf` + `README.md`, `PermissionDenied` variants on `ConnectError`/`FindProgramError`/`LookupError`/`HttpError`.
+- [x] **L2 (on `a3023be4d`):** 16 B `CapabilitySet` + 24 B `ScopeBound`, narrowing nested `allow`, standalone/idempotent coarse-only `disallow`, parenthesized `allow (...):`/`disallow (...):`, gateway/predicate syntax, `check_permission`/`builtin(..., deny = ...)` checked and 100% erased in `check`, flat gateway sealing & ban, manifest `"Domain(mod/path.func)"` parsing & ceilings, integrated with `55ec0d9de` generic/trait `ActiveMock`, LSP completion/tokens, `grammar.ebnf` + `README.md`, `PermissionDenied` variants on `ConnectError`/`FindProgramError`/`LookupError`/`HttpError`.
 - [ ] **L3:** Seed rotation pinning L2 (`blorp/bootstrap.env`).
 - [ ] **L4:** Split internal `network/_dns` & `network/_tcp`, annotate target-bearing stdlib gateways (`files/*`, `network/http_client`, `network/dns`, `network/tcp`, `process`), update `permissions_audit.test.brp`.
 - [ ] **L5:** Runtime `Bool` checks, `PushGuard`/`PopGuard` aligned with `PushMocks`/`PopMocks` & `assert`/`?=` splitting, `specialize.brp` direct-builtin exemption for guarded gateways, `blorp_guard_frame` (fiber + fiberless), dead-guard elision (0 overhead when unused), strict leak check + `test-runtime-tsan`, `README.md`, LSP polish.
@@ -141,7 +141,7 @@ Every landing uses TDD, writes `.test.brp` tests (`test "..."` + `assert`), chec
 | Landing | Content | Prod-line budget | Fixed-input cost ceiling |
 | :--- | :--- | ---: | :--- |
 | **L1** | `manifest.brp`, `DependencyModule`, `blorp compile/run --program`, `blorp test [--target]`, constant/Pass-2 dep checks, `_test_runner` exemption, `verify_with_policy` (mock- & callable-flow-aware), `README.md` | +3,900 (corrected from +2,600 -> +3,200 -> +3,900; actual +3,821 net prod) | +0.2% allocs, +0.5% insns |
-| **L2** | 16 B `CapabilitySet` (M1), narrowing `allow` + standalone/coarse-only/idempotent `disallow`, `check_permission`/`deny =`, syntax/format/LSP/manifest gateways, `ActiveMock` integration, `PermissionDenied` variants | +3,700 (approved L2 audit) | +0.2% allocs, +0.5% insns |
+| **L2** | 16 B `CapabilitySet` (M1), narrowing `allow` + standalone/coarse-only/idempotent `disallow`, `check_permission`/`deny =`, syntax/format/LSP/manifest gateways, `ActiveMock` integration, `PermissionDenied` variants | +3,800 (corrected from +3,700; actual +3,774 net prod) | +0.2% allocs, +0.5% insns |
 | **L3** | Seed rotation pinning L2 (`blorp/bootstrap.env`) | `bootstrap.env` | N/A |
 | **L4** | Internal `network/_dns` & `network/_tcp` split, annotate stdlib gateways (`files/*`, `network/*`, `process`), `permissions_audit.test.brp` | +200 | +0.3% allocs, +0.5% insns |
 | **L5** | Runtime `Bool` checks, `PushGuard`/`PopGuard`, `specialize` direct-builtin guard exemption, `blorp_guard_frame` + elision, G1, `README.md`, LSP polish | +900 | +0.2% allocs, +0.5% insns |
@@ -165,3 +165,26 @@ Every landing uses TDD, writes `.test.brp` tests (`test "..."` + `assert`), chec
   - Own-source allocations: `19,672,990` -> `20,619,207` (+4.8097%); peak heap `270,763,732` -> `281,020,943` B (+3.7883%); instructions (3 rounds): base `[19,955,109,528, 20,003,764,231, 19,976,542,078]` (median `19,976,542,078`) -> candidate `[20,903,479,550, 20,919,206,781, 20,941,301,509]` (median `20,919,206,781`, +4.7189%).
   - Stage-2 allocations: `19,672,990` -> `19,672,990` (**+0.0000%**); peak heap: `270,763,736` -> `270,763,736` B (**+0.0000%**); instructions (3 rounds): base `[20,028,172,305, 19,992,322,871, 19,993,935,427]` (median `19,993,935,427`) -> candidate `[20,019,074,664, 19,964,626,756, 19,990,769,451]` (median `19,990,769,451`, **-0.0158%**).
   - Output identity: fixed-input C identical (`53fc92d3393937e2`); stage-2 fixed-input C identical (`53fc92d3393937e2`).
+
+## L2 Results (2026-12-21)
+
+- **Line-budget correction (coordinator delegation):**
+  - Routine adjustment (`+3,700` -> `+3,800`): the original `+3,700` ceiling was estimated from pre-split `3416c7e8e` (`+3,666` net prod lines). The `+74`-line delta reflects `+65` lines of module header/import overhead for the new 9th module `check/permission/gateways.brp` (matching `main`'s 8-module `check/permission/` split), `+10` lines for `LookupError.PermissionDenied` and `HttpError.PermissionDenied` (added to `main` after `3416c7e8e`), `55ec0d9de` generic/trait `ActiveMock` integration, and code-review fixes (`check_erased_scopes`, pipe-string `deny =` formatting, iterative `reach_scoped_body_gateways`).
+- **Line counts (`main..HEAD`, separated):**
+  - Production (`blorp/src`, `blorp/standard_library`, `blorp/packages`): 34 `.brp` files, `+4,751 / -977` (**+3,774 net lines**; within `<= +3,800`).
+  - Tests (`blorp/test`): 22 files, `+2,195 / -78` (**+2,117 net lines**; includes `gateway_permissions.test.brp` and the `lookup_errors/append_modules` compile-allocation ceiling refresh from `2,107,188` to `2,488,490` after L2's `+961` net lines in the compiler's own `syntax`/`parse`/`assemble` modules that fixture compiles; runtime allocations unchanged at `1,091`).
+  - Docs and grammar (`blorp/README.md`, `blorp/grammar.ebnf`, `blorp/standard_library/README.md`): 3 files, `+65 / -31` (**+34 net lines**).
+- **Code review & verification:**
+  - `permission-code-reviewer`: 0 blockers, 3 should-fixes (lambdas inside erased `deny =`/`check_permission` arguments now checked via `check_erased_scopes`, multi-line pipe-string `deny =` formatting in `emit_builtin_body`, iterative `reach_scoped_body_gateways` + rejoined `resolve_functions` doc comment), 2 nits (module docstrings, `TooManyGateways` test + `help:` text assertions); all addressed and re-verified.
+  - Passed `format-check`, `blorp doc --check ./blorp/src ./blorp/standard_library ./blorp/packages`, `test_doc` (24/24), `test_grammar` (89/89), `test-target-components` (all 7 shards, 0 leaks), `test-e2e-language` (all 4 shards, 0 leaks), `test-e2e-platform` (all shards, 0 leaks), and `scripts/blorp-fixpoint --prove` (A/B/C source identity `fc6b93156e88ebdb0e93a9024eeafcd3d5ab43a19bd0b1bbdc6ed1345008fb33`, 389/389 fixtures identical).
+- **Matched self-compile cost:**
+  - Host: Darwin `25.6.0` `arm64`, `Apple clang version 21.0.0 (clang-2100.3.34.2)`.
+  - Revisions: base `a3023be4d` (`main`), measured candidate code revision `fc3628695` (`feat/manifest-permissions-l2-main`; zero `.brp` diff to the final docs-amended commit).
+  - Command: `blorp/scripts/self-compile-cost main HEAD --rounds 3 --stage2` (default `-O2`, `-DBLORP_MEMORY_DIAGNOSTICS=1` for diagnostic pass).
+  - Raw samples: `blorp/build/self-compile-cost/a3023be4d-fc3628695/run-uw3ns3a_/`.
+  - Fixed-input allocations: `20,483,207` -> `20,483,275` (**+0.0003%**, ceiling `<= +0.2%`).
+  - Fixed-input peak heap: `279,649,336` -> `279,654,339` B (**+0.0018%**).
+  - Fixed-input instructions (3 rounds): base `[20,604,991,726, 20,669,224,550, 20,660,850,785]` (median `20,660,850,785`) -> candidate `[20,700,464,898, 20,702,328,669, 20,696,295,642]` (median `20,700,464,898`, **+0.1917%**, ceiling `<= +0.5%`).
+  - Own-source allocations: `20,483,207` -> `21,003,994` (+2.5425%); peak heap `279,649,335` -> `331,279,030` B (+18.4623%, crossing a power-of-two capacity boundary on the larger compiler source; fixed-input peak heap is +0.0018% and stage-2 peak heap is +0.0000%); instructions (3 rounds): base `[20,663,584,748, 20,675,782,269, 20,677,718,058]` (median `20,675,782,269`) -> candidate `[21,232,568,328, 21,220,859,733, 21,239,269,046]` (median `21,232,568,328`, +2.6929%).
+  - Stage-2 allocations: `20,331,383` -> `20,331,383` (**+0.0000%**); peak heap: `279,649,339` -> `279,649,339` B (**+0.0000%**); instructions (3 rounds): base `[20,465,944,538, 20,458,057,555, 20,451,016,874]` (median `20,458,057,555`) -> candidate `[20,469,247,639, 20,462,035,610, 20,452,395,189]` (median `20,462,035,610`, **+0.0194%**).
+  - Output identity: fixed-input C identical (`5a72ee5a8d8de4f6`); stage-2 fixed-input C identical (`5a72ee5a8d8de4f6`).

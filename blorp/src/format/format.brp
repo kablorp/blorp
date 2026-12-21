@@ -16,11 +16,13 @@ import:
         ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
         ParsedBuiltin,
         ParsedBuiltinAuthority(
-            DeclaredPermissions,
             DeclaredLentResource,
+            DeclaredPermissionGateway,
+            DeclaredPermissions,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
+        builtin_authority_permissions,
         ParsedBuiltinTypeDeclaration,
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
         ParsedConstant,
@@ -77,7 +79,7 @@ import:
         emit_match,
         emit_statement,
         emit_value,
-        LineContext(StatementLine),
+        LineContext(InBrackets, StatementLine),
         starts_with_pipe,
         with_spaced_item
     ./printer:
@@ -93,12 +95,14 @@ import:
         closer_after,
         display_width,
         finished,
+        fits,
         flush,
         flush_block_end,
         flush_top_level,
         has_comment,
         new_printer,
         newline,
+        newline_without_blank,
         next_code_start,
         open_block,
         refusing_comments,
@@ -339,14 +343,81 @@ private pure func builtin_text(source: SourceView, parsed: ParsedBuiltin) -> Str
     match parsed.authority:
         None:
             "builtin(${label})"
-        Some(DeclaredPermissions(permissions, _)):
-            "builtin(${label}, ${permissions.permission_list_text()})"
-        Some(DeclaredLentResource(_)):
-            "builtin(${label}, resource)"
-        Some(DeclaredRuntimeFault(_)):
-            "builtin(${label}, fault)"
-        Some(DeclaredRuntimeScheduler(_)):
-            "builtin(${label}, scheduler)"
+        Some(authority):
+            match authority:
+                DeclaredPermissions(_, _) | DeclaredPermissionGateway(_):
+                    permissions = authority
+                        .builtin_authority_permissions()
+                        .get_or([])
+
+                    "builtin(${label}, ${permissions.permission_list_text()})"
+                DeclaredLentResource(_):
+                    "builtin(${label}, resource)"
+                DeclaredRuntimeFault(_):
+                    "builtin(${label}, fault)"
+                DeclaredRuntimeScheduler(_):
+                    "builtin(${label}, scheduler)"
+
+
+private pure func emit_builtin_body(
+    printer: Printer,
+    parsed: ParsedBuiltin,
+    indent: Int
+) -> Printer:
+    source = printer.source
+    base = source.builtin_text(parsed)
+
+    match parsed.authority:
+        Some(DeclaredPermissionGateway(gateway)):
+            deny_expr = gateway.deny
+
+            checked = printer
+                .refusing_comments(HeaderConstruct, parsed.span.start, deny_expr.span.start)
+                .refusing_comments(HeaderConstruct, deny_expr.span.end, parsed.span.end)
+
+            head = base
+                .byte_slice(0, base.byte_length() - 1)
+                .get_or(base)
+
+            flat_line: Option[String] = match source.value_text(deny_expr, WholeValue):
+                Some(flat_deny):
+                    if source.has_comment(parsed.span.start, parsed.span.end):
+                        None
+                    else:
+                        candidate = "${head}, deny = ${flat_deny})"
+
+                        if checked.fits(candidate, 0):
+                            Some(candidate)
+                        else:
+                            None
+                None:
+                    None
+
+            match flat_line:
+                Some(line):
+                    checked.text(line)
+                None:
+                    head_printer = checked
+                        .text("${head},")
+                        .newline_without_blank(indent + 1)
+                        .text("deny =")
+
+                    with_deny = if source.starts_with_pipe(deny_expr, WholeValue):
+                        head_printer
+                            .newline_without_blank(indent + 2)
+                            .emit_value(deny_expr, WholeValue, InBrackets, indent + 2, 0)
+                    else:
+                        head_printer
+                            .text(" ")
+                            .emit_value(deny_expr, WholeValue, InBrackets, indent + 1, 0)
+
+                    with_deny
+                        .newline_without_blank(indent)
+                        .text(")")
+        _:
+            printer
+                .refusing_comments(HeaderConstruct, parsed.span.start, parsed.span.end)
+                .text(base)
 
 
 -- A function or method. `prefix` is `private ` for a private free function;
@@ -411,10 +482,7 @@ private pure func emit_function(
             progress.with_spaced_item(
                 parsed.span.start,
                 indent + 1,
-                pure func(opened: Printer) -> Printer:
-                    opened
-                        .refusing_comments(HeaderConstruct, parsed.span.start, parsed.span.end)
-                        .text(source.builtin_text(parsed))
+                pure func(opened: Printer) -> Printer: opened.emit_builtin_body(parsed, indent + 1)
             )
         ParsedValueBody(value):
             progress.with_spaced_item(

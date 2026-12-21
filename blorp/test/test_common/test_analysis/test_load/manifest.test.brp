@@ -10,6 +10,7 @@ import:
     files/write: write_text
     path: Path, join, to_path
     process: Exit(Exited), capture, command, find_program
+    ../../../../src/common/analysis/assemble: EMPTY_MANIFEST_PERMISSIONS
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(PackagesDirectory, NoPackages),
@@ -19,7 +20,6 @@ import:
     ../../../../src/common/analysis/load/manifest: directory_sha256, parse_manifest
     ../../../../src/common/cli/report: render_diagnostics
     ../../../../src/common/syntax/permissions:
-        EMPTY_PERMISSIONS,
         Permission(Console, FileRead, Network),
         has_permission
     ../../../../src/common/syntax/source: SourceInputs
@@ -118,8 +118,8 @@ pure test "valid manifest parses multi-version aliases, programs, and test paths
                 [prog]:
                     assert prog.name == "billing"
                     assert prog.entry == "src/billing/main.brp"
-                    assert prog.restrict_to.has_permission(Console)
-                    assert prog.restrict_to.has_permission(Network)
+                    assert prog.restrict_to.coarse.has_permission(Console)
+                    assert prog.restrict_to.coarse.has_permission(Network)
                     assert prog.dependencies == ["stripe_v1", "stripe_v2", "json_utils"]
                 _:
                     assert False, "expected one program"
@@ -128,7 +128,7 @@ pure test "valid manifest parses multi-version aliases, programs, and test paths
                 [t]:
                     assert t.name == "unit"
                     assert t.paths == ["tests/unit", "tests/extra.test.brp"]
-                    assert t.restrict_to == EMPTY_PERMISSIONS
+                    assert t.restrict_to == EMPTY_MANIFEST_PERMISSIONS
                     assert t.dependencies == ["json_utils"]
                 _:
                     assert False, "expected one test target"
@@ -922,3 +922,107 @@ test "resolves single and all manifest test targets in declaration order":
 
         and(written, and(and(one_ok, missing_rejected), and(all_ok, empty_ok)))
     )
+
+
+pure test "parses manifest gateway permissions, checks subsets, and rejects invalid forms":
+    valid_text =
+        |[dependencies]
+        |net_client = { path = "vendor/net", restrict_to = ["Network(network/tcp.with_connection)"] }
+        |net_both = { path = "vendor/both", restrict_to = ["Network(network/tcp.with_connection, network/tcp.with_listener)"] }
+        |
+        |[programs.narrow]
+        |entry = "src/narrow.brp"
+        |restrict_to = ["Console", "Network(network/tcp.with_connection, network/tcp.with_listener)"]
+        |dependencies = ["net_client", "net_both"]
+        |
+        |[programs.wide]
+        |entry = "src/wide.brp"
+        |restrict_to = ["Network"]
+        |dependencies = ["net_client"]
+        |
+
+    match parse_manifest(valid_text):
+        Err(diag):
+            assert False, "expected valid gateway manifest, got: ${diag.message}"
+        Ok(manifest):
+            match manifest.programs:
+                [narrow, wide]:
+                    assert narrow.restrict_to.coarse.has_permission(Console)
+
+                    assert narrow.restrict_to.coarse
+                        .has_permission(Network)
+                        .not()
+
+                    assert narrow.restrict_to.gateways.length() == 2
+                    assert wide.restrict_to.coarse.has_permission(Network)
+                    assert wide.restrict_to.gateways.is_empty()
+                _:
+                    assert False, "expected two programs"
+
+    -- Dependency gateway outside target gateway subset is rejected.
+    match render_manifest_error(
+        "[dependencies]\nnet_dep = { path = \"vendor/net\", restrict_to = [\"Network(network/tcp.with_listener)\"] }\n[programs.cli]\nentry = \"src/main.brp\"\nrestrict_to = [\"Network(network/tcp.with_connection)\"]\ndependencies = [\"net_dep\"]\n"
+    ):
+        Some(msg):
+            assert msg.contains(
+                "dependency `net_dep` requires `Network(network/tcp.with_listener)`, which exceeds `[programs.cli].restrict_to`"
+            )
+
+            assert msg.contains(
+                "dependency `net_dep` is restricted to `Network(network/tcp.with_listener)`"
+            )
+        None:
+            assert False, "expected dependency gateway ceiling error"
+
+    -- Dependency coarse domain exceeds target gateway subset.
+    match render_manifest_error(
+        "[dependencies]\nnet_dep = { path = \"vendor/net\", restrict_to = [\"Network\"] }\n[programs.cli]\nentry = \"src/main.brp\"\nrestrict_to = [\"Network(network/tcp.with_connection)\"]\ndependencies = [\"net_dep\"]\n"
+    ):
+        Some(msg):
+            assert msg.contains(
+                "dependency `net_dep` requires `Network`, which exceeds `[programs.cli].restrict_to`"
+            )
+        None:
+            assert False, "expected dependency coarse ceiling error"
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network(network/tcp.connect\"]\n"
+    ):
+        Some(msg): msg.contains("unclosed `(` in permission")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network()\"]\n"
+    ):
+        Some(msg): msg.contains("`Network()` in `restrict_to` requires at least one gateway")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network\", \"Network(network/tcp.connect)\"]\n"
+    ):
+        Some(msg): msg.contains("overlapping permission `Network` in `restrict_to`")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network(network/tcp.connect)\", \"Network\"]\n"
+    ):
+        Some(msg): msg.contains("overlapping permission `Network` in `restrict_to`")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network(network/tcp.connect)\", \"Network(network/tcp.listen)\"]\n"
+    ):
+        Some(msg): msg.contains("duplicate permission `Network` in `restrict_to`")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network(network/tcp.connect, network/tcp.connect)\"]\n"
+    ):
+        Some(msg): msg.contains("duplicate gateway `network/tcp.connect` in `restrict_to`")
+        None: False
+
+    assert match render_manifest_error(
+        "[programs.p]\nentry = \"m.brp\"\nrestrict_to = [\"Network(connect)\"]\n"
+    ):
+        Some(msg): msg.contains("invalid gateway `connect` in `restrict_to`")
+        None: False

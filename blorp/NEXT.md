@@ -746,20 +746,24 @@ done.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
-  - **Status:** revision 6 (2026-12-19, aligned with `main` `52cc2d1a0`).
+  - **Status:** revision 7 (2026-12-21, aligned with `main` `a3023be4d`).
     **L1** (`blorp.toml` manifests, SHA-256 verification, `DependencyModule`
     trust tier, `blorp compile/run --program`, `blorp test [--target]` with
     `[tests.*]` `paths = [...]`, constant and Pass-2 dependency ceiling checks,
     synthesized `_test_runner` reporter exemption, and mock-/callable-flow-aware
-    `verify_with_policy`) implemented, reviewed, and measured on
-    `feat/manifest-permissions-l1-main` (+3,821 net prod lines, +2,609 net test
-    lines; fixed-input +0.0000% allocs / +0.0142% insns, stage-2 +0.0000%
-    allocs / -0.0158% insns, identical C).
-  - **Next:** land **L1**, then re-port **L2** (`CapabilitySet`, narrowing
-    `allow`, standalone coarse-only `disallow`, flat gateways, and `ActiveMock`
-    integration), followed by **L3** seed rotation, **L4** stdlib gateway
-    annotations (with internal `network/_dns` and `network/_tcp` helpers), and
-    **L5** runtime predicate guards.
+    `verify_with_policy`) landed.
+    **L2** (16 B `CapabilitySet` + 24 B `ScopeBound`, narrowing nested `allow`,
+    standalone/idempotent coarse-only `disallow`, parenthesized headers, flat
+    `check_permission`/`builtin(..., deny = ...)` gateways erased in `check`,
+    manifest `"Domain(mod/path.func)"` ceilings, generic/trait `ActiveMock`
+    integration, formatter/LSP/docs, and `PermissionDenied` variants on
+    `ConnectError`/`FindProgramError`/`LookupError`/`HttpError`) implemented,
+    reviewed, verified, and measured on `feat/manifest-permissions-l2-main`
+    (+3,774 net prod lines, +2,117 net test lines; fixed-input +0.0003% allocs
+    / +0.1917% insns, stage-2 +0.0000% allocs / +0.0194% insns, identical C).
+  - **Next:** land **L2**, then **L3** seed rotation pinning L2, followed by
+    **L4** stdlib gateway annotations (with internal `network/_dns` and
+    `network/_tcp` helpers) and **L5** runtime predicate guards.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

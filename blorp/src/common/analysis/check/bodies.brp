@@ -6,8 +6,15 @@ import:
     bool: and, not, or
     dict: Dict methods
     list: repeat
-    ../../syntax/names: NameId
-    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission, subtract_permissions
+    ../../syntax/names: NameId, NameTable, contextual_words, name_spelling
+    ../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission,
+        PermissionSet,
+        add_permission,
+        intersect_permissions,
+        permission_from_name,
+        subtract_permissions
     ../../syntax/positions: written_text
     ../../syntax/source:
         ModuleId,
@@ -55,6 +62,9 @@ import:
         ParsedBlock,
         ParsedIf,
         ParsedPermissionBlock,
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
+        WrittenGateway,
+        permission_item_domain,
         ParsedMockBlock,
         ParsedMockTarget,
         ParsedMockTargetName(
@@ -100,11 +110,18 @@ import:
         ParsedAssert,
         Span,
         ValueExpression,
+        Visibility(Public),
         WrittenName,
         Purity(Pure, Impure)
     ../../utils/results: translated_list
     ../../utils/text: on_one_line
-    ../assemble: ParsedModuleRow, ProgramTests, written_place
+    ../assemble:
+        ManifestGatewaySpec,
+        ManifestPolicy,
+        ParsedModuleRow,
+        ProgramTests,
+        module_row_canonical_path,
+        written_place
     ../ids:
         DeclarationInventory,
         FunctionId,
@@ -224,6 +241,23 @@ import:
             UnknownValue
         ),
         value_error,
+        CheckPermissionRejection(
+            CheckPermissionInPrivateOrNested,
+            CheckPermissionInPureFunction,
+            CheckPermissionInUserModule,
+            CheckPermissionInvalidDomain,
+            CheckPermissionNeedsResultReturn,
+            CheckPermissionRequiresDiscardPropagation,
+            CheckPermissionWrongArity,
+            DuplicateCheckPermission
+        ),
+        PermissionError(
+            CheckPermissionInvalid,
+            NonFunctionGateway,
+            PermissionPredicateUnsupported,
+            UnknownGateway
+        ),
+        permission_error,
         CheckerInvariant(
             InvalidConstantDeclaration,
             InvalidFunctionContract,
@@ -423,11 +457,13 @@ import:
         MatchArmId,
         match_arm_id,
         CheckedPermissionScope,
+        DeclaredGateway,
         CheckedMockBinding,
         CheckedMockScope,
         CheckedMockStatements,
         CheckedMockTarget,
         PermissionScopeInfo,
+        ResolvedScopeGateway,
         CheckedStatement(
             DiscardExpression,
             InitializeBinding,
@@ -455,6 +491,8 @@ import:
         CarriedBindings,
         NOTHING_CARRIED,
         binding_id,
+        binding_number,
+        child_expressions,
         implementation_rows
     ./name_uses:
         NameUse,
@@ -483,7 +521,10 @@ import:
         lookup_binding,
         scoped_definition,
         CallableBinding
-    ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction
+    ./signatures:
+        AcceptedBody(BuiltinBody, MatchBody, ValueBody),
+        AcceptedFunction,
+        BuiltinGatewayContract
     ./traits: TraitAvailability
     ./well_formed: prove_well_formed
 
@@ -771,19 +812,135 @@ private pure func bare_mock(written: ValueExpression) -> Option[ParsedMockBlock]
             None
 
 
-private pure func permission_scope_info(written: ParsedPermissionBlock) -> PermissionScopeInfo:
+private pure func written_domain_set(written: ParsedPermissionBlock) -> PermissionSet:
     var set: PermissionSet = EMPTY_PERMISSIONS
 
-    for item in written.permissions:
-        set = set.add_permission(item.permission)
+    for item in written.items:
+        set = set.add_permission(item.permission_item_domain().permission)
 
-    {
-        kind = written.kind,
-        permissions = written.permissions,
-        permission_set = set,
-        header_span = { written.span | end = written.header_end },
-        span = written.span
-    }
+    set
+
+
+private pure func resolve_written_gateway(
+    domain: Permission,
+    gw: WrittenGateway,
+    context: ResolutionContext
+) -> Result[(ResolvedScopeGateway, List[NameUse]), CheckError]:
+    _: Void ?= match gw.predicate:
+        Some(_): Err(permission_error(gw.span, PermissionPredicateUnsupported, []))
+        None: Ok(void)
+
+    match gw.qualifier:
+        Some(qualifier):
+            match context.namespace.named_value(context.module, qualifier.id):
+                Some(NamedAlias(aliased)):
+                    match context.namespace.offered_value(
+                        aliased.target,
+                        gw.name.id,
+                        aliased.opens_private
+                    ):
+                        Ok(OfferedFunction(fn_id)):
+                            uses: List[NameUse] = if context.collect_uses:
+                                [
+                                    {
+                                        span = qualifier.span,
+                                        referent = ModuleReferent(aliased.target)
+                                    },
+                                    { span = gw.name.span, referent = FunctionReferent(fn_id) }
+                                ]
+                            else:
+                                []
+
+                            Ok(({ domain = domain, function = fn_id, span = gw.span }, uses))
+                        Ok(_):
+                            Err(
+                                permission_error(
+                                    gw.span,
+                                    NonFunctionGateway(Some(qualifier), gw.name),
+                                    []
+                                )
+                            )
+                        Err(_):
+                            Err(
+                                permission_error(
+                                    gw.span,
+                                    UnknownGateway(Some(qualifier), gw.name),
+                                    []
+                                )
+                            )
+                _:
+                    Err(permission_error(gw.span, UnknownGateway(Some(qualifier), gw.name), []))
+        None:
+            match context.namespace.named_value(context.module, gw.name.id):
+                Some(NamedFunction(fn_id, _)):
+                    uses: List[NameUse] = if context.collect_uses:
+                        [{ span = gw.name.span, referent = FunctionReferent(fn_id) }]
+                    else:
+                        []
+
+                    Ok(({ domain = domain, function = fn_id, span = gw.span }, uses))
+                Some(_):
+                    Err(permission_error(gw.span, NonFunctionGateway(None, gw.name), []))
+                None:
+                    Err(permission_error(gw.span, UnknownGateway(None, gw.name), []))
+
+
+private pure func resolve_permission_scope_info(
+    written: ParsedPermissionBlock,
+    context: ResolutionContext
+) -> Result[(PermissionScopeInfo, List[NameUse]), CheckError]:
+    var coarse: PermissionSet = EMPTY_PERMISSIONS
+    var gateways: List[ResolvedScopeGateway] = []
+    var uses: List[NameUse] = []
+    var failure: Option[CheckError] = None
+
+    for item in written.items:
+        match item:
+            CoarsePermissionItem(domain):
+                coarse = coarse.add_permission(domain.permission)
+
+                if context.collect_uses:
+                    uses = uses.append({
+                        span = domain.span,
+                        referent = PermissionReferent(domain.permission)
+                    })
+            GatewayPermissionItem(domain, written_gws, _):
+                if context.collect_uses:
+                    uses = uses.append({
+                        span = domain.span,
+                        referent = PermissionReferent(domain.permission)
+                    })
+
+                for gw in written_gws:
+                    match resolve_written_gateway(domain.permission, gw, context):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok((resolved_gw, gw_uses)):
+                            gateways = gateways.append(resolved_gw)
+
+                            if context.collect_uses:
+                                uses = uses.concat(gw_uses)
+
+                if failure.is_some():
+                    break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok(
+                (
+                    {
+                        kind = written.kind,
+                        coarse_domains = coarse,
+                        gateways = gateways,
+                        header_span = { written.span | end = written.header_end },
+                        span = written.span
+                    },
+                    uses
+                )
+            )
 
 
 private pure func check_permission_owner(
@@ -795,25 +952,6 @@ private pure func check_permission_owner(
         _: Ok(void)
 
 
-private pure func append_permission_uses(
-    uses: List[NameUse],
-    written: ParsedPermissionBlock,
-    collect_uses: Bool
-) -> List[NameUse]:
-    if collect_uses:
-        var extended = uses
-
-        for item in written.permissions:
-            extended = extended.append({
-                span = item.span,
-                referent = PermissionReferent(item.permission)
-            })
-
-        extended
-    else:
-        uses
-
-
 private pure func with_completion_permission(
     context: ResolutionContext,
     written: ParsedPermissionBlock
@@ -822,13 +960,15 @@ private pure func with_completion_permission(
         NotCompletionProbe:
             context
         _:
-            info = written.permission_scope_info()
+            domains = written.written_domain_set()
 
             next: CompletionPermissionScope = match (written.kind, context.completion_scope):
                 (AllowScope, UnscopedCompletionScope(_)):
-                    AllowCompletionScope(info.permission_set)
+                    AllowCompletionScope(domains)
+                (AllowScope, AllowCompletionScope(active)):
+                    AllowCompletionScope(intersect_permissions(active, domains))
                 (DisallowScope, AllowCompletionScope(active)):
-                    AllowCompletionScope(subtract_permissions(active, info.permission_set))
+                    AllowCompletionScope(subtract_permissions(active, domains))
                 _:
                     context.completion_scope
 
@@ -845,6 +985,9 @@ private pure func resolve_permission_value(
         ConditionValue(_): Err(unsupported_form(written.span, PermissionInExpression))
         _: written.check_permission_owner(context)
 
+    resolved_scope ?= written.resolve_permission_scope_info(context)
+    (info, header_uses) = resolved_scope
+
     branch ?= written.body.resolve_block_branch(
         block.enter_inner_block(),
         expectation,
@@ -853,8 +996,6 @@ private pure func resolve_permission_value(
         written.span,
         context.with_completion_permission(written)
     )
-
-    info = written.permission_scope_info()
 
     Ok({
         value = {
@@ -869,7 +1010,7 @@ private pure func resolve_permission_value(
         lambdas = branch.block.lambdas,
         bindings = branch.block.bindings,
         reassigned = block.reassigned.concat(branch.block.reassigned),
-        uses = branch.block.uses.append_permission_uses(written, context.collect_uses),
+        uses = branch.block.uses.concat(header_uses),
         scopes = merge_scopes(branch.block.scopes, PERMISSION_ONLY_SCOPE)
     })
 
@@ -2914,6 +3055,8 @@ private pure func resolve_permission_statement(
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     _: Void ?= written.check_permission_owner(context)
+    resolved_scope ?= written.resolve_permission_scope_info(context)
+    (info, header_uses) = resolved_scope
 
     inner ?= written.body.resolve_statement_block(
         block.enter_inner_block(),
@@ -2925,14 +3068,11 @@ private pure func resolve_permission_statement(
             lambdas = inner.lambdas,
             bindings = inner.bindings,
             statements = block.statements.append(
-                ScopedStatements({
-                    info = written.permission_scope_info(),
-                    statements = inner.statements
-                })
+                ScopedStatements({ info = info, statements = inner.statements })
             ),
             reassigned = block.reassigned.concat(inner.reassigned),
             uses = block.uses
-                .append_permission_uses(written, context.collect_uses)
+                .concat(header_uses)
                 .concat(inner.uses),
             scopes = merge_scopes(block.scopes, merge_scopes(inner.scopes, PERMISSION_ONLY_SCOPE))
         }
@@ -4894,12 +5034,18 @@ private pure func resolve_assignment(
                 Err(error): Err(error)
 
 
+private record CheckedFunctionOutput {
+    body: ResolvedBody,
+    declared_gateway: Option[DeclaredGateway]
+}
+
+
 private pure func resolve_body(
     accepted: AcceptedFunction,
     result: DesignatedResult[VariantId],
     context: ResolutionContext,
     lambdas: List[LambdaRow]
-) -> Result[ResolvedBody, CheckError]:
+) -> Result[CheckedFunctionOutput, CheckError]:
     signature = accepted.signature
 
     tail_decision: Result[Void, CheckError] = match accepted.declaration.tail_annotation:
@@ -5034,8 +5180,13 @@ private pure func finish_propagating_function(
     block: ResolvedStatements,
     result: DesignatedResult[VariantId],
     context: ResolutionContext
-) -> Result[ResolvedBody, CheckError]:
-    stream: ScopedStreamContext = { accepted = accepted, result = result, context = context }
+) -> Result[CheckedFunctionOutput, CheckError]:
+    stream: ScopedStreamContext = {
+        accepted = accepted,
+        result = result,
+        context = context,
+        declared_gateway = None
+    }
 
     value ?= stream.resolve_scoped_stream(
         accepted.declaration.statements,
@@ -5050,12 +5201,15 @@ private pure func finish_propagating_function(
         None: Ok(void)
 
     Ok({
-        lambdas = value.lambdas,
-        bindings = value.bindings,
-        statements = value.statements,
-        body = CheckedValueBody(ReturnExpression(value.value)),
-        uses = value.uses,
-        scopes = value.scopes
+        body = {
+            lambdas = value.lambdas,
+            bindings = value.bindings,
+            statements = value.statements,
+            body = CheckedValueBody(ReturnExpression(value.value)),
+            uses = value.uses,
+            scopes = value.scopes
+        },
+        declared_gateway = value.declared_gateway
     })
 
 
@@ -5745,7 +5899,7 @@ private pure func resolve_function_prefix(
     block: ResolvedStatements,
     result: DesignatedResult[VariantId],
     context: ResolutionContext
-) -> Result[ResolvedBody, CheckError]:
+) -> Result[CheckedFunctionOutput, CheckError]:
     match accepted.declaration.statements.get(position):
         None:
             match accepted.body:
@@ -5765,16 +5919,58 @@ private pure func resolve_function_prefix(
                     Err(error): Err(error)
 
 
+-- Retain only uses that still refer to live bindings when an L2 gateway
+-- expression (`deny =`, `target`, `denial`) is type-checked and erased.
+private pure func keep_outer_uses(
+    uses: List[NameUse],
+    owner: BodyOwner,
+    existing_bindings: Int
+) -> List[NameUse]:
+    if uses.is_empty():
+        []
+    else:
+        uses.filter(pure func(use: NameUse) -> Bool:
+            match use.referent:
+                BindingReferent(binding_ref):
+                    (binding_ref.owner == owner).and(
+                        binding_ref.binding.binding_number() < existing_bindings
+                    )
+                _:
+                    True
+        )
+
+
+private pure func check_erased_scopes(
+    scopes: BodyScopes,
+    lambdas: List[LambdaRow],
+    base_lambdas: Int,
+    span: Span
+) -> Result[Void, CheckError]:
+    var total = scopes
+
+    for position in base_lambdas..lambdas.length():
+        match lambdas.get(position):
+            Some(CheckedLambdaRow(_, lam_scopes)): total = merge_scopes(total, lam_scopes)
+            Some(CollectingLambda(_)) | None: void
+
+    if total.has_permission:
+        Err(unsupported_form(span, PermissionInExpression))
+    else if total.has_mock:
+        Err(unsupported_form(span, MockInExpression))
+    else:
+        Ok(void)
+
+
 private pure func finish_body(
     accepted: AcceptedFunction,
     prefix: ResolvedStatements,
     context: ResolutionContext
-) -> Result[ResolvedBody, CheckError]:
+) -> Result[CheckedFunctionOutput, CheckError]:
     signature = accepted.signature
 
     match accepted.body:
-        BuiltinBody(operation, span):
-            Ok({
+        BuiltinBody(operation, span, gateway_opt):
+            base_body: ResolvedBody = {
                 lambdas = prefix.lambdas,
                 bindings = prefix.bindings,
                 statements = prefix.statements,
@@ -5785,19 +5981,65 @@ private pure func finish_body(
                 ),
                 uses = prefix.uses,
                 scopes = prefix.scopes
-            })
+            }
+
+            match gateway_opt:
+                None:
+                    Ok({ body = base_body, declared_gateway = None })
+                Some(contract):
+                    -- Type-check `deny = ErrExpr` against the Result error type, then
+                    -- erase it in L2 (L5 lowers it when runtime predicates land).
+                    match prefix.resolve_value(
+                        contract.deny,
+                        CheckedAgainst(
+                            contract.error_type,
+                            SourceAnnotation(signature.return_type.span)
+                        ),
+                        context
+                    ):
+                        Err(error):
+                            Err(error)
+                        Ok(denied):
+                            match check_erased_scopes(
+                                denied.scopes,
+                                denied.lambdas,
+                                prefix.lambdas.length(),
+                                contract.deny.span
+                            ):
+                                Err(error):
+                                    Err(error)
+                                Ok(_):
+                                    Ok({
+                                        body = { base_body |
+                                            uses = prefix.uses.concat(
+                                                keep_outer_uses(
+                                                    denied.uses,
+                                                    context.caller.body,
+                                                    prefix.bindings.definitions.length()
+                                                )
+                                            )
+                                        },
+                                        declared_gateway = Some({
+                                            function = accepted.id,
+                                            domain = contract.domain,
+                                            span = contract.domain_span
+                                        })
+                                    })
         ValueBody(body):
             match prefix.resolve_value(body, signature.return_type.return_expectation(), context):
                 Ok(value):
                     scopes = merge_scopes(prefix.scopes, value.scopes)
 
                     Ok({
-                        lambdas = value.lambdas,
-                        bindings = value.bindings,
-                        statements = prefix.statements,
-                        body = CheckedValueBody(ReturnExpression(value.value)),
-                        uses = prefix.uses.concat(value.uses),
-                        scopes = scopes
+                        body = {
+                            lambdas = value.lambdas,
+                            bindings = value.bindings,
+                            statements = prefix.statements,
+                            body = CheckedValueBody(ReturnExpression(value.value)),
+                            uses = prefix.uses.concat(value.uses),
+                            scopes = scopes
+                        },
+                        declared_gateway = None
                     })
                 Err(error):
                     Err(error)
@@ -5839,12 +6081,15 @@ private pure func finish_body(
                     scopes = merge_scopes(prefix.scopes, matched.scopes)
 
                     Ok({
-                        lambdas = matched.lambdas,
-                        bindings = matched.bindings,
-                        statements = prefix.statements,
-                        body = checked_body,
-                        uses = prefix.uses.concat(matched.uses),
-                        scopes = scopes
+                        body = {
+                            lambdas = matched.lambdas,
+                            bindings = matched.bindings,
+                            statements = prefix.statements,
+                            body = checked_body,
+                            uses = prefix.uses.concat(matched.uses),
+                            scopes = scopes
+                        },
+                        declared_gateway = None
                     })
                 Err(error):
                     Err(error)
@@ -5901,7 +6146,8 @@ private record ResolvedFunctionValue {
     -- Every use from the block it continues to the function's end.
     uses: List[NameUse],
     scopes: BodyScopes,
-    propagation_span: Option[Span]
+    propagation_span: Option[Span],
+    declared_gateway: Option[DeclaredGateway]
 }
 
 
@@ -5913,7 +6159,8 @@ private record ResolvedFunctionValue {
 private record ScopedStreamContext {
     accepted: AcceptedFunction,
     result: DesignatedResult[VariantId],
-    context: ResolutionContext
+    context: ResolutionContext,
+    declared_gateway: Option[DeclaredGateway]
 }
 
 
@@ -6150,17 +6397,19 @@ private pure func source_error(
 private pure func save_outer_scope(
     permission_block: ParsedPermissionBlock,
     block: ResolvedStatements,
-    collect_uses: Bool,
-    previous_completion_scope: CompletionPermissionScope
-) -> OuterScopeSave:
-    {
-        kind = PermissionFrame(permission_block.permission_scope_info()),
+    context: ResolutionContext
+) -> Result[OuterScopeSave, CheckError]:
+    resolved_scope ?= permission_block.resolve_permission_scope_info(context)
+    (info, header_uses) = resolved_scope
+
+    Ok({
+        kind = PermissionFrame(info),
         scope = block.scope,
         statements = block.statements,
-        uses = block.uses.append_permission_uses(permission_block, collect_uses),
+        uses = block.uses.concat(header_uses),
         scopes = block.scopes,
-        previous_completion_scope = previous_completion_scope
-    }
+        previous_completion_scope = context.completion_scope
+    })
 
 
 private pure func restore_stream_scope(
@@ -6179,6 +6428,8 @@ private pure func enter_permission_frame(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
+    outer ?= permission_block.save_outer_scope(block, stream.context)
+
     inner_stream: ScopedStreamContext = match stream.context.completion_scope:
         NotCompletionProbe: stream
         _: { stream | context = stream.context.with_completion_permission(permission_block) }
@@ -6187,14 +6438,7 @@ private pure func enter_permission_frame(
         permission_block.body.statements,
         0,
         permission_block.body.value,
-        frames.append({
-            outer = permission_block.save_outer_scope(
-                block,
-                stream.context.collect_uses,
-                stream.context.completion_scope
-            ),
-            kind = kind
-        }),
+        frames.append({ outer = outer, kind = kind }),
         block.enter_inner_block()
     )
 
@@ -6260,7 +6504,220 @@ private pure func continue_scoped_stream(
     stream.resolve_scoped_stream(next.statements, next.position, next.tail, frames, block)
 
 
+private pure func bare_check_permission_call(
+    written: ValueExpression,
+    scope: List[ScopedValue],
+    context: ResolutionContext
+) -> Option[(WrittenName, List[ValueExpression])]:
+    if (
+        written.applications
+            .is_empty()
+            .and(written.parentheses.is_empty())
+    ):
+        match written.base:
+            DirectApplication(fn_name, args):
+                if fn_name.id == context.names.contextual_words().check_permission_word:
+                    if (
+                        scope
+                            .lookup_binding(fn_name.id)
+                            .is_none()
+                            .and(
+                                context.namespace
+                                    .named_value(context.module, fn_name.id)
+                                    .is_none()
+                            )
+                    ):
+                        Some((fn_name, args))
+                    else:
+                        None
+                else:
+                    None
+            _:
+                None
+    else:
+        None
+
+
+private pure func check_perm_err(span: Span, reason: CheckPermissionRejection) -> CheckError:
+    permission_error(span, CheckPermissionInvalid(reason), [])
+
+
+private pure func check_permission_domain(
+    written: ValueExpression,
+    names: NameTable
+) -> Result[(Permission, Span), CheckError]:
+    found: Option[(Permission, Span)] = if (
+        written.applications
+            .is_empty()
+            .and(written.parentheses.is_empty())
+    ):
+        match written.base:
+            NameExpression(name):
+                names
+                    .name_spelling(name.id)
+                    .and_then(permission_from_name)
+                    .map(
+                        pure func(permission: Permission) -> (Permission, Span): (
+                            permission,
+                            name.span
+                        )
+                    )
+            _:
+                None
+    else:
+        None
+
+    found.to_result(check_perm_err(written.span, CheckPermissionInvalidDomain))
+
+
+private pure func resolve_check_permission_statement(
+    stream: ScopedStreamContext,
+    written: ParsedPropagation,
+    fn_name: WrittenName,
+    args: List[ValueExpression],
+    statements: List[ParsedStatement],
+    next_position: Int,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    allowed_module = match stream.context.module_role:
+        LibraryModule | PackageModule: True
+        _: False
+
+    _: Void ?= if allowed_module:
+        Ok(void)
+    else:
+        Err(check_perm_err(fn_name.span, CheckPermissionInUserModule))
+
+    is_pub_top = (stream.accepted.declaration.visibility == Public)
+        .and(frames.is_empty())
+        .and(stream.accepted.body_types.self_binding.is_none())
+        .and(
+            stream.accepted.declaration
+                .is_for_tests()
+                .not()
+        )
+
+    _: Void ?= if is_pub_top:
+        Ok(void)
+    else:
+        Err(check_perm_err(fn_name.span, CheckPermissionInPrivateOrNested))
+
+    _: Void ?= if stream.accepted.signature.purity == Impure:
+        Ok(void)
+    else:
+        Err(check_perm_err(fn_name.span, CheckPermissionInPureFunction))
+
+    is_discard = match written.binder:
+        DiscardBinder(_): written.annotation.is_none()
+        NamedBinder(_): False
+
+    _: Void ?= if is_discard:
+        Ok(void)
+    else:
+        Err(check_perm_err(written.span, CheckPermissionRequiresDiscardPropagation))
+
+    returned = stream.accepted.signature.return_type
+
+    payloads ?= returned.value_type
+        .result_payloads(stream.result)
+        .to_result(check_perm_err(fn_name.span, CheckPermissionNeedsResultReturn))
+
+    triple: (ValueExpression, ValueExpression, ValueExpression) ?= match args:
+        [a0, a1, a2]: Ok((a0, a1, a2))
+        _: Err(check_perm_err(written.value.span, CheckPermissionWrongArity))
+
+    (domain_arg, target_arg, denial_arg) = triple
+    resolved_domain ?= domain_arg.check_permission_domain(stream.context.names)
+    (domain, domain_span) = resolved_domain
+
+    _: Void ?= match stream.declared_gateway:
+        Some(_): Err(check_perm_err(fn_name.span, DuplicateCheckPermission))
+        None: Ok(void)
+
+    target_resolved ?= block.resolve_value(target_arg, UntypedValue, stream.context)
+
+    denial_resolved ?= block.resolve_value(
+        denial_arg,
+        CheckedAgainst(payloads.error, SourceAnnotation(returned.span)),
+        stream.context
+    )
+
+    _: Void ?= check_erased_scopes(
+        target_resolved.scopes,
+        target_resolved.lambdas,
+        block.lambdas.length(),
+        target_arg.span
+    )
+
+    _: Void ?= check_erased_scopes(
+        denial_resolved.scopes,
+        denial_resolved.lambdas,
+        block.lambdas.length(),
+        denial_arg.span
+    )
+
+    domain_uses: List[NameUse] = if stream.context.collect_uses:
+        [{ span = domain_span, referent = PermissionReferent(domain) }]
+    else:
+        []
+
+    outer_owner = stream.context.caller.body
+    outer_bindings = block.bindings.definitions.length()
+
+    next_block: ResolvedStatements = { block |
+        uses = block.uses
+            .concat(domain_uses)
+            .concat(keep_outer_uses(target_resolved.uses, outer_owner, outer_bindings))
+            .concat(keep_outer_uses(denial_resolved.uses, outer_owner, outer_bindings))
+    }
+
+    -- Erase `_ ?= check_permission(...)` completely in L2; L5 lowers it when runtime predicates land.
+    next_stream: ScopedStreamContext = { stream |
+        declared_gateway = Some({
+            function = stream.accepted.id,
+            domain = domain,
+            span = fn_name.span
+        })
+    }
+
+    next_stream.resolve_scoped_stream(statements, next_position, tail, frames, next_block)
+
+
 private pure func resolve_scoped_propagation(
+    stream: ScopedStreamContext,
+    written: ParsedPropagation,
+    statements: List[ParsedStatement],
+    next_position: Int,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    match written.value.bare_check_permission_call(block.scope, stream.context):
+        Some((fn_name, args)):
+            stream.resolve_check_permission_statement(
+                written,
+                fn_name,
+                args,
+                statements,
+                next_position,
+                tail,
+                frames,
+                block
+            )
+        None:
+            stream.resolve_ordinary_propagation(
+                written,
+                statements,
+                next_position,
+                tail,
+                frames,
+                block
+            )
+
+
+private pure func resolve_ordinary_propagation(
     stream: ScopedStreamContext,
     written: ParsedPropagation,
     statements: List[ParsedStatement],
@@ -6458,7 +6915,8 @@ private pure func resolve_scoped_stream(
 
 private pure func tail_function_value(
     block: ResolvedStatements,
-    resolved: ResolvedValue
+    resolved: ResolvedValue,
+    declared_gateway: Option[DeclaredGateway]
 ) -> ResolvedFunctionValue:
     scopes = merge_scopes(block.scopes, resolved.scopes)
 
@@ -6469,7 +6927,8 @@ private pure func tail_function_value(
         value = resolved.value,
         uses = block.uses.concat(resolved.uses),
         scopes = scopes,
-        propagation_span = None
+        propagation_span = None,
+        declared_gateway = declared_gateway
     }
 
 
@@ -6501,15 +6960,15 @@ private pure func finish_outer_tail(
                             else:
                                 resolved
 
-                            Ok(block.tail_function_value(spelled))
+                            Ok(block.tail_function_value(spelled, stream.declared_gateway))
                         Err(error):
                             Err(error)
         MatchBody(body):
             match block.resolve_join(body, expectation, stream.context):
-                Ok(resolved): Ok(block.tail_function_value(resolved))
+                Ok(resolved): Ok(block.tail_function_value(resolved, stream.declared_gateway))
                 Err(error): Err(error)
         -- Builtin bodies have no prefix statements and never enter a scoped stream.
-        BuiltinBody(_, span):
+        BuiltinBody(_, span, _):
             Err(checker_invariant(span, InvalidFunctionContract))
 
 
@@ -6736,7 +7195,8 @@ private pure func complete_value_scope(
                 value = scoped_expr,
                 uses = outer.uses.concat(scoped_value.uses),
                 scopes = merge_scopes(outer.scopes, inner_scopes),
-                propagation_span = None
+                propagation_span = None,
+                declared_gateway = outer_stream.declared_gateway
             })
         AfterStatementScope(_):
             Err(checker_invariant(outer_scope_span(outer.kind), InvalidInferenceWorklist))
@@ -7042,6 +7502,7 @@ private pure func finish_propagation(
         uses = pre_uses.concat(continuation.uses),
         scopes = merge_scopes(prefix_scopes, continuation.scopes),
         propagation_span = Some(written.span),
+        declared_gateway = continuation.declared_gateway,
         value = {
             form = Match({
                 scrutinee = {
@@ -7138,7 +7599,10 @@ record CheckedBodies {
     -- and mocked-declaration collection skip non-mocking programs completely.
     mock_scoped_functions: List[FunctionId],
     mock_scoped_lambdas: List[LambdaId],
-    mocked_targets: List[CheckedMockTarget]
+    mocked_targets: List[CheckedMockTarget],
+    -- Public library/package functions that declared a flat permission gateway
+    -- via `_ ?= check_permission(...)` or `builtin(..., deny = ...)`.
+    declared_gateways: List[DeclaredGateway]
 }
 
 
@@ -7449,6 +7913,152 @@ private pure func place_may_mock(
             False
 
 
+-- Appends every gateway `FunctionId` named by `allow` blocks in a body so
+-- library/package gateways referenced only in `allow` headers are still
+-- elaborated under reachability-based body checking.
+private pure func reach_scoped_body_gateways(
+    queue: List[Int],
+    statements: List[CheckedStatement],
+    body: CheckedBody
+) -> List[Int]:
+    var reached = queue
+    var stmts = statements
+    var exprs: List[CheckedExpr] = []
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            exprs = [value]
+        CheckedValueBody(RecurWith(args, _)):
+            exprs = args
+        CheckedMatchBody(matched):
+            exprs = [matched.scrutinee]
+
+            for arm in matched.arms:
+                stmts = stmts.concat(arm.statements)
+
+                exprs = match arm.body:
+                    ReturnExpression(value): exprs.append(value)
+                    RecurWith(args, _): exprs.concat(args)
+
+    var s_head = 0
+    var e_head = 0
+
+    while (s_head < stmts.length()).or(e_head < exprs.length()):
+        if s_head < stmts.length():
+            stmt = stmts.get(s_head)
+            s_head = s_head + 1
+
+            match stmt:
+                Some(ScopedStatements(scope)):
+                    for gw in scope.info.gateways:
+                        reached = reached.append(gw.function.function_number())
+
+                    stmts = stmts.concat(scope.statements)
+                Some(MockStatements(scope)):
+                    stmts = stmts
+                        .concat(scope.setup)
+                        .concat(scope.statements)
+                Some(InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value)):
+                    exprs = exprs.append(value)
+                Some(RunWhile(loop)):
+                    exprs = exprs.append(loop.condition)
+                    stmts = stmts.concat(loop.body)
+                Some(RunFor(loop)):
+                    stmts = stmts.concat(loop.body)
+                _:
+                    void
+        else:
+            expr = exprs.get(e_head)
+            e_head = e_head + 1
+
+            match expr:
+                Some(present):
+                    match present.form:
+                        PermissionScope(scope):
+                            for gw in scope.info.gateways:
+                                reached = reached.append(gw.function.function_number())
+
+                            stmts = stmts.concat(scope.statements)
+                            exprs = exprs.append(scope.value)
+                        MockScope(scope):
+                            stmts = stmts
+                                .concat(scope.setup)
+                                .concat(scope.statements)
+
+                            exprs = exprs.append(scope.value)
+                        Match(joined):
+                            exprs = exprs.append(joined.scrutinee)
+
+                            for arm in joined.arms:
+                                stmts = stmts.concat(arm.statements)
+                                exprs = exprs.append(arm.value)
+                        _:
+                            exprs = exprs.concat(present.form.child_expressions())
+                None:
+                    void
+
+    reached
+
+
+private pure func reach_manifest_gateways(
+    queue: List[Int],
+    manifest_policy: Option[ManifestPolicy],
+    modules: List[ParsedModuleRow],
+    functions: List[AcceptedFunction],
+    names: NameTable
+) -> List[Int]:
+    match manifest_policy:
+        None:
+            queue
+        Some(policy):
+            var specs: List[ManifestGatewaySpec] = policy.restrict_to.gateways
+
+            for dep in policy.dependencies:
+                if (
+                    dep.restrict_to.gateways
+                        .is_empty()
+                        .not()
+                ):
+                    specs = specs.concat(dep.restrict_to.gateways)
+
+            if specs.is_empty():
+                queue
+            else:
+                var reached = queue
+
+                for spec in specs:
+                    for row in modules:
+                        in_gateway_module = match row.role:
+                            LibraryModule | PackageModule: True
+                            _: False
+
+                        if in_gateway_module.and(
+                            row.module_row_canonical_path() == spec.module_path
+                        ):
+                            for accepted in functions:
+                                if (
+                                    (accepted.body_types.module == row.module)
+                                        .and(accepted.declaration.visibility == Public)
+                                        .and(accepted.body_types.self_binding.is_none())
+                                        .and(
+                                            accepted.declaration
+                                                .is_for_tests()
+                                                .not()
+                                        )
+                                        .and(
+                                            (
+                                                names.name_spelling(
+                                                    accepted.declaration.function_name.id
+                                                )
+                                                == Some(spec.function_name)
+                                            )
+                                        )
+                                ):
+                                    reached = reached.append(accepted.id.function_number())
+
+                reached
+
+
 -- Every user body is elaborated, and with `whole_library` every library body
 -- too. Otherwise a library body is elaborated only when a constant, a
 -- structural-equality template or an elaborated body can reach it, or a
@@ -7463,6 +8073,8 @@ private pure func place_may_mock(
 pure func resolve_functions(
     functions: List[AcceptedFunction],
     modules: List[ParsedModuleRow],
+    names: NameTable,
+    manifest_policy: Option[ManifestPolicy],
     whole_library: Bool,
     collect_uses: Bool,
     for_completion: Bool,
@@ -7532,6 +8144,8 @@ pure func resolve_functions(
     for row in inherited:
         pending = pending.append(row.default_body.function_number())
 
+    pending = pending.reach_manifest_gateways(manifest_policy, modules, functions, names)
+
     -- Only a structural-equality template has an automatic origin.
     no_origin: List[AggregateId] = []
     var lambdas: List[LambdaRow] = []
@@ -7540,6 +8154,7 @@ pure func resolve_functions(
     var permission_scoped_lambdas: List[LambdaId] = []
     var mock_scoped_functions: List[FunctionId] = []
     var mock_scoped_lambdas: List[LambdaId] = []
+    var declared_gateways: List[DeclaredGateway] = []
     var uses: List[NameUse] = []
     var initializers: List[CheckedConstant] = []
     var initializer_reach: List[BodyCalls] = []
@@ -7563,6 +8178,12 @@ pure func resolve_functions(
                 else:
                     NotCompletionProbe
 
+                const_module_role: ModuleKind = match modules.get(
+                    declaration.module.module_number()
+                ):
+                    Some(module): module.role
+                    None: UserModule
+
                 context: ResolutionContext = {
                     traits = traits,
                     caller = {
@@ -7572,6 +8193,8 @@ pure func resolve_functions(
                     },
                     root = InitializerRoot(row.id),
                     module = declaration.module,
+                    module_role = const_module_role,
+                    names = names,
                     inventory = inventory,
                     namespace = namespace,
                     receiver_scope = receiver_scope,
@@ -7675,6 +8298,8 @@ pure func resolve_functions(
                             lambda_id(lambda_position)
                         )
 
+                        pending = pending.reach_scoped_body_gateways(lambda.statements, lambda.body)
+
                     if scopes.has_mock:
                         mock_scoped_lambdas = mock_scoped_lambdas.append(lambda_id(lambda_position))
 
@@ -7741,25 +8366,24 @@ pure func resolve_functions(
                                 .not()
                         )
 
+                        fn_module_role: ModuleKind = match modules.get(
+                            accepted.body_types.module.module_number()
+                        ):
+                            Some(module): module.role
+                            None: UserModule
+
                         fn_completion_scope: CompletionPermissionScope = if for_completion.not():
                             NotCompletionProbe
                         else if accepted.signature.purity == Pure:
                             PureCompletionScope
-                        else:
-                            in_user_module: Bool = match modules.get(
-                                accepted.body_types.module.module_number()
-                            ):
-                                Some(module): module.role.is_user_code()
-                                None: False
-
+                        else if fn_module_role.is_user_code():
                             is_test: Bool = match test_bodies:
                                 Some(present): present.tests.functions.contains(id)
                                 None: False
 
-                            if in_user_module:
-                                UnscopedCompletionScope((entrypoint == Some(id)).or(is_test))
-                            else:
-                                LibraryCompletionScope
+                            UnscopedCompletionScope((entrypoint == Some(id)).or(is_test))
+                        else:
+                            LibraryCompletionScope
 
                         context: ResolutionContext = {
                             traits = traits,
@@ -7770,6 +8394,8 @@ pure func resolve_functions(
                             },
                             root = FunctionRoot(id),
                             module = accepted.body_types.module,
+                            module_role = fn_module_role,
+                            names = names,
                             inventory = inventory,
                             namespace = accepted.body_types.namespace,
                             receiver_scope = receiver_scope,
@@ -7794,7 +8420,13 @@ pure func resolve_functions(
                         signature = accepted.signature
 
                         match accepted.resolve_body(result, context, lambdas):
-                            Ok(body):
+                            Ok(checked_output):
+                                body = checked_output.body
+
+                                match checked_output.declared_gateway:
+                                    Some(gw): declared_gateways = declared_gateways.append(gw)
+                                    None: void
+
                                 -- No loan can originate without a resource declaration or a
                                 -- declared scoped input. Avoid building unused lexical facts.
                                 admitted: Result[Void, CheckError] = if has_resources.or(
@@ -7842,7 +8474,7 @@ pure func resolve_functions(
                                         }
 
                                         elaboration: FunctionElaboration = match accepted.body:
-                                            BuiltinBody(operation, _):
+                                            BuiltinBody(operation, _, _):
                                                 ElaboratedBuiltin(operation, elaborated)
                                             ValueBody(_) | MatchBody(_):
                                                 ElaboratedBody(elaborated)
@@ -7852,6 +8484,11 @@ pure func resolve_functions(
                                         if published.scopes.has_permission:
                                             permission_scoped_functions = permission_scoped_functions.append(
                                                 id
+                                            )
+
+                                            pending = pending.reach_scoped_body_gateways(
+                                                published.statements,
+                                                published.body
                                             )
 
                                         if published.scopes.has_mock:
@@ -7888,6 +8525,8 @@ pure func resolve_functions(
                         permission_scoped_lambdas = permission_scoped_lambdas.append(
                             lambda_id(lambda_position)
                         )
+
+                        pending = pending.reach_scoped_body_gateways(lambda.statements, lambda.body)
 
                     if scopes.has_mock:
                         mock_scoped_lambdas = mock_scoped_lambdas.append(lambda_id(lambda_position))
@@ -7952,7 +8591,8 @@ pure func resolve_functions(
                         permission_scoped_lambdas = permission_scoped_lambdas,
                         mock_scoped_functions = mock_scoped_functions,
                         mock_scoped_lambdas = mock_scoped_lambdas,
-                        mocked_targets = mocked_targets
+                        mocked_targets = mocked_targets,
+                        declared_gateways = declared_gateways
                     })
                 Err(error):
                     Err(error)

@@ -7,11 +7,12 @@ unions, which the operation carries by constructor identity.
 ---
 import:
     ../../syntax/names: NameTable
-    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission
+    ../../syntax/permissions: EMPTY_PERMISSIONS, Permission, PermissionSet, add_permission
     ../../syntax/source:
         FunctionLabel,
         ModuleId,
         declared_label,
+        ModuleKind(LibraryModule, PackageModule),
         is_dependency_module,
         is_library_module,
         is_package_module,
@@ -37,12 +38,16 @@ import:
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
         ParsedBody(ParsedBuiltinBody, ParsedMatchBody, ParsedValueBody),
+        ParsedBuiltin,
         ParsedBuiltinAuthority(
-            DeclaredPermissions,
             DeclaredLentResource,
+            DeclaredPermissionGateway,
+            DeclaredPermissions,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
+        ParsedPermissionGateway,
+        builtin_authority_permissions,
         ParsedFunction,
         ParsedReceiverHead,
         ParsedTypeParameter,
@@ -51,6 +56,7 @@ import:
         ParsedParameter,
         Span,
         ValueExpression,
+        Visibility(Public),
         ParsedRuntimeOperation(
             FloatEqualsBuiltin,
             FloatLessThanBuiltin,
@@ -213,7 +219,14 @@ import:
             FiberEachNative,
             AudioNative
         ),
-        builtin_error
+        builtin_error,
+        CheckPermissionRejection(
+            BuiltinDenyNeedsResultReturn,
+            BuiltinDenyRequiresPublicLibrary,
+            BuiltinDenyRequiresSinglePermission
+        ),
+        PermissionError(CheckPermissionInvalid),
+        permission_error
     ./model:
         AcceptedTrait,
         AcceptedTraitMethod,
@@ -243,10 +256,19 @@ import:
     ./resource_types: TypeRef methods, declared_resource
 
 
+-- Gateway contract carried by `builtin("label", Permission, deny = ErrExpr)`.
+record BuiltinGatewayContract {
+    domain: Permission,
+    domain_span: Span,
+    deny: ValueExpression,
+    error_type: TypeRef
+}
+
+
 -- A function body after signature checking. A builtin body has been validated
 -- against its runtime contract; source bodies are checked with the others.
 union AcceptedBody:
-    BuiltinBody(RuntimeOperation[VariantId, TypeRef], Span)
+    BuiltinBody(RuntimeOperation[VariantId, TypeRef], Span, Option[BuiltinGatewayContract])
     ValueBody(ValueExpression)
     MatchBody(ParsedMatch)
 
@@ -561,6 +583,84 @@ private pure func admit_parameter_loan(
         (Some(qualifier), _): Err(errors.resource_error(qualifier, errors.ScopedNonCallable))
 
 
+private pure func accept_builtin_gateway_body(
+    runtime: RuntimeOperation[VariantId, TypeRef],
+    parsed: ParsedBuiltin,
+    gateway: ParsedPermissionGateway,
+    signature: FunctionSignature,
+    designated: DesignatedUnions
+) -> Result[AcceptedBody, CheckError]:
+    domain_item: (Permission, Span) ?= match gateway.permissions:
+        [only]:
+            Ok((only.permission, only.span))
+        _:
+            Err(
+                permission_error(
+                    parsed.span,
+                    CheckPermissionInvalid(BuiltinDenyRequiresSinglePermission),
+                    []
+                )
+            )
+
+    error_type: TypeRef ?= match signature.return_type.value_type:
+        NominalType(UnionAggregate(owner), [_, err_type]):
+            if owner == designated.result.ok.variant_owner():
+                Ok(err_type)
+            else:
+                Err(
+                    permission_error(
+                        parsed.span,
+                        CheckPermissionInvalid(BuiltinDenyNeedsResultReturn),
+                        []
+                    )
+                )
+        _:
+            Err(
+                permission_error(
+                    parsed.span,
+                    CheckPermissionInvalid(BuiltinDenyNeedsResultReturn),
+                    []
+                )
+            )
+
+    (domain, domain_span) = domain_item
+
+    Ok(
+        BuiltinBody(
+            runtime,
+            parsed.label,
+            Some({
+                domain = domain,
+                domain_span = domain_span,
+                deny = gateway.deny,
+                error_type = error_type
+            })
+        )
+    )
+
+
+private pure func accept_builtin_body(
+    function: ParsedFunction,
+    parsed: ParsedBuiltin,
+    signature: FunctionSignature,
+    designated: DesignatedUnions
+) -> Result[AcceptedBody, CheckError]:
+    runtime ?= parsed.operation.validate_builtin_body({
+        function = function,
+        signature = signature,
+        designated = designated,
+        authority = parsed.authority,
+        body_span = parsed.span,
+        span = parsed.label
+    })
+
+    match parsed.authority:
+        Some(DeclaredPermissionGateway(gateway)):
+            accept_builtin_gateway_body(runtime, parsed, gateway, signature, designated)
+        _:
+            Ok(BuiltinBody(runtime, parsed.label, None))
+
+
 -- A builtin body is accepted once its runtime contract is validated; source
 -- bodies are checked with every other body.
 private pure func accept_body(
@@ -569,21 +669,9 @@ private pure func accept_body(
     designated: DesignatedUnions
 ) -> Result[AcceptedBody, CheckError]:
     match function.body:
-        ParsedBuiltinBody(parsed):
-            match parsed.operation.validate_builtin_body({
-                function = function,
-                signature = signature,
-                designated = designated,
-                authority = parsed.authority,
-                body_span = parsed.span,
-                span = parsed.label
-            }):
-                Ok(runtime): Ok(BuiltinBody(runtime, parsed.label))
-                Err(error): Err(error)
-        ParsedValueBody(value):
-            Ok(ValueBody(value))
-        ParsedMatchBody(matched):
-            Ok(MatchBody(matched))
+        ParsedBuiltinBody(parsed): accept_builtin_body(function, parsed, signature, designated)
+        ParsedValueBody(value): Ok(ValueBody(value))
+        ParsedMatchBody(matched): Ok(MatchBody(matched))
 
 
 private pure func runtime_type_ref(value_type: builtins.RuntimeType[VariantId, TypeRef]) -> TypeRef:
@@ -838,13 +926,17 @@ private pure func parsed_authority_matches(
     match (written, effect):
         (None, PureEffect):
             True
-        (Some(DeclaredPermissions(items, _)), ImpureEffect(Requires(expected))):
-            var declared: PermissionSet = EMPTY_PERMISSIONS
+        (Some(authority), ImpureEffect(Requires(expected))):
+            match authority.builtin_authority_permissions():
+                Some(items):
+                    var declared: PermissionSet = EMPTY_PERMISSIONS
 
-            for item in items:
-                declared = declared.add_permission(item.permission)
+                    for item in items:
+                        declared = declared.add_permission(item.permission)
 
-            declared == expected
+                    declared == expected
+                None:
+                    False
         (Some(DeclaredLentResource(_)), ImpureEffect(LentResource)):
             True
         (Some(DeclaredRuntimeFault(_)), ImpureEffect(RuntimeFault)):
@@ -1432,6 +1524,51 @@ private pure func resolve_function(
         _:
             Ok(void)
 
+    _: Void ?= match row.declaration.body:
+        ParsedBuiltinBody(declaration):
+            match declaration.authority:
+                Some(DeclaredPermissionGateway(gateway)):
+                    is_pub_lib_free: Bool = match (
+                        parsed.modules.get(row.declaration.module.module_number()),
+                        row.declaration.visibility,
+                        row.role
+                    ):
+                        (Some(module), Public, FreeFunctionBody):
+                            (module.role == LibraryModule)
+                                .or(module.role == PackageModule)
+                                .and(
+                                    row.declaration
+                                        .is_for_tests()
+                                        .not()
+                                )
+                        _:
+                            False
+
+                    if is_pub_lib_free.not():
+                        Err(
+                            permission_error(
+                                declaration.span,
+                                CheckPermissionInvalid(BuiltinDenyRequiresPublicLibrary),
+                                []
+                            )
+                        )
+                    else:
+                        match gateway.permissions:
+                            [_]:
+                                Ok(void)
+                            _:
+                                Err(
+                                    permission_error(
+                                        declaration.span,
+                                        CheckPermissionInvalid(BuiltinDenyRequiresSinglePermission),
+                                        []
+                                    )
+                                )
+                _:
+                    Ok(void)
+        _:
+            Ok(void)
+
     match row.role:
         FreeFunctionBody:
             row.resolve_free_function(label, is_entry, scope, designated)
@@ -1480,7 +1617,7 @@ pure func is_debug_log_function(id: FunctionId, signatures: List[AcceptedFunctio
     match signatures.get(id.function_number()):
         Some(accepted):
             match accepted.body:
-                BuiltinBody(builtins.DebugLog(_), _): True
+                BuiltinBody(builtins.DebugLog(_), _, _): True
                 _: False
         None:
             False

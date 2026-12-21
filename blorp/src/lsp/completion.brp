@@ -74,7 +74,7 @@ import:
         ),
         LexedProgram,
         Span,
-        Spacing(Adjacent),
+        Spacing(Adjacent, Spaced),
         Symbol(
             Colon,
             Comma,
@@ -419,8 +419,10 @@ private pure func keyword_allowed_at(word: String, facts: Option[NamesAtHole]) -
         Some(found):
             match (word, found.permission_scope):
                 ("allow", UnscopedCompletionScope(_)): True
+                ("allow", AllowCompletionScope(active)): active != EMPTY_PERMISSIONS
                 ("allow", _): False
-                ("disallow", AllowCompletionScope(active)): active != EMPTY_PERMISSIONS
+                ("disallow", UnscopedCompletionScope(_)): True
+                ("disallow", AllowCompletionScope(_)): True
                 ("disallow", _): False
                 ("mock", UnscopedCompletionScope(_) | AllowCompletionScope(_)): found.may_mock
                 ("mock", _): False
@@ -790,21 +792,31 @@ private pure func token_permission_set(
     end: Int
 ) -> PermissionSet:
     var set = EMPTY_PERMISSIONS
+    var depth = 0
 
     for position in start..end:
         match tokens.get(position):
             Some(token):
                 match token.kind:
+                    SymbolToken(LeftParen):
+                        depth = depth + 1
+                    SymbolToken(RightParen):
+                        if depth == 0:
+                            break
+                        else:
+                            depth = depth - 1
                     IdentifierToken(_, _):
-                        match text.byte_slice(token.span.start, token.span.end):
-                            Some(spelling):
-                                match permission_from_name(spelling):
-                                    Some(permission): set = set.add_permission(permission)
-                                    None: void
-                            None:
-                                void
+                        if depth == 0:
+                            match text.byte_slice(token.span.start, token.span.end):
+                                Some(spelling):
+                                    match permission_from_name(spelling):
+                                        Some(permission): set = set.add_permission(permission)
+                                        None: void
+                                None:
+                                    void
                     SymbolToken(Colon | Newline | Indent | Dedent):
-                        break
+                        if depth == 0:
+                            break
                     _:
                         void
             None:
@@ -813,8 +825,11 @@ private pure func token_permission_set(
     set
 
 
--- If `tokens[index]` lies on an `allow`/`disallow` header line, returns either
--- `PermissionSite` (after the keyword or a comma before `:`) or `NoCompletion`.
+-- If `tokens[index]` lies at the top level of an `allow`/`disallow` header
+-- (single-line or parenthesized multi-line `allow (...):`), returns either
+-- `PermissionSite` (after the keyword, outer `(`, or a comma before `:`) or
+-- `NoCompletion`. Inside a domain's gateway list `Network(...)` or predicate,
+-- returns `None` so normal value/member completion runs.
 private pure func permission_header_site(
     tokens: List[Token],
     text: String,
@@ -824,19 +839,43 @@ private pure func permission_header_site(
 ) -> Option[CompletionSite]:
     var position = index
     var saw_colon: Bool = False
+    var paren_depth = 0
     var header_start: Option[Int] = None
+    var header_parenthesized: Bool = False
 
     while position >= 0:
         match tokens.get(position):
             Some(token):
                 match token.kind:
+                    SymbolToken(RightParen):
+                        paren_depth = paren_depth + 1
+                    SymbolToken(LeftParen):
+                        if paren_depth > 0:
+                            paren_depth = paren_depth - 1
+                        else:
+                            is_outer_header = match (token.spacing, tokens.get(position - 1)):
+                                (Spaced, Some(prev)):
+                                    match prev.kind:
+                                        KeywordToken(AllowKeyword | DisallowKeyword): True
+                                        _: False
+                                _:
+                                    False
+
+                            if is_outer_header:
+                                header_start = Some(position - 1)
+                                header_parenthesized = True
+
+                            break
                     KeywordToken(AllowKeyword | DisallowKeyword):
-                        header_start = Some(position)
-                        break
+                        if paren_depth == 0:
+                            header_start = Some(position)
+                            break
                     SymbolToken(Colon):
-                        saw_colon = True
+                        if paren_depth == 0:
+                            saw_colon = True
                     SymbolToken(Newline | Indent | Dedent):
-                        break
+                        if paren_depth == 0:
+                            break
                     _:
                         void
             None:
@@ -852,6 +891,7 @@ private pure func permission_header_site(
                 Some(previous):
                     match previous.kind:
                         KeywordToken(AllowKeyword | DisallowKeyword) | SymbolToken(Comma): True
+                        SymbolToken(LeftParen): header_parenthesized.and(index == start + 1)
                         _: False
                 None:
                     False
@@ -859,8 +899,13 @@ private pure func permission_header_site(
             if or(saw_colon, not(expects_permission)):
                 Some(NoCompletion)
             else:
+                list_start = if header_parenthesized:
+                    start + 2
+                else:
+                    start + 1
+
                 already = union_permissions(
-                    tokens.token_permission_set(text, start + 1, index),
+                    tokens.token_permission_set(text, list_start, index),
                     tokens.token_permission_set(text, after, tokens.length())
                 )
 

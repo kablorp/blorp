@@ -8,13 +8,14 @@ import:
     bool: or
     list: repeat
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
         Permission(Clock),
-        PermissionSet,
-        intersect_permissions,
-        single_permission,
-        subtract_permissions,
-        union_permissions
+        intersect_capabilities,
+        residual_set_capabilities,
+        single_residual_capability,
+        subtract_capabilities,
+        union_capabilities
     ../../../syntax/syntax: PermissionScopeKind(AllowScope), Purity(Pure), Span
     ../../ids: FunctionId, VariantId, constant_number, function_number
     ../../namespace/builtins:
@@ -51,8 +52,8 @@ import:
             PermissionDisallowed
         ),
         PermissionNote(DisallowedHereNote),
-        checker_invariant,
-        permission_error
+        ScopeBound(DisallowedOnly, ScopedTo, Unscoped),
+        checker_invariant
     ../model:
         BindingDefinition,
         BindingId,
@@ -144,6 +145,7 @@ import:
         instantiate_trait_calls,
         make_deferred_trait_call,
         translate_lambda_trait_refs
+    ./gateways: scope_capabilities, seal_gateway_state
     ./mocks:
         enter_mock_env,
         is_concrete_mocked_number,
@@ -158,8 +160,9 @@ import:
         EMPTY_INSTANTIATED_TRAITS,
         EMPTY_PAIR,
         EMPTY_VALUE,
+        UNSCOPED_ACTIVE,
         ActiveAllow,
-        ActiveScope(InAllowScope, NoActiveScope),
+        ActiveScope(InAllowScope, NoActiveAllow),
         BodyContext,
         BodyState,
         CaptureReads(CapturePositions, CapturedValues),
@@ -173,7 +176,6 @@ import:
         PermissionPair,
         ProgramEnv,
         RunOutcome(RunError, RunUnchanged, RunUpdated, RunWithActivations),
-        ScopeBound(ScopedTo, Unscoped),
         TranslatedArgBundle,
         ValuePermissions,
         append_unique,
@@ -190,27 +192,55 @@ import:
         merge_trait_calls,
         mixed_record_notes,
         pair_total,
+        perm_error,
         runtime_op_as_parsed,
         same_state_as_summary,
         scope_bound_of,
+        scope_is_ambient,
         seed_builtin_permissions,
         shift_nested,
         trait_method_is_impure,
         union_expr,
         union_pair,
-        union_value
-    ./structure: enter_scope_nesting
+        union_value,
+        violated_in_bound
+    ./structure: enter_scope_nesting, find_disallow_span_in
     ./trace: materialize_deferred_failure, trace_function_notes_with_args
 
 
-private pure func find_disallow_span(active: ActiveAllow, missing: PermissionSet) -> Span:
-    var found = active.allow_span
+private record EnteredScope {
+    scope: ActiveScope,
+    capabilities: CapabilitySet
+}
 
-    for item in active.disallow_spans:
-        if intersect_permissions(item.permissions, missing) != EMPTY_PERMISSIONS:
-            found = item.span
 
-    found
+private pure func enter_eval_scope(
+    info: PermissionScopeInfo,
+    outer: ActiveScope,
+    context: BodyContext
+) -> Result[EnteredScope, CheckError]:
+    info_caps ?= scope_capabilities(
+        context.env.catalog,
+        context.env.functions,
+        context.env.traits,
+        info,
+        False
+    )
+
+    inner_scope ?= enter_scope_nesting(info, info_caps, outer, context.env.catalog.labels, False)
+
+    Ok({ scope = inner_scope, capabilities = info_caps })
+
+
+private pure func trace_optional_fn(
+    env: ProgramEnv,
+    trace_fn: Option[(FunctionId, List[TypeRef])],
+    missing: CapabilitySet,
+    want_allow: Bool
+) -> List[PermissionNote]:
+    match trace_fn:
+        Some((id, args)): trace_function_notes_with_args(env, id, args, missing, want_allow)
+        None: []
 
 
 private pure func report_in_allow_violation(
@@ -218,19 +248,16 @@ private pure func report_in_allow_violation(
     active: ActiveAllow,
     call_span: Span,
     callee: PermissionCallee,
-    missing: PermissionSet,
+    missing: CapabilitySet,
     extra_notes: List[PermissionNote],
     trace_fn: Option[(FunctionId, List[TypeRef])],
     want_allow: Bool
 ) -> CheckError:
-    chain = match trace_fn:
-        Some((id, args)): trace_function_notes_with_args(env, id, args, missing, want_allow)
-        None: []
-
-    disallowed_hit = intersect_permissions(missing, active.disallowed)
+    chain = trace_optional_fn(env, trace_fn, missing, want_allow)
+    disallowed_hit = intersect_capabilities(missing, active.disallowed)
 
     if disallowed_hit == missing:
-        span = find_disallow_span(active, missing)
+        span = find_disallow_span_in(active.disallow_spans, missing, active.allow_span)
         notes = extra_notes.concat(chain)
 
         error: PermissionError = if want_allow:
@@ -238,10 +265,15 @@ private pure func report_in_allow_violation(
         else:
             PermissionDisallowed(callee, missing, span, notes)
 
-        permission_error(call_span, error)
+        perm_error(env, call_span, error)
     else:
-        notes: List[PermissionNote] = if disallowed_hit != EMPTY_PERMISSIONS:
-            [DisallowedHereNote(find_disallow_span(active, disallowed_hit), disallowed_hit)]
+        notes: List[PermissionNote] = if disallowed_hit != EMPTY_CAPABILITIES:
+            [
+                DisallowedHereNote(
+                    find_disallow_span_in(active.disallow_spans, disallowed_hit, active.allow_span),
+                    disallowed_hit
+                )
+            ]
                 .concat(extra_notes)
                 .concat(chain)
         else:
@@ -252,7 +284,7 @@ private pure func report_in_allow_violation(
         else:
             PermissionDeniedInAllow(callee, missing, active.allow_span, active.allowed, notes)
 
-        permission_error(call_span, error)
+        perm_error(env, call_span, error)
 
 
 private pure func check_required_in_scope(
@@ -260,8 +292,8 @@ private pure func check_required_in_scope(
     scope: ActiveScope,
     call_span: Span,
     callee: PermissionCallee,
-    required_direct: PermissionSet,
-    required_allows: PermissionSet,
+    required_direct: CapabilitySet,
+    required_allows: CapabilitySet,
     extra_notes: List[PermissionNote],
     trace_fn: Option[(FunctionId, List[TypeRef])]
 ) -> Result[Void, CheckError]:
@@ -269,36 +301,79 @@ private pure func check_required_in_scope(
         Ok(void)
     else:
         match scope:
-            NoActiveScope:
-                if context.is_entrypoint.and(required_direct != EMPTY_PERMISSIONS):
-                    chain = match trace_fn:
-                        Some((id, args)):
-                            trace_function_notes_with_args(
-                                context.env,
-                                id,
-                                args,
-                                required_direct,
-                                False
-                            )
-                        None:
-                            []
+            NoActiveAllow(state):
+                disallowed_direct = intersect_capabilities(required_direct, state.disallowed)
 
-                    Err(
-                        permission_error(
-                            call_span,
-                            PermissionDeniedOutsideAllow(
-                                callee,
-                                required_direct,
-                                extra_notes.concat(chain)
+                if disallowed_direct != EMPTY_CAPABILITIES:
+                    chain = trace_optional_fn(context.env, trace_fn, disallowed_direct, False)
+
+                    disallow_span = find_disallow_span_in(
+                        state.disallow_spans,
+                        disallowed_direct,
+                        call_span
+                    )
+
+                    error: PermissionError = if context.is_entrypoint.and(
+                        disallowed_direct != required_direct
+                    ):
+                        PermissionDeniedOutsideAllow(
+                            callee,
+                            required_direct,
+                            [DisallowedHereNote(disallow_span, disallowed_direct)]
+                                .concat(extra_notes)
+                                .concat(chain)
+                        )
+                    else:
+                        PermissionDisallowed(
+                            callee,
+                            disallowed_direct,
+                            disallow_span,
+                            extra_notes.concat(chain)
+                        )
+
+                    Err(perm_error(context.env, call_span, error))
+                else:
+                    disallowed_allows = intersect_capabilities(required_allows, state.disallowed)
+
+                    if disallowed_allows != EMPTY_CAPABILITIES:
+                        chain = trace_optional_fn(context.env, trace_fn, disallowed_allows, True)
+
+                        Err(
+                            perm_error(
+                                context.env,
+                                call_span,
+                                InternalAllowDisallowed(
+                                    callee,
+                                    disallowed_allows,
+                                    find_disallow_span_in(
+                                        state.disallow_spans,
+                                        disallowed_allows,
+                                        call_span
+                                    ),
+                                    extra_notes.concat(chain)
+                                )
                             )
                         )
-                    )
-                else:
-                    Ok(void)
-            InAllowScope(active):
-                missing_direct = subtract_permissions(required_direct, active.effective)
+                    else if context.is_entrypoint.and(required_direct != EMPTY_CAPABILITIES):
+                        chain = trace_optional_fn(context.env, trace_fn, required_direct, False)
 
-                if missing_direct != EMPTY_PERMISSIONS:
+                        Err(
+                            perm_error(
+                                context.env,
+                                call_span,
+                                PermissionDeniedOutsideAllow(
+                                    callee,
+                                    required_direct,
+                                    extra_notes.concat(chain)
+                                )
+                            )
+                        )
+                    else:
+                        Ok(void)
+            InAllowScope(active):
+                missing_direct = subtract_capabilities(required_direct, active.effective)
+
+                if missing_direct != EMPTY_CAPABILITIES:
                     Err(
                         report_in_allow_violation(
                             context.env,
@@ -312,9 +387,9 @@ private pure func check_required_in_scope(
                         )
                     )
                 else:
-                    missing_allows = subtract_permissions(required_allows, active.effective)
+                    missing_allows = subtract_capabilities(required_allows, active.effective)
 
-                    if missing_allows != EMPTY_PERMISSIONS:
+                    if missing_allows != EMPTY_CAPABILITIES:
                         Err(
                             report_in_allow_violation(
                                 context.env,
@@ -336,19 +411,19 @@ private pure func record_ambient_effects(
     verify: Bool,
     scope: ActiveScope,
     track_scoped: Bool,
-    direct: PermissionSet,
-    internal_allows: PermissionSet
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet
 ) -> BodyState:
     if verify:
         state
     else:
         match scope:
-            NoActiveScope:
-                if (direct == EMPTY_PERMISSIONS).and(internal_allows == EMPTY_PERMISSIONS):
+            NoActiveAllow(_):
+                if (direct == EMPTY_CAPABILITIES).and(internal_allows == EMPTY_CAPABILITIES):
                     state
                 else:
-                    new_direct = union_permissions(state.direct, direct)
-                    new_allows = union_permissions(state.internal_allows, internal_allows)
+                    new_direct = union_capabilities(state.direct, direct)
+                    new_allows = union_capabilities(state.internal_allows, internal_allows)
 
                     if (new_direct == state.direct).and(new_allows == state.internal_allows):
                         state
@@ -356,12 +431,12 @@ private pure func record_ambient_effects(
                         { state | direct = new_direct, internal_allows = new_allows }
             InAllowScope(_):
                 if track_scoped:
-                    used = union_permissions(direct, internal_allows)
+                    used = union_capabilities(direct, internal_allows)
 
-                    if used == EMPTY_PERMISSIONS:
+                    if used == EMPTY_CAPABILITIES:
                         state
                     else:
-                        new_used = union_permissions(state.scoped_used, used)
+                        new_used = union_capabilities(state.scoped_used, used)
 
                         if new_used == state.scoped_used:
                             state
@@ -415,24 +490,27 @@ private pure func mark_param_invoked(
     state: BodyState,
     index: Int,
     bound: ScopeBound,
+    is_ambient: Bool,
     is_result: Bool
 ) -> BodyState:
     match state.param_flows.get(index):
         Some(flow):
-            updated: ParamPermissionFlow = match (bound, is_result):
-                (Unscoped, False):
-                    { flow | invoked_ambient = True }
-                (ScopedTo(_), False):
-                    { flow | invoked_in_scope = intersect_bound(flow.invoked_in_scope, bound) }
-                (Unscoped, True):
-                    { flow | result_invoked_ambient = True }
-                (ScopedTo(_), True):
-                    { flow |
-                        result_invoked_in_scope = intersect_bound(
-                            flow.result_invoked_in_scope,
-                            bound
-                        )
-                    }
+            bound_allows_ambient: Bool = match bound:
+                ScopedTo(_): False
+                Unscoped | DisallowedOnly(_): True
+
+            set_ambient = is_ambient.and(bound_allows_ambient)
+
+            updated: ParamPermissionFlow = if is_result:
+                { flow |
+                    result_invoked_ambient = flow.result_invoked_ambient.or(set_ambient),
+                    result_invoked_in_scope = intersect_bound(flow.result_invoked_in_scope, bound)
+                }
+            else:
+                { flow |
+                    invoked_ambient = flow.invoked_ambient.or(set_ambient),
+                    invoked_in_scope = intersect_bound(flow.invoked_in_scope, bound)
+                }
 
             if updated != flow:
                 { state | param_flows = state.param_flows.set(index, updated) }
@@ -446,20 +524,25 @@ private pure func mark_params_invoked(
     state: BodyState,
     indices: List[Int],
     bound: ScopeBound,
+    is_ambient: Bool,
     is_result: Bool
 ) -> BodyState:
-    var current = state
+    if (bound == Unscoped).and(is_ambient.not()):
+        state
+    else:
+        var current = state
 
-    for index in indices:
-        current = current.mark_param_invoked(index, bound, is_result)
+        for index in indices:
+            current = current.mark_param_invoked(index, bound, is_ambient, is_result)
 
-    current
+        current
 
 
 private pure func record_trait_refs_invoked(
     state: BodyState,
     refs: List[GenericTraitCall],
-    bound: ScopeBound
+    bound: ScopeBound,
+    is_ambient: Bool
 ) -> BodyState:
     if refs.is_empty():
         state
@@ -468,7 +551,10 @@ private pure func record_trait_refs_invoked(
 
         for item in refs:
             calls = calls.append_unique_trait_call(
-                { item | scope = intersect_bound(item.scope, bound) }
+                { item |
+                    scope = intersect_bound(item.scope, bound),
+                    ambient = item.ambient.and(is_ambient)
+                }
             )
 
         { state | direct_trait_calls = calls }
@@ -543,39 +629,41 @@ private pure func mark_returned_summary(state: BodyState, summary: ExprSummary) 
 private pure func begin_allow_scope(
     state: BodyState,
     context: BodyContext,
-    info: PermissionScopeInfo
-) -> (BodyState, PermissionSet):
-    if context.verify.or(info.kind != AllowScope):
-        (state, EMPTY_PERMISSIONS)
+    kind: PermissionScopeKind,
+    capabilities: CapabilitySet
+) -> (BodyState, CapabilitySet):
+    if context.verify.or(kind != AllowScope):
+        (state, EMPTY_CAPABILITIES)
     else if context.env.active_mocks.is_empty():
-        new_allows = union_permissions(state.internal_allows, info.permission_set)
+        new_allows = union_capabilities(state.internal_allows, capabilities)
 
         next_state = if new_allows == state.internal_allows:
             state
         else:
             { state | internal_allows = new_allows }
 
-        (next_state, EMPTY_PERMISSIONS)
+        (next_state, EMPTY_CAPABILITIES)
     else:
-        ({ state | scoped_used = EMPTY_PERMISSIONS }, state.scoped_used)
+        ({ state | scoped_used = EMPTY_CAPABILITIES }, state.scoped_used)
 
 
 private pure func finish_allow_scope(
     state: BodyState,
-    outer_scoped_used: PermissionSet,
+    outer_scoped_used: CapabilitySet,
     context: BodyContext,
-    info: PermissionScopeInfo
+    kind: PermissionScopeKind,
+    capabilities: CapabilitySet
 ) -> BodyState:
     if (
         context.verify
-            .or(info.kind != AllowScope)
+            .or(kind != AllowScope)
             .or(context.env.active_mocks.is_empty())
     ):
         state
     else:
-        used_inside = intersect_permissions(info.permission_set, state.scoped_used)
-        new_allows = union_permissions(state.internal_allows, used_inside)
-        restored = union_permissions(outer_scoped_used, state.scoped_used)
+        used_inside = intersect_capabilities(capabilities, state.scoped_used)
+        new_allows = union_capabilities(state.internal_allows, used_inside)
+        restored = union_capabilities(outer_scoped_used, state.scoped_used)
         { state | internal_allows = new_allows, scoped_used = restored }
 
 
@@ -583,19 +671,20 @@ private pure func check_callback_scope(
     context: BodyContext,
     span: Span,
     pair: PermissionPair,
-    bound: PermissionSet,
+    bound: ScopeBound,
     arg: ExprSummary
 ) -> Result[Void, CheckError]:
     if context.verify.not():
         Ok(void)
     else:
-        missing = subtract_permissions(pair_total(pair), bound)
+        missing = violated_in_bound(pair_total(pair), bound)
 
-        if missing == EMPTY_PERMISSIONS:
+        if missing == EMPTY_CAPABILITIES:
             Ok(void)
         else:
             Err(
-                permission_error(
+                perm_error(
+                    context.env,
                     span,
                     CallbackScopeViolation(
                         CallbackPermissionCallee,
@@ -611,6 +700,7 @@ private pure func mark_arg_invoked(
     state: BodyState,
     arg: ExprSummary,
     bound: ScopeBound,
+    is_ambient: Bool,
     as_result: Bool,
     track_params: Bool
 ) -> BodyState:
@@ -618,18 +708,18 @@ private pure func mark_arg_invoked(
 
     if track_params:
         current = current
-            .mark_params_invoked(arg.direct_params, bound, as_result)
-            .mark_params_invoked(arg.result_params, bound, True)
+            .mark_params_invoked(arg.direct_params, bound, is_ambient, as_result)
+            .mark_params_invoked(arg.result_params, bound, is_ambient, True)
 
         if as_result:
-            current = current.mark_params_invoked(arg.wrapped_params, bound, False)
+            current = current.mark_params_invoked(arg.wrapped_params, bound, is_ambient, False)
 
     refs = if as_result:
         mark_trait_refs_from_result(arg.trait_refs)
     else:
         arg.trait_refs
 
-    current.record_trait_refs_invoked(refs, bound)
+    current.record_trait_refs_invoked(refs, bound, is_ambient)
 
 
 private pure func apply_immediate_ambient_param(
@@ -671,7 +761,13 @@ private pure func apply_immediate_ambient_param(
                 pair.direct,
                 pair.internal_allows
             )
-            .mark_arg_invoked(arg, scope_bound_of(scope), as_result, context.track_params)
+            .mark_arg_invoked(
+                arg,
+                scope_bound_of(scope),
+                scope_is_ambient(scope),
+                as_result,
+                context.track_params
+            )
     )
 
 
@@ -719,7 +815,7 @@ private pure func apply_scoped_param_flow(
     res_val: ValuePermissions,
     arg: ExprSummary,
     pair: PermissionPair,
-    inner_bound: PermissionSet,
+    inner_bound: ScopeBound,
     as_result: Bool,
     immediate: Bool,
     call_span: Span,
@@ -735,25 +831,32 @@ private pure func apply_scoped_param_flow(
             .not()
             .and(context.env.active_mocks.length() > 0)
     ):
-        used = intersect_permissions(inner_bound, pair_total(pair))
+        match inner_bound:
+            ScopedTo(allowed):
+                used = intersect_capabilities(allowed, pair_total(pair))
 
-        if used != EMPTY_PERMISSIONS:
-            if immediate:
-                current = current.record_ambient_effects(
-                    False,
-                    scope,
-                    True,
-                    EMPTY_PERMISSIONS,
-                    used
-                )
-            else:
-                next_val = { res_val |
-                    invoked = { res_val.invoked |
-                        internal_allows = union_permissions(res_val.invoked.internal_allows, used)
-                    }
-                }
+                if used != EMPTY_CAPABILITIES:
+                    if immediate:
+                        current = current.record_ambient_effects(
+                            False,
+                            scope,
+                            True,
+                            EMPTY_CAPABILITIES,
+                            used
+                        )
+                    else:
+                        next_val = { res_val |
+                            invoked = { res_val.invoked |
+                                internal_allows = union_capabilities(
+                                    res_val.invoked.internal_allows,
+                                    used
+                                )
+                            }
+                        }
+            DisallowedOnly(_) | Unscoped:
+                void
 
-    current = current.mark_arg_invoked(arg, ScopedTo(inner_bound), as_result, context.track_params)
+    current = current.mark_arg_invoked(arg, inner_bound, False, as_result, context.track_params)
 
     match check_callback_scope(context, call_span, pair, inner_bound, arg):
         Err(error): Err(error)
@@ -844,12 +947,12 @@ private pure func apply_param_flows(
                                 res = accrue_deferred_ambient_param(res, arg, False)
 
                         match flow.invoked_in_scope:
-                            ScopedTo(inner_bound):
+                            ScopedTo(_) | DisallowedOnly(_):
                                 match apply_scoped_param_flow(
                                     res.value,
                                     arg,
                                     arg.value.invoked,
-                                    inner_bound,
+                                    flow.invoked_in_scope,
                                     False,
                                     immediate,
                                     call_span,
@@ -888,12 +991,12 @@ private pure func apply_param_flows(
                                 res = accrue_deferred_ambient_param(res, arg, True)
 
                         match flow.result_invoked_in_scope:
-                            ScopedTo(inner_bound):
+                            ScopedTo(_) | DisallowedOnly(_):
                                 match apply_scoped_param_flow(
                                     res.value,
                                     arg,
                                     arg.value.nested,
-                                    inner_bound,
+                                    flow.result_invoked_in_scope,
                                     True,
                                     immediate,
                                     call_span,
@@ -944,17 +1047,18 @@ private pure func mark_indirect_arg_invoked(
     state: BodyState,
     arg: ExprSummary,
     bound: ScopeBound,
+    is_ambient: Bool,
     track_params: Bool
 ) -> BodyState:
     var current = state
 
     if track_params:
-        current = current.mark_params_invoked(arg.direct_params, bound, False)
-        current = current.mark_params_invoked(arg.direct_params, bound, True)
-        current = current.mark_params_invoked(arg.result_params, bound, True)
-        current = current.mark_params_invoked(arg.wrapped_params, bound, False)
+        current = current.mark_params_invoked(arg.direct_params, bound, is_ambient, False)
+        current = current.mark_params_invoked(arg.direct_params, bound, is_ambient, True)
+        current = current.mark_params_invoked(arg.result_params, bound, is_ambient, True)
+        current = current.mark_params_invoked(arg.wrapped_params, bound, is_ambient, False)
 
-    current.record_trait_refs_invoked(both_trait_refs(arg.trait_refs), bound)
+    current.record_trait_refs_invoked(both_trait_refs(arg.trait_refs), bound, is_ambient)
 
 
 -- Shared indirect-argument checking for `CallableParameter`, `ValueCall`, and generic traits.
@@ -969,19 +1073,21 @@ private pure func check_indirect_args(
     var current = state
     var failure: Option[CheckError] = None
     bound = scope_bound_of(scope)
+    is_ambient = scope_is_ambient(scope)
 
     for arg in args:
         arg_total = union_pair(arg.value.invoked, arg.value.nested)
 
         match callee_arg_scope:
-            ScopedTo(inner_bound):
+            ScopedTo(_) | DisallowedOnly(_):
                 current = current.mark_indirect_arg_invoked(
                     arg,
-                    ScopedTo(inner_bound),
+                    callee_arg_scope,
+                    False,
                     context.track_params
                 )
 
-                match check_callback_scope(context, call_span, arg_total, inner_bound, arg):
+                match check_callback_scope(context, call_span, arg_total, callee_arg_scope, arg):
                     Err(error):
                         failure = Some(error)
                         break
@@ -1014,7 +1120,7 @@ private pure func check_indirect_args(
                 arg_total.direct,
                 arg_total.internal_allows
             )
-            .mark_indirect_arg_invoked(arg, bound, context.track_params)
+            .mark_indirect_arg_invoked(arg, bound, is_ambient, context.track_params)
 
     match failure:
         Some(error): Err(error)
@@ -1128,6 +1234,7 @@ private pure func deferred_choice_outcome(
     call: GenericTraitCall = {
         target = target,
         scope = Unscoped,
+        ambient = True,
         from_result = False,
         args = EMPTY_ARG_BUNDLE,
         mocks = mocks,
@@ -1194,8 +1301,8 @@ private pure func eval_choice(
                                         ret_val = union_value(summary.returned, inst.returned)
 
                                         val = callable_value_from_summary(
-                                            union_permissions(summary.direct, inst.direct),
-                                            union_permissions(
+                                            union_capabilities(summary.direct, inst.direct),
+                                            union_capabilities(
                                                 summary.internal_allows,
                                                 inst.internal_allows
                                             ),
@@ -1380,6 +1487,7 @@ private pure func emit_deferred_call(
     deferred = make_deferred_trait_call(
         target,
         scope_bound_of(scope),
+        scope_is_ambient(scope),
         False,
         flatten_arg_summaries(arg_summaries),
         context.env.active_mocks,
@@ -1392,7 +1500,7 @@ private pure func emit_deferred_call(
 
     if type_may_carry_callable(context.env.callable_facts, result_type):
         seed: ExprSummary = { EMPTY_EXPR |
-            trait_refs = [{ deferred | scope = Unscoped, from_result = True }]
+            trait_refs = [{ deferred | scope = Unscoped, ambient = True, from_result = True }]
         }
 
         summary = if include_flattened_args:
@@ -1472,38 +1580,47 @@ private pure func eval_direct_function_call(
                                 None:
                                     if context.track_params:
                                         bound = scope_bound_of(scope)
+                                        is_ambient = scope_is_ambient(scope)
 
                                         current = current
-                                            .mark_params_invoked(inst.ambient_params, bound, False)
+                                            .mark_params_invoked(
+                                                inst.ambient_params,
+                                                bound,
+                                                is_ambient,
+                                                False
+                                            )
                                             .mark_params_invoked(
                                                 inst.result_ambient_params,
                                                 bound,
+                                                is_ambient,
                                                 True
                                             )
 
                                         for item in inst.scoped_param_bounds:
                                             current = current.mark_param_invoked(
                                                 item.param,
-                                                intersect_bound(ScopedTo(item.bound), bound),
+                                                intersect_bound(item.bound, bound),
+                                                False,
                                                 False
                                             )
 
                                         for item in inst.result_scoped_param_bounds:
                                             current = current.mark_param_invoked(
                                                 item.param,
-                                                intersect_bound(ScopedTo(item.bound), bound),
+                                                intersect_bound(item.bound, bound),
+                                                False,
                                                 True
                                             )
 
-                                    eff_direct = union_permissions(summary.direct, inst.direct)
+                                    eff_direct = union_capabilities(summary.direct, inst.direct)
 
-                                    eff_allows = union_permissions(
+                                    eff_allows = union_capabilities(
                                         summary.internal_allows,
                                         inst.internal_allows
                                     )
 
-                                    no_effects = (eff_direct == EMPTY_PERMISSIONS).and(
-                                        eff_allows == EMPTY_PERMISSIONS
+                                    no_effects = (eff_direct == EMPTY_CAPABILITIES).and(
+                                        eff_allows == EMPTY_CAPABILITIES
                                     )
 
                                     checked: Result[Void, CheckError] = if no_effects:
@@ -1542,7 +1659,8 @@ private pure func eval_direct_function_call(
                                             ):
                                                 current = current.record_trait_refs_invoked(
                                                     inst.direct_remaining,
-                                                    scope_bound_of(scope)
+                                                    scope_bound_of(scope),
+                                                    scope_is_ambient(scope)
                                                 )
 
                                             ret_val = union_value(summary.returned, inst.returned)
@@ -2071,7 +2189,12 @@ private pure func eval_call_target(
 
             after_args: Result[BodyState, CheckError] = if callee_is_impure:
                 marked = if context.track_params:
-                    state.mark_param_invoked(pos, scope_bound_of(scope), False)
+                    state.mark_param_invoked(
+                        pos,
+                        scope_bound_of(scope),
+                        scope_is_ambient(scope),
+                        False
+                    )
                 else:
                     state
 
@@ -2114,9 +2237,9 @@ private pure func eval_call_target(
             eval_block_tasks(block.fiber_block_tasks(), context, scope, state)
         RaceTasks(race):
             required = if call.operands.is_empty():
-                EMPTY_PERMISSIONS
+                EMPTY_CAPABILITIES
             else:
-                single_permission(Clock)
+                single_residual_capability(Clock)
 
             match check_required_in_scope(
                 context,
@@ -2124,7 +2247,7 @@ private pure func eval_call_target(
                 call.span,
                 DeadlinePermissionCallee,
                 required,
-                EMPTY_PERMISSIONS,
+                EMPTY_CAPABILITIES,
                 [],
                 None
             ):
@@ -2140,7 +2263,7 @@ private pure func eval_call_target(
                             scope,
                             context.env.active_mocks.length() > 0,
                             required,
-                            EMPTY_PERMISSIONS
+                            EMPTY_CAPABILITIES
                         )
                     )
 
@@ -2167,6 +2290,7 @@ private pure func invoked_at(
     )
 
     bound = scope_bound_of(scope)
+    is_ambient = scope_is_ambient(scope)
 
     var current = state.record_ambient_effects(
         context.verify,
@@ -2178,8 +2302,8 @@ private pure func invoked_at(
 
     if context.track_params:
         current = current
-            .mark_params_invoked(callee.direct_params, bound, False)
-            .mark_params_invoked(callee.result_params, bound, True)
+            .mark_params_invoked(callee.direct_params, bound, is_ambient, False)
+            .mark_params_invoked(callee.result_params, bound, is_ambient, True)
 
     if callee.trait_refs.is_empty():
         Ok(current)
@@ -2196,7 +2320,7 @@ private pure func invoked_at(
                     attach_arg_bundle_to_trait_call(item, arg_bundle)
                 )
 
-        Ok(current.record_trait_refs_invoked(attached_refs, bound))
+        Ok(current.record_trait_refs_invoked(attached_refs, bound, is_ambient))
 
 
 -- What a call's value carries from a callback whose result it returns.
@@ -2299,6 +2423,8 @@ private pure func eval_runtime_call(
 ) -> EvalOutcome:
     match operation.runtime_effect():
         ImpureEffect(Requires(permissions)):
+            caps = residual_set_capabilities(permissions)
+
             label: PermissionCallee = match operation.runtime_op_as_parsed():
                 Some(parsed_op): BuiltinPermissionCallee(parsed_op)
                 None: CallbackPermissionCallee
@@ -2308,8 +2434,8 @@ private pure func eval_runtime_call(
                 scope,
                 call_span,
                 label,
-                permissions,
-                EMPTY_PERMISSIONS,
+                caps,
+                EMPTY_CAPABILITIES,
                 [],
                 None
             ):
@@ -2323,8 +2449,8 @@ private pure func eval_runtime_call(
                             context.env.active_mocks
                                 .is_empty()
                                 .not(),
-                            permissions,
-                            EMPTY_PERMISSIONS
+                            caps,
+                            EMPTY_CAPABILITIES
                         )
                     )
         -- The exhaustive builtin summary states which scheduler operands run
@@ -2422,17 +2548,22 @@ private pure func eval_expr(
         InvokeFunction(call):
             eval_call(call, expr.value_type, context, scope, state)
         PermissionScope(block):
-            match enter_scope_nesting(block.info, scope, False):
+            match enter_eval_scope(block.info, scope, context):
                 Err(error):
                     ErrorOutcome(error)
-                Ok(inner_scope):
-                    (entered, outer_scoped_used) = begin_allow_scope(state, context, block.info)
+                Ok(entered_scope):
+                    (entered, outer_scoped_used) = begin_allow_scope(
+                        state,
+                        context,
+                        block.info.kind,
+                        entered_scope.capabilities
+                    )
 
-                    match eval_statements(block.statements, context, inner_scope, entered):
+                    match eval_statements(block.statements, context, entered_scope.scope, entered):
                         Err(error):
                             ErrorOutcome(error)
                         Ok(after_stmts):
-                            match eval_expr(block.value, context, inner_scope, after_stmts):
+                            match eval_expr(block.value, context, entered_scope.scope, after_stmts):
                                 ErrorOutcome(error):
                                     ErrorOutcome(error)
                                 EmptyOutcome(done):
@@ -2441,7 +2572,8 @@ private pure func eval_expr(
                                             done,
                                             outer_scoped_used,
                                             context,
-                                            block.info
+                                            block.info.kind,
+                                            entered_scope.capabilities
                                         )
                                     )
                                 SummaryOutcome(step):
@@ -2451,7 +2583,8 @@ private pure func eval_expr(
                                             step.state,
                                             outer_scoped_used,
                                             context,
-                                            block.info
+                                            block.info.kind,
+                                            entered_scope.capabilities
                                         )
                                     })
         MockScope(block):
@@ -2756,17 +2889,30 @@ private pure func eval_statement(
         DiscardExpression(expr):
             eval_expr_state(expr, context, scope, current)
         ScopedStatements(block):
-            match enter_scope_nesting(block.info, scope, False):
+            match enter_eval_scope(block.info, scope, context):
                 Err(error):
                     Err(error)
-                Ok(inner_scope):
-                    (entered, outer_scoped_used) = begin_allow_scope(current, context, block.info)
+                Ok(entered_scope):
+                    (entered, outer_scoped_used) = begin_allow_scope(
+                        current,
+                        context,
+                        block.info.kind,
+                        entered_scope.capabilities
+                    )
 
-                    match eval_statements(block.statements, context, inner_scope, entered):
+                    match eval_statements(block.statements, context, entered_scope.scope, entered):
                         Err(error):
                             Err(error)
                         Ok(done):
-                            Ok(finish_allow_scope(done, outer_scoped_used, context, block.info))
+                            Ok(
+                                finish_allow_scope(
+                                    done,
+                                    outer_scoped_used,
+                                    context,
+                                    block.info.kind,
+                                    entered_scope.capabilities
+                                )
+                            )
         MockStatements(block):
             eval_mock_statements(block, context, scope, current)
         RunWhile(loop):
@@ -3000,7 +3146,7 @@ private pure func run_body(
     body_result: Result[BodyState, CheckError] = match eval_statements(
         statements,
         context,
-        NoActiveScope,
+        UNSCOPED_ACTIVE,
         init
     ):
         Err(error):
@@ -3008,13 +3154,13 @@ private pure func run_body(
         Ok(after_stmts):
             match body:
                 CheckedValueBody(exit):
-                    eval_exit(exit, context, NoActiveScope, after_stmts)
+                    eval_exit(exit, context, UNSCOPED_ACTIVE, after_stmts)
                 CheckedMatchBody(matched):
                     var scrut_summary = EMPTY_EXPR
                     var current = after_stmts
                     var failure: Option[CheckError] = None
 
-                    match eval_expr(matched.scrutinee, context, NoActiveScope, after_stmts):
+                    match eval_expr(matched.scrutinee, context, UNSCOPED_ACTIVE, after_stmts):
                         ErrorOutcome(error):
                             failure = Some(error)
                         EmptyOutcome(next):
@@ -3027,12 +3173,17 @@ private pure func run_body(
                         for arm in matched.arms:
                             current = current.bind_arm_inputs(arm.inputs, scrut_summary, context)
 
-                            match eval_statements(arm.statements, context, NoActiveScope, current):
+                            match eval_statements(
+                                arm.statements,
+                                context,
+                                UNSCOPED_ACTIVE,
+                                current
+                            ):
                                 Err(error):
                                     failure = Some(error)
                                     break
                                 Ok(arm_after):
-                                    match eval_exit(arm.body, context, NoActiveScope, arm_after):
+                                    match eval_exit(arm.body, context, UNSCOPED_ACTIVE, arm_after):
                                         Err(error):
                                             failure = Some(error)
                                             break
@@ -3046,40 +3197,48 @@ private pure func run_body(
     match body_result:
         Err(error):
             RunError(error)
-        Ok(final_state):
+        Ok(raw_state):
             if verify:
                 RunUnchanged
             else:
-                unchanged = same_state_as_summary(existing, final_state)
+                sealed: Result[BodyState, CheckError] = match current_function:
+                    Some(fn_id): seal_gateway_state(env.catalog, fn_id, raw_state)
+                    None: Ok(raw_state)
 
-                no_activations = final_state.activated_functions
-                    .is_empty()
-                    .and(final_state.activated_lambdas.is_empty())
+                match sealed:
+                    Err(error):
+                        RunError(error)
+                    Ok(final_state):
+                        unchanged = same_state_as_summary(existing, final_state)
 
-                if unchanged.and(no_activations):
-                    RunUnchanged
-                else:
-                    summary: Option[FunctionPermissions] = if unchanged:
-                        None
-                    else:
-                        Some({
-                            direct = final_state.direct,
-                            internal_allows = final_state.internal_allows,
-                            returned = final_state.returned,
-                            param_flows = final_state.param_flows,
-                            direct_trait_calls = final_state.direct_trait_calls,
-                            returned_trait_calls = final_state.returned_trait_calls
-                        })
+                        no_activations = final_state.activated_functions
+                            .is_empty()
+                            .and(final_state.activated_lambdas.is_empty())
 
-                    match (no_activations, summary):
-                        (True, Some(updated)):
-                            RunUpdated(updated)
-                        _:
-                            RunWithActivations({
-                                updated_permissions = summary,
-                                activated_functions = final_state.activated_functions,
-                                activated_lambdas = final_state.activated_lambdas
-                            })
+                        if unchanged.and(no_activations):
+                            RunUnchanged
+                        else:
+                            summary: Option[FunctionPermissions] = if unchanged:
+                                None
+                            else:
+                                Some({
+                                    direct = final_state.direct,
+                                    internal_allows = final_state.internal_allows,
+                                    returned = final_state.returned,
+                                    param_flows = final_state.param_flows,
+                                    direct_trait_calls = final_state.direct_trait_calls,
+                                    returned_trait_calls = final_state.returned_trait_calls
+                                })
+
+                            match (no_activations, summary):
+                                (True, Some(updated)):
+                                    RunUpdated(updated)
+                                _:
+                                    RunWithActivations({
+                                        updated_permissions = summary,
+                                        activated_functions = final_state.activated_functions,
+                                        activated_lambdas = final_state.activated_lambdas
+                                    })
 
 
 private pure func merge_binding_summaries(
@@ -3307,4 +3466,4 @@ pure func run_constant(constant: CheckedConstant, verify: Bool, env: ProgramEnv)
     }
 
     init = initial_body_state(constant.bindings, 0, False, env.callable_facts)
-    eval_expr(constant.value, const_ctx, NoActiveScope, init)
+    eval_expr(constant.value, const_ctx, UNSCOPED_ACTIVE, init)

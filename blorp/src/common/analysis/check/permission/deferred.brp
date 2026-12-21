@@ -9,17 +9,18 @@ import:
     bool: or
     list: repeat
     ../../../syntax/permissions:
-        EMPTY_PERMISSIONS,
-        PermissionSet,
-        intersect_permissions,
-        subtract_permissions,
-        union_permissions
+        CapabilitySet,
+        EMPTY_CAPABILITIES,
+        intersect_capabilities,
+        union_capabilities
     ../../../syntax/syntax: Span
     ../../ids: FunctionId, function_number
     ../errors:
         CheckError,
+        GatewayLabel,
         PermissionCallee(MethodPermissionCallee, NamedPermissionCallee),
-        PermissionNote(GenericTraitReceiverNote)
+        PermissionNote(GenericTraitReceiverNote),
+        ScopeBound(DisallowedOnly, ScopedTo, Unscoped)
     ../model:
         BodyOwner(DeclaredBody, DerivedEqualityBody, DerivedTupleEquality),
         TypeParameterId,
@@ -44,7 +45,6 @@ import:
         ParamPermissionFlow,
         PermissionPair,
         ProgramEnv,
-        ScopeBound(ScopedTo, Unscoped),
         ScopedParamBound,
         TranslatedArgBundle,
         VisitedInstantiation,
@@ -63,7 +63,8 @@ import:
         substitute_type_args,
         union_arg_bundles,
         union_pair,
-        union_value
+        union_value,
+        violated_in_bound
 
 
 private MAX_DEFERRED_ARG_DEPTH: Int = 8
@@ -91,6 +92,7 @@ private fixed union DeferredArgLevel:
 
 private record DeferredArgContext {
     call: GenericTraitCall,
+    labels: List[GatewayLabel],
     has_active_mocks: Bool,
     verify: Bool,
     call_span: Span
@@ -98,8 +100,8 @@ private record DeferredArgContext {
 
 
 private record DirectTraitAcc {
-    direct: PermissionSet,
-    internal_allows: PermissionSet,
+    direct: CapabilitySet,
+    internal_allows: CapabilitySet,
     ambient_params: List[Int],
     result_ambient_params: List[Int],
     scoped_param_bounds: List[ScopedParamBound],
@@ -110,8 +112,8 @@ private record DirectTraitAcc {
 
 
 private EMPTY_DIRECT_ACC: DirectTraitAcc = {
-    direct = EMPTY_PERMISSIONS,
-    internal_allows = EMPTY_PERMISSIONS,
+    direct = EMPTY_CAPABILITIES,
+    internal_allows = EMPTY_CAPABILITIES,
     ambient_params = [],
     result_ambient_params = [],
     scoped_param_bounds = [],
@@ -147,14 +149,20 @@ private pure func append_truncated_trait_call(
     else:
         merge_trait_calls(
             with_leaf,
-            fold_trait_refs_against_ancestors(both_trait_refs(sub_refs), ancestors, call.scope)
+            fold_trait_refs_against_ancestors(
+                both_trait_refs(sub_refs),
+                ancestors,
+                call.scope,
+                call.ambient
+            )
         )
 
 
 private pure func fold_trait_refs_against_ancestors(
     refs: List[GenericTraitCall],
     ancestors: List[DeferredCycleKey],
-    outer_scope: ScopeBound
+    outer_scope: ScopeBound,
+    outer_ambient: Bool
 ) -> List[GenericTraitCall]:
     if refs.is_empty():
         []
@@ -162,9 +170,13 @@ private pure func fold_trait_refs_against_ancestors(
         var result: List[GenericTraitCall] = []
 
         for sub in refs:
-            scoped_sub = match outer_scope:
-                Unscoped: sub
-                ScopedTo(_): { sub | scope = intersect_bound(sub.scope, outer_scope) }
+            scoped_sub = if (outer_scope == Unscoped).and(outer_ambient):
+                sub
+            else:
+                { sub |
+                    scope = intersect_bound(sub.scope, outer_scope),
+                    ambient = sub.ambient.and(outer_ambient)
+                }
 
             key: DeferredCycleKey = { target = scoped_sub.target, mocks = scoped_sub.mocks }
             sub_refs = scoped_sub.args.trait_refs
@@ -181,7 +193,8 @@ private pure func fold_trait_refs_against_ancestors(
                 cleaned = fold_trait_refs_against_ancestors(
                     sub_refs,
                     ancestors.append(key),
-                    Unscoped
+                    Unscoped,
+                    True
                 )
 
                 result = result.append_unique_trait_call(
@@ -194,6 +207,7 @@ private pure func fold_trait_refs_against_ancestors(
 pure func make_deferred_trait_call(
     target: DeferredCallTarget,
     scope: ScopeBound,
+    ambient: Bool,
     from_result: Bool,
     arg_bundle: TranslatedArgBundle,
     mocks: List[Int],
@@ -202,12 +216,14 @@ pure func make_deferred_trait_call(
     folded_refs = fold_trait_refs_against_ancestors(
         arg_bundle.trait_refs,
         [{ target = target, mocks = mocks }],
-        Unscoped
+        Unscoped,
+        True
     )
 
     {
         target = target,
         scope = scope,
+        ambient = ambient,
         from_result = from_result,
         args = { arg_bundle | trait_refs = folded_refs },
         mocks = mocks,
@@ -222,7 +238,8 @@ pure func attach_arg_bundle_to_trait_call(
     folded_refs = fold_trait_refs_against_ancestors(
         arg_bundle.trait_refs,
         [{ target = item.target, mocks = item.mocks }],
-        Unscoped
+        Unscoped,
+        True
     )
 
     { item | args = union_arg_bundles(item.args, { arg_bundle | trait_refs = folded_refs }) }
@@ -320,7 +337,7 @@ private pure func deferred_receiver_notes(
 private pure func append_scoped_bounds(
     bounds: List[ScopedParamBound],
     params: List[Int],
-    bound: PermissionSet
+    bound: ScopeBound
 ) -> List[ScopedParamBound]:
     var next = bounds
 
@@ -431,7 +448,8 @@ private pure func merge_caller_params_at_level(
             folded_refs = fold_trait_refs_against_ancestors(
                 shifted.trait_refs,
                 child_ancestors,
-                Unscoped
+                Unscoped,
+                True
             )
 
             out = union_arg_bundles(out, { shifted | trait_refs = folded_refs })
@@ -565,12 +583,16 @@ pure func translate_lambda_trait_refs(
 private pure func queue_replayed_refs(
     queue: List[GenericTraitCall],
     refs: List[GenericTraitCall],
-    outer_scope: ScopeBound
+    outer_scope: ScopeBound,
+    outer_ambient: Bool
 ) -> List[GenericTraitCall]:
     var next = queue
 
     for sub in refs:
-        candidate: GenericTraitCall = { sub | scope = intersect_bound(sub.scope, outer_scope) }
+        candidate: GenericTraitCall = { sub |
+            scope = intersect_bound(sub.scope, outer_scope),
+            ambient = sub.ambient.and(outer_ambient)
+        }
 
         if (
             next
@@ -648,27 +670,45 @@ private pure func prepare_deferred_call(
 
 
 private pure func check_deferred_scoped_pair(
-    current_allows: PermissionSet,
+    current_allows: CapabilitySet,
     current_failure: Option[DeferredFailure],
     pair: PermissionPair,
-    bound: PermissionSet,
+    bound: ScopeBound,
     call: GenericTraitCall,
+    labels: List[GatewayLabel],
     has_active_mocks: Bool,
     verify: Bool,
     call_span: Span,
     trace_target: Option[DeferredTraceTarget]
-) -> (PermissionSet, Option[DeferredFailure]):
+) -> (CapabilitySet, Option[DeferredFailure]):
     total = pair_total(pair)
 
-    next_allows = if has_active_mocks:
-        union_permissions(current_allows, intersect_permissions(bound, total))
-    else:
-        current_allows
+    next_allows = match bound:
+        ScopedTo(allowed):
+            if has_active_mocks:
+                union_capabilities(current_allows, intersect_capabilities(allowed, total))
+            else:
+                current_allows
+        DisallowedOnly(_) | Unscoped:
+            current_allows
 
     next_failure: Option[DeferredFailure] = if verify.and(current_failure.is_none()):
-        missing = subtract_permissions(total, bound)
+        missing = violated_in_bound(total, bound)
 
-        if missing != EMPTY_PERMISSIONS:
+        if missing != EMPTY_CAPABILITIES:
+            adjusted_target: Option[DeferredTraceTarget] = match trace_target:
+                Some(target):
+                    Some(
+                        { target |
+                            want_allow = (
+                                intersect_capabilities(pair.direct, missing)
+                                == EMPTY_CAPABILITIES
+                            )
+                        }
+                    )
+                None:
+                    None
+
             Some(
                 DeferredCallbackViolation(
                     call_span,
@@ -676,7 +716,8 @@ private pure func check_deferred_scoped_pair(
                     missing,
                     bound,
                     deferred_receiver_notes(call.target, call.span),
-                    trace_target
+                    adjusted_target,
+                    labels
                 )
             )
         else:
@@ -691,6 +732,7 @@ private pure func apply_deferred_arg_invocation(
     acc: DirectTraitAcc,
     ctx: DeferredArgContext,
     eff_scope: ScopeBound,
+    is_ambient: Bool,
     level: DeferredArgLevel
 ) -> DirectTraitAcc:
     arg_bundle = ctx.call.args
@@ -723,44 +765,49 @@ private pure func apply_deferred_arg_invocation(
             ResultArgLevel: mark_trait_refs_from_result(arg_bundle.trait_refs)
             WrappedArgLevel: both_trait_refs(arg_bundle.trait_refs)
 
-        queue_replayed_refs(acc.queue, replay_refs, eff_scope)
+        queue_replayed_refs(acc.queue, replay_refs, eff_scope, is_ambient)
+
+    with_ambient: DirectTraitAcc = if is_ambient:
+        { acc |
+            direct = union_capabilities(acc.direct, val_pair.direct),
+            internal_allows = union_capabilities(acc.internal_allows, val_pair.internal_allows),
+            ambient_params = append_unique(acc.ambient_params, direct_targets),
+            result_ambient_params = append_unique(acc.result_ambient_params, result_targets),
+            queue = next_queue
+        }
+    else:
+        { acc | queue = next_queue }
 
     match eff_scope:
         Unscoped:
-            { acc |
-                direct = union_permissions(acc.direct, val_pair.direct),
-                internal_allows = union_permissions(acc.internal_allows, val_pair.internal_allows),
-                ambient_params = append_unique(acc.ambient_params, direct_targets),
-                result_ambient_params = append_unique(acc.result_ambient_params, result_targets),
-                queue = next_queue
-            }
-        ScopedTo(bound):
+            with_ambient
+        ScopedTo(_) | DisallowedOnly(_):
             (next_allows, next_failure) = check_deferred_scoped_pair(
-                acc.internal_allows,
-                acc.scoped_failure,
+                with_ambient.internal_allows,
+                with_ambient.scoped_failure,
                 val_pair,
-                bound,
+                eff_scope,
                 ctx.call,
+                ctx.labels,
                 ctx.has_active_mocks,
                 ctx.verify,
                 ctx.call_span,
                 None
             )
 
-            { acc |
+            { with_ambient |
                 internal_allows = next_allows,
                 scoped_param_bounds = append_scoped_bounds(
-                    acc.scoped_param_bounds,
+                    with_ambient.scoped_param_bounds,
                     direct_targets,
-                    bound
+                    eff_scope
                 ),
                 result_scoped_param_bounds = append_scoped_bounds(
-                    acc.result_scoped_param_bounds,
+                    with_ambient.result_scoped_param_bounds,
                     result_targets,
-                    bound
+                    eff_scope
                 ),
-                scoped_failure = next_failure,
-                queue = next_queue
+                scoped_failure = next_failure
             }
 
 
@@ -772,11 +819,12 @@ private pure func apply_scoped_arg_flow(
     level: DeferredArgLevel
 ) -> DirectTraitAcc:
     match flow_scope:
-        ScopedTo(inner_bound):
+        ScopedTo(_) | DisallowedOnly(_):
             apply_deferred_arg_invocation(
                 acc,
                 ctx,
-                intersect_bound(ScopedTo(inner_bound), call_scope),
+                intersect_bound(flow_scope, call_scope),
+                False,
                 level
             )
         Unscoped:
@@ -828,8 +876,8 @@ private pure func apply_deferred_direct_step(
         union_pair(ret_val.invoked, ret_val.nested)
     else:
         {
-            direct = union_permissions(resolved.summary.direct, resolved.nested.direct),
-            internal_allows = union_permissions(
+            direct = union_capabilities(resolved.summary.direct, resolved.nested.direct),
+            internal_allows = union_capabilities(
                 resolved.summary.internal_allows,
                 resolved.nested.internal_allows
             )
@@ -840,6 +888,7 @@ private pure func apply_deferred_direct_step(
     if arg_bundle_is_empty(call.args).not():
         ctx: DeferredArgContext = {
             call = call,
+            labels = call_env.catalog.labels,
             has_active_mocks = has_active_mocks,
             verify = verify,
             call_span = call_span
@@ -849,16 +898,40 @@ private pure func apply_deferred_direct_step(
 
         if call.from_result:
             if flags.returned:
-                current = apply_deferred_arg_invocation(current, ctx, call.scope, DirectArgLevel)
+                current = apply_deferred_arg_invocation(
+                    current,
+                    ctx,
+                    call.scope,
+                    call.ambient,
+                    DirectArgLevel
+                )
 
             if flags.result_returned:
-                current = apply_deferred_arg_invocation(current, ctx, call.scope, ResultArgLevel)
+                current = apply_deferred_arg_invocation(
+                    current,
+                    ctx,
+                    call.scope,
+                    call.ambient,
+                    ResultArgLevel
+                )
 
             if flags.wrapped_returned:
-                current = apply_deferred_arg_invocation(current, ctx, call.scope, WrappedArgLevel)
+                current = apply_deferred_arg_invocation(
+                    current,
+                    ctx,
+                    call.scope,
+                    call.ambient,
+                    WrappedArgLevel
+                )
         else:
             if flags.invoked_ambient:
-                current = apply_deferred_arg_invocation(current, ctx, call.scope, DirectArgLevel)
+                current = apply_deferred_arg_invocation(
+                    current,
+                    ctx,
+                    call.scope,
+                    call.ambient,
+                    DirectArgLevel
+                )
 
             current = apply_scoped_arg_flow(
                 current,
@@ -869,7 +942,13 @@ private pure func apply_deferred_direct_step(
             )
 
             if flags.result_invoked_ambient:
-                current = apply_deferred_arg_invocation(current, ctx, call.scope, ResultArgLevel)
+                current = apply_deferred_arg_invocation(
+                    current,
+                    ctx,
+                    call.scope,
+                    call.ambient,
+                    ResultArgLevel
+                )
 
             current = apply_scoped_arg_flow(
                 current,
@@ -879,29 +958,34 @@ private pure func apply_deferred_direct_step(
                 ResultArgLevel
             )
 
+    if call.ambient:
+        current = { current |
+            direct = union_capabilities(current.direct, impl_pair.direct),
+            internal_allows = union_capabilities(
+                current.internal_allows,
+                impl_pair.internal_allows
+            )
+        }
+
     match call.scope:
         Unscoped:
-            { current |
-                direct = union_permissions(current.direct, impl_pair.direct),
-                internal_allows = union_permissions(
-                    current.internal_allows,
-                    impl_pair.internal_allows
-                )
-            }
-        ScopedTo(bound):
+            current
+        ScopedTo(_) | DisallowedOnly(_):
             (next_allows, next_failure) = check_deferred_scoped_pair(
                 current.internal_allows,
                 current.scoped_failure,
                 impl_pair,
-                bound,
+                call.scope,
                 call,
+                call_env.catalog.labels,
                 has_active_mocks,
                 verify,
                 call_span,
                 Some({
                     env = call_env,
                     function = resolved.impl_id,
-                    type_args = resolved.type_args
+                    type_args = resolved.type_args,
+                    want_allow = False
                 })
             )
 
@@ -919,7 +1003,7 @@ private pure func apply_returned_level(
     next_queue = if shifted.trait_refs.is_empty():
         queue
     else:
-        queue_replayed_refs(queue, shifted.trait_refs, Unscoped)
+        queue_replayed_refs(queue, shifted.trait_refs, Unscoped, True)
 
     (union_arg_bundles(acc, { shifted | trait_refs = [] }), next_queue)
 

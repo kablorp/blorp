@@ -9,7 +9,16 @@ import:
         ModulePath,
         ParsedModule,
         ParsedModuleContents
-    ../syntax/permissions: Permission(Console, FileWrite), PermissionSet
+    ../syntax/permissions:
+        ALL_PERMISSIONS,
+        EMPTY_PERMISSIONS,
+        Permission(Console, FileWrite),
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_name,
+        permission_set_names,
+        subtract_permissions
     ../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
     ../syntax/source:
         ModuleId,
@@ -27,6 +36,7 @@ import:
             TestModule
         ),
         ModuleStem,
+        stem_text,
         TEST_FILE_SUFFIX,
         file_stem,
         is_dependency_module,
@@ -61,6 +71,7 @@ import:
         ParsedTest,
         ParsedTrait,
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        ParsedPermissionItem(CoarsePermissionItem),
         ParsedStatement(ExpressionStatement),
         PermissionScopeKind(AllowScope),
         Purity(Impure),
@@ -115,6 +126,7 @@ record ParsedModuleRow {
     module: ModuleId,
     role: ModuleKind,
     package_name: Option[String],
+    canonical_path: Option[String],
     stem: ModuleStem,
     imports: List[ModuleImport],
     end: Span
@@ -201,10 +213,82 @@ fixed union ManifestTargetKind:
     TestTarget
 
 
+record ManifestGatewaySpec {
+    permission: Permission,
+    module_path: String,
+    function_name: String,
+    canonical_name: String
+}
+
+
+record ManifestPermissionSpec {
+    coarse: PermissionSet,
+    gateways: List[ManifestGatewaySpec]
+}
+
+
+EMPTY_MANIFEST_PERMISSIONS: ManifestPermissionSpec = { coarse = EMPTY_PERMISSIONS, gateways = [] }
+
+
+pure func manifest_coarse_ceiling(spec: ManifestPermissionSpec) -> PermissionSet:
+    var ceiling = spec.coarse
+
+    for gw in spec.gateways:
+        ceiling = ceiling.add_permission(gw.permission)
+
+    ceiling
+
+
+pure func manifest_spec_names(spec: ManifestPermissionSpec) -> List[String]:
+    var names: List[String] = []
+
+    for permission in ALL_PERMISSIONS:
+        if spec.coarse.has_permission(permission):
+            names = names.append(permission.permission_name())
+        else:
+            var gws: List[String] = []
+
+            for gw in spec.gateways:
+                if gw.permission == permission:
+                    gws = gws.append(gw.canonical_name)
+
+            if (
+                gws
+                    .is_empty()
+                    .not()
+            ):
+                names = names.append("${permission.permission_name()}(${gws.join(", ")})")
+
+    names
+
+
+pure func manifest_excess_names(
+    required: ManifestPermissionSpec,
+    allowed: ManifestPermissionSpec
+) -> List[String]:
+    var excess = permission_set_names(subtract_permissions(required.coarse, allowed.coarse))
+
+    for gw in required.gateways:
+        covered = allowed.coarse
+            .has_permission(gw.permission)
+            .or(
+                allowed.gateways.any(
+                    pure func(entry: ManifestGatewaySpec) -> Bool: (entry.permission == gw.permission).and(
+                        entry.canonical_name == gw.canonical_name
+                    )
+                )
+            )
+
+        if covered.not():
+            excess = excess.append("${gw.permission.permission_name()}(${gw.canonical_name})")
+
+    excess
+
+
 -- Sealed policy published on `ParsedContents` for permission checking and verify.
 record DependencyPolicy {
     name: String,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     span: Span
 }
 
@@ -212,7 +296,7 @@ record DependencyPolicy {
 record ManifestPolicy {
     target_name: String,
     target_kind: ManifestTargetKind,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     target_span: Span,
     dependencies: List[DependencyPolicy]
 }
@@ -336,6 +420,10 @@ pure func designate_manifest_policy(
         ParsedAssembly.Underlying(builder): builder
 
     ParsedAssembly.Underlying({ builder | manifest_policy = Some(policy) })
+
+
+pure func module_row_canonical_path(row: ParsedModuleRow) -> String:
+    row.canonical_path.get_or(row.stem.stem_text())
 
 
 private pure func library_module_id(
@@ -694,10 +782,11 @@ private pure func event_reporter(
 
     reported = PermissionExpression({
         kind = AllowScope,
-        permissions = [
-            { permission = Console, span = internal },
-            { permission = FileWrite, span = internal }
+        items = [
+            CoarsePermissionItem({ permission = Console, span = internal }),
+            CoarsePermissionItem({ permission = FileWrite, span = internal })
         ],
+        outer_parens = None,
         body = { statements = [], value = Some(call), span = internal },
         header_end = internal.start,
         span = internal
@@ -1011,6 +1100,18 @@ pure func append_module(
     package_name: Option[String],
     path: String
 ) -> Result[ParsedAssembly, Diagnostic]:
+    append_module_with_canonical_path(assembly, parsed, targets, role, package_name, path, None)
+
+
+pure func append_module_with_canonical_path(
+    assembly: ParsedAssembly,
+    parsed: ParsedModule,
+    targets: List[ModuleId],
+    role: ModuleKind,
+    package_name: Option[String],
+    path: String,
+    canonical_path: Option[String]
+) -> Result[ParsedAssembly, Diagnostic]:
     builder = match assembly:
         ParsedAssembly.Underlying(builder): builder
 
@@ -1082,6 +1183,7 @@ pure func append_module(
                 module = contents.module,
                 role = role,
                 package_name = package_name,
+                canonical_path = canonical_path,
                 stem = stem,
                 imports = imports,
                 end = contents.end

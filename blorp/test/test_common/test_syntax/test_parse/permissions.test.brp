@@ -8,17 +8,20 @@ import:
     bool: and
     testing: TestFailure
     ../../../../src/common/syntax/parse: module_contents
-    ../../../../src/common/syntax/permissions: Permission(Console, FileRead, FileWrite, Process)
+    ../../../../src/common/syntax/permissions:
+        Permission(Console, FileRead, FileWrite, Network, Process)
     ../../../../src/common/syntax/syntax:
         ExpressionBase(PermissionExpression),
         ParsedBody(ParsedBuiltinBody, ParsedValueBody),
         ParsedBuiltinAuthority(
             DeclaredLentResource,
+            DeclaredPermissionGateway,
             DeclaredPermissions,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
         ParsedFunctionGroup(FreeFunction),
+        ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding),
         PermissionScopeKind(AllowScope, DisallowScope)
     ./parse_rejection: parse_rejects, parsed
@@ -66,14 +69,14 @@ pure test func permission_blocks_parse_in_all_legal_positions() -> Result[Void, 
 
                             assert block.kind == AllowScope
                             assert header_slice == "allow Console, FileRead:"
-                            permissions = block.permissions
+                            items = block.items
 
-                            match permissions:
-                                [first, second]:
+                            match items:
+                                [CoarsePermissionItem(first), CoarsePermissionItem(second)]:
                                     assert first.permission == Console
                                     assert second.permission == FileRead
                                 _:
-                                    assert False, "expected 2 permissions, not ${permissions.length()}"
+                                    assert False, "expected 2 permissions, not ${items.length()}"
                         _:
                             assert False, "expected a permission block, not ${debug.to_string(value.base)}"
                 _:
@@ -83,14 +86,14 @@ pure test func permission_blocks_parse_in_all_legal_positions() -> Result[Void, 
                 ParsedValueBody(value):
                     match value.base:
                         PermissionExpression(block):
-                            permissions = block.permissions
+                            items = block.items
 
-                            match permissions:
-                                [first, second]:
+                            match items:
+                                [CoarsePermissionItem(first), CoarsePermissionItem(second)]:
                                     assert first.permission == FileRead
                                     assert second.permission == Console
                                 _:
-                                    assert False, "expected 2 permissions, not ${permissions.length()}"
+                                    assert False, "expected 2 permissions, not ${items.length()}"
                         _:
                             assert False, "expected a permission block, not ${debug.to_string(value.base)}"
                 _:
@@ -376,8 +379,8 @@ pure test "permission block syntax mistakes produce teaching errors":
 
     parens = parse_rejects(
         "func f() -> Int:\n    allow[[(]]Console):\n        0\n",
-        "permission blocks do not use parentheses",
-        "write `allow Console:` without `(` and `)`"
+        "expected a space between `allow` and `(`",
+        "write `allow (...):` with a space, or `allow Console:` without parentheses"
     )
 
     empty_colon = parse_rejects(
@@ -522,4 +525,170 @@ pure test "builtin authority syntax mistakes produce teaching errors":
     assert and(
         and(and(mix_res_first, mix_res_second), and(mix_fault_first, mix_fault_second)),
         and(and(brackets, plus_sep), and(and(trailing, trailing_marker), empty_after_comma))
+    )
+
+
+pure test "gateway allow, parenthesized allow/disallow, and builtin deny = parse and reject invalid forms":
+    valid_source: String =
+        |func send(req: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead, deny = 1)
+        |
+        |func work() -> Int:
+        |    allow (
+        |        Console,
+        |        Network(
+        |            http.send(pure func(req: Int) -> Bool:
+        |                req > 0
+        |            ),
+        |            tcp.with_connection,
+        |        ),
+        |        FileRead(read_text(in_assets)),
+        |    ):
+        |        disallow (Console, FileRead,):
+        |            0
+        |    0
+        |
+
+    valid_ok = match parsed(valid_source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(send_fn), FreeFunction(work_fn)]:
+                    deny_ok = match send_fn.body:
+                        ParsedBuiltinBody(b):
+                            match b.authority:
+                                Some(DeclaredPermissionGateway(_)): True
+                                _: False
+                        _:
+                            False
+
+                    allow_ok = match work_fn.statements.get(0):
+                        Some(ExpressionStatement(value)):
+                            match value.base:
+                                PermissionExpression(block):
+                                    items_ok: Bool = match block.items:
+                                        [CoarsePermissionItem(c), GatewayPermissionItem(n, gws, _), GatewayPermissionItem(fr, [rw], _)]:
+                                            and(
+                                                and(
+                                                    c.permission == Console,
+                                                    n.permission == Network
+                                                ),
+                                                and(
+                                                    and(
+                                                        fr.permission == FileRead,
+                                                        gws.length() == 2
+                                                    ),
+                                                    rw.predicate.is_some()
+                                                )
+                                            )
+                                        _:
+                                            False
+
+                                    and(block.outer_parens.is_some(), items_ok)
+                                _:
+                                    False
+                        _:
+                            False
+
+                    and(deny_ok, allow_ok)
+                _:
+                    False
+
+    assert valid_ok
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow Network[[(]]http.send):\n        0\n",
+        "`disallow` only accepts coarse permission domains, not individual operations",
+        "use a narrowing nested `allow` (such as `allow Network(http.send):`) to whitelist specific operations"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow[[(]]Console):\n        0\n",
+        "expected a space between `disallow` and `(`",
+        "write `disallow (...):` with a space, or `disallow Console:` without parentheses"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow [[(]]):\n        0\n",
+        "`allow` requires at least one permission",
+        "list one or more permissions, such as `allow Console:`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    disallow [[(]]):\n        0\n",
+        "`disallow` requires at least one permission",
+        "list one or more permissions, such as `disallow Console:`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network[[(]]):\n        0\n",
+        "`Network()` requires at least one operation",
+        "list one or more operations such as `Network(...)`, or write `Network` for the whole domain"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network, [[Network]](http.send):\n        0\n",
+        "overlapping permission `Network`",
+        "write either `Network` for the whole domain or `Network(...)` for specific operations"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(http.send), [[Network]](tcp.with_connection):\n        0\n",
+        "duplicate permission `Network`",
+        "combine operations under one `Network(...)` entry"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(http.send, [[http.send]]):\n        0\n",
+        "duplicate operation `http.send` in `Network(...)`",
+        "remove the repeated `http.send`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(http.send([[)]]):\n        0\n",
+        "expected a predicate inside `http.send(...)`",
+        "pass a pure predicate such as `http.send(pure func(x): ...)`, or omit `()` to allow without a predicate"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(http.send(a[[,]] b)):\n        0\n",
+        "`http.send(...)` takes a single predicate",
+        "combine checks inside one pure predicate function or lambda"
+    )
+
+    assert parse_rejects(
+        "func f() -> Result[Int, String]:\n    allow Network(http.send(allow Console:\n        x [[?=]] step()\n        True\n    )):\n        Ok(0)\n",
+        "`?=` can only be used at the top level of a function body",
+        "match on the Result or Option in place, or move the `?=` binding to a top-level statement"
+    )
+
+    assert parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", [[deny]] = 1)\n",
+        "builtin `deny =` requires a permission domain",
+        "write `builtin(\"label\", Network, deny = ...)`"
+    )
+
+    assert parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", resource, [[deny]] = 1)\n",
+        "`deny =` requires a permission domain, not `resource`",
+        "write `builtin(\"label\", Network, deny = ...)`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network [[(]]tcp.connect):\n        0\n",
+        "unexpected space before `(` in `Network(...)`",
+        "write `Network(...)` with no space before `(`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(tcp.connect [[(]]p)):\n        0\n",
+        "unexpected space before `(` in `tcp.connect(...)`",
+        "write `tcp.connect(...)` with no space before `(`"
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    allow Network(tcp [[.]] connect):\n        0\n",
+        "unexpected space before `.` in operation name",
+        "write `module.operation` with no spaces around `.`"
     )

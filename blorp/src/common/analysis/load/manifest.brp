@@ -1,7 +1,7 @@
 ---
 Program and dependency manifest (`blorp.toml`): strict TOML v1.0 schema parsing,
-source-location lookup, coarse permission-ceiling validation, and content-addressed
-SHA-256 directory verification.
+source-location lookup, coarse and gateway permission-ceiling validation, and
+content-addressed SHA-256 directory verification.
 ---
 import:
     bytes: String methods
@@ -20,9 +20,7 @@ import:
         PermissionSet,
         add_permission,
         has_permission,
-        permission_from_name,
-        permission_set_names,
-        subtract_permissions
+        permission_from_name
     ../../syntax/source: MANIFEST_SOURCE, SourceFile
     ../../syntax/syntax:
         COMPILER_SPAN,
@@ -34,7 +32,15 @@ import:
         diagnostic,
         path_error
     ../../utils/text: is_package_identifier
-    ../assemble: DependencyPolicy, ManifestPolicy, ManifestTargetKind(ProgramTarget, TestTarget)
+    ../assemble:
+        DependencyPolicy,
+        EMPTY_MANIFEST_PERMISSIONS,
+        ManifestGatewaySpec,
+        ManifestPermissionSpec,
+        ManifestPolicy,
+        ManifestTargetKind(ProgramTarget, TestTarget),
+        manifest_excess_names,
+        manifest_spec_names
 
 
 MANIFEST_FILENAME: String = "blorp.toml"
@@ -71,7 +77,7 @@ union DependencyOrigin:
 record DependencySpec {
     name: String,
     origin: DependencyOrigin,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     span: Span
 }
 
@@ -79,7 +85,7 @@ record DependencySpec {
 record ProgramTargetSpec {
     name: String,
     entry: String,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     dependencies: List[String],
     span: Span
 }
@@ -88,7 +94,7 @@ record ProgramTargetSpec {
 record TestTargetSpec {
     name: String,
     paths: List[String],
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     dependencies: List[String],
     span: Span
 }
@@ -106,7 +112,7 @@ record DependencyRoot {
     root: Path,
     src_dir: Path,
     prefix: String,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     span: Span
 }
 
@@ -429,15 +435,186 @@ private pure func reject_unknown_keys(
         None: Ok(void)
 
 
+private pure func valid_gateway_module_path(path: String) -> Bool:
+    path
+        .is_empty()
+        .not()
+        .and(
+            path
+                .split("/")
+                .all(pure func(segment: String) -> Bool: is_package_identifier(segment))
+        )
+
+
+private pure func invalid_gateway_error(trimmed: String, span: Span) -> Diagnostic:
+    diagnostic(
+        span,
+        "invalid gateway `${trimmed}` in `restrict_to`",
+        "use canonical module/path.func syntax such as \"Network(network/tcp.with_connection)\""
+    )
+
+
+private pure func unknown_permission_error(name: String, span: Span) -> Diagnostic:
+    diagnostic(
+        span,
+        "unknown permission `${name}` in `restrict_to`",
+        "use a valid Blorp permission name such as Console, FileRead, FileWrite, Network, Process, Environment, Clock, Random, Terminal, AudioOutput, AudioInput, or Foreign"
+    )
+
+
+private pure func parse_manifest_gateway_entry(
+    domain: Permission,
+    raw_entry: String,
+    span: Span
+) -> Result[ManifestGatewaySpec, Diagnostic]:
+    trimmed = raw_entry.trim()
+
+    match trimmed.split_once("."):
+        Some((mod_path, func_name)):
+            if valid_gateway_module_path(mod_path).and(is_package_identifier(func_name)):
+                Ok({
+                    permission = domain,
+                    module_path = mod_path,
+                    function_name = func_name,
+                    canonical_name = "${mod_path}.${func_name}"
+                })
+            else:
+                Err(invalid_gateway_error(trimmed, span))
+        None:
+            Err(invalid_gateway_error(trimmed, span))
+
+
+private pure func parse_coarse_permission_entry(
+    name: String,
+    coarse: PermissionSet,
+    gateways: List[ManifestGatewaySpec],
+    span: Span
+) -> Result[(PermissionSet, List[ManifestGatewaySpec]), Diagnostic]:
+    perm ?= permission_from_name(name).to_result(unknown_permission_error(name, span))
+
+    if coarse.has_permission(perm):
+        Err(
+            diagnostic(
+                span,
+                "duplicate permission `${name}` in `restrict_to`",
+                "list each permission once in `restrict_to`"
+            )
+        )
+    else if gateways.any(pure func(g: ManifestGatewaySpec) -> Bool: g.permission == perm):
+        Err(
+            diagnostic(
+                span,
+                "overlapping permission `${name}` in `restrict_to`",
+                "list either `${name}` for the whole domain or `${name}(...)` for specific operations"
+            )
+        )
+    else:
+        Ok((coarse.add_permission(perm), gateways))
+
+
+private pure func parse_gateway_permission_entry(
+    name: String,
+    domain_text: String,
+    after_open: String,
+    coarse: PermissionSet,
+    gateways: List[ManifestGatewaySpec],
+    span: Span
+) -> Result[(PermissionSet, List[ManifestGatewaySpec]), Diagnostic]:
+    inner_raw ?= after_open
+        .strip_suffix(")")
+        .to_result(
+            diagnostic(
+                span,
+                "unclosed `(` in permission `${name}` in `restrict_to`",
+                "write \"Network(network/tcp.with_connection)\" with a matching `)`"
+            )
+        )
+
+    perm ?= permission_from_name(domain_text).to_result(unknown_permission_error(domain_text, span))
+
+    if coarse.has_permission(perm):
+        Err(
+            diagnostic(
+                span,
+                "overlapping permission `${domain_text}` in `restrict_to`",
+                "list either `${domain_text}` for the whole domain or `${domain_text}(...)` for specific operations"
+            )
+        )
+    else if gateways.any(pure func(g: ManifestGatewaySpec) -> Bool: g.permission == perm):
+        Err(
+            diagnostic(
+                span,
+                "duplicate permission `${domain_text}` in `restrict_to`",
+                "combine operations under one `${domain_text}(...)` entry"
+            )
+        )
+    else:
+        inner = inner_raw.trim()
+
+        if inner.is_empty():
+            Err(
+                diagnostic(
+                    span,
+                    "`${domain_text}()` in `restrict_to` requires at least one gateway",
+                    "list canonical gateways such as \"${domain_text}(module/path.func)\" or write \"${domain_text}\""
+                )
+            )
+        else:
+            var next_gateways = gateways
+            var failure: Option[Diagnostic] = None
+
+            for piece in inner.split(","):
+                match parse_manifest_gateway_entry(perm, piece, span):
+                    Err(err):
+                        failure = Some(err)
+                        break
+                    Ok(gw):
+                        duplicate = next_gateways.any(
+                            pure func(existing: ManifestGatewaySpec) -> Bool: (existing.permission == gw.permission).and(
+                                existing.canonical_name == gw.canonical_name
+                            )
+                        )
+
+                        if duplicate:
+                            failure = Some(
+                                diagnostic(
+                                    span,
+                                    "duplicate gateway `${gw.canonical_name}` in `restrict_to`",
+                                    "list each gateway once"
+                                )
+                            )
+
+                            break
+                        else:
+                            next_gateways = next_gateways.append(gw)
+
+            match failure:
+                Some(err): Err(err)
+                None: Ok((coarse, next_gateways))
+
+
+private pure func parse_permission_entry(
+    name: String,
+    coarse: PermissionSet,
+    gateways: List[ManifestGatewaySpec],
+    span: Span
+) -> Result[(PermissionSet, List[ManifestGatewaySpec]), Diagnostic]:
+    match name.split_once("("):
+        None:
+            parse_coarse_permission_entry(name, coarse, gateways, span)
+        Some((domain_text, after_open)):
+            parse_gateway_permission_entry(name, domain_text, after_open, coarse, gateways, span)
+
+
 private pure func parse_permission_array(
     table: Dict[String, Toml],
     section: String,
     text: String,
     fallback: Span
-) -> Result[PermissionSet, Diagnostic]:
+) -> Result[ManifestPermissionSpec, Diagnostic]:
     match table.get("restrict_to"):
         None:
-            Ok(EMPTY_PERMISSIONS)
+            Ok(EMPTY_MANIFEST_PERMISSIONS)
         Some(raw):
             span = manifest_key_span_or(text, section, Some("restrict_to"), fallback)
 
@@ -451,7 +628,8 @@ private pure func parse_permission_array(
                         )
                     )
                 Some(items):
-                    var result = EMPTY_PERMISSIONS
+                    var coarse = EMPTY_PERMISSIONS
+                    var gateways: List[ManifestGatewaySpec] = []
                     var failure: Option[Diagnostic] = None
 
                     for item in items:
@@ -461,40 +639,23 @@ private pure func parse_permission_array(
                                     diagnostic(
                                         span,
                                         "each entry in `restrict_to` must be a permission name string",
-                                        "use coarse permission names such as \"Console\", \"FileRead\", or \"Network\""
+                                        "use permission names such as \"Console\", \"FileRead\", or \"Network(network/tcp.with_connection)\""
                                     )
                                 )
 
                                 break
                             Some(name):
-                                match permission_from_name(name):
-                                    None:
-                                        failure = Some(
-                                            diagnostic(
-                                                span,
-                                                "unknown permission `${name}` in `restrict_to`",
-                                                "use a valid Blorp permission name such as Console, FileRead, FileWrite, Network, Process, Environment, Clock, Random, Terminal, AudioOutput, AudioInput, or Foreign"
-                                            )
-                                        )
-
+                                match parse_permission_entry(name, coarse, gateways, span):
+                                    Err(err):
+                                        failure = Some(err)
                                         break
-                                    Some(perm):
-                                        if result.has_permission(perm):
-                                            failure = Some(
-                                                diagnostic(
-                                                    span,
-                                                    "duplicate permission `${name}` in `restrict_to`",
-                                                    "list each permission once in `restrict_to`"
-                                                )
-                                            )
-
-                                            break
-                                        else:
-                                            result = result.add_permission(perm)
+                                    Ok((next_coarse, next_gateways)):
+                                        coarse = next_coarse
+                                        gateways = next_gateways
 
                     match failure:
                         Some(err): Err(err)
-                        None: Ok(result)
+                        None: Ok({ coarse = coarse, gateways = gateways })
 
 
 private pure func optional_string_field(
@@ -654,7 +815,7 @@ private pure func validate_target_dependency(
     item: Toml,
     aliases: List[String],
     deps: List[DependencySpec],
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     section: String,
     dep_span: Span
 ) -> Result[String, Diagnostic]:
@@ -687,13 +848,13 @@ private pure func validate_target_dependency(
         )
     )
 
-    excess = subtract_permissions(dep.restrict_to, restrict_to)
+    excess = manifest_excess_names(dep.restrict_to, restrict_to)
 
-    if excess == EMPTY_PERMISSIONS:
+    if excess.is_empty():
         Ok(dep_name)
     else:
-        missing_text = permission_set_names(excess).join(", ")
-        dep_perm_text = permission_set_names(dep.restrict_to).join(", ")
+        missing_text = excess.join(", ")
+        dep_perm_text = manifest_spec_names(dep.restrict_to).join(", ")
 
         Err(
             { diagnostic(
@@ -716,7 +877,7 @@ private pure func validate_target_dependency(
 private pure func parse_target_dependencies(
     table: Dict[String, Toml],
     deps: List[DependencySpec],
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     section: String,
     text: String,
     fallback: Span
@@ -1395,7 +1556,7 @@ private func build_load_context(
     base_dir: Path,
     target_name: String,
     target_kind: ManifestTargetKind,
-    restrict_to: PermissionSet,
+    restrict_to: ManifestPermissionSpec,
     target_span: Span,
     dependency_aliases: List[String]
 ) -> Result[ManifestLoadContext, (Option[SourceFile], Diagnostic)]:

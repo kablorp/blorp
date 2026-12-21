@@ -14,6 +14,7 @@ import:
         name_number,
         name_spelling,
         name_spellings
+    ../../syntax/permissions: DomainGatewayMasks
     ../../syntax/source:
         ModuleId,
         ModuleKind(TestModule),
@@ -25,7 +26,7 @@ import:
         Diagnostic,
         Entrypoint,
         ParsedBody(ParsedBuiltinBody),
-        ParsedBuiltinAuthority(DeclaredPermissions),
+        builtin_authority_permissions,
         ParsedConstant,
         Purity(Pure),
         IntegerFormat(Int64Format),
@@ -133,7 +134,10 @@ import:
         referent_declaration,
         resolved_name_use,
         scoped_binding
-    ./permission/model: FunctionPermissionSummary
+    ./permission/model:
+        CoarsePermissionSummary,
+        FunctionPermissionSummary,
+        coarse_permission_summary
     ./permission/solve: check_permissions
     ./receiver_clashes: Namespace methods
     ./recursion: validate_recursive_instantiation, finalize_trait_instances, FinalTraits
@@ -367,6 +371,7 @@ private record AnalysisContents {
     names: NameTable,
     -- Per-function permission summaries for whole-library audit and LSP hover.
     permissions: List[FunctionPermissionSummary],
+    gateway_masks: DomainGatewayMasks,
     -- Deduplicated concrete declarations targeted by `mock` in this build.
     mocked_targets: List[CheckedMockTarget]
 }
@@ -722,6 +727,8 @@ private pure func analyze_program(
     functions ?= signatures.functions
         .resolve_functions(
             parsed.modules,
+            parsed.names,
+            parsed.manifest_policy,
             options.whole_library,
             options.collect_uses,
             options.for_completion,
@@ -772,7 +779,7 @@ private pure func analyze_program(
         )
         .map_err(fail_signed)
 
-    permission_summaries ?= parsed
+    permission_result ?= parsed
         .check_permissions(
             final.final_traits(),
             callable_facts,
@@ -819,7 +826,8 @@ private pure func analyze_program(
             root_is_test_file = parsed.root_is_test_file(),
             tests = parsed.tests,
             names = parsed.names,
-            permissions = permission_summaries,
+            permissions = permission_result.summaries,
+            gateway_masks = permission_result.gateway_masks,
             mocked_targets = erased.mocked_targets
         })
     )
@@ -1107,7 +1115,7 @@ pure func binding_definition(analysis: Analysis, id: ScopedBindingId) -> Option[
             id.scoped_binding(contents.functions, contents.lambdas, contents.constants)
 
 
--- The inferred direct and internal `allow` permissions of declared function `id`.
+-- The inferred direct and internal `allow` capabilities of declared function `id`.
 pure func function_permissions(
     analysis: Analysis,
     id: FunctionId
@@ -1116,12 +1124,26 @@ pure func function_permissions(
         Analysis.Underlying(contents): contents.permissions.get(id.function_number())
 
 
+-- Coarse-domain projection of `function_permissions` for whole-library audit and LSP hover.
+pure func coarse_function_permissions(
+    analysis: Analysis,
+    id: FunctionId
+) -> Option[CoarsePermissionSummary]:
+    match analysis:
+        Analysis.Underlying(contents):
+            contents.permissions
+                .get(id.function_number())
+                .map(pure func(summary: FunctionPermissionSummary) -> CoarsePermissionSummary:
+                    coarse_permission_summary(summary, contents.gateway_masks)
+                )
+
+
 -- What hover shows for a declared function: how its name is declared after its
 -- purity, as in `test func load`, and inferred permissions (distinguishing an
 -- unreached impure library function from one inferred to require no permissions).
 union FunctionHover:
     PureFunctionHover(String)
-    ImpureFunctionHover(String, FunctionPermissionSummary)
+    ImpureFunctionHover(String, CoarsePermissionSummary)
     UnreachedImpureHover(String)
 
 
@@ -1134,10 +1156,13 @@ private pure func builtin_permission_uses(
     for row in inventory.inventory_functions():
         match (row.declaration.body, functions.get(row.id.function_number())):
             (ParsedBuiltinBody(native), Some(checked)):
-                match (native.authority, checked.elaboration):
-                    (Some(DeclaredPermissions(items, _)), BodyNotReached):
+                match (
+                    native.authority.and_then(builtin_authority_permissions),
+                    checked.elaboration
+                ):
+                    (Some(_), BodyNotReached):
                         void
-                    (Some(DeclaredPermissions(items, _)), _):
+                    (Some(items), _):
                         for item in items:
                             uses = uses.append({
                                 span = item.span,
@@ -1187,7 +1212,10 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
                                                     summary: FunctionPermissionSummary
                                                 ) -> FunctionHover: ImpureFunctionHover(
                                                     declared,
-                                                    summary
+                                                    coarse_permission_summary(
+                                                        summary,
+                                                        contents.gateway_masks
+                                                    )
                                                 )
                                             )
                         )

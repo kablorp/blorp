@@ -1518,8 +1518,8 @@ exact union, as the file modules' do, and its `Stringable` text says what to do:
 
 | Union | Variants |
 | --- | --- |
-| `ListenError` | `InvalidPort`, `AddressInUse`, `AddressNotAvailable` (not an address of this machine), `PermissionDenied` (a port below 1024 without the privilege), `OutOfResources` (no descriptor), `OtherOs(Int)` |
-| `ConnectError` | `InvalidPort`, `Refused`, `Unreachable`, `TimedOut`, `Cancelled` (the task was cancelled while connecting), `OutOfResources` (no descriptor, memory or thread to connect with), `OtherOs(Int)` |
+| `ListenError` | `InvalidPort`, `AddressInUse`, `AddressNotAvailable` (not an address of this machine), `PermissionDenied` (EACCES or denied by a permission check), `OutOfResources` (no descriptor), `OtherOs(Int)` |
+| `ConnectError` | `InvalidPort`, `Refused`, `Unreachable`, `TimedOut`, `Cancelled` (the task was cancelled while connecting), `PermissionDenied` (denied by a permission check), `OutOfResources` (no descriptor, memory or thread to connect with), `OtherOs(Int)` |
 | `ConnectionError` | `Reset` (the peer reset or closed the connection), `TimedOut` (a send did not finish in time), `OutOfResources` (no thread or memory to wait with), `OtherOs(Int)` |
 
 `OtherOs` keeps the platform's errno number. Inside a `concurrent:` block, a
@@ -1591,7 +1591,7 @@ does.
 
 | Union | Variants |
 | --- | --- |
-| `LookupError` | `InvalidName`, `NotFound` (no such name, or no address this machine can use; on macOS also when it is offline), `Unavailable` (the name service did not answer, or failed; a later try may work), `TimedOut`, `Cancelled`, `OutOfResources` (256 lookups are running, or no descriptor, memory or thread is left), `OtherOs(Int)` |
+| `LookupError` | `InvalidName`, `NotFound` (no such name, or no address this machine can use; on macOS also when it is offline), `Unavailable` (the name service did not answer, or failed; a later try may work), `TimedOut`, `Cancelled`, `PermissionDenied` (denied by a permission check), `OutOfResources` (256 lookups are running, or no descriptor, memory or thread is left), `OtherOs(Int)` |
 
 `OtherOs` keeps the platform's errno number.
 
@@ -2277,7 +2277,9 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   both until the timeout. On Linux the certificate check is Blorp's own work, not a
   wait: it takes 1 to 10 ms at `-O2`, and up to a quarter of a second under `blorp run`,
   and other tasks wait meanwhile.
-- **Permissions.** A fetch needs `Network` and `Clock`. A program's tests need
+- **Permissions.** A fetch needs `Network` and `Clock`; a permission denial
+  from `send`, `lookup`, or `with_connection` surfaces as
+  `HttpError.PermissionDenied`. A program's tests need
   neither: `mock http.send = answered:` replaces the exchange, and `get` and
   `send_following` go through it. A mock sees the URL's host, not the address it
   resolves to, so it cannot stop a name that points at a private address.
@@ -2824,7 +2826,7 @@ value, so the wrapping is a `match` or a lambda.
   relative entries, and entries that are not UTF-8, are skipped, so the current
   directory is never searched. It returns a `Path`, or a `FindProgramError`:
   `NotOnPath`, which a name that is empty or contains `/` is without a search,
-  or `NameContainsNul`.
+  `NameContainsNul`, or `PermissionDenied`.
 - A reply from the runtime that the library cannot decode is a defect in the
   runtime, not an outcome: the program prints
   "blorp: process runtime defect: ..." and aborts.
