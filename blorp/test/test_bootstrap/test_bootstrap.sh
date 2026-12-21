@@ -408,6 +408,20 @@ printf 'built\nseed\nlink:0\nlink:1\n' >"$scratch/expected"
 cmp -s "$TEST_CC_LOG" "$scratch/expected" || { cat "$TEST_CC_LOG" >&2; fail 'a package src change must regenerate embedded_library.brp'; }
 pass 'package src changes regenerate embedded_library.brp while example changes do not'
 
+# Sibling *.test.brp files under standard_library/ and packages/*/src/ must not regenerate embedded_library.brp.
+printf '%s\n' 'pure test "lib":' >"$fixture/blorp/standard_library/stub.test.brp"
+printf '%s\n' 'pure test "pkg":' >"$fixture/blorp/packages/stub/src/stub.test.brp"
+touch -t "$long_ago" "$fixture/blorp/standard_library" "$fixture/blorp/standard_library/nested" "$fixture/blorp/standard_library/stub.brp" "$fixture/blorp/standard_library/stub.test.brp" "$fixture/blorp/packages" "$fixture/blorp/packages/stub/src" "$fixture/blorp/packages/stub/src/stub.brp" "$fixture/blorp/packages/stub/src/stub.test.brp"
+touch -t 200101010000 "$generated/embedded_library.brp"
+: >"$TEST_CC_LOG"
+touch "$fixture/blorp/standard_library/stub.test.brp" "$fixture/blorp/packages/stub/src/stub.test.brp"
+make -s -C "$fixture/blorp" BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'build after sibling test file changes'; }
+printf 'seed\nlink:0\nlink:1\n' >"$scratch/expected"
+cmp -s "$TEST_CC_LOG" "$scratch/expected" || { cat "$TEST_CC_LOG" >&2; fail 'sibling *.test.brp changes must not regenerate embedded_library.brp'; }
+rm "$fixture/blorp/standard_library/stub.test.brp" "$fixture/blorp/packages/stub/src/stub.test.brp"
+touch -t "$long_ago" "$fixture/blorp/standard_library" "$fixture/blorp/packages/stub/src"
+pass 'sibling *.test.brp changes do not regenerate embedded_library.brp'
+
 mkdir -p "$scratch/packages/demo/src"
 "$generated/embed_library" "$fixture/blorp/standard_library" "$scratch/with_packages.brp" --packages "$scratch/packages"
 [ -s "$scratch/with_packages.brp" ] || fail 'generator with --packages did not write output'

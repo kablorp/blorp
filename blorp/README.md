@@ -10,8 +10,10 @@ folder (such as `compile/`, or `format/` with the formatter), and `common/` hold
 what the commands share (the front end, the analysis and code-generation
 phases, and command-line reporting). Programs compile
 against [`standard_library/`](standard_library/), whose
-[README](standard_library/README.md) owns its API contracts. Tests are in
-[`test/`](test/), and [`grammar.ebnf`](grammar.ebnf) is the formal grammar.
+[README](standard_library/README.md) owns its API contracts and whose unit tests
+live beside their modules as `*.test.brp` files. Remaining compiler, e2e and
+tooling tests are in [`test/`](test/), and [`grammar.ebnf`](grammar.ebnf) is
+the formal grammar.
 This file defines the supported language, the commands that build and test
 it, the compiler's architecture and its measurement tools. The rules for
 working on the compiler are in [AGENTS.md](AGENTS.md).
@@ -120,7 +122,7 @@ make -C blorp test             # build the test compiler, run components and e2e
 make -C blorp test-e2e         # e2e only, with the test compiler already built
 make -C blorp test-e2e-platform   # e2e's runtime, OS and platform suites only
 make -C blorp test-e2e-language   # e2e's language fixtures only
-make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/test/test_common/test_utils/test_text.brp
+make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/standard_library/json.test.brp
 make -C blorp test-runtime-tsan   # threaded runtime races under ThreadSanitizer: Clang, test compiler built
 ```
 
@@ -248,7 +250,9 @@ A folder's page is its `README.md` as written, then each module in it and each
 subfolder with a module or a README below it, a subfolder with `/` after its
 name, each with the first paragraph of its text. A subfolder's text is its
 README, whose first paragraph comes after the `#` headings at its top. `blorp
-doc ./` shows the current directory's page. A path names a folder when it ends
+doc ./` shows the current directory's page. Sibling `.test.brp` test files are
+skipped when listing folders, scanning `--library-root` or `--packages-root`,
+and running `--check` or `--undocumented` on a directory. A path names a folder when it ends
 in `/`, or when a folder is there and no module of that name, so each entry
 names what it lists; a link to a folder is followed, as `blorp format` follows
 a root.
@@ -3132,7 +3136,7 @@ Compare the whole value, as in `assert parse_int(text) == Some(3)`, assert its
 A value that a test computes and drops is an error, on its last line and in a
 function value too, since `total == 3` without `assert` would pass either way. In
 a test file nothing else can be called `testing`. No module can import a test
-file, and `blorp run` and `blorp compile` refuse one.
+file, and `blorp run`, `blorp compile` and `blorp doc` refuse one.
 
 #### Testing private declarations
 
@@ -3294,11 +3298,12 @@ again inside its replacement recurses without bound. Direct self-replacement
 (`mock f = f:`, `mock id[Int] = id:`, `mock to_string[Point] = to_string:`) is
 rejected at compile time.
 
-The component gate compiles each phase directory's test files into one program,
+The component gate compiles each directory's test files into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
 leak checking. The full run first fails on any `*.test.brp` under
-`blorp/test/`, outside the `fixtures` folders whose programs e2e cases build,
-that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
+`blorp/standard_library/`, `blorp/src/`, `blorp/packages/`, `blorp/scripts/` or
+`blorp/test/`, outside `fixtures` folders and hidden directories, that none of
+the driver's source lists owns. Each native e2e case is a `Program`
 built with the constructors in [`harness.brp`](test/driver/harness.brp): one
 compile, against its `library_root` (the standard library unless the program
 names another), within its allocation ceiling, then each run with its exact
@@ -4057,8 +4062,9 @@ The embedded standard library is a generated module,
 `blorp/build/generated/embedded_library.brp`, which `src/common/analysis/load/load.brp`
 imports. The seed builds [`scripts/embed_library.brp`](scripts/embed_library.brp),
 and `make -C blorp compiler` runs it whenever a library file, a library folder
-or the generator changes. It embeds every `.brp` file under the library at any
-depth, named by its path below the root, such as `files/read.brp`. Anything that
+or the generator changes. It embeds every non-test `.brp` file under the
+library at any depth (skipping sibling `*.test.brp` files), named by its path
+below the root, such as `files/read.brp`. Anything that
 compiles `src/main.brp` directly (a benchmark recipe, a seed workflow) must run
 `make -C blorp build/generated/embedded_library.brp`
 first. The generated file is not formatted, and the repository formatting

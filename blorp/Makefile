@@ -64,8 +64,9 @@ TARGET_COMPONENT_SOURCES :=
 # in TARGET_E2E_SUITES="wav toml".
 TARGET_E2E_SUITES :=
 # Beside the component programs, whose root is BUILD_ROOT in
-# test/driver/selection.brp. Component programs are built from
-# `*.test.brp` files, so none is named `driver` and none overwrites it.
+# test/driver/selection.brp. Component programs mirror their root under
+# BUILD_ROOT (standard_library/, src/, packages/, scripts/, test/), so none
+# overwrites driver/.
 TEST_DRIVER_DIRECTORY := blorp/build/self-hosted-tests/driver
 TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 # How many drivers share a test group's cases at once (TEST_SPEED_PLAN.md,
@@ -102,8 +103,10 @@ $(EMBED_LIBRARY): scripts/embed_library.brp src/common/utils/text.brp bootstrap.
 
 # Every folder under the library is a prerequisite so that a deleted or renamed
 # library file, which no match can name, regenerates the module; the files are
-# found at any depth so that an edit inside a subfolder does too.
-$(EMBEDDED_LIBRARY): $(EMBED_LIBRARY) $(shell find standard_library \( -type d -o -name '*.brp' \)) $(shell test -d packages && find packages \( -path 'packages' -o -path 'packages/*/src' -o -path 'packages/*/src/*' \) \( -type d -o -name '*.brp' \))
+# found at any depth so that an edit inside a subfolder does too. Sibling
+# `*.test.brp` files are excluded so in-place test edits never trigger a library
+# rebuild.
+$(EMBEDDED_LIBRARY): $(EMBED_LIBRARY) $(shell find standard_library \( -type d -o \( -name '*.brp' ! -name '*.test.brp' \) \)) $(shell test -d packages && find packages \( -path 'packages' -o -path 'packages/*/src' -o -path 'packages/*/src/*' \) \( -type d -o \( -name '*.brp' ! -name '*.test.brp' \) \))
 	@echo 'Generate blorp/$(EMBEDDED_LIBRARY)'
 	@cd .. && "blorp/$(EMBED_LIBRARY)" blorp/standard_library "blorp/$(EMBEDDED_LIBRARY)" --packages blorp/packages
 
@@ -190,7 +193,7 @@ build-test-driver:
 			$(STACK_PROBE_FLAG) -fsanitize=undefined -fno-sanitize-recover=all \
 			-DBLORP_MEMORY_DIAGNOSTICS=1 "$(TEST_DRIVER).c" -o "$(TEST_DRIVER)" $(TEST_COMPILER_LIBRARIES)
 
-# One program per phase directory, built and run under strict leak checking in
+# One program per source directory, built and run under strict leak checking in
 # blorp/build/self-hosted-tests/, where a failure can be inspected. With no
 # TARGET_COMPONENT_SOURCES the driver runs its whole selection, and first fails
 # on any *.test.brp that selection leaves out.

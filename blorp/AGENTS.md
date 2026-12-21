@@ -135,20 +135,25 @@ download, verify and cache failure modes of `scripts/blorp-compiler-bootstrap`
 and the Makefile recipes with fixture releases, which is shell tooling tested
 in shell. CI runs it after `make -C blorp test`; porting it to a Blorp
 program is a separate change.
-The folders of [test/](test/) mirror `src/`, so a test folder names where its
-subject is. A test of `src/<a>/<b>/<name>.brp` is in `test/test_<a>/test_<b>/`, in
-a `test_<name>/` subfolder when the module has many suites
-(`src/common/syntax/lex.brp` is tested in
+Standard library unit tests live as sibling `*.test.brp` files alongside the
+modules they test under [standard_library/](standard_library/) (for example
+`standard_library/json.test.brp` and `standard_library/network/http.test.brp`);
+compiler-assisted library audits and type-checker suites remain under
+`test/test_standard_library/` for now. Remaining compiler and tooling suites live
+in [test/](test/) mirroring `src/`, while migrating incrementally toward sibling
+`*.test.brp` files: a test of `src/<a>/<b>/<name>.brp` is in
+`test/test_<a>/test_<b>/`, in a `test_<name>/` subfolder when the module has many
+suites (`src/common/syntax/lex.brp` is tested in
 `test/test_common/test_syntax/test_lex/`). `src/main.brp` is tested in
 `test/test_main/`, with the `blorp` command as a user runs it; `blorp compile`
 end to end is `test/test_compile/`, `src/format/` is `test/test_format/`, and
-`test/test_lsp/` arrives with `src/lsp/`. A subject outside `src/` gets a folder
-named after it: `test_standard_library/` mirrors `standard_library/` (a test of
-`files/read.brp` is in `test_files/`), `test_scripts/` tests `scripts/`,
-`test_driver/` tests the test driver, `test_bootstrap/` tests the bootstrap
-resolver and `test_grammar/` tests the EBNF. [test/test_layout/](test/test_layout/)
-enforces which directory may import which, and fails for a `.brp` file under
-`src/` that no layer owns. Code that is not a test lives in a folder without the
+`test/test_lsp/` tests `src/lsp/`. Other subjects outside `src/` get folders
+under `test/`: `test_scripts/` tests `scripts/`, `test_driver/` tests the test
+driver, `test_bootstrap/` tests the bootstrap resolver and `test_grammar/` tests
+the EBNF. [test/test_layout/](test/test_layout/) enforces which production
+directory under `src/` may import which, and fails for a non-test `.brp` file
+under `src/` that no layer owns (sibling `*.test.brp` files cannot be imported
+by production code). Code that is not a test lives in a folder without the
 `test_` prefix: [test/driver/](test/driver/) is the test driver and
 [test/support/](test/support/) holds the helper modules several test folders
 share. A helper used by one folder lives in that folder.
@@ -164,8 +169,9 @@ e2e selection. `test-target-components` runs that selection
 with the already-built test compiler, which `make -C blorp compiler` or
 `test-compiler` links; `TARGET_COMPONENT_SOURCES=<paths>` makes
 it run exactly those suites instead. Every `*.test.brp` file
-under `blorp/test/`, outside the `fixtures` folders whose programs e2e cases
-build, is selected: a full run fails before it builds anything, naming each
+under `blorp/standard_library/`, `blorp/src/`, `blorp/packages/`,
+`blorp/scripts/` and `blorp/test/`, outside `fixtures` folders and hidden
+directories, is selected: a full run fails before it builds anything, naming each
 file that none of the driver's source lists (`COMPONENT_SOURCES`,
 `MIGRATED_PLATFORM_SUITES`, `MIGRATED_LANGUAGE_SUITES`, `MIGRATED_TSAN_SOURCES`)
 names. Add a new suite to its list, or delete it.

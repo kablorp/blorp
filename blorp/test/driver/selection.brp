@@ -11,11 +11,23 @@ import:
     ./suites: TestSuite
 
 
--- Where the component programs are built, and the root their directories
--- mirror: blorp/test/test_common/test_syntax/test_lex builds in
--- BUILD_ROOT/test_common/test_syntax/test_lex.
+-- Where the component programs are built, and the source roots their
+-- directories mirror: `blorp/standard_library/network` builds in
+-- `BUILD_ROOT/standard_library/network` and `blorp/test/driver` builds in
+-- `BUILD_ROOT/test/driver` (never colliding with `BUILD_ROOT/driver`).
 -- Paths are relative to the repository root, where Make runs the driver.
-private TEST_ROOT: String = "blorp/test/"
+private REPOSITORY_PREFIX: String = "blorp/"
+
+
+COMPONENT_ROOTS: List[String] = [
+    "blorp/standard_library",
+    "blorp/src",
+    "blorp/packages",
+    "blorp/scripts",
+    "blorp/test"
+]
+
+
 private BUILD_ROOT: String = "blorp/build/self-hosted-tests"
 E2E_BUILD_ROOT: String = "blorp/build/self-hosted-tests/e2e"
 TSAN_BUILD_ROOT: String = "blorp/build/self-hosted-tests/runtime-tsan"
@@ -35,8 +47,7 @@ record Tools {
 }
 
 
--- Sources that share a directory, in list order. The directory is the phase
--- that owns them.
+-- Sources that share a directory, in list order.
 record ComponentGroup {
     directory: String,
     sources: List[String]
@@ -77,8 +88,8 @@ private pure func directory_of(source: String) -> String:
 
 
 -- Directories in order of first appearance, each keeping list order, so each
--- phase's imports compile once and a strict leak or crash is attributed to that
--- phase.
+-- directory's imports compile once and a strict leak or crash is attributed to
+-- that directory.
 pure func group_sources(sources: List[String]) -> List[ComponentGroup]:
     var directories: List[String] = []
 
@@ -104,7 +115,7 @@ pure func group_sources(sources: List[String]) -> List[ComponentGroup]:
     )
 
 
--- A component program runs every suite of one phase directory under strict
+-- A component program runs every suite of one source directory under strict
 -- leak checking. Ten minutes is far above any observed run, and bounds a hang.
 COMPONENT_TIMEOUT_MS: Int = 600000
 -- An e2e/runtime `--test-suite` binary runs a full shard of native cases or
@@ -226,24 +237,47 @@ pure func with_running_test(ending: String, report: String) -> String:
         None: ending
 
 
--- The group's program directory mirrors its place under blorp/test, so equally
--- named groups of different roots never overwrite each other's C.
+private pure func is_under_root(directory: String, root: String) -> Bool:
+    no_parent_segments = directory
+        .split(PATH_SEPARATOR)
+        .contains("..")
+        .not()
+
+    no_parent_segments.and(
+        directory
+            .equals(root)
+            .or(directory.starts_with(root + PATH_SEPARATOR))
+    )
+
+
+-- The group's program directory mirrors its place under `blorp/`, so equally
+-- named groups of different roots never overwrite each other's C or `driver/`.
 pure func program_directory(group: ComponentGroup) -> Result[String, String]:
-    mirrored: Option[String] = if group.directory.starts_with(TEST_ROOT):
-        group.directory.byte_slice(TEST_ROOT.byte_length(), group.directory.byte_length())
+    in_component_root = COMPONENT_ROOTS.any(
+        pure func(root: String): group.directory.is_under_root(root)
+    )
+
+    mirrored: Option[String] = if in_component_root:
+        group.directory.strip_prefix(REPOSITORY_PREFIX)
     else:
         None
 
     mirrored
         .map(pure func(relative: String): BUILD_ROOT + PATH_SEPARATOR + relative)
-        .to_result("component source directory " + group.directory + " is not under " + TEST_ROOT)
+        .to_result(
+            "component source directory ${group.directory} is not under ${COMPONENT_ROOTS.join(", ")}\nhelp: pass repository-relative paths under one of those roots, such as blorp/standard_library/json.test.brp"
+        )
 
 
--- `NAME.test.brp`, a test file. A bare `.test.brp` is a hidden file with no name.
+-- `NAME.test.brp`, a non-hidden test file.
 private pure func is_test_source(name: String) -> Bool:
     name
         .ends_with(TEST_FILE_SUFFIX)
-        .and(name.byte_length() > TEST_FILE_SUFFIX.byte_length())
+        .and(
+            name
+                .starts_with(".")
+                .not()
+        )
 
 
 -- What one directory listing holds: its test sources, and the directories to
@@ -263,8 +297,14 @@ private pure func is_test_file(entry: Entry) -> Bool:
 
 private pure func is_scanned_directory(entry: Entry) -> Bool:
     match entry.kind:
-        Directory: entry.name != FIXTURES_DIRECTORY
-        _: False
+        Directory:
+            (entry.name != FIXTURES_DIRECTORY).and(
+                entry.name
+                    .starts_with(".")
+                    .not()
+            )
+        _:
+            False
 
 
 pure func scan_entries(directory: String, entries: List[Entry]) -> DirectoryScan:
@@ -322,7 +362,7 @@ pure func without_final_newline(text: String) -> String:
 --   components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
 --       builds and runs one program per directory of SOURCE..., or of the
 --       built-in selection when none are given. On shard 0 of a full run, first
---       fails on any *.test.brp under blorp/test that none of the driver's
+--       fails on any *.test.brp under COMPONENT_ROOTS that none of the driver's
 --       source lists owns, or on any selectable e2e name listed twice.
 --   prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]
 --       empties the e2e binary cache unless this toolchain filled it, and
