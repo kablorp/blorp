@@ -35,7 +35,9 @@ private COOKIE: Int = 44
 private KEY_SHARE: Int = 51
 
 private X25519: Int = 0x001D
+private SECP256R1: Int = 0x0017
 private CHACHA20_POLY1305_SHA256: Int = 0x1303
+private AES_128_GCM_SHA256: Int = 0x1301
 private TLS_1_2: Int = 0x0303
 private TLS_1_3: Int = 0x0304
 private HOST_NAME: Int = 0
@@ -133,17 +135,28 @@ private HANDSHAKE_SIGNATURES: List[Int] = [0x0403, 0x0503, 0x0804, 0x0805, 0x080
 private CERTIFICATE_SIGNATURES: List[Int] = [0x0401, 0x0501, 0x0601]
 
 
+-- In the hello (section 4.1.2). ChaCha20 comes first: a server that honours the client's
+-- order picks it, and it is the faster of the two here (AES_AND_P256_PLAN.md).
+private OFFERED_SUITES: List[Int] = [CHACHA20_POLY1305_SHA256, AES_128_GCM_SHA256]
+private OFFERED_GROUPS: List[Int] = [X25519, SECP256R1]
+
+
 -- What a client's hello says that is its own: kept, since a retried hello repeats it.
 record Offer {
     -- None for an address, which is never sent as a name (RFC 6066, section 3).
     name: Option[String],
     random: Bytes32,
-    session_id: Bytes32,
-    share: Bytes
+    session_id: Bytes32
 }
 
 
-pure func client_hello(offer: Offer, cookie: Option[Bytes]) -> Bytes:
+-- The one share that a client's hello carries, by its group.
+union HelloShare:
+    HelloX25519(Bytes)
+    HelloP256(Bytes)
+
+
+pure func client_hello(offer: Offer, share: HelloShare, cookie: Option[Bytes]) -> Bytes:
     name = match offer.name:
         Some(text):
             extension(
@@ -157,16 +170,20 @@ pure func client_hello(offer: Offer, cookie: Option[Bytes]) -> Bytes:
         Some(content): extension(COOKIE, sized16(content))
         None: EMPTY
 
+    entry = match share:
+        HelloX25519(content): numbers([X25519]) + sized16(content)
+        HelloP256(content): numbers([SECP256R1]) + sized16(content)
+
     extensions = (
         name
-        + extension(SUPPORTED_GROUPS, sized16(numbers([X25519])))
+        + extension(SUPPORTED_GROUPS, sized16(numbers(OFFERED_GROUPS)))
         + extension(
             SIGNATURE_ALGORITHMS,
             sized16(numbers(HANDSHAKE_SIGNATURES.concat(CERTIFICATE_SIGNATURES)))
         )
         + extension(ALPN, sized16(sized8(HTTP_1_1.to_bytes())))
         + extension(SUPPORTED_VERSIONS, sized8(numbers([TLS_1_3])))
-        + extension(KEY_SHARE, sized16(numbers([X25519]) + sized16(offer.share)))
+        + extension(KEY_SHARE, sized16(entry))
         + returned
     )
 
@@ -176,7 +193,7 @@ pure func client_hello(offer: Offer, cookie: Option[Bytes]) -> Bytes:
             numbers([TLS_1_2])
             + offer.random.to_bytes()
             + sized8(offer.session_id.to_bytes())
-            + sized16(numbers([CHACHA20_POLY1305_SHA256]))
+            + sized16(numbers(OFFERED_SUITES))
             + sized8(EMPTY.append_uint8(0))
             + sized16(extensions)
         )
@@ -329,11 +346,30 @@ private pure func read_numbers(content: Bytes) -> Result[Void, Alert]:
     )
 
 
+-- The suites that the client offers. Both hash with SHA-256, so they differ only in the
+-- cipher that seals the records.
+union Suite:
+    ChaCha20Poly1305
+    Aes128Gcm
+
+
+-- The server's share, read by the group that it names (section 4.2.8).
+union Share:
+    X25519Share(Bytes32)
+    -- 65 bytes, not yet checked to be a point.
+    P256Share(Bytes)
+
+
+-- What a HelloRetryRequest asks of the next hello, which must differ from the first.
+union RetryAsk:
+    -- A P-256 share, and the cookie if one came.
+    ShareP256(Option[Bytes])
+    Cookie(Bytes)
+
+
 union ServerAnswer:
-    -- The server's X25519 share.
-    Hello(Bytes32)
-    -- The server asks for the hello again, with this cookie.
-    Retry(Bytes)
+    Hello(Suite, Share)
+    Retry(Suite, RetryAsk)
 
 
 -- After a ServerHello's version, its random and its session id (section 4.1.3).
@@ -359,14 +395,15 @@ private pure func older_version(body: Bytes) -> Alert:
         ProtocolVersion
 
 
--- A server may ask for the hello again only once (section 4.1.4).
+-- A server may ask for the hello again only once, and then its hello must name the suite
+-- that its retry named (section 4.1.4). `retried` is that suite, if it has asked.
 pure func read_server_hello(
     body: Bytes,
     offer: Offer,
-    retried: Bool
+    retried: Option[Suite]
 ) -> Result[ServerAnswer, Alert]:
     session ?= sized_at(body, SESSION_ID_AT, 1)
-    suite ?= number16_at(body, session[1])
+    chosen ?= number16_at(body, session[1])
 
     compression ?= body
         .uint8_at(session[1] + 2)
@@ -384,18 +421,32 @@ pure func read_server_hello(
     _ ?= require(version == numbers([TLS_1_3]), IllegalParameter)
 
     _ ?= require(session[0] == offer.session_id.to_bytes(), IllegalParameter)
-    _ ?= require(suite == CHACHA20_POLY1305_SHA256, IllegalParameter)
+    -- Before a retry is told from a hello, so that neither may name a suite not offered.
+    suite ?= offered_suite(chosen)
     _ ?= require(compression == 0, IllegalParameter)
 
-    if body.slice(RANDOM_AT, SESSION_ID_AT) != sha256(RETRY).to_bytes():
-        read_share(extensions)
-    else if retried:
-        Err(UnexpectedMessage)
+    if body.slice(RANDOM_AT, SESSION_ID_AT) == sha256(RETRY).to_bytes():
+        if retried.is_some():
+            Err(UnexpectedMessage)
+        else:
+            read_retry(extensions).map(pure func(ask: RetryAsk) -> ServerAnswer: Retry(suite, ask))
+    -- With no retry before it, a hello may name either suite.
+    else if retried.get_or(suite) != suite:
+        Err(IllegalParameter)
     else:
-        read_retry(extensions)
+        read_share(extensions).map(pure func(share: Share) -> ServerAnswer: Hello(suite, share))
 
 
-private pure func read_share(extensions: Dict[Int, Bytes]) -> Result[ServerAnswer, Alert]:
+private pure func offered_suite(chosen: Int) -> Result[Suite, Alert]:
+    if chosen == CHACHA20_POLY1305_SHA256:
+        Ok(ChaCha20Poly1305)
+    else if chosen == AES_128_GCM_SHA256:
+        Ok(Aes128Gcm)
+    else:
+        Err(IllegalParameter)
+
+
+private pure func read_share(extensions: Dict[Int, Bytes]) -> Result[Share, Alert]:
     _ ?= only(extensions, [SUPPORTED_VERSIONS, KEY_SHARE])
 
     content ?= extensions
@@ -405,33 +456,47 @@ private pure func read_share(extensions: Dict[Int, Bytes]) -> Result[ServerAnswe
     group ?= number16_at(content, 0)
     share ?= sized_at(content, 2, 2)
     _ ?= require(share[1] == content.length(), DecodeError)
-    _ ?= require(group == X25519, IllegalParameter)
 
-    bytes32(share[0])
-        .map(Hello)
-        .to_result(Alert.IllegalParameter)
+    if group == X25519:
+        bytes32(share[0])
+            .map(X25519Share)
+            .to_result(Alert.IllegalParameter)
+    else if group == SECP256R1:
+        Ok(P256Share(share[0]))
+    else:
+        Err(IllegalParameter)
 
 
 -- What fits in a hello beside the rest, whose extensions share one 16-bit length.
 private MOST_COOKIE_BYTES: Int = 64_000
 
 
--- With one group and one suite on offer, only a cookie can make the next hello differ,
--- and a retry that changes nothing is refused (section 4.1.4).
-private pure func read_retry(extensions: Dict[Int, Bytes]) -> Result[ServerAnswer, Alert]:
+-- The first hello shares X25519, so only a cookie or a request for P-256 can make the
+-- next differ, and a retry that changes nothing is refused (section 4.1.4). A requested
+-- group must be one that was offered and not shared (section 4.2.8).
+private pure func read_retry(extensions: Dict[Int, Bytes]) -> Result[RetryAsk, Alert]:
     _ ?= only(extensions, [SUPPORTED_VERSIONS, KEY_SHARE, COOKIE])
 
-    _ ?= require(
-        extensions
-            .get(KEY_SHARE)
-            .is_none(),
-        IllegalParameter
-    )
+    cookie: Option[Bytes] ?= match extensions.get(COOKIE):
+        Some(content): read_cookie(content).map(Some)
+        None: Ok(None)
 
-    content ?= extensions
-        .get(COOKIE)
-        .to_result(Alert.IllegalParameter)
+    match extensions.get(KEY_SHARE):
+        None:
+            cookie
+                .map(Cookie)
+                .to_result(Alert.IllegalParameter)
+        Some(content):
+            -- A retry's key_share is the group alone.
+            if content.length() != 2:
+                Err(DecodeError)
+            else if content == numbers([SECP256R1]):
+                Ok(ShareP256(cookie))
+            else:
+                Err(IllegalParameter)
 
+
+private pure func read_cookie(content: Bytes) -> Result[Bytes, Alert]:
     cookie ?= sized_at(content, 0, 2)
 
     _ ?= require(
@@ -444,7 +509,7 @@ private pure func read_retry(extensions: Dict[Int, Bytes]) -> Result[ServerAnswe
     )
 
     _ ?= require(cookie[0].length() <= MOST_COOKIE_BYTES, IllegalParameter)
-    Ok(Retry(cookie[0]))
+    Ok(cookie[0])
 
 
 -- `named` is whether the hello named the server.

@@ -4,6 +4,7 @@
 import:
     _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
     _bytes32: Bytes32, bytes32
+    _p256 as p256: Scalar, to_scalar
     _x25519: share, shared_secret
     binary: append_uint8, uint16_be_at, uint8_at
     bytes: Bytes, from_list
@@ -13,20 +14,31 @@ import:
     result: Result methods
     sha256: Sha256Digest, sha256
     ./_tls_messages:
-        Alert(DecodeError, DecryptError, IllegalParameter, RecordOverflow, UnexpectedMessage),
+        Alert(
+            DecodeError,
+            DecryptError,
+            IllegalParameter,
+            InternalError,
+            RecordOverflow,
+            UnexpectedMessage
+        ),
         CERTIFICATE,
         CERTIFICATE_REQUEST,
         CERTIFICATE_VERIFY,
         EMPTY,
         ENCRYPTED_EXTENSIONS,
         FINISHED,
+        HelloShare(HelloP256, HelloX25519),
         KEY_UPDATE,
         NEW_SESSION_TICKET,
         NO_CERTIFICATE,
         Offer,
         Proof,
+        RetryAsk(Cookie, ShareP256),
         SERVER_HELLO,
         ServerAnswer(Hello, Retry),
+        Share(P256Share, X25519Share),
+        Suite,
         client_hello,
         message,
         number,
@@ -70,11 +82,21 @@ record Claim {
 }
 
 
-record Sent {
-    offer: Offer,
-    secret: Bytes32,
-    retried: Bool
-}
+-- The secret of the client's one share.
+union GroupSecret:
+    X25519Secret(Bytes32)
+    P256Secret(Scalar)
+
+
+-- What the client's hello sent: a union, so that no P-256 scalar or share is made before a
+-- retry asks for one, and nothing holds a retry's suite before there was one.
+union Sent:
+    -- The first hello shares X25519, with the first secret. P-256's, the second, waits
+    -- for a retry that asks for it.
+    FirstHello(Offer, Bytes32, Bytes32)
+    -- A server's hello must name this suite (section 4.1.4), and share this secret's
+    -- group; a second retry is refused.
+    Retried(Offer, Suite, GroupSecret)
 
 
 -- What the next message must be, with only what reading it needs.
@@ -160,27 +182,24 @@ private MOST_HANDSHAKE_BYTES: Int = 131_072
 
 -- What one session draws. Each must come from the operating system and be used once.
 record Entropy {
-    secret: Bytes32,
+    x25519: Bytes32,
     random: Bytes32,
-    session_id: Bytes32
+    session_id: Bytes32,
+    -- Used only if a server asks for P-256. One secret for both groups would tie two keys
+    -- to it.
+    p256: Bytes32
 }
 
 
 -- Starts a session: the hello to send. `name` is the server's, or None for an address,
 -- which is never sent as a name.
 pure func begin(name: Option[String], entropy: Entropy) -> Progress:
-    offer: Offer = {
-        name = name,
-        random = entropy.random,
-        session_id = entropy.session_id,
-        share = share(entropy.secret)
-    }
-
-    hello = client_hello(offer, None)
+    offer: Offer = { name = name, random = entropy.random, session_id = entropy.session_id }
+    hello = client_hello(offer, HelloX25519(share(entropy.x25519)), None)
 
     Waiting(
         {
-            stage = AwaitingHello({ offer = offer, secret = entropy.secret, retried = False }),
+            stage = AwaitingHello(FirstHello(offer, entropy.x25519, entropy.p256)),
             incoming = { keys = None, received = NOTHING_UNREAD, messages = NOTHING_UNREAD },
             transcript = hello,
             taken = 0
@@ -413,37 +432,82 @@ private pure func take_hello(
     one: Message
 ) -> Result[Progress, Alert]:
     _ ?= require(one.kind == SERVER_HELLO, UnexpectedMessage)
-    answer ?= read_server_hello(one.body, sent.offer, sent.retried)
+
+    answer ?= match sent:
+        FirstHello(offer, _, _): read_server_hello(one.body, offer, None)
+        Retried(offer, suite, _): read_server_hello(one.body, offer, Some(suite))
+
     -- Keys change here, and no message may reach across the change (section 5.1).
     _ ?= require(handshake.incoming.messages.remaining() == 0, UnexpectedMessage)
 
-    match answer:
-        Hello(theirs): agree(handshake, sent, one, theirs)
-        Retry(cookie): retry(handshake, sent, one, cookie)
+    match (sent, answer):
+        (FirstHello(offer, x25519, _), Hello(suite, theirs)):
+            agree(handshake, offer, X25519Secret(x25519), one, suite, theirs)
+        (Retried(offer, _, ours), Hello(suite, theirs)):
+            agree(handshake, offer, ours, one, suite, theirs)
+        (FirstHello(offer, x25519, p256_seed), Retry(suite, asked)):
+            retry(handshake, offer, x25519, p256_seed, one, suite, asked)
+        -- read_server_hello refuses a second retry before it reads one.
+        (Retried(_, _, _), Retry(_, _)):
+            Err(UnexpectedMessage)
 
 
+-- A share of another group than the secret's owes illegal_parameter (section 4.2.8), and
+-- so does one that is not a point, or that fixes the secret.
 private pure func agree(
     handshake: Handshake,
-    sent: Sent,
+    offer: Offer,
+    ours: GroupSecret,
     one: Message,
-    theirs: Bytes32
+    suite: Suite,
+    theirs: Share
 ) -> Result[Progress, Alert]:
-    shared ?= shared_secret(sent.secret, theirs).to_result(Alert.IllegalParameter)
-    agreed = handshake_keys(shared, handshake.transcript + one.whole)
-    next = moved(handshake, one, AwaitingExtensions(agreed, sent.offer.name.is_some()))
+    found: Option[Bytes] = match (ours, theirs):
+        (X25519Secret(secret), X25519Share(point)):
+            shared_secret(secret, point)
+        (P256Secret(secret), P256Share(point)):
+            p256
+                .shared_secret(secret, point)
+                .map(pure func(shared: Bytes32) -> Bytes: shared.to_bytes())
+        _:
+            None
+
+    shared ?= found.to_result(Alert.IllegalParameter)
+    agreed = handshake_keys(suite, shared, handshake.transcript + one.whole)
+    next = moved(handshake, one, AwaitingExtensions(agreed, offer.name.is_some()))
     Ok(Waiting({ next | incoming = { next.incoming | keys = Some(agreed.server) } }, EMPTY))
 
 
+-- The second hello is the first with the cookie, if one came, and with P-256's share in
+-- place of X25519's if that was asked for.
 private pure func retry(
     handshake: Handshake,
-    sent: Sent,
+    offer: Offer,
+    x25519: Bytes32,
+    p256_seed: Bytes32,
     one: Message,
-    cookie: Bytes
+    suite: Suite,
+    asked: RetryAsk
 ) -> Result[Progress, Alert]:
-    hello = client_hello(sent.offer, Some(cookie))
+    (ours, cookie) = match asked:
+        Cookie(content): (GroupSecret.X25519Secret(x25519), Some(content))
+        ShareP256(returned): (GroupSecret.P256Secret(to_scalar(p256_seed)), returned)
+
+    entry: HelloShare ?= match ours:
+        X25519Secret(secret):
+            Ok(HelloX25519(share(secret)))
+        -- None only for a seed of 0 or of P-256's order n, the only multiples of n below
+        -- 2^256: a chance of 2^-255 at random.
+        P256Secret(secret):
+            p256
+                .share(secret)
+                .map(HelloP256)
+                .to_result(Alert.InternalError)
+
+    hello = client_hello(offer, entry, cookie)
 
     next: Handshake = { handshake |
-        stage = AwaitingHello({ sent | retried = True }),
+        stage = AwaitingHello(Retried(offer, suite, ours)),
         transcript = retried_transcript(handshake.transcript) + one.whole + hello
     }
 

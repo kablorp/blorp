@@ -4,10 +4,12 @@
 -- server shares the library's key schedule, so a mistake there could cancel itself out:
 -- the recordings, which other programs made, settle that.
 import:
+    _aes_gcm as aes_gcm: to_aes_key
     _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
     _bytes32: Bytes32, bytes32
-    _chacha20_poly1305: seal
-    _record_nonce: nonce
+    _chacha20_poly1305 as chacha20_poly1305
+    _p256 as p256: Scalar, to_scalar
+    _record_nonce: nonce, to_iv
     _x25519: share, shared_secret
     binary: append_uint16_be, append_uint8
     bytes: Bytes, from_list, String methods
@@ -43,6 +45,7 @@ import:
         KEY_UPDATE,
         NEW_SESSION_TICKET,
         SERVER_HELLO,
+        Suite(Aes128Gcm, ChaCha20Poly1305),
         message,
         number,
         retried_transcript
@@ -53,6 +56,7 @@ import:
         Direction,
         HANDSHAKE,
         HandshakeKeys,
+        RecordKey(AesKey, ChaChaKey),
         Unread,
         data_keys,
         expand_label,
@@ -70,23 +74,38 @@ import:
     string: String methods
     tls_recordings:
         OPENSSL_ANSWER,
+        OPENSSL_RETRIED_ANSWER,
+        OPENSSL_RETRY,
+        RFC_CLIENT_DATA_RECORDS,
         RFC_CLIENT_DATA_SECRET,
         RFC_CLIENT_FINISHED,
+        RFC_CLIENT_HANDSHAKE_RECORD,
         RFC_CLIENT_HELLO,
         RFC_CLIENT_SECRET,
         RFC_FLIGHT,
+        RFC_SERVER_DATA_RECORDS,
         RFC_SERVER_DATA_SECRET,
         RFC_SERVER_FINISHED,
+        RFC_SERVER_HANDSHAKE_RECORD,
         RFC_SERVER_HELLO,
         RFC_SERVER_IV,
         RFC_SERVER_KEY,
         RFC_SERVER_SECRET,
         RFC_SHARED,
+        RFC_TICKET,
+        RFC_RETRIED_CLIENT_DATA_RECORDS,
+        RFC_RETRIED_CLIENT_FINISHED,
+        RFC_RETRIED_CLIENT_HANDSHAKE_RECORD,
+        RFC_RETRIED_CLIENT_PRIVATE,
         RFC_RETRIED_CLIENT_SECRET,
         RFC_RETRIED_FIRST_HELLO,
+        RFC_RETRIED_FLIGHT,
         RFC_RETRIED_REQUEST,
         RFC_RETRIED_SECOND_HELLO,
+        RFC_RETRIED_SERVER_DATA_RECORDS,
+        RFC_RETRIED_SERVER_HANDSHAKE_RECORD,
         RFC_RETRIED_SERVER_HELLO,
+        RFC_RETRIED_SERVER_PRIVATE,
         RFC_RETRIED_SHARED
     uint8: UInt8 methods
 
@@ -174,6 +193,10 @@ private OFFERED: List[Int] = [
 
 private X25519: Int = 0x001D
 private P256: Int = 0x0017
+private SECP384R1: Int = 0x0018
+private AES_128_GCM: Int = 0x1301
+private AES_256_GCM: Int = 0x1302
+private CHACHA20_POLY1305: Int = 0x1303
 
 
 private pure func version_1_3() -> Bytes:
@@ -182,6 +205,11 @@ private pure func version_1_3() -> Bytes:
 
 private pure func share_of(group: Int, content: Bytes) -> Bytes:
     extension(KEY_SHARE, number16(group) + sized16(content))
+
+
+-- The same in a client's hello, where it is a list of one.
+private pure func hello_share_of(group: Int, content: Bytes) -> Bytes:
+    extension(KEY_SHARE, sized16(number16(group) + sized16(content)))
 
 
 -- A server's hello, one part of which a case may change.
@@ -237,14 +265,40 @@ private pure func started() -> Result[Start, String]:
     started_with(Some("localhost"))
 
 
+-- The client of `started`, but with `seed` to make its P-256 secret from.
+private pure func greeted_with_p256(seed: Bytes32) -> Result[Handshake, String]:
+    secret ?= key(0x42)
+    random ?= key(0x43)
+    session_id ?= key(0x44)
+
+    begun ?= waiting(
+        begin(Some("localhost"), {
+            x25519 = secret,
+            random = random,
+            session_id = session_id,
+            p256 = seed
+        })
+    )
+
+    Ok(begun[0])
+
+
 -- The entropy that OPENSSL_ANSWER was recorded with.
 private pure func started_with(name: Option[String]) -> Result[Start, String]:
     secret ?= key(0x42)
     random ?= key(0x43)
     session_id ?= key(0x44)
     server_secret ?= key(0x45)
+    p256_seed ?= key(0x47)
 
-    begun ?= waiting(begin(name, { secret = secret, random = random, session_id = session_id }))
+    begun ?= waiting(
+        begin(name, {
+            x25519 = secret,
+            random = random,
+            session_id = session_id,
+            p256 = p256_seed
+        })
+    )
 
     (greeted, sent) = begun
     _ ?= check(sent.starts_with(from_list([22, 3, 3])), "a plain record's kind and version")
@@ -255,7 +309,7 @@ private pure func started_with(name: Option[String]) -> Result[Start, String]:
     honest: Hello = {
         random = from_list(repeat(0x46, 32)),
         session_id = session_id.to_bytes(),
-        suite = 0x1303,
+        suite = CHACHA20_POLY1305,
         compression = 0,
         rest = extensions([version_1_3(), share_of(X25519, share(server_secret))])
     }
@@ -268,7 +322,11 @@ private pure func started_with(name: Option[String]) -> Result[Start, String]:
         greeting = client_hello,
         shared = shared,
         honest = honest,
-        keys = handshake_keys(shared, client_hello + message(SERVER_HELLO, body_of(honest)))
+        keys = handshake_keys(
+            ChaCha20Poly1305,
+            shared,
+            client_hello + message(SERVER_HELLO, body_of(honest))
+        )
     })
 
 
@@ -338,7 +396,13 @@ private pure func flight(start: Start, messages: List[Bytes]) -> Bytes:
 -- A record whose sealed content is exactly `inner`: the content, its kind and the padding.
 private pure func raw_record(keys: Direction, inner: Bytes) -> Bytes:
     header = from_list([23, 3, 3]).append_uint16_be(inner.length() + 16)
-    header + seal(keys.key, nonce(keys.iv, keys.sequence), header, inner)
+    once = nonce(keys.iv, keys.sequence)
+
+    sealed = match keys.key:
+        ChaChaKey(cipher_key): chacha20_poly1305.seal(cipher_key, once, header, inner)
+        AesKey(cipher_key): aes_gcm.seal(cipher_key, once, header, inner)
+
+    header + sealed
 
 
 -- The client at the end of `data`, which comes in pieces of `size` bytes. Its claim is
@@ -712,6 +776,7 @@ private pure func hello_parts() -> Result[Void, String]:
     start ?= started()
     honest = start.honest
     share_bytes = from_list(repeat(9, 32))
+    p256_point ?= server_p256_share()
     ours = share_of(X25519, share_bytes)
     version = version_1_3()
     with = pure func(listed: List[Bytes]) -> Bytes: said({ honest | rest = extensions(listed) })
@@ -724,7 +789,8 @@ private pure func hello_parts() -> Result[Void, String]:
                 "alert 47"
             ),
             case("no session id", said({ honest | session_id = EMPTY }), "alert 47"),
-            case("a suite not offered", said({ honest | suite = 0x1301 }), "alert 47"),
+            case("a suite not offered", said({ honest | suite = AES_256_GCM }), "alert 47"),
+            case("AES-128-GCM", said({ honest | suite = AES_128_GCM }), "waits"),
             case("compression", said({ honest | compression = 1 }), "alert 47"),
             case("TLS 1.2, with no extensions", said({ honest | rest = EMPTY }), "alert 70"),
             case("TLS 1.2, with extensions", with([extension(0xFF01, from_list([0]))]), "alert 70"),
@@ -746,6 +812,16 @@ private pure func hello_parts() -> Result[Void, String]:
             case("no share", with([version]), "alert 109"),
             case(
                 "a share for a group not offered",
+                with([version, share_of(SECP384R1, share_bytes)]),
+                "alert 47"
+            ),
+            case(
+                "a P-256 share with no retry",
+                with([version, share_of(P256, p256_point)]),
+                "alert 47"
+            ),
+            case(
+                "a P-256 share of 32 bytes with no retry",
                 with([version, share_of(P256, share_bytes)]),
                 "alert 47"
             ),
@@ -919,6 +995,110 @@ private pure func retried(start: Start, listed: List[Bytes]) -> Bytes:
     said({ start.honest | random = retry_random(), rest = extensions(listed) })
 
 
+-- A retry that names `suite`.
+private pure func retried_naming(start: Start, suite: Int, listed: List[Bytes]) -> Bytes:
+    said({ start.honest | random = retry_random(), suite = suite, rest = extensions(listed) })
+
+
+private pure func p256_secret(byte: UInt8) -> Result[Scalar, String]:
+    key(byte).map(to_scalar)
+
+
+-- The server's P-256 share: 65 bytes, a point of the curve.
+private pure func server_p256_share() -> Result[Bytes, String]:
+    secret ?= p256_secret(0x48)
+    p256.share(secret).to_result("a P-256 share")
+
+
+private pure func suite_number(suite: Suite) -> Int:
+    match suite:
+        ChaCha20Poly1305: CHACHA20_POLY1305
+        Aes128Gcm: AES_128_GCM
+
+
+-- Where the first hello's extensions start: after its kind and length, its version, its
+-- random, its session id, its two suites and its one method of compression.
+private BEFORE_EXTENSIONS: Int = 4 + 2 + 32 + 33 + 6 + 2
+
+
+-- The client's first hello with its share, which comes last, replaced by `entry` and with
+-- `added` after it, and its three lengths made to fit: what its second hello must be.
+private pure func second_hello(start: Start, entry: Bytes, added: Bytes) -> Result[Bytes, String]:
+    first = start.greeting
+    listed = first.slice(BEFORE_EXTENSIONS + 2, first.length())
+    secret ?= key(0x42)
+    shared_entry = hello_share_of(X25519, share(secret))
+    kept = listed.slice(0, listed.length() - shared_entry.length())
+    _ ?= check(kept + shared_entry == listed, "the first hello's share comes last")
+    Ok(message(CLIENT_HELLO, first.slice(4, BEFORE_EXTENSIONS) + sized16(kept + entry + added)))
+
+
+-- The client once a server that picks `suite` has asked it for P-256, with `listed` after
+-- the request, and has answered its second hello with the honest hello for P-256.
+private pure func retried_for_p256(
+    start: Start,
+    suite: Suite,
+    listed: List[Bytes]
+) -> Result[Start, String]:
+    request = start.retried_naming(
+        suite_number(suite),
+        [version_1_3(), extension(KEY_SHARE, number16(P256))].concat(listed)
+    )
+
+    asked ?= waiting(given(start.greeted, request))
+    (greeted, sent) = asked
+    hello = sent.slice(CHANGE_RECORD_BYTES + RECORD_HEADER_BYTES, sent.length())
+    ours ?= p256_secret(0x47)
+    theirs ?= p256_secret(0x48)
+    client_share ?= p256.share(ours).to_result("the client's P-256 share")
+    server_share ?= server_p256_share()
+    cookie = listed.filter(pure func(one: Bytes) -> Bool: one.starts_with(number16(COOKIE)))
+    expected ?= start.second_hello(hello_share_of(P256, client_share), joined(cookie))
+    _ ?= check(hello == expected, "the second hello shares P-256 alone, with the cookie if any")
+
+    shared ?= p256
+        .shared_secret(theirs, client_share)
+        .to_result("the two P-256 shares agree")
+
+    greeting = (
+        message(MESSAGE_HASH, sha256(start.greeting).to_bytes())
+        + cut_header(request)
+        + hello
+    )
+
+    honest: Hello = { start.honest |
+        suite = suite_number(suite),
+        rest = extensions([version_1_3(), share_of(P256, server_share)])
+    }
+
+    agreed ?= waiting(given(greeted, said(honest)))
+
+    Ok({
+        greeted = greeted,
+        agreed = agreed[0],
+        greeting = greeting,
+        shared = shared.to_bytes(),
+        honest = honest,
+        keys = handshake_keys(
+            suite,
+            shared.to_bytes(),
+            greeting + message(SERVER_HELLO, body_of(honest))
+        )
+    })
+
+
+-- A plain record's content.
+private pure func cut_header(plain: Bytes) -> Bytes:
+    plain.slice(RECORD_HEADER_BYTES, plain.length())
+
+
+-- A change of cipher in its record: the header and the one byte.
+private CHANGE_RECORD_BYTES: Int = 6
+-- After a retry, the first hello stands in the transcript as a message of this kind that
+-- holds its hash (section 4.4.1).
+private MESSAGE_HASH: Int = 254
+
+
 private pure func retries() -> Result[Void, String]:
     start ?= started()
     version = version_1_3()
@@ -928,26 +1108,40 @@ private pure func retries() -> Result[Void, String]:
     (waiting_again, sent) = asked_again
     change = plain_records(CHANGE_CIPHER_SPEC, CHANGE)
     hello = sent.slice(change.length() + RECORD_HEADER_BYTES, sent.length())
-
-    -- The first hello with the cookie after its extensions, and its three lengths made to fit.
-    first = start.greeting
-    before_lengths = 4 + 2 + 32 + 33 + 4 + 2
-    old = first.slice(before_lengths + 2, first.length())
-    expected = message(CLIENT_HELLO, first.slice(4, before_lengths) + sized16(old + cookie))
+    secret ?= key(0x42)
+    expected ?= start.second_hello(hello_share_of(X25519, share(secret)), cookie)
     _ ?= check(sent.starts_with(change), "a retried hello follows a change of cipher")
     _ ?= check(hello == expected, "a retried hello differs by its cookie alone")
+    asking = pure func(content: Bytes) -> Bytes: extension(KEY_SHARE, content)
 
     _ ?= all_right(
         start.greeted.wrong_endings([
             case("a retry that changes nothing", start.retried([version]), "alert 47"),
             case(
                 "a retry for a group not offered",
-                start.retried([version, extension(KEY_SHARE, number16(P256))]),
+                start.retried([version, asking(number16(SECP384R1))]),
                 "alert 47"
             ),
             case(
                 "a retry for the group sent",
-                start.retried([version, cookie, extension(KEY_SHARE, number16(X25519))]),
+                start.retried([version, cookie, asking(number16(X25519))]),
+                "alert 47"
+            ),
+            case(
+                "a retry for the group sent, with no cookie",
+                start.retried([version, asking(number16(X25519))]),
+                "alert 47"
+            ),
+            case(
+                "a retry for two groups",
+                start.retried([version, asking(number16(P256) + number16(X25519))]),
+                "alert 50"
+            ),
+            case("a retry for half a group", start.retried([version, asking(CHANGE)]), "alert 50"),
+            case("a retry for no group", start.retried([version, asking(EMPTY)]), "alert 50"),
+            case(
+                "a retry for a suite not offered",
+                start.retried_naming(AES_256_GCM, [version, cookie]),
                 "alert 47"
             ),
             case(
@@ -976,7 +1170,7 @@ private pure func retries() -> Result[Void, String]:
 
     -- The first hello stands in the transcript as its hash (section 4.4.1).
     greeting = (
-        message(254, sha256(first).to_bytes())
+        message(MESSAGE_HASH, sha256(start.greeting).to_bytes())
         + again.slice(RECORD_HEADER_BYTES, again.length())
         + hello
     )
@@ -985,7 +1179,7 @@ private pure func retries() -> Result[Void, String]:
 
     later: Start = { start |
         greeting = greeting,
-        keys = handshake_keys(start.shared, greeting + hello_after)
+        keys = handshake_keys(ChaCha20Poly1305, start.shared, greeting + hello_after)
     }
 
     -- A server sends a change of cipher after its retry, and part of it may come with that.
@@ -1005,6 +1199,11 @@ private pure func retries() -> Result[Void, String]:
             case("a second retry that changes nothing", start.retried([version]), "alert 10"),
             case(
                 "a second retry, for a group not offered",
+                start.retried([version, extension(KEY_SHARE, number16(SECP384R1))]),
+                "alert 10"
+            ),
+            case(
+                "a second retry, for P-256",
                 start.retried([version, extension(KEY_SHARE, number16(P256))]),
                 "alert 10"
             ),
@@ -1388,8 +1587,11 @@ private pure func agreed_session(
 
 
 -- What the client answers the server's Finished with.
-private pure func last_flight(messages: List[Bytes], certificate: Bytes) -> Result[Void, String]:
-    start ?= started()
+private pure func last_flight(
+    start: Start,
+    messages: List[Bytes],
+    certificate: Bytes
+) -> Result[Void, String]:
     agreed ?= start.agreed_session(messages)
     transcript = transcript_to(start, start.with_finished(messages))
 
@@ -1411,10 +1613,12 @@ private pure func last_flight(messages: List[Bytes], certificate: Bytes) -> Resu
 
 
 private pure func answers() -> Result[Void, String]:
-    _ ?= last_flight(honest_messages(), EMPTY)
+    start ?= started()
+    _ ?= last_flight(start, honest_messages(), EMPTY)
 
     -- Asked for a certificate, the client says that it has none.
     last_flight(
+        start,
         honest_messages().inserted(1, honest_request()),
         message(CERTIFICATE, from_list([0, 0, 0, 0]))
     )
@@ -1738,19 +1942,14 @@ private pure func data_in_small_records() -> Result[Void, String]:
 private UPDATED_CLIENT_DATA_SECRET: String = "fcdfcc72725aaee48bf64e4fd8b749cdbdbab39d90da0b26e2245ca6ea167207"
 
 
--- An ordinary session's secrets, as its messages give them.
+-- An ordinary session's secrets, as its messages give them, and its records.
 private pure func rfc_8448_secrets() -> Result[Void, String]:
     shared ?= RFC_SHARED
         .from_hex()
         .map_err(pure func(_) -> String: "hex")
 
-    unhex = pure func(text: String) -> Bytes:
-        text
-            .from_hex()
-            .get_or(EMPTY)
-
     hellos = unhex(RFC_CLIENT_HELLO) + unhex(RFC_SERVER_HELLO)
-    keys = handshake_keys(shared, hellos)
+    keys = handshake_keys(Aes128Gcm, shared, hellos)
     flight_bytes = unhex(RFC_FLIGHT)
     server_finished = unhex(RFC_SERVER_FINISHED)
     through_finished = hellos + flight_bytes + message(FINISHED, server_finished)
@@ -1804,32 +2003,149 @@ private pure func rfc_8448_secrets() -> Result[Void, String]:
     )
 
     -- The RFC records no update, so Python worked this one out (RFC 8446, section 7.2).
-    check(
+    _ ?= check(
         updated(data.client).secret.to_bytes() == unhex(UPDATED_CLIENT_DATA_SECRET),
         "the client's next secret for data"
     )
 
+    sent = counting(50)
 
--- The secret that a retried session's messages give.
+    all_right(
+        recorded_wrongly(
+            "the server's flight",
+            keys.server,
+            [(HANDSHAKE, flight_bytes + message(FINISHED, server_finished))],
+            RFC_SERVER_HANDSHAKE_RECORD
+        )
+            .concat(
+                recorded_wrongly(
+                    "the client's Finished",
+                    keys.client,
+                    [(HANDSHAKE, message(FINISHED, unhex(RFC_CLIENT_FINISHED)))],
+                    RFC_CLIENT_HANDSHAKE_RECORD
+                )
+            )
+            .concat(
+                recorded_wrongly(
+                    "the server's data",
+                    data.server,
+                    [(HANDSHAKE, unhex(RFC_TICKET)), (APPLICATION_DATA, sent), (ALERT, CLOSING)],
+                    RFC_SERVER_DATA_RECORDS
+                )
+            )
+            .concat(
+                recorded_wrongly(
+                    "the client's data",
+                    data.client,
+                    [(APPLICATION_DATA, sent), (ALERT, CLOSING)],
+                    RFC_CLIENT_DATA_RECORDS
+                )
+            )
+    )
+
+
+-- A session whose server asked for P-256: the shares and the secret that its private keys
+-- give, the secret that its messages give, and its records.
 private pure func rfc_8448_retry() -> Result[Void, String]:
-    unhex = pure func(text: String) -> Bytes:
-        text
-            .from_hex()
-            .get_or(EMPTY)
+    second = unhex(RFC_RETRIED_SECOND_HELLO)
+    server_hello = unhex(RFC_RETRIED_SERVER_HELLO)
+
+    client_private ?= bytes32(unhex(RFC_RETRIED_CLIENT_PRIVATE))
+        .map(to_scalar)
+        .to_result("the client's private key is 32 bytes")
+
+    server_private ?= bytes32(unhex(RFC_RETRIED_SERVER_PRIVATE))
+        .map(to_scalar)
+        .to_result("the server's private key is 32 bytes")
+
+    client_share ?= p256
+        .share(client_private)
+        .to_result("the client's share")
+
+    server_share ?= p256
+        .share(server_private)
+        .to_result("the server's share")
+
+    shared ?= p256
+        .shared_secret(client_private, server_share)
+        .to_result("the client's shared secret")
 
     transcript = (
         retried_transcript(unhex(RFC_RETRIED_FIRST_HELLO))
         + unhex(RFC_RETRIED_REQUEST)
-        + unhex(RFC_RETRIED_SECOND_HELLO)
-        + unhex(RFC_RETRIED_SERVER_HELLO)
+        + second
+        + server_hello
     )
 
-    check(
-        (
-            handshake_keys(unhex(RFC_RETRIED_SHARED), transcript).client.secret.to_bytes()
-            == unhex(RFC_RETRIED_CLIENT_SECRET)
-        ),
+    keys = handshake_keys(Aes128Gcm, shared.to_bytes(), transcript)
+    server_flight = unhex(RFC_RETRIED_FLIGHT)
+    data = data_keys(keys, transcript + server_flight)
+    client_finished = unhex(RFC_RETRIED_CLIENT_FINISHED)
+    -- A share as its entry in a key_share: its group, its length and itself.
+    entry = pure func(point: Bytes) -> Bytes: number16(P256) + sized16(point)
+
+    _ ?= check(
+        second
+            .index_of(entry(client_share), 0)
+            .is_some(),
+        "the client's share is the one in its second hello"
+    )
+
+    _ ?= check(
+        server_hello
+            .index_of(entry(server_share), 0)
+            .is_some(),
+        "the server's share is the one in its hello"
+    )
+
+    _ ?= check(shared.to_bytes() == unhex(RFC_RETRIED_SHARED), "the client's shared secret")
+
+    _ ?= check(
+        p256.shared_secret(server_private, client_share) == Some(shared),
+        "the server's shared secret"
+    )
+
+    _ ?= check(
+        keys.client.secret.to_bytes() == unhex(RFC_RETRIED_CLIENT_SECRET),
         "the client's handshake secret"
+    )
+
+    _ ?= check(
+        finished(keys.client, transcript + server_flight).to_bytes() == client_finished,
+        "the client's Finished"
+    )
+
+    all_right(
+        recorded_wrongly(
+            "the server's flight",
+            keys.server,
+            [(HANDSHAKE, server_flight)],
+            RFC_RETRIED_SERVER_HANDSHAKE_RECORD
+        )
+            .concat(
+                recorded_wrongly(
+                    "the client's Finished",
+                    keys.client,
+                    [(HANDSHAKE, message(FINISHED, client_finished))],
+                    RFC_RETRIED_CLIENT_HANDSHAKE_RECORD
+                )
+            )
+            .concat(
+                recorded_wrongly(
+                    "the server's alert",
+                    data.server,
+                    [(ALERT, CLOSING)],
+                    RFC_RETRIED_SERVER_DATA_RECORDS
+                )
+            )
+            .concat(
+                recorded_wrongly(
+                    "the client's alert",
+                    data.client,
+                    [(ALERT, CLOSING)],
+                    RFC_RETRIED_CLIENT_DATA_RECORDS
+                )
+            )
     )
 
 
@@ -1901,6 +2217,346 @@ private pure func unnamed_server() -> Result[Void, String]:
     )
 
 
+-- A server that asks for P-256, with a cookie and without, under each suite: a handshake
+-- follows, and only a hello for P-256 and the retry's suite is taken.
+private pure func p256_retries() -> Result[Void, String]:
+    start ?= started()
+    cookie = extension(COOKIE, sized16("a cookie".to_bytes()))
+    plain ?= start.retried_for_p256(Aes128Gcm, [])
+    with_cookie ?= start.retried_for_p256(Aes128Gcm, [cookie])
+    on_chacha ?= start.retried_for_p256(ChaCha20Poly1305, [cookie])
+    point ?= server_p256_share()
+    x25519_secret ?= key(0x45)
+    -- Zero is a multiple of P-256's order, so this client has no share to send.
+    zero ?= key(0)
+    shareless ?= greeted_with_p256(zero)
+    version = version_1_3()
+
+    with = pure func(listed: List[Bytes]) -> Bytes: said(
+        { plain.honest | rest = extensions(listed) }
+    )
+
+    off_curve = cut(point, 64).append_byte(
+        point
+            .get_or(64, 0)
+            .bit_xor(1)
+    )
+
+    handshakes = [plain, with_cookie, on_chacha].map(
+        pure func(later: Start) -> String: played(
+            later.greeted,
+            said(later.honest) + later.flight(later.with_finished(honest_messages())),
+            WHOLE
+        ).ending()
+    )
+
+    _ ?= check(
+        handshakes == ["agrees", "agrees", "agrees"],
+        "a handshake after a retry for P-256: ${handshakes.join(", ")}"
+    )
+
+    all_right(
+        plain.greeted
+            .wrong_endings([
+                case(
+                    "a hello that names another suite",
+                    said({ plain.honest | suite = CHACHA20_POLY1305 }),
+                    "alert 47"
+                ),
+                case(
+                    "a hello that shares X25519",
+                    with([version, share_of(X25519, share(x25519_secret))]),
+                    "alert 47"
+                ),
+                case(
+                    "a P-256 share said to be X25519's",
+                    with([version, share_of(X25519, point)]),
+                    "alert 47"
+                ),
+                case(
+                    "a P-256 share of 32 bytes",
+                    with([version, share_of(P256, cut(point, 32))]),
+                    "alert 47"
+                ),
+                case(
+                    "a share off the curve",
+                    with([version, share_of(P256, off_curve)]),
+                    "alert 47"
+                ),
+                case(
+                    "a share of 64 bytes",
+                    with([version, share_of(P256, cut(point, 64))]),
+                    "alert 47"
+                ),
+                case(
+                    "a share of 66 bytes",
+                    with([version, share_of(P256, point.append_byte(4))]),
+                    "alert 47"
+                ),
+                case(
+                    "a share that starts with 2",
+                    with([version, share_of(P256, from_list([2]) + point.slice(1, 65))]),
+                    "alert 47"
+                ),
+                case(
+                    "a share for a group not offered",
+                    with([version, share_of(SECP384R1, point)]),
+                    "alert 47"
+                ),
+                case(
+                    "a second retry",
+                    plain.retried_naming(AES_128_GCM, [
+                        version,
+                        extension(KEY_SHARE, number16(P256))
+                    ]),
+                    "alert 10"
+                )
+            ])
+            .concat(
+                on_chacha.greeted.wrong_endings([
+                    case(
+                        "a hello that names AES after a retry that named ChaCha20",
+                        said({ on_chacha.honest | suite = AES_128_GCM }),
+                        "alert 47"
+                    )
+                ])
+            )
+            .concat(
+                shareless.wrong_endings([
+                    case(
+                        "a retry for P-256 with no P-256 share to send",
+                        start.retried([version, extension(KEY_SHARE, number16(P256))]),
+                        "alert 80"
+                    )
+                ])
+            )
+    )
+
+
+-- The same start, with a server that picks AES-128-GCM.
+private pure func picking_aes(start: Start) -> Result[Start, String]:
+    honest: Hello = { start.honest | suite = AES_128_GCM }
+    agreed ?= waiting(given(start.greeted, said(honest)))
+
+    Ok(
+        { start |
+            agreed = agreed[0],
+            honest = honest,
+            keys = handshake_keys(
+                Aes128Gcm,
+                start.shared,
+                start.greeting + message(SERVER_HELLO, body_of(honest))
+            )
+        }
+    )
+
+
+-- AES-128-GCM's keys for `secret` (section 7.3), made here and not by the library, so
+-- that what the library makes is checked against more than itself.
+private pure func aes_keys(secret: Bytes32) -> Direction:
+    {
+        secret = secret,
+        key = AesKey(to_aes_key(expand_label(secret, "key", EMPTY, 16))),
+        iv = expand_label(secret, "iv", EMPTY, 12).to_iv(),
+        sequence = 0
+    }
+
+
+-- A server that picks AES-128-GCM with X25519: the client's last messages, and data
+-- before and after new keys.
+private pure func aes_session() -> Result[Void, String]:
+    start ?= started()
+    aes ?= start.picking_aes()
+    _ ?= last_flight(aes, honest_messages(), EMPTY)
+    agreed ?= aes.agreed_session(honest_messages())
+    server = data_keys(aes.keys, transcript_to(aes, aes.with_finished(honest_messages()))).server
+    _ ?= check(server == aes_keys(server.secret), "the keys for data are AES-128-GCM's")
+    (after_data, data) = sealed_records(server, APPLICATION_DATA, "hi".to_bytes())
+    renewal = sealed_records(after_data, HANDSHAKE, update(0))[1]
+    renewed = aes_keys(expand_label(server.secret, "traffic upd", EMPTY, 32))
+    (after_renewal, more) = sealed_records(renewed, APPLICATION_DATA, "hi".to_bytes())
+    closing = sealed_records(after_renewal, ALERT, from_list([1, 0]))[1]
+
+    for_both = heard(agreed[0].incoming, data + renewal + more + closing, WHOLE)
+    check(for_both == "hi hi ends", "data before and after new keys: ${for_both}")
+
+
+private pure func unhex(text: String) -> Bytes:
+    text
+        .from_hex()
+        .get_or(EMPTY)
+
+
+-- What is wrong with `recorded`, which must be `contents` in a record each, sealed in turn
+-- under `keys`: it must open to them, and they must seal to it.
+private pure func recorded_wrongly(
+    name: String,
+    keys: Direction,
+    contents: List[(Int, Bytes)],
+    recorded: String
+) -> List[String]:
+    expected = unhex(recorded)
+
+    sealed = contents.fold(
+        (keys, EMPTY),
+        pure func(before: (Direction, Bytes), one: (Int, Bytes)) -> (Direction, Bytes):
+            (next, written) = sealed_records(before[0], one[0], one[1])
+            (next, before[1] + written)
+    )[1]
+
+    var wrong: List[String] = []
+
+    if opened(keys, expected) != contents:
+        wrong = wrong.append("${name} does not open to what the RFC says")
+
+    if sealed != expected:
+        wrong = wrong.append("${name} is not sealed to what the RFC says")
+
+    wrong
+
+
+-- The bytes 0 to count - 1, which RFC 8448's sessions send as data.
+private pure func counting(count: Int) -> Bytes:
+    var values: List[UInt8] = []
+
+    for value in 0..count:
+        values = values.append(value.wrapped_to_uint8())
+
+    from_list(values)
+
+
+private CLOSING: Bytes = from_list([1, 0])
+
+
+-- OpenSSL's retry for P-256, without a cookie, and the rest of its side: the client before
+-- the retry, after it, and after the hello that follows it. Each case starts from the
+-- latest of these that its change leaves alone, so that few work out a key again.
+private record RetryRecording {
+    greeted: Handshake,
+    retried: Handshake,
+    hello_taken: Handshake,
+    retry: Bytes,
+    hello: Bytes,
+    rest: Bytes
+}
+
+
+-- The server's hello, in its record.
+private RETRIED_HELLO_BYTES: Int = 160
+
+
+private pure func recorded_retry() -> Result[RetryRecording, String]:
+    start ?= started()
+
+    retry ?= OPENSSL_RETRY
+        .from_hex()
+        .map_err(pure func(_) -> String: "hex")
+
+    answer ?= OPENSSL_RETRIED_ANSWER
+        .from_hex()
+        .map_err(pure func(_) -> String: "hex")
+
+    asked ?= waiting(given(start.greeted, retry))
+    hello = cut(answer, RETRIED_HELLO_BYTES)
+    taken ?= waiting(given(asked[0], hello))
+    secret ?= p256_secret(0x47)
+    ours ?= p256.share(secret).to_result("the client's P-256 share")
+    expected ?= start.second_hello(hello_share_of(P256, ours), EMPTY)
+
+    _ ?= check(
+        asked[1] == plain_records(CHANGE_CIPHER_SPEC, CHANGE) + plain_records(HANDSHAKE, expected),
+        "the second hello shares P-256 alone"
+    )
+
+    Ok({
+        greeted = start.greeted,
+        retried = asked[0],
+        hello_taken = taken[0],
+        retry = retry,
+        hello = hello,
+        rest = answer.slice(RETRIED_HELLO_BYTES, answer.length())
+    })
+
+
+-- How a client ends that is given `first` and then `rest`: a server sends the rest only
+-- after the hello that `first` asks for.
+private pure func ending_after(client: Handshake, first: Bytes, rest: Bytes) -> String:
+    progress = given(client, first)
+
+    match progress:
+        Waiting(next, _): played(next, rest, WHOLE).ending()
+        _: progress.ending()
+
+
+-- OpenSSL's retry for P-256 and the rest of its side, whole, in small pieces, cut
+-- anywhere and changed anywhere.
+private pure func openssl_retry() -> Result[Void, String]:
+    recorded ?= recorded_retry()
+    answer = recorded.hello + recorded.rest
+    whole = played(recorded.retried, answer, WHOLE).ending()
+    var wrong: List[String] = []
+
+    if whole != "agrees":
+        wrong = wrong.append("whole: ${whole}")
+
+    for size in [100, 1]:
+        ended = played(recorded.greeted, recorded.retry + answer, size).ending()
+
+        if ended != "agrees":
+            wrong = wrong.append("in pieces of ${size}: ${ended}")
+
+    for (name, client, part) in [
+        ("the retry", recorded.greeted, recorded.retry),
+        ("the hello", recorded.retried, recorded.hello),
+        ("the rest", recorded.hello_taken, recorded.rest)
+    ]:
+        for count in 0..part.length():
+            if played(client, cut(part, count), WHOLE).ending() != "waits":
+                wrong = wrong.append("${name} cut to ${count}")
+
+    all_right(wrong.concat(recorded.changed_wrongly()))
+
+
+private pure func changed_wrongly(recorded: RetryRecording) -> List[String]:
+    -- The change of cipher's record comes last in the retry's part.
+    change_at = recorded.retry.length() - CHANGE_RECORD_BYTES
+    -- The record headers' versions, which are not read in a record that is not sealed
+    -- (section 5.1): the retry's, and the change of cipher's after it, and the hello's.
+    retry_unread = [1, 2, change_at + 1, change_at + 2]
+    hello_unread = [1, 2]
+    var wrong: List[String] = []
+
+    for place in 0..recorded.retry.length():
+        changed = with_changed_byte(recorded.retry, place, bit_of(place))
+        ended = ending_after(recorded.greeted, changed, recorded.hello + recorded.rest)
+
+        if (ended == "agrees") != retry_unread.contains(place):
+            wrong = wrong.append("byte ${place} of the retry changed: ${ended}")
+
+    for place in 0..recorded.hello.length():
+        changed = with_changed_byte(recorded.hello, place, bit_of(place)) + recorded.rest
+        ended = played(recorded.retried, changed, WHOLE).ending()
+
+        if (ended == "agrees") != hello_unread.contains(place):
+            wrong = wrong.append("byte ${place} of the hello changed: ${ended}")
+
+    for place in 0..recorded.rest.length():
+        changed = with_changed_byte(recorded.rest, place, bit_of(place))
+        ended = played(recorded.hello_taken, changed, WHOLE).ending()
+
+        if ended == "agrees":
+            wrong = wrong.append("byte ${place} of the rest changed: ${ended}")
+
+    wrong
+
+
+-- One bit, another for each place in turn.
+private pure func bit_of(place: Int) -> UInt8:
+    1
+        .shift_left(place % 8)
+        .wrapped_to_uint8()
+
+
 -- Each check, and what it finds wrong.
 CHECKS: List[(String, pure () -> Result[Void, String])] = [
     ("messages out of order", order),
@@ -1923,8 +2579,11 @@ CHECKS: List[(String, pure () -> Result[Void, String])] = [
     ("5,000 certificates", many_certificates),
     ("40,000 tickets", many_tickets),
     ("data with a byte to each record", data_in_small_records),
-    ("RFC 8448's secrets", rfc_8448_secrets),
-    ("RFC 8448's secret after a retry", rfc_8448_retry),
+    ("RFC 8448's secrets and records", rfc_8448_secrets),
+    ("RFC 8448's retry for P-256", rfc_8448_retry),
     ("OpenSSL's answer, cut and changed", openssl_answer),
-    ("a server that is not named", unnamed_server)
+    ("a server that is not named", unnamed_server),
+    ("a retry for P-256", p256_retries),
+    ("a session on AES-128-GCM", aes_session),
+    ("OpenSSL's retry for P-256, cut and changed", openssl_retry)
 ]

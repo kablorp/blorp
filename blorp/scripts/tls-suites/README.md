@@ -67,7 +67,7 @@ None is in this repository, and `run` downloads none.
 
 ## Results
 
-All under ASan and UBSan, on an M4 with macOS 26: TLS-Anvil on 2026-12-15, and the others
+All under ASan and UBSan, on an M4 with macOS 26: TLS-Anvil on 2026-12-21, and the others
 on 2026-12-16, then also on Ubuntu 26.04 for arm64 with GCC, with the same answers.
 
 **Wycheproof's ciphers:** all 1,507 vectors that apply pass: 316 of ChaCha20-Poly1305, 67
@@ -107,34 +107,35 @@ and web addresses. The 154 about revocation and policies are left out.
 and certificates, 40 fail at least one of their cases. The others, such as a constraint
 that cannot be read, are for our own `certificates` suite to catch.
 
-**TLS-Anvil,** with each pair of parameters: 97 tests pass strictly and 6 do not, in
-3,791 cases, of which four in five split the server's messages. No client crashed or
-hung.
+**TLS-Anvil,** with each pair of parameters: 112 tests pass strictly and 3 do not, of the
+115 that apply, in 4,333 cases and 4,413 handshakes, of which more than four in five split
+the server's messages. 3,214 cases use AES-128-GCM and 852 ChaCha20-Poly1305; 3,364 use
+P-256 and 747 X25519. The 14 tests of `HelloRetryRequest` that apply pass, in 654 cases,
+and so do `KeyShare.rejectsPointsNotOnCurve` and `abortsWhenSharedSecretIsZero`, both of
+`ComplianceRequirements`, and `RecordProtocol.invalidCiphertext`. No client crashed or
+hung. The run took 48 minutes, with the Mac kept awake: one that slept froze.
 
 | Test that fails | Why it may |
 | --- | --- |
-| `ComplianceRequirements.supportsAes128GcmSha256` | left out until stage 3 (T3) |
-| `ComplianceRequirements.supportsSecp256r1` | left out until stage 3 (T3) |
-| `KeyUpdate.respondsWithValidKeyUpdate` | The client owes its own update only before its next data (RFC 8446, section 4.6.3), and sends none after its request. |
+| `KeyUpdate.respondsWithValidKeyUpdate` | The client owes its own update only before its next data (RFC 8446, section 4.6.3), and sends none after its request. That request is sealed as the handshake ends, before the client reads again, so it may come after the server's update, under the old key. |
 | `KeyUpdate.appDataUnderNewKeysSucceeds` | It waits for that update first. OpenSSL's server shows the rest, below. |
 | `ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake` | The suite's fault: the request that it sends has an empty context, as it should. Our own suite has one with a context. |
-| `RecordProtocol.invalidCiphertext` | The suite's fault: it throws before it connects. `invalidAuthTag` passes, and our own suite changes every byte. |
 
 **Not run,** of the tests for a TLS 1.3 client:
 
-- `HelloRetryRequest`, 11 tests, and `KeyShare.ffdheShareOutOfBounds` and
-  `rejectsPointsNotOnCurve`: they need a second cipher or group (stage 3).
 - `RecordLayer.interleaveRecords` and `zeroLengthRecord_ServerHello`: the suite has them
   off for every client. Our own suite has both.
 - `ServerHello.testRandomDowngradeValue`,
   `SupportedVersions.legacyNegotiateUndefinedProtocolVersion` and
-  `negotiateUnproposedOldProtocolVersion`, and the five of `ServerKeyExchange`: they need
-  a cipher of TLS 1.2.
+  `negotiateUnproposedOldProtocolVersion`,
+  `HelloRetryRequest.helloRetryRequestsTls12CipherSuite`, and the five of
+  `ServerKeyExchange`: they need a cipher of TLS 1.2.
 - `CertificateVerify.selectLegacyECDSASignatureAlgorithm`,
   `EncryptedExtensions.invalidMaximumFragmentLength` and
   `unrequestedMaximumFragmentLength`, `PreSharedKeyExchangeModes.sendPSKModeExtension`,
-  `PreSharedKey.isLastExtension`, the two of `ECPointFormatExtension`, and the two of
-  `configuration_options`: they are about what the client does not offer.
+  `PreSharedKey.isLastExtension`, `KeyShare.ffdheShareOutOfBounds`, the two of
+  `ECPointFormatExtension`, and the two of `configuration_options`: they are about what
+  the client does not offer.
 
 **OpenSSL 3.6.5,** by hand, for what the suite left out: a retry with a cookie of 1, 32
 and 255 bytes, three key updates inside a response, a request for a certificate, and

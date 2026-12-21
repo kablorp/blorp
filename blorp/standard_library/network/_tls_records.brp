@@ -1,9 +1,10 @@
 -- TLS 1.3's key schedule and records (RFC 8446, sections 5 and 7), as pure functions.
 -- Internal to TLS, and not API.
 import:
+    _aes_gcm as aes_gcm: AesKey, to_aes_key
     _base: Int, UInt8, String, Bool, List, Option(None, Some), Result(Err, Ok), Void
     _bytes32: BYTES, Bytes32, from_digest
-    _chacha20_poly1305: open, seal
+    _chacha20_poly1305 as chacha20_poly1305
     _record_nonce: Iv, nonce, to_iv
     binary: append_uint16_be, append_uint8, uint16_be_at, uint8_at
     bytes: Bytes, from_list, String methods
@@ -13,7 +14,11 @@ import:
     order: min
     sha256: Sha256Digest, hmac_sha256, sha256
     uint8: UInt8 methods
-    ./_tls_messages: Alert(BadRecordMac, RecordOverflow, UnexpectedMessage), EMPTY, require
+    ./_tls_messages:
+        Alert(BadRecordMac, RecordOverflow, UnexpectedMessage),
+        EMPTY,
+        Suite(Aes128Gcm, ChaCha20Poly1305),
+        require
 
 
 private pure func hmac(key: Bytes32, data: Bytes) -> Bytes32:
@@ -46,29 +51,48 @@ private pure func derive(secret: Bytes32, label: String, transcript: Bytes) -> B
 
 
 private IV_BYTES: Int = 12
+private AES_KEY_BYTES: Int = 16
+
+
+-- What seals and opens a direction's records, made once when its secret is: for AES,
+-- the round keys and GHASH's key, so no record expands them again.
+union RecordKey:
+    ChaChaKey(Bytes32)
+    AesKey(AesKey)
 
 
 -- One side's keys for a stretch of records, and how many records they have covered.
 record Direction {
     secret: Bytes32,
-    key: Bytes32,
+    key: RecordKey,
     iv: Iv,
     sequence: Int
 }
 
 
-private pure func direction(secret: Bytes32) -> Direction:
+private pure func direction(suite: Suite, secret: Bytes32) -> Direction:
+    key: RecordKey = match suite:
+        ChaCha20Poly1305: ChaChaKey(expand_label(secret, "key", EMPTY, BYTES))
+        Aes128Gcm: AesKey(to_aes_key(expand_label(secret, "key", EMPTY, AES_KEY_BYTES)))
+
     {
         secret = secret,
-        key = expand_label(secret, "key", EMPTY, BYTES),
+        key = key,
         iv = expand_label(secret, "iv", EMPTY, IV_BYTES).to_iv(),
         sequence = 0
     }
 
 
--- The keys after a KeyUpdate (section 7.2).
+-- The suite that the server's hello chose, as the key for its cipher holds it.
+private pure func suite_of(key: RecordKey) -> Suite:
+    match key:
+        ChaChaKey(_): ChaCha20Poly1305
+        AesKey(_): Aes128Gcm
+
+
+-- The keys after a KeyUpdate (section 7.2), for the suite of those they replace.
 pure func updated(keys: Direction) -> Direction:
-    direction(expand_label(keys.secret, "traffic upd", EMPTY, BYTES))
+    direction(suite_of(keys.key), expand_label(keys.secret, "traffic upd", EMPTY, BYTES))
 
 
 -- What a Finished message holds, by the side that has `keys` (section 4.4.4).
@@ -80,27 +104,29 @@ private ZEROS: Bytes = from_list(repeat(0, BYTES))
 
 
 -- Both sides' keys for the handshake, and the secret that their keys for data come from.
-record HandshakeKeys {
+-- Made only here, so that both directions' keys are for one suite.
+private_create record HandshakeKeys {
     client: Direction,
     server: Direction,
     next: Bytes32
 }
 
 
--- `transcript` ends with the server's hello.
-pure func handshake_keys(shared: Bytes, transcript: Bytes) -> HandshakeKeys:
+-- `transcript` ends with the server's hello, which chose `suite`.
+pure func handshake_keys(suite: Suite, shared: Bytes, transcript: Bytes) -> HandshakeKeys:
     -- With no key agreed before this session, its secrets start from zeros.
     early = from_digest(ZEROS.hmac_sha256(ZEROS))
     handshake = hmac(derive(early, "derived", EMPTY), shared)
 
     {
-        client = direction(derive(handshake, "c hs traffic", transcript)),
-        server = direction(derive(handshake, "s hs traffic", transcript)),
+        client = direction(suite, derive(handshake, "c hs traffic", transcript)),
+        server = direction(suite, derive(handshake, "s hs traffic", transcript)),
         next = derive(handshake, "derived", EMPTY)
     }
 
 
-record DataKeys {
+-- Made only here, for the suite of the handshake's keys.
+private_create record DataKeys {
     client: Direction,
     server: Direction
 }
@@ -109,10 +135,11 @@ record DataKeys {
 -- `transcript` ends with the server's Finished.
 pure func data_keys(handshake: HandshakeKeys, transcript: Bytes) -> DataKeys:
     master = hmac(handshake.next, ZEROS)
+    suite = suite_of(handshake.client.key)
 
     {
-        client = direction(derive(master, "c ap traffic", transcript)),
-        server = direction(derive(master, "s ap traffic", transcript))
+        client = direction(suite, derive(master, "c ap traffic", transcript)),
+        server = direction(suite, derive(master, "s ap traffic", transcript))
     }
 
 
@@ -163,11 +190,13 @@ pure func sealed_records(keys: Direction, kind: Int, content: Bytes) -> (Directi
                 (next, written) = before
                 inner = piece.append_uint8(kind)
                 start = record_header(APPLICATION_DATA, inner.length() + TAG_BYTES)
+                once = nonce(next.iv, next.sequence)
 
-                (
-                    { next | sequence = next.sequence + 1 },
-                    written + start + seal(next.key, nonce(next.iv, next.sequence), start, inner)
-                )
+                sealed = match next.key:
+                    ChaChaKey(key): chacha20_poly1305.seal(key, once, start, inner)
+                    AesKey(key): aes_gcm.seal(key, once, start, inner)
+
+                ({ next | sequence = next.sequence + 1 }, written + start + sealed)
         )
 
 
@@ -288,10 +317,13 @@ pure func open_plainly(framed: Framed) -> Result[Record, Alert]:
 -- Opens a sealed record, and gives the keys for the next.
 pure func open_sealed(keys: Direction, framed: Framed) -> Result[(Direction, Record), Alert]:
     _ ?= require(framed.kind == APPLICATION_DATA, UnexpectedMessage)
+    once = nonce(keys.iv, keys.sequence)
 
-    inner ?= open(keys.key, nonce(keys.iv, keys.sequence), framed.header, framed.content).to_result(
-        Alert.BadRecordMac
-    )
+    opened = match keys.key:
+        ChaChaKey(key): chacha20_poly1305.open(key, once, framed.header, framed.content)
+        AesKey(key): aes_gcm.open(key, once, framed.header, framed.content)
+
+    inner ?= opened.to_result(Alert.BadRecordMac)
 
     _ ?= require(inner.length() <= MOST_PLAIN_BYTES + 1, RecordOverflow)
     one = without_padding(inner)

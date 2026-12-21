@@ -12,21 +12,24 @@ PATIENCE_SECONDS = 60
 # Its two tests never run, so a run of it is the scan of the client and no more.
 SCAN_ALONE = "de.rub.nds.tlstest.suite.tests.both.configuration_options"
 
-# The failures that README.md explains, each with what it must say: the same test failing for
-# another reason fails this run, as any other failure does.
+# The failures that README.md explains, each with the texts that it may say: the same test
+# failing for another reason fails this run, as any other failure does.
 EXPLAINED = {
-    "ComplianceRequirements.supportsAes128GcmSha256": "Peer does not support TLS_AES_128_GCM_SHA256",
-    "ComplianceRequirements.supportsSecp256r1": "Peer does not support secp256r1",
-    # The client sent nothing, so it did not refuse the server's update either.
-    "KeyUpdate.respondsWithValidKeyUpdate": "Expected: APPLICATION, KEY_UPDATE| Actual:  |",
-    "KeyUpdate.appDataUnderNewKeysSucceeds": "Did not receive a KeyUpdate in response",
-    "ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake":
+    "KeyUpdate.respondsWithValidKeyUpdate": (
+        # The client sent nothing, so it did not refuse the server's update either.
+        "Expected: APPLICATION, KEY_UPDATE| Actual:  |",
+        # The client's request, sealed before it read anything after the handshake, came
+        # after the server's update: data under the old key, with no update of its own.
+        "Expected: APPLICATION, KEY_UPDATE| Actual: APPLICATION |",
+    ),
+    "KeyUpdate.appDataUnderNewKeysSucceeds": ("Did not receive a KeyUpdate in response",),
+    "ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake": (
         "received CHANGE_CIPHER_SPEC,CERTIFICATE,FINISHED,APPLICATION and socket is still open",
-    "RecordProtocol.invalidCiphertext": "XOR array must not be null",
+    ),
 }
 # How many tests this version of the suite has for what the client offers. Fewer means that
 # some were switched off, which is no failure to the suite.
-TESTS_THAT_APPLY = 103
+TESTS_THAT_APPLY = 115
 
 client, out, strength = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 outcomes, numbers, running = [], itertools.count(1), []
@@ -101,7 +104,8 @@ broken = [said for _, broke, said in outcomes if broke]
 tests = [json.loads(path.read_text()) for path in results.glob("results/*/_testRun.json")]
 counts = collections.Counter(test["Result"] for test in tests)
 failed = sorted((name(test), reasons(test)) for test in tests if test["Result"] not in ("DISABLED", "STRICTLY_SUCCEEDED"))
-unexplained = [test for test, said in failed if not all(EXPLAINED.get(test, "\0") in reason for reason in said)]
+unexplained = [test for test, said in failed
+    if not all(any(text in reason for text in EXPLAINED.get(test, ())) for reason in said)]
 applied = sum(counts.values()) - counts["DISABLED"]
 off = collections.defaultdict(list)
 for test in tests:

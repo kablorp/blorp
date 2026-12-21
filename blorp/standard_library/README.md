@@ -2236,12 +2236,13 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
 - **Linking.** On macOS a program that imports this module needs
   `-framework Security -framework CoreFoundation`, even if it only fetches plain
   `http`. `blorp run` passes them.
-- **What `https` speaks.** TLS 1.3 only, with ChaCha20-Poly1305 and X25519, to a server
-  that signs with ECDSA (P-256 or P-384) or RSA-PSS. Most servers have these; one that
-  does not is `HandshakeFailed`, and so is a port that speaks plain `http`, or a server
-  that cannot prove that it holds its certificate's key. AES and P-256 key exchange,
-  which RFC 8446 requires of a full implementation, are still missing. A session is not
-  resumed, and the client has no certificate of its own to show.
+- **What `https` speaks.** TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM, and
+  X25519 or P-256 key exchange, to a server that signs with ECDSA (P-256 or P-384) or
+  RSA-PSS. The client offers ChaCha20 and X25519 first; a server that wants P-256 asks for
+  it, which costs a round trip. A server that has none of these is `HandshakeFailed`, and
+  so is a port that speaks plain `http`, or a server that cannot prove that it holds its
+  certificate's key. A session is not resumed, and the client has no certificate of its
+  own to show.
 - **A certificate that does not pass is `CertificateRefused`,** with its fault, and that
   server has been sent no request. After a redirect, the servers before it had theirs, so
   a `POST` may have been acted on. `Expired` can also mean that this machine's clock is

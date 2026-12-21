@@ -1,9 +1,10 @@
 # AES-128-GCM and P-256 for the HTTPS client
 
-Status: approved by Keith on 2026-12-18, S1 to S3 as recommended, after one soundness
-review ("Review"). This is [`TLS_PLAN.md`](TLS_PLAN.md)'s stage 3, which that plan left for
-a brief and review of its own. Landing 1, AES-128-GCM, and landing 2, P-256 key exchange,
-landed on 2026-12-18; landing 3, the protocol, is next.
+Status: done. Approved by Keith on 2026-12-18, S1 to S3 as recommended, after one
+soundness review ("Review"). This is [`TLS_PLAN.md`](TLS_PLAN.md)'s stage 3, which that
+plan left for a brief and review of its own. Landing 1, AES-128-GCM, and landing 2, P-256
+key exchange, landed on 2026-12-18, and landing 3, the protocol, completed the stage on
+2026-12-21 ("Results by landing").
 
 ## Problem
 
@@ -190,8 +191,8 @@ pure func shared_secret(secret: Scalar, theirs: Bytes) -> Option[Bytes32]
 
 - **The point at infinity** cannot arrive: the 65-byte form cannot encode it. The group
   has prime order, so a product is the point at infinity only when the scalar is a
-  multiple of n, about 2^-224 for a random seed; the handshake then fails with
-  internal_error rather than send it.
+  multiple of n, which below 2^256 means 0 or n: a chance of 2^-255 for a random seed.
+  The handshake then fails with internal_error rather than send it.
 - **The field** mod p in ten limbs of 28 bits, with Montgomery multiplication and each
   function's bounds stated, as `_x25519.brp` does (Spike P). Inversion is by the fixed
   exponent p - 2, since `share` and `shared_secret` invert a z that depends on the
@@ -442,6 +443,86 @@ the size of a landing.
      doublings while compiling costs 82,076, which literal limbs would save: a follow-up.
    - **GCC on amd64:** `scripts/ci --host mac-studio --job linux-amd64-gcc` passed; the
      constant-time check goes one way there at `-O0` and `-O2`.
+
+3. **The protocol,** 2026-12-21. 163 production lines: `_tls_messages.brp` 65, which
+   offers both suites and both groups and reads the server's hello into `Suite`, `Share`
+   and `RetryAsk`; `_tls_handshake.brp` 64, with `Sent` and `GroupSecret` as unions and
+   the retry for P-256; `_tls_records.brp` 32, with `RecordKey`, and `HandshakeKeys` and
+   `DataKeys` made `private_create` so that no direction holds another suite's key;
+   `_tls.brp` 1, for P-256's own draw of entropy; and the library's README 1.
+   `http_client`'s `HandshakeFailed` names both suites and both groups, in as many lines.
+   - **What the plan left open:** a cookie-only retry makes X25519's share again, since
+     `Offer` lost its copy. A second retry is refused by `read_server_hello` before it
+     reads one, so its unexpected_message comes ahead of any fault in the retry, as
+     section 4.1.4 orders; `take_hello`'s arm for it, which no input reaches, gives the
+     same alert. A seed of zero has no P-256 share, which is internal_error, and a case
+     makes one.
+   - **RFC 8448:** section 3's server flight, client Finished, ticket, data and alerts,
+     and section 5's flight, Finished and alerts, each open to their contents and seal to
+     the bytes recorded. Section 5's private keys give its two shares, which are the ones
+     in its hellos, and its shared secret both ways, then its handshake secret and the
+     client's Finished.
+   - **OpenSSL 4.0.3:** `openssl s_server -tls1_3 -groups P-256 -ciphersuites
+     TLS_AES_128_GCM_SHA256` answered the fixed hello with a retry, which has no cookie;
+     the client's second hello is checked byte for byte, and the server's answer to it
+     plays whole and in pieces of 100 and 1. Every cut of the retry, of the server's
+     hello and of the rest waits, and one changed bit at each byte of the three is refused,
+     but for the six bytes that hold plain records' versions, which section 5.1 leaves
+     unread. `OPENSSL_ANSWER`, today's path, was recorded again with ChaCha20 forced, since
+     the first hello it answered has changed.
+   - **Cases:** a server that picks AES-128-GCM, with data and a key update checked
+     against AES keys that the test makes itself; a retry for P-256 with and without a
+     cookie, and under each suite, and a second hello that is the first with one P-256
+     entry in place of X25519's and the cookie added; after it, a hello that names another
+     suite, shares X25519, puts a P-256 share under X25519's name, or sends a P-256 share
+     of 32, 64 or 66 bytes, off the curve or starting with 2, or for secp384r1; a P-256
+     share with no retry; a second retry; a retry for X25519, with a cookie or without,
+     for secp384r1, for two groups or for none, for a suite not offered, or that changes
+     nothing. Each ends with its alert.
+   - **Breakages:** of 34, 33 fail a named test, the brief's eight among them. The one left
+     draws P-256's seed from X25519's draw in `_tls.brp`, which no pure test reaches: the
+     handshake's own reuse of X25519's secret fails "a retry for P-256" and OpenSSL's
+     retry, by the second hello's bytes.
+   - **Constant time:** `scheduling_keys` in `secret_paths.brp` runs the key schedule and
+     an update for both suites, and goes one way at `-O0` and `-O2`.
+   - **By hand:** 37 of the 38 sites fetch, Microsoft's four by AES-128-GCM and P-256
+     after a retry. `cisco.com` asks for P-256 too, and the handshake succeeds, but its
+     302 has no length and its server closes without close_notify, so the client calls it
+     `Closed`, as the client before this landing does, and OpenSSL an unexpected end of
+     file; `www.cisco.com` fetches. Against `openssl s_server` with AES-128-GCM forced, with
+     X25519 and with P-256 after a retry, the client reads a response whose head and body
+     come after one key update each.
+   - **The compile:** three ceilings rise, each to the cost and 15%, in routine
+     corrections by the coordinator. The growth is this landing's, since every program
+     that fetches now compiles AES-128-GCM and P-256 too.
+     - The protocol checks took 1,432,286 allocations (921,771 before), so
+       `PROTOCOL_CEILING` goes from 1,060,036 to 1,647,128.
+     - `https` takes 2,742,617 (2,405,707 on main), so its `CEILING` goes from 2,852,738
+       to 3,154,009.
+     - `http_client` takes 2,826,148 (2,489,231 on main), so `HTTP_CLIENT_CEILING` goes
+       from 2,939,251 to 3,250,070.
+
+     A program that does not fetch emits the same C as on main.
+   - **GCC on amd64:** `scripts/ci --host mac-studio --after --job linux-amd64-gcc` passed,
+     running all of `make test`.
+   - **TLS-Anvil,** on 2026-12-21 under ASan and UBSan: 112 tests pass strictly and 3 do
+     not, of the 115 that apply, in 4,333 cases and 4,413 handshakes, with no client
+     broken. The 14 tests of `HelloRetryRequest` that apply pass, in 654 cases, among them
+     `sendSecondHelloRetryRequest`, `copiesCookieValue`, `cipherSuiteDisparity`,
+     `namedGroupDisparity` and `helloRetryRequestsUnofferedGroup`; so do
+     `KeyShare.rejectsPointsNotOnCurve` and `abortsWhenSharedSecretIsZero`, both of
+     `ComplianceRequirements`, and `RecordProtocol.invalidCiphertext`. The three that fail
+     are stage 1's, read in the suites' README. One case of
+     `KeyUpdate.respondsWithValidKeyUpdate` found the client's request after the server's
+     update, not before it: the request is sealed as the handshake ends, before the
+     client reads again, and under AES in the sanitized build that took 11 ms. `anvil.py`
+     accepts both texts, and expects 115 tests.
+   - **Follow-up:** after a retry the client sends two dummy change_cipher_spec records,
+     one before its second hello and one before its Finished, where appendix D.4
+     describes one before its second flight. Section 5 has a peer drop any more,
+     OpenSSL and the sites accept them, and every retry test of TLS-Anvil passes. Sending
+     the one before the Finished only when there was no retry fixes it; it is not for
+     this landing.
 
 ## Release strategy
 
