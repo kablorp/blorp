@@ -72,7 +72,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`) and the `TestFailure` they return; in scope as `testing` in every test file | pure | none |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
-| `environment` | the current directory | mixed: `get_current_directory` | `Environment` |
+| `environment/` | the process environment: `current_directory` (`get_current_directory`), `variables` (`get_variable`) | mixed: `get_current_directory`, `get_variable` | `Environment` |
 | `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` | `Process` |
 | `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` | `Process` (`run`, `exit_interrupted`), `Terminal` (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `terminal_size`), none (`read_input` uses lent `Terminal`) |
 | `termination` | waiting until this process is asked to stop, by SIGTERM or SIGINT (`wait_for_termination`) | impure | `Process` |
@@ -179,11 +179,16 @@ trait default. Imported `INT_MIN`
 and `INT_MAX` are closed scalar literals, with no runtime global storage.
 The [imports design](../README.md#modules-imports-and-the-prelude) defines the full rules.
 
-`environment.brp`'s explicit `get_current_directory()` import returns
+`environment/current_directory.brp`'s explicit `get_current_directory()` import returns
 `Result[Path, CurrentDirectoryError]`: a `Path`, or `NotFound`, `PermissionDenied`,
 `InvalidUtf8`, `Unreachable` or `OtherOs(Int)`. The `system.current_directory`
 native returns the path as a String or an Int code of the file protocol, which a
 decoder in the module (public for its test, not API) turns into the union. Neither branch prints.
+`environment/variables.brp`'s explicit `get_variable(name: String)` import returns
+`Result[Option[String], EnvironmentVariableError]`: `Ok(Some(value))` when set,
+`Ok(None)` when absent, or `Err(InvalidName | InvalidUtf8 | TooLarge)`.
+The `system.environment_variable` native returns the UTF-8 String or a dedicated wire code
+decoded by `decode_environment_variable_outcome` (public for its test, not API).
 
 `int64.brp` adapts the legacy
 [`standard_library/src/int.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/int.brp). Its
@@ -879,7 +884,7 @@ public by necessity, but they are not part of the library's API and may change
 without notice. (`_base` and `_methods` are the exceptions: `_base` is importable
 by any module, and `_methods` is implicitly imported by library
 modules.) The protocol decoders and encoders in the `files/`, `console/`,
-`environment`, `process` and `terminal` modules are public for the same reason:
+`environment/`, `process` and `terminal` modules are public for the same reason:
 tests bind them to literal codes, and they are not API.
 
 ### JSON

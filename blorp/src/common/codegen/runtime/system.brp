@@ -60,7 +60,8 @@ import:
             TlsSystemJudges,
             TlsJudge,
             TlsSystemRoots,
-            TestRecord
+            TestRecord,
+            EnvironmentVariable
         ),
         system_operation_label
     ./clock:
@@ -186,6 +187,46 @@ SYSTEM_CURRENT_DIRECTORY_RUNTIME: String =
         |}
         |uint8_t blorp_system_current_directory(struct blorp_string **directory,int64_t *error){
         |return blorp_system_current_directory_within(directory,error,blorp_string_maximum_capacity()+1);
+        |}
+        |
+
+
+-- Reads one variable from the process environment. Dedicated positive codes
+-- (1=NotFound, 2=InvalidName, 3=InvalidUtf8, 4=TooLarge) keep this separate
+-- from the filesystem error protocol; environment/variables.brp decodes them.
+SYSTEM_ENVIRONMENT_VARIABLE_RUNTIME: String =
+    raw
+        |enum {
+        |BLORP_ENV_NOT_FOUND=1,
+        |BLORP_ENV_INVALID_NAME=2,
+        |BLORP_ENV_INVALID_UTF8=3,
+        |BLORP_ENV_TOO_LARGE=4
+        |};
+        |/* The limit is a parameter so that a test can reach it without a huge allocation. */
+        |static uint8_t blorp_system_environment_variable_within(const struct blorp_string *name,struct blorp_string **value,int64_t *error,size_t maximum_capacity){
+        |if(name->length==0||blorp_fs_has_nul(name)||memchr(name->bytes,'=',(size_t)name->length)!=NULL){
+        |*error=BLORP_ENV_INVALID_NAME;
+        |return BLORP_FS_FAILED;
+        |}
+        |const char *found=getenv(name->bytes);
+        |if(found==NULL){
+        |*error=BLORP_ENV_NOT_FOUND;
+        |return BLORP_FS_FAILED;
+        |}
+        |const size_t length=strlen(found);
+        |if(length>maximum_capacity){
+        |*error=BLORP_ENV_TOO_LARGE;
+        |return BLORP_FS_FAILED;
+        |}
+        |if(!blorp_utf8_is_valid(found,length)){
+        |*error=BLORP_ENV_INVALID_UTF8;
+        |return BLORP_FS_FAILED;
+        |}
+        |*value=blorp_string_from_bytes(found,(int64_t)length);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |uint8_t blorp_system_environment_variable(const struct blorp_string *name,struct blorp_string **value,int64_t *error){
+        |return blorp_system_environment_variable_within(name,value,error,blorp_string_maximum_capacity());
         |}
         |
 
@@ -373,6 +414,10 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         -- the foreground, or for a stop in flight after a leave.
         TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave:
             Blocking(Uncapped(Unbounded))
+        -- Blorp never mutates environ in-process, so getenv is a fast read of
+        -- immutable process memory.
+        EnvironmentVariable:
+            InPlace
         -- They never wait on a device or the file system; the size is one ioctl.
         RandomSeed | ClockUnixSeconds | TerminalSize:
             InPlace
@@ -457,7 +502,7 @@ pure func call_returns(operation: SystemOperation) -> Bool:
             True
         TcpPeerAddress | TcpPeerPort | TcpConnectionCeiling | TerminationWait | DnsLookup:
             True
-        TlsRandom | TlsSystemJudges | TlsJudge | TlsSystemRoots | TestRecord:
+        TlsRandom | TlsSystemJudges | TlsJudge | TlsSystemRoots | TestRecord | EnvironmentVariable:
             True
 
 
@@ -587,6 +632,8 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
     match operation:
         CurrentDirectory:
             { fragment = SYSTEM_CURRENT_DIRECTORY_RUNTIME, shared = [FsHelpers] }
+        EnvironmentVariable:
+            { fragment = SYSTEM_ENVIRONMENT_VARIABLE_RUNTIME, shared = [FsHelpers] }
         ProcessCaptureCommand:
             {
                 fragment = process_capture_command_runtime(lists.strings),

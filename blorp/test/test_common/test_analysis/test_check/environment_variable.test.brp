@@ -1,0 +1,185 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/syntax/source: module_id, module_source, ROOT_MODULE_ID
+    ../../../support/fs_native_inputs: LIBRARY_IMPORT, library_and_root_program, library_program
+    ../../../support/module_input: parse_modules
+    ../../../support/text_search: find_text
+
+
+private HELP: String = "declare an impure nongeneric function with one String parameter returning Result[String, Int]"
+
+
+private BODY: String =
+    |    builtin("system.environment_variable", Environment)
+    |func main() -> Int:
+    |    0
+    |
+
+
+private pure func library_diagnostic_is(
+    source: String,
+    message: String,
+    help: String,
+    start: Int,
+    end: Int
+) -> Bool:
+    match library_program(source):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    diagnostics = render_failure(failure)
+                    error = diagnostics.first
+
+                    diagnostics.remaining
+                        .is_empty()
+                        .and(error.note.is_none())
+                        .and(error.message == message)
+                        .and(error.help == help)
+                        .and(
+                            (
+                                Some(error.span.source)
+                                == module_id(1).map(pure func(module): module_source(module))
+                            )
+                        )
+                        .and(error.span.start == LIBRARY_IMPORT.byte_length() + start)
+                        .and(error.span.end == LIBRARY_IMPORT.byte_length() + end)
+
+
+private pure func header_rejected(header: String) -> Bool:
+    label_start = header.byte_length() + "\n    builtin(".byte_length()
+
+    library_diagnostic_is(
+        header + "\n" + BODY,
+        "builtin declaration does not match its runtime contract",
+        HELP,
+        label_start,
+        label_start + "\"system.environment_variable\"".byte_length()
+    )
+
+
+pure test func environment_variable_checks_with_valid_library_contract() -> Result[Void, TestFailure]:
+    source = "func query(name: String) -> Result[String, Int]:\n" + BODY
+    parsed ?= library_program(source)
+    assert check(parsed).is_ok()
+    Ok(void)
+
+
+pure test "environment_variable checks with valid library contract":
+    assert environment_variable_checks_with_valid_library_contract()
+
+
+pure test "environment_variable rejects wrong signature with exact help and span":
+    bad_headers = [
+        "pure func query(name: String) -> Result[String, Int]:",
+        "func query(name: t) -> Result[String, Int]:",
+        "func query() -> Result[String, Int]:",
+        "func query(name: Int) -> Result[String, Int]:",
+        "func query(name: String) -> Result[Int, Int]:",
+        "func query(name: String) -> Result[String, String]:"
+    ]
+
+    assert bad_headers.all(header_rejected)
+
+
+pure test "environment_variable rejects wrong permission authority with exact diagnostic and span":
+    header = "func query(name: String) -> Result[String, Int]:"
+    body = "    builtin(\"system.environment_variable\", FileRead)"
+    source = "${header}\n${body}\nfunc main() -> Int:\n    0\n"
+    start = header.byte_length() + "\n    ".byte_length()
+
+    assert library_diagnostic_is(
+        source,
+        "builtin \"system.environment_variable\" requires `Environment`, but this declaration specifies `FileRead`",
+        "write `builtin(\"system.environment_variable\", Environment)`",
+        start,
+        start + "builtin(\"system.environment_variable\", FileRead)".byte_length()
+    )
+
+
+pure test func user_module_cannot_declare_environment_variable_builtin() -> Result[Void, TestFailure]:
+    source: String =
+        |func query(name: String) -> Result[String, Int]:
+        |    builtin("system.environment_variable", Environment)
+        |func main() -> Int:
+        |    0
+        |
+
+    start ?= find_text(source, "\"system.environment_variable\"", 0)
+    parsed ?= parse_modules([{ source = source, targets = [] }])
+    failure ?= testing.expect_err(check(parsed).map(pure func(_) -> Void: void))
+    diagnostics = render_failure(failure)
+    error = diagnostics.first
+
+    assert diagnostics.remaining.is_empty()
+    assert testing.expect_none(error.note)
+
+    assert (
+        error.message
+        == "impure builtin \"system.environment_variable\" can only be declared in the standard library"
+    )
+
+    assert (
+        error.help
+        == "use the standard library or its owning first-party package instead of declaring an impure builtin directly"
+    )
+
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == start
+    assert error.span.end == start + "\"system.environment_variable\"".byte_length()
+    Ok(void)
+
+
+pure test "user modules cannot declare system.environment_variable directly":
+    assert user_module_cannot_declare_environment_variable_builtin()
+
+
+pure test func caller_requires_environment_permission() -> Result[Void, TestFailure]:
+    library: String =
+        |func query(name: String) -> Result[String, Int]:
+        |    builtin("system.environment_variable", Environment)
+        |
+
+    denied_root: String =
+        |import:
+        |    native: query
+        |func main() -> Int:
+        |    ignored = query("HOME")
+        |    0
+        |
+
+    allowed_root: String =
+        |import:
+        |    native: query
+        |func main() -> Int:
+        |    allow Environment:
+        |        ignored = query("HOME")
+        |    0
+        |
+
+    start ?= find_text(denied_root, "query(\"HOME\")", 0)
+    denied_parsed ?= library_and_root_program(library, denied_root)
+    failure ?= testing.expect_err(check(denied_parsed).map(pure func(_) -> Void: void))
+    diagnostics = render_failure(failure)
+    error = diagnostics.first
+
+    assert diagnostics.remaining.is_empty()
+    assert testing.expect_none(error.note)
+    assert error.message == "`query` requires permission `Environment`, which is not allowed here"
+    assert error.help == "wrap this call in `allow Environment:`"
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == start
+    assert error.span.end == start + "query".byte_length()
+
+    allowed_parsed ?= library_and_root_program(library, allowed_root)
+    assert check(allowed_parsed).is_ok()
+    Ok(void)
+
+
+pure test "calling system.environment_variable requires allow Environment":
+    assert caller_requires_environment_permission()

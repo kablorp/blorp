@@ -2540,15 +2540,23 @@ import `argument_parser`, build a parser from typed argument handles, and pass
 `args.drop(1)` to `parser.parse(arguments)` (see the
 [standard library README](standard_library/README.md#argument-parser)).
 
-#### Current directory
+#### Current directory and environment variables
 
-`environment: get_current_directory` is the impure
+`environment/current_directory: get_current_directory` is the impure
 `get_current_directory() -> Result[Path, CurrentDirectoryError]`. Success is a
 `Path`: a nonempty absolute UTF-8 spelling. Failure is `NotFound`,
 `PermissionDenied`, `InvalidUtf8`, `Unreachable` (Linux's working directory
 outside the process's root) or `OtherOs(errno)`; match on the variant, and
 `"${error}"` reads as text. It prints nothing. See the
 [complete program](test/test_compile/fixtures/current_directory/basic.brp).
+
+`environment/variables: get_variable` is the impure
+`get_variable(name: String) -> Result[Option[String], EnvironmentVariableError]`
+under `Environment` permission. An unset variable returns `Ok(None)`; a set
+variable (including an empty one) returns `Ok(Some(value))`. Failure is
+`InvalidName` (empty name, `=`, or NUL), `InvalidUtf8`, or `TooLarge`, and
+`"${error}"` reads as text. See the
+[example](test/test_compile/fixtures/current_directory/environment_variable.brp).
 
 #### Random seeds
 
