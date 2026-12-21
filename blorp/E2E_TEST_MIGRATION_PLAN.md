@@ -542,6 +542,15 @@ module, `test_compile/context_checks.brp`, adapts the multi-step `verify_*`
 programs to `e2e_context()`. `make -C blorp test-e2e-language` passed with 313
 tests.
 
+#### Landing 6 record
+
+Landed 2026-12-21. `test_main/cli.brp` became `cli.test.brp`: 114 cases, 114
+tests with the same descriptions, group-only and dealt case by case over the four
+shards. The helpers keep their bodies and parameters; two private bridges,
+`check_cli` and `check_cli_with_c_compiler`, read `e2e_context()` and turn a
+harness error into the test's failure. Every CLI test passed in `make -C blorp
+test-e2e-platform`.
+
 ## Scope and Non-Goals
 
 - **In scope for this branch (Landings 1–3):** `environment.get_variable`,

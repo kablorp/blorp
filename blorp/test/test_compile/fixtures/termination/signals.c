@@ -1,5 +1,5 @@
 /* The driver of termination's e2e cases (test/test_compile/termination.brp), and of `blorp run`'s interrupted link
- * and the time limit of `blorp test` (test/test_main/cli.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
+ * and the time limit of `blorp test` (test/test_main/cli.test.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
  * and output on pipes, its own standard error, no signal blocked, and SIGTERM, SIGINT and SIGQUIT at their defaults, whatever
  * this driver inherited. Then it takes each of STEPS, a comma-separated list that may be empty, in turn:
  *
