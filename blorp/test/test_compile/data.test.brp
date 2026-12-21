@@ -1,0 +1,807 @@
+-- Native cases for records, unions, tuples, declaration bounds, equality and
+-- the release of deep recursive values: each program compiles once within its
+-- ceiling, then runs once per case with exact status, stdout and
+-- stderr and strict allocation counts. Rejections check the exact diagnostic;
+-- those that must publish nothing also check that no C is created and an
+-- existing output is left alone.
+import:
+    ../driver/e2e: E2eContext, check_program
+    ../driver/file_access: write_file
+    ../driver/harness:
+        CompileCeiling,
+        CompileInput(SingleSource),
+        FIXTURES,
+        LIBRARY_ROOT,
+        NativeRun,
+        Program,
+        Rejection,
+        exits_with,
+        fixture_program,
+        once,
+        prints,
+        verify_unpublished_against,
+        with_arguments
+    ./e2e_checks:
+        check_rejection,
+        check_unpublished,
+        check_unpublished_against,
+        check_unpublished_text,
+        check_with_context
+
+
+-- Every program's compile ceiling is its measured cost plus 15%, rounded up to
+-- a whole count of the allocations in the compiler's strict report. The commit
+-- that changes a ceiling states the measured cost in its message.
+
+
+private TRAIT_INPUTS: String = "blorp/test/test_compile/trait_inputs/"
+
+-- What record/update/shared_bases prints: each alias and stored record keeps
+-- its old values, and only the record nothing else holds is updated in place.
+private SHARED_BASES: String = "1 2 1a 2\n3 4 3b 4\n5c 6\n"
+
+
+private RECORD_MANAGED_OUTPUT: String = (
+    "7\n2.5\n42\n"
+    + "7\n2.5\n9\n"
+    + "42\n42\n7\n7\n"
+    + "42\n42\n42\n7\n"
+    + "one second 3\n"
+    + "3\nmiddle\n1\n1\n3\n"
+    + "1\n5\n2\n42\n7\n3\nkept\n9\nthree\n3\n"
+    + "6\nloud\ncalm\n"
+    + "seven\nmissing\nthree\n"
+)
+
+
+private RECORD_UPDATES_OUTPUT: String = (
+    "42\n7\n"
+    + "base\ntext\nnumber\n7\n7\n"
+    + "42\n2\n7\n"
+    + "42\n7\n3\n1\n42\n2\n"
+    + "493 7\n"
+    + "5 items, count 4\n5 items, count 4\n5 items, count 0\n2 items, count 10\nnot a number: x\n2 items, count 1\n1 items, count 0\n2 items, count 10\nnot a number: x\n1 items, count 0\n"
+)
+
+
+private RECORD_GENERIC_MANAGED_OUTPUT: String = (
+    "42\n"
+    + "42\n7\n"
+    + "7\n42\n9\n3\n"
+    + "7\n9\n"
+    + "42\n"
+    + "42\n42\n7\n"
+    + "42\n"
+    + "42\n"
+    + "42\n"
+    + "7\n9\n9\n7\n"
+    + "2.5\n"
+    + "42\n"
+)
+
+
+private TUPLES_OUTPUT: String = (
+    "1\n2\n3\n4\n5\n3\n"
+    + "first\nnumber\nthird\n7\nlast!\nempty-first\nempty-second\ndone\n"
+    + "subject\nfirst!\nthird!\nleft!\nright!\nnested!\nlist!\nfirst!\nthird!\ntail\n"
+    + "kept\nvalues\nfirst!\nthird!\n4\n"
+    + "captured\ncaptured\ncaptured\ncaptured\n"
+)
+
+
+private UNION_PAYLOADS_OUTPUT: String = (
+    "42\n"
+    + "7\n2.5\n42\n"
+    + "left\nright\n42\n"
+    + "42\n42\n"
+    + "7\n42\n7\n42\n9\n3\n"
+    + "7\n42\n"
+    + "2.5\n"
+    + "7\n42\n"
+    + "42\n"
+    + "42\n42\n7\n"
+    + "x\n"
+    + "7\n10\n7\n10\n11\n"
+)
+
+
+private RECURSIVE_STRUCTURES_OUTPUT: String = (
+    "10000\n"
+    + "first\nsecond\nend\n"
+    + "4\nequal\n12\nequal\ndifferent\n2\n"
+    + "37\n7\nequal\ndifferent\n15\n"
+    + "3\nabc\nequal\ndifferent\nequal\n"
+    + "yes\nno\n3\n3\nyes\nno\nyes\n"
+    + "10\n2\nequal\n"
+    + "100000\n"
+    + "2\n2\n"
+)
+
+
+private RECURSIVE_REUSE_OUTPUT: String = (
+    "999000 0\n"
+    + "0 499500\n"
+    + "499500 999000 999 1998\n"
+    + "999000\n"
+    + "524799\n"
+)
+
+
+-- A reduced library (the base types, Equatable and a few implementations, and
+-- no Dict) that gives the derived-equality inputs a fixed base: their expected
+-- diagnostics and costs do not move with the standard library.
+private DERIVED_LIBRARY_ROOT: String = "blorp/test/test_compile/trait_inputs/derived/library"
+
+private FIELD_NOTE: String = "record field declared here"
+private GROWING_TYPE_MESSAGE: String = "recursive type grows its type arguments without bound"
+
+
+private GROWING_TYPE_HELP: String = "refer to the type with its type parameters unchanged, permuted or replaced by concrete types, as in Link(t, Chain[t])"
+
+
+private TRAIT_BOUND_ERROR: String = ": error: type does not satisfy the required trait bound\nhelp: add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver\n"
+
+
+private MEMBER_ERROR: String = ": error: automatic equality is unavailable for a field or payload\nhelp: provide the member's required trait implementation, or write an Equatable implementation for the containing type\n"
+
+
+private FINITE_ERROR: String = ": error: cannot prove finite generic trait instantiation\nhelp: avoid recursively wrapping generic receivers through trait dispatch; this increment uses a conservative constructor-path proof\n"
+
+
+-- `location` is line:column; `message` and `help` are the diagnostic's two lines.
+private pure func fixture_rejection(
+    name: String,
+    fixture: String,
+    location: String,
+    message: String,
+    help: String
+) -> Rejection:
+    {
+        name = name,
+        source = FIXTURES + fixture + ".brp",
+        diagnostic = ":" + location + ": error: " + message + "\nhelp: " + help + "\n"
+    }
+
+
+-- `input` is a path under trait_inputs, without the extension; `diagnostic`
+-- follows the source path.
+private pure func trait_rejection(name: String, input: String, diagnostic: String) -> Rejection:
+    { name = name, source = TRAIT_INPUTS + input + ".brp", diagnostic = diagnostic }
+
+
+-- The note the compiler adds after an error, in the same file.
+private pure func with_note(rejection: Rejection, location: String, note: String) -> Rejection:
+    { rejection |
+        diagnostic = (
+            rejection.diagnostic
+            + rejection.source
+            + ":"
+            + location
+            + ": note: "
+            + note
+            + "\n"
+        )
+    }
+
+
+private pure func private_rejection(
+    name: String,
+    fixture: String,
+    location: String,
+    owner: String
+) -> Rejection:
+    {
+        name = name,
+        source = FIXTURES + "private_type/" + fixture + ".brp",
+        diagnostic = (
+            ":"
+            + location
+            + ": error: Secret is private but appears in public declaration "
+            + owner
+            + "\nhelp: make Secret public, or make "
+            + owner
+            + " private\n"
+        )
+    }
+
+
+-- A program built from a trait input, against the reduced derived-equality
+-- library.
+private pure func derived_program(
+    name: String,
+    input: String,
+    ceiling: CompileCeiling,
+    runs: List[NativeRun]
+) -> Program:
+    {
+        name = name,
+        input = SingleSource(TRAIT_INPUTS + input + ".brp"),
+        library_root = DERIVED_LIBRARY_ROOT,
+        ceiling = ceiling,
+        runs = runs
+    }
+
+
+private RECORD_MISSING_FIELD_SOURCE: String = "record Pair { first: Int, second: Int }\npure func make_pair() -> Pair:\n\t{ second = 2 }\nfunc main() -> Int:\n\t0\n"
+
+
+-- The error names the literal, and a note names the record field it omits.
+private func verify_missing_field_diagnostic(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    source = work_directory + "/record_missing_field.brp"
+    _ ?= write_file(source, RECORD_MISSING_FIELD_SOURCE)
+
+    missing: Rejection = {
+        name = "record_missing_field",
+        source = source,
+        diagnostic = ":3:2: error: missing field in record literal\nhelp: provide every declared record field exactly once\n"
+    }
+
+    verify_unpublished_against(
+        compiler,
+        LIBRARY_ROOT,
+        work_directory,
+        with_note(missing, "1:15", FIELD_NOTE)
+    )
+
+
+-- Both constructors have ordinal zero. C's enum conversion rules cannot
+-- establish the language's nominal type rule; the compiler must reject it.
+private NOMINAL_MISMATCH_SOURCE: String = "union Left:\n\tSame\nunion Right:\n\tMatching\nfunc take(value: Right) -> Int:\n\t0\nfunc left() -> Left:\n\tSame\nfunc main() -> Int:\n\ttake(left())\n"
+
+
+private NOMINAL_MISMATCH_DIAGNOSTIC: String = ":10:2: error: argument type does not match the parameter type\nhelp: use an expression of type Right here\n"
+
+
+private GROWING_RECURSION: Rejection = {
+    name = "growing_recursion",
+    source = "blorp/test/test_compile/fixtures/recursive/reject_growing_call.brp",
+    diagnostic = ":8:16: error: recursive calls grow type arguments without bound\nhelp: pass recursive type arguments unchanged, permute them, or reset them to concrete types\n"
+}
+
+
+private UNRESTATED_BOUND: Rejection = {
+    name = "unrestated_bound",
+    source = "blorp/test/test_compile/fixtures/declaration_bounds/unrestated.brp",
+    diagnostic = ":7:33: error: Keyed[k, v] requires k: Hashable\nhelp: add Hashable to k's bounds\n"
+}
+
+
+test "missing field diagnostic note and output preservation":
+    assert check_with_context(
+        func(context: E2eContext): verify_missing_field_diagnostic(
+            context.compiler,
+            context.work_directory
+        )
+    )
+
+
+test "scalar, inline, fixed, generic-scalar, tuple and basic-union layouts execute with zero allocations":
+    assert check_program(
+        exits_with(
+            "record_zero_alloc_layouts",
+            "record/zero_alloc_layouts",
+            { allocations = 126939 },
+            0,
+            0
+        )
+    )
+
+
+test "managed records, value records, union fields, plain/private declarations and bounded Index run cleanly":
+    assert check_program(
+        prints(
+            "record_managed",
+            "record/managed",
+            { allocations = 124194 },
+            RECORD_MANAGED_OUTPUT,
+            53
+        )
+    )
+
+
+test "plain, generic and nested List record fields preserve CLI argument bytes across temporary parents":
+    assert check_program(
+        fixture_program("record_list_arguments", "record/list_arguments", { allocations = 75114 }, [
+            with_arguments(
+                "Unicode arguments preserved across all three wrappers",
+                ["kept é🙂", "unused"],
+                0,
+                "3\nkept é🙂\n3\nkept é🙂\nkept é🙂\n",
+                6
+            ),
+            with_arguments("empty argument remains present", [""], 0, "2\n\n2\n\n\n", 5),
+            with_arguments(
+                "missing argument remains absent",
+                [],
+                1,
+                "1\nmissing\n1\nmissing\nmissing\n",
+                4
+            )
+        ])
+    )
+
+
+test "record updates preserve aliases, order, escaped children, recursion frames and dying-base growth":
+    assert check_program(
+        prints(
+            "record_updates",
+            "record/updates",
+            { allocations = 92646 },
+            RECORD_UPDATES_OUTPUT,
+            652
+        )
+    )
+
+
+test "10,000 updates of an owned record fill its one cell and allocate nothing":
+    assert check_program(
+        prints(
+            "record_update_owned_updates",
+            "record/update/owned_updates",
+            { allocations = 63227 },
+            "1 2 10000\n",
+            4
+        )
+    )
+
+
+test "an aliased base and a base held in a List keep their values, at one thread and unset":
+    assert check_program(
+        fixture_program(
+            "record_update_shared_bases",
+            "record/update/shared_bases",
+            { allocations = 65740 },
+            [
+                { with_arguments("threads-1", [], 0, SHARED_BASES, 17) |
+                    environment = { "BLORP_THREADS" => Some("1") }
+                },
+                { with_arguments("threads-unset", [], 0, SHARED_BASES, 17) |
+                    environment = { "BLORP_THREADS" => None }
+                }
+            ]
+        )
+    )
+
+
+test "managed generic records preserve types, escapes, aliases, partial inference, floats and Void":
+    assert check_program(
+        prints(
+            "record_generic_managed",
+            "record/generic_managed",
+            { allocations = 85190 },
+            RECORD_GENERIC_MANAGED_OUTPUT,
+            22
+        )
+    )
+
+
+test "missing record arguments reject without publishing C":
+    assert check_unpublished(
+        fixture_rejection(
+            "generic_record_missing_arguments",
+            "record/generic/reject_missing_arguments",
+            "6:22",
+            "generic record requires one type argument",
+            "write a concrete or symbolic application, such as Box[Int] or Box[t]"
+        )
+    )
+
+
+test "record argument count rejects and preserves existing output":
+    assert check_unpublished(
+        fixture_rejection(
+            "generic_record_too_few_arguments",
+            "record/generic/reject_too_few_arguments",
+            "7:22",
+            "record type argument count does not match its declaration",
+            "expected 2 type arguments, got 1; supply types in declaration order"
+        )
+    )
+
+
+test "unused growing generic call rejects with exact help":
+    assert check_unpublished(
+        fixture_rejection(
+            "generic_record_growing_unused",
+            "record/generic/reject_growing_unused",
+            "11:5",
+            "recursive calls grow type arguments without bound",
+            "pass recursive type arguments unchanged, permute them, or reset them to concrete types"
+        )
+    )
+
+
+test "managed tuples handle arities 2..4, Void order, nested patterns, loops, captures and callables":
+    assert check_program(
+        prints("tuple_tuples", "tuple/tuples", { allocations = 88349 }, TUPLES_OUTPUT, 32)
+    )
+
+
+test "32 tuple levels compile at default C nesting limits":
+    assert check_program(
+        prints(
+            "tuple_moderate_nested",
+            "tuple/moderate_nested",
+            { allocations = 144216 },
+            "42\n",
+            1
+        )
+    )
+
+
+test "nominal union mismatch preserves output":
+    assert check_unpublished_text(
+        "union_nominal",
+        NOMINAL_MISMATCH_SOURCE,
+        NOMINAL_MISMATCH_DIAGNOSTIC
+    )
+
+
+test "multi-field, direct, phantom-cycle and erased single-variant union payloads preserve ownership and order":
+    assert check_program(
+        prints(
+            "union_payloads",
+            "union/payloads",
+            { allocations = 114500 },
+            UNION_PAYLOADS_OUTPUT,
+            41
+        )
+    )
+
+
+test "constructor arity rejects without publishing C":
+    assert check_unpublished(
+        fixture_rejection(
+            "union_multiple_constructor_arity",
+            "union/multiple/reject_constructor_arity",
+            "6:5",
+            "constructor field count does not match its declaration",
+            "expected 2 fields, got 1; pass one expression per declared field"
+        )
+    )
+
+
+test "duplicate capture rejects at second name with first-site note":
+    assert check_unpublished(
+        with_note(
+            fixture_rejection(
+                "union_multiple_duplicate_capture",
+                "union/multiple/reject_duplicate_capture",
+                "7:20",
+                "`text` is already a local in this function",
+                "choose a different name for this binding"
+            ),
+            "7:14",
+            "previous declaration or import here"
+        )
+    )
+
+
+test "unused type growth hidden in constructor child rejects":
+    assert check_unpublished(
+        fixture_rejection(
+            "union_multiple_growth_hidden",
+            "union/multiple/growth_hidden_in_constructor_child",
+            "19:15",
+            "recursive calls grow type arguments without bound",
+            "pass recursive type arguments unchanged, permute them, or reset them to concrete types"
+        )
+    )
+
+
+test "non-tail self call hidden in constructor child rejects":
+    assert check_unpublished(
+        fixture_rejection(
+            "union_multiple_nontail_hidden",
+            "union/multiple/nontail_self_hidden_in_constructor_child",
+            "11:15",
+            "recursive call is not in tail position",
+            "return this call directly, or remove @tail_recursive"
+        )
+    )
+
+
+test "nested payload arity rejects and preserves existing output":
+    assert check_unpublished(
+        fixture_rejection(
+            "union_direct_nested_arity",
+            "union/direct/reject_nested_arity",
+            "7:17",
+            "union type argument count does not match its declaration",
+            "expected 1 type arguments, got 2; supply types in declaration order"
+        )
+    )
+
+
+test "recursive chains, trails, mutual unions, erased cycles, trees, rose trees and finite generics run cleanly":
+    assert check_program(
+        prints(
+            "recursive_structures",
+            "recursive/structures",
+            { allocations = 178206 },
+            RECURSIVE_STRUCTURES_OUTPUT,
+            110198
+        )
+    )
+
+
+test "a million-deep left spine of a record tree is released":
+    assert check_program(
+        exits_with(
+            "release_deep_record_tree",
+            "recursive/deep_record_tree",
+            { allocations = 130652 },
+            49,
+            2000000
+        )
+    )
+
+
+test "million-deep record chains through Option and erased unions are released":
+    assert check_program(
+        exits_with(
+            "release_deep_record_chains",
+            "recursive/deep_record_chains",
+            { allocations = 71158 },
+            0,
+            2000000
+        )
+    )
+
+
+test "million-deep inline union+record and record-through-List chains are released":
+    assert check_program(
+        exits_with(
+            "release_deep_union_and_list_chains",
+            "recursive/deep_union_and_list_chains",
+            { allocations = 70039 },
+            0,
+            1999999
+        )
+    )
+
+
+test "million-deep union-through-List and boxed union chains are released":
+    assert check_program(
+        exits_with(
+            "release_deep_nested_and_boxed_chains",
+            "recursive/deep_nested_and_boxed_chains",
+            { allocations = 70113 },
+            0,
+            2000001
+        )
+    )
+
+
+test "a million-deep chain of closures, each capturing the last, is released":
+    assert check_program(
+        exits_with(
+            "release_deep_closure_chain",
+            "recursive/deep_closure_chain",
+            { allocations = 130935 },
+            7,
+            1000000
+        )
+    )
+
+
+test "owned recursive chain/tree rebuilds refill nodes in place while shared chains allocate new ones":
+    assert check_program(
+        prints(
+            "recursive_reuse",
+            "recursive/reuse",
+            { allocations = 81447 },
+            RECURSIVE_REUSE_OUTPUT,
+            7059
+        )
+    )
+
+
+test "a generic type whose argument grows on each level is rejected":
+    assert check_unpublished(
+        fixture_rejection(
+            "recursive_union_growing",
+            "recursive/reject_growing",
+            "3:10",
+            GROWING_TYPE_MESSAGE,
+            GROWING_TYPE_HELP
+        )
+    )
+
+
+test "public parameter rejects private type":
+    assert check_rejection(
+        private_rejection("private_type_parameter", "parameter", "6:25", "reveal")
+    )
+
+
+test "public nested return rejects private type":
+    assert check_rejection(private_rejection("private_type_return", "return", "6:30", "reveal"))
+
+
+test "public record field rejects private type":
+    assert check_rejection(
+        private_rejection("private_type_record_field", "record_field", "7:12", "Envelope")
+    )
+
+
+test "public union payload rejects private type":
+    assert check_rejection(
+        private_rejection("private_type_union_payload", "union_payload", "7:13", "Envelope")
+    )
+
+
+test "public nested argument rejects private type":
+    assert check_rejection(private_rejection("private_type_nested", "nested", "6:37", "reveal"))
+
+
+test "private head rejects before invalid arity":
+    assert check_rejection(
+        private_rejection("private_type_bad_arity", "bad_arity", "6:25", "reveal")
+    )
+
+
+test "derived equality preserves values, overrides, Void, recursion, callables, generics and uncalled heads":
+    assert check_program(
+        derived_program(
+            "derived_all",
+            "derived/all",
+            { allocations = 110176 },
+            once(23, "left\nright\nleft\nright\n", 58)
+        )
+    )
+
+
+test "recursive callback member rejects only at equality use":
+    assert check_unpublished_against(
+        DERIVED_LIBRARY_ROOT,
+        with_note(
+            trait_rejection("derived_callback", "derived/reject_callback", ":13:5" + MEMBER_ERROR),
+            "8:15",
+            FIELD_NOTE
+        )
+    )
+
+
+test "callback first still names the real terminal member":
+    assert check_unpublished_against(
+        DERIVED_LIBRARY_ROOT,
+        with_note(
+            trait_rejection(
+                "derived_callback_reordered",
+                "derived/reject_callback_reordered",
+                ":13:5" + MEMBER_ERROR
+            ),
+            "7:15",
+            FIELD_NOTE
+        )
+    )
+
+
+test "expanding automatic family rejects at actual use":
+    assert check_unpublished_against(
+        DERIVED_LIBRARY_ROOT,
+        trait_rejection("derived_growth", "generic_derived/reject_growth", ":17:14" + FINITE_ERROR)
+    )
+
+
+test "nongeneric parent propagates finite unavailability":
+    assert check_unpublished_against(
+        DERIVED_LIBRARY_ROOT,
+        trait_rejection(
+            "derived_nested_growth",
+            "generic_derived/reject_nested_growth",
+            ":22:14" + FINITE_ERROR
+        )
+    )
+
+
+test "authored ground family does not fall back on failed bounds":
+    assert check_unpublished_against(
+        DERIVED_LIBRARY_ROOT,
+        trait_rejection(
+            "derived_authored_bound",
+            "derived/reject_authored_bound",
+            ":25:5" + TRAIT_BOUND_ERROR
+        )
+    )
+
+
+test "equality operators, overrides, derived & value tuples and left-to-right operand order work":
+    assert check_program(
+        fixture_program(
+            "equality_all",
+            "equality/all",
+            { allocations = 144684 },
+            once(23, "left\nright\nleft\nright\n", 56)
+        )
+    )
+
+
+test "a resource union gets no derived equality":
+    assert check_unpublished(
+        fixture_rejection(
+            "equality_resource",
+            "equality/reject_resource_equality",
+            "6:10",
+            "receiver does not implement Equatable",
+            "Equatable.equals is pure, so a Reader cannot implement Equatable; call a function that takes the Reader instead"
+        )
+    )
+
+
+test "another module cannot write equality for a union it does not declare":
+    assert check_unpublished(
+        fixture_rejection(
+            "equality_orphan",
+            "equality/orphan/main",
+            "7:1",
+            "implementation belongs to neither the trait nor receiver module",
+            "declare it beside the trait or receiver type; foundation types may be implemented by their library"
+        )
+    )
+
+
+test "a tuple with an element that has no equality rejects at that member":
+    assert check_unpublished(
+        with_note(
+            fixture_rejection(
+                "equality_tuple_element",
+                "equality/reject_tuple_element",
+                "7:10",
+                "automatic equality is unavailable for a field or payload",
+                "provide the member's required trait implementation, or write an Equatable implementation for the containing type"
+            ),
+            "2:15",
+            FIELD_NOTE
+        )
+    )
+
+
+test "growth through a tuple of wider receivers is still rejected":
+    assert check_unpublished(
+        fixture_rejection(
+            "equality_tuple_growth",
+            "equality/reject_tuple_growth",
+            "11:20",
+            "cannot prove finite generic trait instantiation",
+            "avoid recursively wrapping generic receivers through trait dispatch; this increment uses a conservative constructor-path proof"
+        )
+    )
+
+
+test "64 grouped comparisons and ordinary calls compile under default limits":
+    assert check_program(
+        exits_with("equality_nesting", "equality/nesting", { allocations = 150391 }, 23, 1)
+    )
+
+
+test "missing generic bound has exact diagnostics and preserves outputs":
+    assert check_unpublished(
+        trait_rejection(
+            "equality_missing_bound",
+            "operators/reject_bound",
+            ":2:10" + TRAIT_BOUND_ERROR
+        )
+    )
+
+
+test "chained comparison has exact diagnostics and preserves outputs":
+    assert check_unpublished(
+        trait_rejection(
+            "equality_chained_comparison",
+            "operators/reject_chain",
+            ":2:18: error: comparisons cannot be chained\nhelp: compare each pair separately, or parenthesize an intended nested comparison\n"
+        )
+    )
+
+
+test "recursion that grows Box[V] is rejected":
+    assert check_rejection(GROWING_RECURSION)
+
+
+test "a signature naming a bounded record restates the bound":
+    assert check_rejection(UNRESTATED_BOUND)

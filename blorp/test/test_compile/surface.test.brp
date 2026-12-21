@@ -1,0 +1,2013 @@
+-- Native cases and rejections for the language surface: generics, Lists, owned
+-- prefixes and parameters, local modules, bindings, UFCS, syntax, namespaces,
+-- traits and stored callables. Each program compiles once within its ceiling,
+-- then runs once per case with exact status, stdout and stderr and strict
+-- allocation counts. Rejections check the exact diagnostic; where the rejected
+-- program had to publish nothing, also that no C is created or overwritten.
+import:
+    environment/current_directory: get_current_directory
+    testing: TestFailure
+    ../driver/e2e: E2eContext, check_program, e2e_context
+    ../driver/file_access: make_directories, write_file
+    ../driver/harness:
+        CCompiler,
+        CompileCeiling,
+        CompileInput(SingleSource),
+        FIXTURES,
+        LIBRARY_ROOT,
+        NativeRun,
+        Program,
+        Rejection,
+        exits_with,
+        fixture_program,
+        once,
+        once_given,
+        prints,
+        repeated,
+        verify_program,
+        verify_unpublished_against,
+        verify_unpublished_expecting,
+        verify_unpublished_rejection,
+        with_arguments
+    ./e2e_checks:
+        check_rejection,
+        check_unpublished,
+        check_unpublished_against,
+        check_unpublished_text,
+        check_with_context
+
+
+-- Every program's compile ceiling is its measured cost plus 15%, rounded up to
+-- a whole count of the allocations in the compiler's strict report. The commit
+-- that changes a ceiling states the measured cost in its message.
+
+
+private RECEIVER_ONLY_HELP: String = "declare the function locally or import it by name; type selections enable receiver calls only"
+
+
+private UNKNOWN_FUNCTION: String = "unknown function"
+
+
+private NO_METHOD_HELP: String = "use a value of a declared receiver type, or import a function accepting this type"
+
+
+private PROPAGATION_BLOCK_MESSAGE: String = "`?=` cannot be used inside an `if` or `match` block"
+
+
+private PROPAGATION_BLOCK_HELP: String = "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+
+
+private RENAME_HELP: String = "choose a different name for this binding"
+
+
+-- The module that the cross-file field rejection imports: a record with an Int
+-- field, which `main` fills with a String.
+private FIELD_HELPER_SOURCE: String = "record Holder { number: Int }\npure func take(value: Holder) -> Int:\n    value.number\n"
+
+
+private UINT8_VALUES_OUTPUT: String = "byte 200, next 201, wrapped 56, zero no\nmaybe Some(200), signature [ 137 80 ]\nlarger 200 200 smaller 3, count 5\nwrap 255 0 144 44\ndivide 28 4 0 0\nequal yes yes\norder yes yes yes no\nto_int 1200, hash 200\nto_uint8 Some(0) Some(255) None None\nparse Some(17) Some(255) None None None None Some(17) None Some(0) None\npixel 255 0\npatterns zero max other\nlist [ 1 2 250 ] length 3 second Some(2)\n"
+
+
+private BYTES_OPERATIONS_OUTPUT: String = "length 4 empty no yes\nget Some(255) None None\nget_or 255 7\nto_list 4 72\nslice [ 20 30 ] [ 10 20 30 40 ]\nclamped [ 10 20 ] [ 30 40 ] [ ]\ninverted [ ] [ ]\nstarts yes no\nstarts edge yes yes no\njoined [ 1 2 3 ] left [ 1 2 ] equal yes no yes\nhash equal yes unequal pair no\ndict 2 30 20 -1\nto_bytes [ 72 195 169 0 ]\nto_text Some(Hé\0) None\nempty Some() 0\noverlong None\nsurrogate None\nabove U+10FFFF None\nlone continuation None\ntruncated None\nfour bytes Some(😀)\n"
+
+
+private BYTES_FILES_OUTPUT: String = "write ok\nread 263 bytes, identical yes\nrewrite ok\nempty 0 bytes\nmissing no such file / no such file same yes\ndirectory is a directory / is a directory same yes\n"
+
+
+-- The text a compiler error adds after the source path: location, message, help.
+private pure func diagnostic(location: String, message: String, help: String) -> String:
+    ":" + location + ": error: " + message + "\nhelp: " + help + "\n"
+
+
+-- The note that names an earlier declaration, in a fixture under FIXTURES.
+private pure func previous_note(fixture: String, location: String) -> String:
+    FIXTURES + fixture + ".brp:" + location + ": note: previous declaration or import here\n"
+
+
+-- A library whose trait has a default no resource type may use, and a program
+-- whose resource type inherits it without calling it.
+private RESOURCE_DEFAULTS: String = "blorp/test/test_compile/trait_inputs/resource_defaults/"
+
+
+-- A program compiled against its own library root, from a source that is not
+-- under FIXTURES.
+private pure func rooted_program(
+    name: String,
+    library_root: String,
+    source: String,
+    ceiling: CompileCeiling,
+    runs: List[NativeRun]
+) -> Program:
+    {
+        name = name,
+        input = SingleSource(source),
+        library_root = library_root,
+        ceiling = ceiling,
+        runs = runs
+    }
+
+
+-- A function body with this many statement lines, then a line the checker
+-- rejects. The base pilot (ba57e368a) exits 139 on it at the default stack
+-- because the parser recursed once per statement; 2,000 lines still passed.
+-- With the loop, parsing completes and the checker's exact diagnostic on
+-- line 3 is reached before any later phase runs.
+private LONG_BODY_STATEMENTS: Int = 3000
+
+
+private pure func long_body_source() -> String:
+    "func main() -> Int:\n" + repeated("\tx = 0\n", LONG_BODY_STATEMENTS) + "\t0\n"
+
+
+-- Generated programs of CHAIN_MODULES modules. Under the strict leak check the
+-- namespace scopes commit measured the direct chain at 79,774 allocations and
+-- the flat program at 27,515; the two workloads have independent oracles. The
+-- Bitwise trait's arrival in the prelude (12fa4b870) took the chain from 95,560
+-- allocations to 97,975.
+private CHAIN_MODULES: Int = 64
+
+
+-- main calls m1, each module calls the next and selects Box from the last one,
+-- which declares it. The chain measures imports, not layout: Box has one
+-- variant and one payload, so it is stored as its Int (an erasure test).
+private pure func direct_chain_files() -> List[(String, String)]:
+    last = CHAIN_MODULES.to_string()
+
+    var files: List[(String, String)] = [
+        (
+            "main.brp",
+            (
+                "import:\n    ./m1: f1\n    ./m"
+                + last
+                + ": Box(Pack)\nfunc main() -> Int:\n    match f1():\n        Pack(value): value\n"
+            )
+        )
+    ]
+
+    for position in 1..CHAIN_MODULES:
+        number = position.to_string()
+        next = (position + 1).to_string()
+
+        imports = if next.equals(last):
+            "import:\n    ./m" + last + ": f" + last + ", Box(Pack)\n"
+        else:
+            "import:\n    ./m" + next + ": f" + next + "\n    ./m" + last + ": Box(Pack)\n"
+
+        body = (
+            "pure func f"
+            + number
+            + "() -> Box:\n    match f"
+            + next
+            + "():\n        Pack(value): Pack(value)\n"
+        )
+
+        files = files.append(("m" + number + ".brp", imports + body))
+
+    files.append(
+        (
+            "m" + last + ".brp",
+            "union Box:\n    Pack(Int)\npure func f" + last + "() -> Box:\n    Pack(0)\n"
+        )
+    )
+
+
+-- main selects one type from each module, each declaring its own.
+private pure func flat_files() -> List[(String, String)]:
+    var imports = "import:\n"
+    var files: List[(String, String)] = []
+
+    for position in 1..(CHAIN_MODULES + 1):
+        number = position.to_string()
+        imports = imports + "    ./m" + number + ": Type" + number + "\n"
+
+        files = files.append(
+            ("m" + number + ".brp", "union Type" + number + "[t]:\n    Make" + number + "(t)\n")
+        )
+
+    files.append(("main.brp", imports + "func main() -> Int:\n    0\n"))
+
+
+-- A module of CHAIN_MODULES unions whose private variants all share the
+-- spelling `Underlying`, and a main that matches each through its public variant
+-- and `_`, so every column has a hidden head. main returns 0 when each read
+-- sees the public payload and none sees the private one.
+private pure func private_variant_files() -> List[(String, String)]:
+    var unions = ""
+    var selections = "import:\n    ./unions: "
+    var reads = ""
+    var total = "func main() -> Int:\n    var total = 0\n"
+
+    for position in 1..(CHAIN_MODULES + 1):
+        n = position.to_string()
+        shape = "Shape" + n
+
+        unions = (
+            unions
+            + "union "
+            + shape
+            + ":\n    private Underlying(Int)\n    Shown"
+            + n
+            + "(Int)\n"
+        )
+
+        unions = unions + "pure func shape" + n + "(value: Int) -> " + shape + ":\n    "
+        unions = unions + shape + ".Underlying(value)\n"
+
+        separator = if position == 1:
+            ""
+        else:
+            ", "
+
+        selections = selections + separator + shape + "(Shown" + n + "), shape" + n
+        reads = reads + "pure func read" + n + "(value: " + shape + ") -> Int:\n    match value:\n"
+        reads = reads + "        Shown" + n + "(number): number\n        _: 0\n"
+        total = total + "    total = total + read" + n + "(shape" + n + "(1)) + read" + n
+        total = total + "(Shown" + n + "(" + n + "))\n"
+
+    expected = (CHAIN_MODULES * (CHAIN_MODULES + 1) / 2).to_string()
+
+    [
+        ("unions.brp", unions),
+        ("main.brp", selections + "\n" + reads + total + "    total - " + expected + "\n")
+    ]
+
+
+-- ERASED_UNIONS unions of one variant and one payload, each built and read
+-- back by `match`, so that Check classifies and specialization erases
+-- each one. Twice as many unions measured 1.78 times the allocations. main
+-- returns 0 when every read sees its payload.
+private ERASED_UNIONS: Int = 200
+
+
+private pure func erased_union_files() -> List[(String, String)]:
+    var declarations = ""
+    var total = "func main() -> Int:\n    var total = 0\n"
+
+    for position in 1..(ERASED_UNIONS + 1):
+        n = position.to_string()
+        declarations = declarations + "union U" + n + ":\n    Underlying(Int)\n"
+        declarations = declarations + "pure func make" + n + "(value: Int) -> U" + n + ":\n"
+        declarations = declarations + "    U" + n + ".Underlying(value)\n"
+        declarations = declarations + "pure func read" + n + "(value: U" + n + ") -> Int:\n"
+
+        declarations = (
+            declarations
+            + "    match value:\n        U"
+            + n
+            + ".Underlying(inner): inner\n"
+        )
+
+        total = total + "    total = total + read" + n + "(make" + n + "(1))\n"
+
+    [("main.brp", declarations + total + "    total - " + ERASED_UNIONS.to_string() + "\n")]
+
+
+-- Writes each (file name, text) under `directory`, creating it first.
+private func write_files(directory: String, files: List[(String, String)]) -> Result[Void, String]:
+    _ ?= make_directories(directory)
+    var outcome: Result[Void, String] = Ok(void)
+
+    for file in files:
+        match outcome:
+            Ok(_): outcome = write_file(directory + "/" + file[0], file[1])
+            Err(_): void
+
+    outcome
+
+
+-- A program of generated modules, written under its own directory of the work
+-- directory before it compiles.
+private func verify_generated(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    files: List[(String, String)],
+    ceiling: CompileCeiling,
+    allocations: Int
+) -> Result[Void, String]:
+    directory = work_directory + "/" + name + "_modules"
+    _ ?= write_files(directory, files)
+
+    verify_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        rooted_program(
+            name,
+            LIBRARY_ROOT,
+            directory + "/main.brp",
+            ceiling,
+            once(0, "", allocations)
+        )
+    )
+
+
+-- The root keeps its command-line spelling; dependencies display their absolute
+-- normalized paths, so the closing import is located in the absolute helper path.
+private func verify_cycle(
+    compiler: String,
+    work_directory: String,
+    name: String,
+    current: String
+) -> Result[Void, String]:
+    root = FIXTURES + "import/cycle/main.brp"
+    helper = current + "/" + FIXTURES + "import/cycle/helper.brp"
+
+    verify_unpublished_expecting(
+        compiler,
+        LIBRARY_ROOT,
+        work_directory,
+        name,
+        root,
+        (
+            helper
+            + ":2:5: error: import cycle: "
+            + root
+            + " -> "
+            + helper
+            + " -> "
+            + root
+            + "\nhelp: move the declarations both modules need into a third module that both import\n"
+        )
+    )
+
+
+-- A root module gives a helper's record a String field; the error is in the
+-- root, and its note names the helper written beside it.
+private func verify_cross_file_field(
+    compiler: String,
+    work_directory: String,
+    name: String
+) -> Result[Void, String]:
+    helper = work_directory + "/" + name + "_helper.brp"
+    _ ?= write_file(helper, FIELD_HELPER_SOURCE)
+
+    root = (
+        "import:\n    ./"
+        + name
+        + "_helper: take\nfunc main() -> Int:\n    take({ number = 42.to_string() })\n"
+    )
+
+    verify_unpublished_rejection(
+        compiler,
+        work_directory,
+        name,
+        root,
+        (
+            diagnostic("4:21", "record field requires Int", "use an expression of type Int here")
+            + helper
+            + ":1:25: note: record field declared here\n"
+        )
+    )
+
+
+private PRIVATE_SPECIALIZATION_INDEX: Rejection = {
+    name = "private_specialization_index",
+    source = "blorp/test/test_compile/fixtures/namespace/private_specialization_index.brp",
+    diagnostic = ":2:59: error: IndexedList is private to ../../../../src/common/codegen/specialize/specialize\nhelp: remove private or import a public declaration\n"
+}
+
+
+-- Every check below reads its compiler, C compiler and work directory from the
+-- environment, as `check_program` does.
+private func reject_fixture(
+    name: String,
+    fixture: String,
+    expected: String
+) -> Result[Void, TestFailure]:
+    check_rejection({ name = name, source = FIXTURES + fixture + ".brp", diagnostic = expected })
+
+
+private func reject_unpublished(
+    name: String,
+    fixture: String,
+    expected: String
+) -> Result[Void, TestFailure]:
+    check_unpublished({ name = name, source = FIXTURES + fixture + ".brp", diagnostic = expected })
+
+
+private func reject_in_root(
+    name: String,
+    library_root: String,
+    source: String,
+    expected: String
+) -> Result[Void, TestFailure]:
+    check_unpublished_against(library_root, { name = name, source = source, diagnostic = expected })
+
+
+private func verify_in_current_directory(
+    check: (E2eContext, String) -> Result[Void, String],
+    context: E2eContext
+) -> Result[Void, String]:
+    match get_current_directory():
+        Ok(current): check(context, "${current}")
+        Err(error): Err("${error}")
+
+
+-- A rejection whose notes name absolute paths under the current directory.
+private func check_in_current_directory(
+    check: (E2eContext, String) -> Result[Void, String]
+) -> Result[Void, TestFailure]:
+    check_with_context(func(context: E2eContext): verify_in_current_directory(check, context))
+
+
+-- A program whose one run is given the work directory as its argument.
+private func check_program_given_work_directory(
+    program_in: (String) -> Program
+) -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+    check_program(program_in(context.work_directory))
+
+
+private func reject_cycle(name: String) -> Result[Void, TestFailure]:
+    check_in_current_directory(
+        func(context: E2eContext, current: String): verify_cycle(
+            context.compiler,
+            context.work_directory,
+            name,
+            current
+        )
+    )
+
+
+private func reject_cross_file_field(name: String) -> Result[Void, TestFailure]:
+    check_with_context(
+        func(context: E2eContext): verify_cross_file_field(
+            context.compiler,
+            context.work_directory,
+            name
+        )
+    )
+
+
+private func run_generated(
+    name: String,
+    files: List[(String, String)],
+    ceiling: CompileCeiling,
+    allocations: Int
+) -> Result[Void, TestFailure]:
+    check_with_context(
+        func(context: E2eContext): verify_generated(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            name,
+            files,
+            ceiling,
+            allocations
+        )
+    )
+
+
+test "nested resource loans forward scoped captures and release before either result":
+    assert check_program(
+        prints(
+            "resource_scoped_callbacks",
+            "resources/main",
+            -- S1 observed 122905 allocations; +15%.
+            { allocations = 141341 },
+            "enter 7\nenter 11\nvalue 18\nrelease 11\nrelease 7\nok 18\nenter 9\nbody error\nrelease 9\nerror stop\n",
+            11
+        )
+    )
+
+
+test "a lent resource runs its authored method and inherited default inside the scope":
+    assert check_program(
+        prints(
+            "resource_trait_methods",
+            "resources/traits",
+            -- Observed 117948 allocations; +15%.
+            { allocations = 135641 },
+            "enter 5\ntally 5\nrelease 5\nok 6\n",
+            4
+        )
+    )
+
+
+-- generic declarations, callbacks and specialization
+-- generic/lambda/capture_managed is not run: a lambda that captures only a
+-- Void value (its `from_void`) makes the emitter write `struct blorp_r_N{}`,
+-- which -pedantic -Werror rejects. The case returns when the emitter is fixed.
+test "contextual generics, prelude inference, lambdas, annotations, callbacks, Option/Result helpers and partial implements":
+    assert check_program(
+        prints(
+            "generics_contextual_and_lambda",
+            "generic/contextual_and_lambda",
+            { allocations = 211235 },
+            "left\nright\n7\nreverse-left\nreverse-right\n7\nnested-left\nnested-right\n7\nchoice-left\nchoice-right\n7\nchoice-reverse-left\nchoice-reverse-right\n7\nTrue 42\né\0\né\0\né\0\neager\né\0\né\0\neager\nfallback!\né\0\n42\n42é\0!\n42é\0\nnone\n7\nunchanged!\n42\nkept!\n8!\nbypass!\nunit!\nreceiver\neager!\neager\né\0\ntrue\nfallback\nfallback\n7\neager-error\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nok\nerror\n[str:k=int]\nint:ok\np:int\nbox:hi\nsame\nint+int\nnested\neq\n",
+            58
+        )
+    )
+
+
+test "ordered named callbacks and binary builtin keep distinct results":
+    assert check_program(
+        prints(
+            "generics_named_ordered",
+            "generic/named/ordered",
+            { allocations = 126758 },
+            "7\n8\n7\n42\n",
+            4
+        )
+    )
+
+
+test "managed generic unions across single/two/mixed/nullary variants, aliases and 20-deep nesting":
+    assert check_program(
+        exits_with("generics_managed_all", "generic/managed_all", { allocations = 173567 }, 0, 18)
+    )
+
+
+test "nested generic unions and multi-parameter generic unions":
+    assert check_program(
+        exits_with(
+            "generics_nested_and_unions",
+            "generic/nested_and_unions",
+            { allocations = 127732 },
+            0,
+            0
+        )
+    )
+
+
+test "function type parameters, 40-wide flat calls, generic arguments, erased boxes, phantom markers and specialization":
+    assert check_program(
+        exits_with(
+            "generics_params_and_args",
+            "generic/params_and_args",
+            { allocations = 98929 },
+            0,
+            20
+        )
+    )
+
+
+-- owned Lists
+test "List operations: Entry escapes, nested Lists, zero/Void/empty presence, append, set and concat":
+    assert check_program(
+        prints(
+            "lists_surface_ops",
+            "list/surface_ops",
+            { allocations = 108064 },
+            "7\nkept\n42\n42\n\n0\n-1\n-1\n1\n7\n-1\n3\n7\n9\n2\n42\nmissing\n3\n42\n42\n4\n42\n42\n0\n-1\n-1\n1\n1\n-1\n3\n1\n6\n3\n1\n1\n3\n7\n1\n3\n1\n9\n3\n1\n1\n3\n1\n1\n0\n-1\n-1\n2\n42\n42\n2\n42\n7\n2\n42\n42\n2\n42\n42\n2\n1\n1\n2\n3\n1\n2\n1\n1\n2\n1\n-1\n2\n1\n-1\n5\n1\n2\n0\n-1\n-1\n3\n42\n7\n4\n42\n42\n2\n42\nmissing\n3\n1\n4\n2\n3\n-1\n1\n1\n-1\n",
+            130
+        )
+    )
+
+
+test "List imports, contains/Equatable membership, checked set_index and List literals":
+    assert check_program(
+        fixture_program(
+            "lists_surface_literals_and_queries",
+            "list/surface_literals_and_queries",
+            { allocations = 146880 },
+            once(
+                23,
+                "false\ntrue\ntrue\nfalse\ntrue\nfalse\nneedle\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\n7\n2\n1\n9\nreplacement\nnone\nnone\nnone\nvoid-some\n42\n7\n42\n7\n42é\0\n7\n3\n1\n3\n2\n42\n42\n42\n1\n2\n0\n0\n1\n3\n7\n3\n3\n2\n0\n1\nneedle\n",
+                80
+            )
+        )
+    )
+
+
+test "mixed element types are rejected at the second element":
+    assert reject_fixture(
+        "lists_literal_mixed",
+        "list/literal_mixed",
+        diagnostic(
+            "2:18",
+            "list elements must have one type: element 2 is Float, element 1 is Int",
+            "give every element the type Int"
+        )
+    )
+
+
+test "empty literal without a List context is rejected":
+    assert reject_fixture(
+        "lists_literal_empty_untyped",
+        "list/literal_empty_untyped",
+        diagnostic(
+            "2:14",
+            "cannot infer the element type of an empty list literal",
+            "give it a context with a List type, such as a List parameter, return type or append argument"
+        )
+    )
+
+
+-- owned values before a terminating match
+test "owned prefixes before a terminating match preserve arms, escapes, aliases, effects and scrutinees":
+    assert check_program(
+        fixture_program("owned_prefix_all", "owned_prefix/all", { allocations = 114681 }, [
+            with_arguments("record reaches selected arm", ["record"], 2, "", 4),
+            with_arguments("Yes reads the prefix child", ["record_arms"], 2, "", 4),
+            with_arguments("No does not read the prefix child", ["record_arms", "no"], 0, "", 5),
+            with_arguments("unused record first arm", ["unused_record"], 7, "", 4),
+            with_arguments("unused record second arm", ["unused_record", "no"], 9, "", 5),
+            with_arguments("unused String first arm", ["unused_string"], 7, "", 4),
+            with_arguments("unused String second arm", ["unused_string", "no"], 9, "", 5),
+            with_arguments("unused union first arm", ["unused_union"], 7, "", 4),
+            with_arguments("unused union second arm", ["unused_union", "no"], 9, "", 5),
+            with_arguments("unused List first arm", ["unused_list"], 7, "", 3),
+            with_arguments("unused List second arm", ["unused_list", "no"], 9, "", 4),
+            with_arguments(
+                "Some preserves the projected String",
+                ["projected_scrutinee", "kept"],
+                4,
+                "kept\n",
+                4
+            ),
+            with_arguments(
+                "None selects the empty arm",
+                ["projected_scrutinee"],
+                0,
+                "missing\n",
+                3
+            ),
+            with_arguments("empty String remains present", ["projected_scrutinee", ""], 0, "\n", 4),
+            with_arguments("return the prefix root", ["root_escape"], 2, "", 4),
+            with_arguments("return a fresh arm root", ["root_escape", "no"], 1, "", 6),
+            with_arguments("return the acquired prefix child", ["child_escape"], 2, "", 4),
+            with_arguments("return a fresh arm String", ["child_escape", "no"], 1, "", 6),
+            with_arguments("transfer projected owner", ["projection_escape"], 2, "", 4),
+            with_arguments(
+                "identity acquires its own result",
+                ["projection_escape", "no"],
+                2,
+                "",
+                5
+            ),
+            with_arguments(
+                "observe original then replacement",
+                ["reassignment_aliases"],
+                0,
+                "42\n7\nyes\n",
+                5
+            ),
+            with_arguments(
+                "observe replacement then original",
+                ["reassignment_aliases", "no"],
+                0,
+                "7\n42\nno\n",
+                6
+            ),
+            with_arguments("read both children in first arm", ["shared_child_roots"], 4, "", 4),
+            with_arguments(
+                "read both children in second arm",
+                ["shared_child_roots", "no"],
+                22,
+                "",
+                5
+            ),
+            with_arguments("use caller and local child", ["borrowed_parameter"], 5, "", 5),
+            with_arguments(
+                "use caller and retire unused local",
+                ["borrowed_parameter", "no"],
+                4,
+                "",
+                6
+            ),
+            with_arguments(
+                "only yes prints after prefix",
+                ["selected_effects"],
+                2,
+                "prefix\nyes\n",
+                4
+            ),
+            with_arguments(
+                "only no prints after prefix",
+                ["selected_effects", "no"],
+                3,
+                "prefix\nno\n",
+                5
+            ),
+            with_arguments("First explicit arm", ["default_arm"], 2, "", 4),
+            with_arguments("Second explicit arm", ["default_arm", "second"], 12, "", 5),
+            with_arguments("Third uses default", ["default_arm", "third", "extra"], 22, "", 6),
+            with_arguments(
+                "caller String returned and caller remains live",
+                ["borrowed_child_return"],
+                0,
+                "42\n42\n",
+                5
+            ),
+            with_arguments(
+                "local child returned and caller remains live",
+                ["borrowed_child_return", "no"],
+                0,
+                "42\n7\n",
+                6
+            ),
+            with_arguments(
+                "Some arm observes both Strings and presence",
+                ["owned_union_scrutinee", "kept"],
+                7,
+                "",
+                5
+            ),
+            with_arguments(
+                "None arm observes the prefix String",
+                ["owned_union_scrutinee"],
+                2,
+                "",
+                4
+            ),
+            with_arguments(
+                "Some empty String is distinct from None",
+                ["owned_union_scrutinee", ""],
+                3,
+                "",
+                5
+            ),
+            with_arguments("first arm returns argv", ["list_escape"], 2, "", 3),
+            with_arguments(
+                "second arm returns argv with extra arg",
+                ["list_escape", "kept"],
+                3,
+                "",
+                4
+            ),
+            with_arguments("first arm returns the prefix union", ["union_escape"], 2, "", 4),
+            with_arguments("second arm returns the prefix union", ["union_escape", "no"], 2, "", 5),
+            with_arguments("Left reads scalar payload", ["mixed_int_scrutinee"], 42, "", 3),
+            with_arguments(
+                "Right reads owned String payload",
+                ["mixed_int_scrutinee", "kept"],
+                4,
+                "",
+                4
+            ),
+            with_arguments("Left reads Void payload", ["mixed_void_scrutinee"], 0, "", 3),
+            with_arguments(
+                "Right reads owned String payload after Void",
+                ["mixed_void_scrutinee", "kept"],
+                4,
+                "",
+                4
+            )
+        ])
+    )
+
+
+-- local modules
+test "selective import executes":
+    assert check_program(
+        exits_with("imports_basic", "import/basic/main", { allocations = 120383 }, 42, 0)
+    )
+
+
+test "callee keeps its defining scope":
+    assert check_program(
+        exits_with("imports_home", "import/home/main", { allocations = 120787 }, 42, 0)
+    )
+
+
+test "a user read module and files/read coexist":
+    assert check_program(
+        exits_with("imports_user_read", "import/user_read/main", { allocations = 189281 }, 42, 0)
+    )
+
+
+test "diamond shares one module":
+    assert check_program(
+        exits_with("imports_diamond", "import/diamond/main", { allocations = 122648 }, 42, 0)
+    )
+
+
+test "dependency cycle is rejected at its closing import":
+    assert reject_cycle("imports_cycle")
+
+
+test "foreign nominal value through generic UFCS":
+    assert check_program(
+        exits_with("imports_managed", "import/managed/main", { allocations = 70812 }, 2, 1)
+    )
+
+
+test "two independent method modules preserve type identity":
+    assert check_program(
+        exits_with(
+            "imports_method_modules",
+            "import/method_modules/main",
+            { allocations = 123453 },
+            42,
+            0
+        )
+    )
+
+
+test "methods reaches functions on a type imported elsewhere":
+    assert check_program(
+        exits_with("imports_forwarding", "import/forwarding/main", { allocations = 69709 }, 42, 0)
+    )
+
+
+test "a module does not reexport an imported union":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            LIBRARY_ROOT,
+            context.work_directory,
+            {
+                name = "imports_facade",
+                source = FIXTURES + "import/forwarding/facade.brp",
+                diagnostic = (
+                    diagnostic(
+                        "2:12",
+                        "Box is imported by ./ops, not declared there",
+                        "import Box from the module that declares it, or write ./ops: Box methods to use the functions ./ops declares on Box"
+                    )
+                    + current
+                    + "/"
+                    + FIXTURES
+                    + "import/forwarding/box.brp:3:7: note: declared here\n"
+                )
+            }
+        )
+    )
+
+
+test "a module does not reexport an imported trait method":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            LIBRARY_ROOT,
+            context.work_directory,
+            {
+                name = "imports_facade_trait_method",
+                source = FIXTURES + "import/forwarding/method_facade.brp",
+                diagnostic = (
+                    diagnostic(
+                        "2:14",
+                        "measure is imported by ./sizes, not declared there",
+                        "import measure from the module that declares it"
+                    )
+                    + current
+                    + "/"
+                    + FIXTURES
+                    + "import/forwarding/measured.brp:2:15: note: declared here\n"
+                )
+            }
+        )
+    )
+
+
+test "helper module receives the default prelude":
+    assert check_program(
+        exits_with(
+            "imports_prelude_helper",
+            "import/prelude_helper/main",
+            { allocations = 120949 },
+            2,
+            1
+        )
+    )
+
+
+test "explicit base import overlaps the prelude":
+    assert check_program(
+        exits_with(
+            "imports_explicit_base",
+            "import/explicit_base/main",
+            { allocations = 121433 },
+            42,
+            0
+        )
+    )
+
+
+test "same-named methods resolve by receiver type":
+    assert check_program(
+        exits_with(
+            "imports_receiver_types",
+            "import/receiver_types/main",
+            { allocations = 122506 },
+            42,
+            1
+        )
+    )
+
+
+test "generic methods preserve managed values":
+    assert check_program(
+        exits_with(
+            "imports_generic_methods",
+            "import/generic_methods/main",
+            { allocations = 71479 },
+            4,
+            1
+        )
+    )
+
+
+test "method-only exposure cannot be called directly":
+    assert reject_unpublished(
+        "imports_direct_rejected",
+        "import/method_modules/direct_rejected",
+        diagnostic("7:5", UNKNOWN_FUNCTION, RECEIVER_ONLY_HELP)
+    )
+
+
+test "method-only selection needs exact visible type":
+    assert reject_unpublished(
+        "imports_missing_type",
+        "import/method_modules/missing_type",
+        diagnostic(
+            "2:15",
+            "method receiver type is not independently visible",
+            "import the exact type with an ordinary type selection before using methods"
+        )
+    )
+
+
+test "default prelude exposes receiver calls only":
+    assert reject_unpublished(
+        "imports_prelude_direct_rejected",
+        "import/prelude_helper/direct_rejected",
+        diagnostic("2:5", UNKNOWN_FUNCTION, RECEIVER_ONLY_HELP)
+    )
+
+
+test "a receiver call names the library import of its type's methods":
+    assert reject_unpublished(
+        "imports_prelude_path_methods_rejected",
+        "import/prelude_helper/path_methods_rejected",
+        diagnostic(
+            "8:23",
+            "no method is_absolute for Path is in scope",
+            "import path: Path methods"
+        )
+    )
+
+
+test "cross-file field diagnostic preserves output":
+    assert reject_cross_file_field("imports_field")
+
+
+test "direct module chain stays within its cost ceiling":
+    assert run_generated("imports_direct_chain", direct_chain_files(), { allocations = 212848 }, 0)
+
+
+test "flat modules stay within their cost ceiling":
+    assert run_generated("imports_flat", flat_files(), { allocations = 220831 }, 0)
+
+
+test "unions stored as their payloads stay within their cost ceiling":
+    assert run_generated(
+        "variants_erased_stress",
+        erased_union_files(),
+        { allocations = 306080 },
+        0
+    )
+
+
+test "private variants matched from another module stay within their cost ceiling":
+    assert run_generated(
+        "variants_private_stress",
+        private_variant_files(),
+        { allocations = 200746 },
+        0
+    )
+
+
+-- bindings, UFCS, surface syntax and discarded parameters
+test "bindings, reassignment, UFCS chains (including 64 links), surface syntax, pipe/raw Strings and discarded parameters":
+    assert check_program(
+        prints(
+            "binding_and_syntax_all",
+            "binding/and_syntax_all",
+            { allocations = 93231 },
+            "first\n|second\n\\n||$" + "{\n\n",
+            0
+        )
+    )
+
+
+test "immutable assignment diagnostic preserves output":
+    assert check_unpublished_text(
+        "bindings_immutable_assignment",
+        "func main() -> Int:\n\tvalue = 1\n\tvalue = 42\n\tvalue\n",
+        diagnostic(
+            "3:2",
+            "cannot assign to an immutable binding",
+            "declare the binding with var to allow reassignment"
+        )
+    )
+
+
+test "unclosed bracket is rejected at the end of the file":
+    assert check_unpublished_text(
+        "syntax_unclosed",
+        "import:\n\tint64: add\n\nfunc main() -> Int:\n\tadd(1,\n\t\t2\n",
+        diagnostic(
+            "7:1",
+            "expected ')' after the call arguments",
+            "separate complete expressions with commas, then close the call with ')'"
+        )
+    )
+
+
+test "Char literal is rejected until the Char type exists":
+    assert check_unpublished_text(
+        "syntax_char",
+        "func main() -> Int:\n\t'a'\n",
+        diagnostic(
+            "2:2",
+            "Char literals are not supported yet",
+            "use a one-character String literal such as \"a\""
+        )
+    )
+
+
+test "a 3,000-statement body is parsed in one frame and reaches the checker":
+    assert check_unpublished_text(
+        "syntax_long_body",
+        long_body_source(),
+        diagnostic(
+            "3:2",
+            "cannot assign to an immutable binding",
+            "declare the binding with var to allow reassignment"
+        )
+    )
+
+
+-- syntax admission and placement
+test "range":
+    assert reject_fixture(
+        "unsupported_range",
+        "unsupported/range",
+        diagnostic(
+            "3:5",
+            "ranges are not supported yet",
+            "iterate with an explicit index; low..high arrives with the loops milestone"
+        )
+    )
+
+
+test "if":
+    assert reject_fixture(
+        "unsupported_if",
+        "unsupported/if",
+        diagnostic(
+            "3:9",
+            "an if nested inside another expression is not supported yet",
+            "bind the if result to a local before using it here"
+        )
+    )
+
+
+test "propagation requires a Result- or Option-returning function":
+    assert reject_fixture(
+        "unsupported_propagation",
+        "unsupported/propagation",
+        diagnostic(
+            "3:5",
+            "`?=` requires a Result- or Option-returning function",
+            "return Result[value, error] or Option[value] from this function, or match on the value explicitly"
+        )
+    )
+
+
+test "propagation in an untaken if block is rejected during parsing":
+    assert reject_fixture(
+        "unsupported_propagation_if",
+        "unsupported/propagation_if",
+        diagnostic("3:15", PROPAGATION_BLOCK_MESSAGE, PROPAGATION_BLOCK_HELP)
+    )
+
+
+test "propagation in a tail match arm is rejected during parsing":
+    assert reject_fixture(
+        "unsupported_propagation_match",
+        "unsupported/propagation_match",
+        diagnostic("4:19", PROPAGATION_BLOCK_MESSAGE, PROPAGATION_BLOCK_HELP)
+    )
+
+
+test "source while condition requires Bool":
+    assert reject_fixture(
+        "unsupported_while",
+        "unsupported/while",
+        diagnostic(
+            "3:11",
+            "condition must have the designated Bool type",
+            "use a Bool value as the condition"
+        )
+    )
+
+
+test "source for iterable requires a List or an Int range":
+    assert reject_fixture(
+        "unsupported_for",
+        "unsupported/for",
+        diagnostic(
+            "3:17",
+            "for iterable must be a List or an Int range",
+            "iterate a List value, or write start..end with Int bounds"
+        )
+    )
+
+
+test "self call at the tail of a nested match":
+    assert reject_fixture(
+        "unsupported_tail_call_nested_match",
+        "unsupported/tail_call_nested_match",
+        diagnostic(
+            "15:23",
+            "a recursive call at the tail of a nested match is not supported yet",
+            "make it an arm of the function's own match, or remove @tail_recursive; backedges from nested matches arrive with the loops milestone"
+        )
+    )
+
+
+test "match inside a larger expression":
+    assert reject_fixture(
+        "unsupported_match_in_expression",
+        "unsupported/match_in_expression",
+        diagnostic(
+            "8:9",
+            "a `match` inside a larger expression is not supported yet",
+            "bind the match first with name = match ..., then use the name"
+        )
+    )
+
+
+test "exhaustive nested pattern makes the fallback unreachable":
+    assert reject_fixture(
+        "unsupported_nested_pattern",
+        "unsupported/nested_pattern",
+        diagnostic(
+            "18:9",
+            "match arm is unreachable",
+            "remove this arm; earlier arms already cover all values it could match"
+        )
+    )
+
+
+test "bare nested constructor still requires the other inner variant":
+    assert reject_fixture(
+        "unsupported_nested_constructor_name",
+        "unsupported/nested_constructor_name",
+        diagnostic("19:5", "non-exhaustive match", "add an arm for the missing pattern: Wrap(B)")
+    )
+
+
+test "Char literal pattern":
+    assert reject_fixture(
+        "unsupported_char_pattern",
+        "unsupported/char_pattern",
+        diagnostic(
+            "13:9",
+            "Char literal patterns are not supported yet",
+            "compare the character in the arm; literal patterns arrive with the pattern-compilation milestone"
+        )
+    )
+
+
+test "qualified constructor pattern needs a declared alias":
+    assert reject_fixture(
+        "unsupported_qualified_pattern",
+        "unsupported/qualified_pattern",
+        diagnostic("14:9", "unknown module alias shapes", "add path as shapes to the import block")
+    )
+
+
+-- module aliases, qualified names and private declarations
+test "alias call reaches the module's function":
+    assert check_program(
+        prints("namespace_alias_call", "namespace/alias_call", { allocations = 121308 }, "3\n", 1)
+    )
+
+
+test "alias constructors and calls build and read a local module's values":
+    assert check_program(
+        prints(
+            "namespace_alias_constructor",
+            "namespace/alias_constructor",
+            { allocations = 126757 },
+            "12\n9\n1\n",
+            3
+        )
+    )
+
+
+test "alias type names a module's record in a signature":
+    assert check_program(
+        prints("namespace_alias_type", "namespace/alias_type", { allocations = 125606 }, "5\n", 1)
+    )
+
+
+test "one import row combines an alias with selections":
+    assert check_program(
+        prints(
+            "namespace_combined_import",
+            "namespace/combined_import",
+            { allocations = 126343 },
+            "12\n0\n",
+            2
+        )
+    )
+
+
+test "private functions are called within their modules":
+    assert check_program(
+        prints(
+            "namespace_private_local",
+            "namespace/private_local",
+            { allocations = 127301 },
+            "42\n7\n7\n",
+            3
+        )
+    )
+
+
+test "a constant is selected beside an imported type of the same name":
+    assert check_program(
+        prints(
+            "namespace_constant_beside_imported_type_main",
+            "namespace/constant_beside_imported_type/main",
+            { allocations = 122659 },
+            "42\n",
+            1
+        )
+    )
+
+
+test "a type selection binds the module's public methods":
+    assert check_program(
+        prints(
+            "namespace_public_method",
+            "namespace/public_method",
+            { allocations = 123359 },
+            "3\n",
+            1
+        )
+    )
+
+
+test "a type selection never binds a private method":
+    assert reject_fixture(
+        "namespace_private_method",
+        "namespace/private_method",
+        (
+            diagnostic("6:20", "no method secret_value for Holder is in scope", NO_METHOD_HELP)
+            + FIXTURES
+            + "namespace/private_method.brp:6:20: note: Holder has methods in scope: shown\n"
+        )
+    )
+
+
+test "methods never binds a private method":
+    assert reject_fixture(
+        "namespace_private_methods",
+        "namespace/private_methods",
+        (
+            diagnostic("7:20", "no method secret_value for Holder is in scope", NO_METHOD_HELP)
+            + FIXTURES
+            + "namespace/private_methods.brp:7:20: note: Holder has methods in scope: shown\n"
+        )
+    )
+
+
+test "selecting a private function is rejected":
+    assert reject_fixture(
+        "namespace_private_selection",
+        "namespace/private_selection",
+        diagnostic(
+            "2:15",
+            "secret is private to ./hidden",
+            "remove private or import a public declaration"
+        )
+    )
+
+
+test "selecting a private type is rejected":
+    assert reject_fixture(
+        "namespace_private_type_selection",
+        "namespace/private_type_selection",
+        diagnostic(
+            "2:15",
+            "Point is private to ./hidden",
+            "remove private or import a public declaration"
+        )
+    )
+
+
+test "qualifying a private function is rejected":
+    assert reject_fixture(
+        "namespace_private_qualified",
+        "namespace/private_qualified",
+        diagnostic(
+            "6:12",
+            "secret is private to ./hidden",
+            "remove private or qualify a public declaration"
+        )
+    )
+
+
+test "unknown qualified name names the alias and module":
+    assert reject_fixture(
+        "namespace_unknown_qualified",
+        "namespace/unknown_qualified",
+        diagnostic(
+            "6:12",
+            "module ./hidden declares no public missing",
+            "hidden names module ./hidden; qualify a public function, constructor or type it declares; imports are not reexported"
+        )
+    )
+
+
+test "a bare alias is not a value":
+    assert reject_fixture(
+        "namespace_bare_alias",
+        "namespace/bare_alias",
+        diagnostic(
+            "6:13",
+            "hidden is a module alias",
+            "write hidden.name to use a declaration of that module"
+        )
+    )
+
+
+test "a qualified function can be stored without invocation":
+    assert check_program(
+        prints(
+            "namespace_qualified_not_called",
+            "namespace/qualified_not_called",
+            { allocations = 121876 },
+            "",
+            0
+        )
+    )
+
+
+test "two aliases of one module are two imports":
+    assert reject_fixture(
+        "namespace_two_aliases",
+        "namespace/two_aliases",
+        (
+            diagnostic(
+                "3:5",
+                "module imported more than once",
+                "combine the alias and the selected names into one import, such as path as alias: name"
+            )
+            + previous_note("namespace/two_aliases", "2:5")
+        )
+    )
+
+
+test "an alias row and a selection row of one module are two imports":
+    assert reject_fixture(
+        "namespace_alias_and_plain",
+        "namespace/alias_and_plain",
+        (
+            diagnostic(
+                "3:5",
+                "module imported more than once",
+                "combine the alias and the selected names into one import, such as path as alias: name"
+            )
+            + previous_note("namespace/alias_and_plain", "2:5")
+        )
+    )
+
+
+test "an alias cannot reuse a visible name":
+    assert reject_fixture(
+        "namespace_alias_conflict",
+        "namespace/alias_conflict",
+        (
+            diagnostic(
+                "2:23",
+                "area is already a module alias",
+                "choose another alias for that module, or omit area from this selection"
+            )
+            + previous_note("namespace/alias_conflict", "2:17")
+        )
+    )
+
+
+test "a qualified type needs its alias in the import block":
+    assert reject_fixture(
+        "namespace_unknown_qualified_type",
+        "namespace/unknown_qualified_type",
+        diagnostic("1:23", "unknown module alias shared", "add path as shared to the import block")
+    )
+
+
+-- union variants written through their union
+test "single-file union variants: qualified, prelude, private destructuring, erasure, equality and resource readers":
+    assert check_program(
+        prints(
+            "variants_single_file_all",
+            "variants/single_file_all",
+            { allocations = 104300 },
+            "plain counted 2\n3 0\n5 -1\n7\n7\n8\n1 one\nada:2\ngrace 1\na123:3\na123/3\n5\n7\nx\ny\nada\ngrace\nnobody\nhello!\nTrue\nFalse\nTrue\nok\n42\n100\n7\n",
+            31
+        )
+    )
+
+
+test "two imported unions sharing a variant name are written through their unions":
+    assert check_program(
+        prints(
+            "variants_shared_names",
+            "variants/shared_names",
+            { allocations = 127273 },
+            "111\n",
+            1
+        )
+    )
+
+
+test "a variant of an imported union that was not imported is reached through the union":
+    assert reject_fixture(
+        "variants_unimported_value",
+        "variants/unimported_value",
+        diagnostic(
+            "7:15",
+            "NotFound is a variant of ReadError but is not imported",
+            "write ReadError.NotFound, or import it as ReadError(NotFound)"
+        )
+    )
+
+
+test "a bare variant name shared by two visible unions offers both qualified forms":
+    assert reject_fixture(
+        "variants_shared_bare_value",
+        "variants/shared_bare_value",
+        diagnostic(
+            "8:15",
+            "NotFound is a variant of several unions in scope: ReadError, WriteError",
+            "write it through one of them: ReadError.NotFound, WriteError.NotFound"
+        )
+    )
+
+
+test "a bare pattern of an imported union suggests the qualified variant":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            LIBRARY_ROOT,
+            context.work_directory,
+            {
+                name = "variants_unimported_pattern",
+                source = FIXTURES + "variants/unimported_pattern.brp",
+                diagnostic = (
+                    diagnostic(
+                        "8:9",
+                        "NotFound is a constructor of ReadError but is not imported",
+                        "write ReadError.NotFound, or import NotFound with its union: ReadError(NotFound)"
+                    )
+                    + current
+                    + "/"
+                    + previous_note("variants/read_errors", "2:5")
+                )
+            }
+        )
+    )
+
+
+test "two selected variants with one name point at the qualified form":
+    assert reject_fixture(
+        "variants_shared_imports",
+        "variants/shared_imports",
+        (
+            diagnostic(
+                "4:32",
+                "NotFound is already imported",
+                "select NotFound from one module only, reach the other through a module alias, or import both unions and write the variant through its union, as Union.NotFound"
+            )
+            + previous_note("variants/shared_imports", "3:30")
+        )
+    )
+
+
+test "another module builds an Email through parse and covers its private variant with _":
+    assert check_program(
+        prints(
+            "variants_email_signup",
+            "variants/signup",
+            { allocations = 75935 },
+            "verified\nunverified x@y\nchecked mailto:a@b\n",
+            2
+        )
+    )
+
+
+test "another module matches private_create variants directly without constructing them":
+    assert check_program(
+        prints(
+            "variants_validate_use",
+            "variants/validate_use",
+            { allocations = 80379 },
+            "valid 42\ninvalid: must be positive\ninvalid: manual\nTrue\nFalse\nValid(Value(42))\n",
+            6
+        )
+    )
+
+
+test "another module cannot construct an imported private_create variant":
+    assert reject_fixture(
+        "variants_validate_reject",
+        "variants/validate_reject",
+        diagnostic(
+            "8:5",
+            "Validated.Valid can only be created in module ./validated",
+            "build Validated values with a function ./validated exports, such as validate_positive"
+        )
+    )
+
+
+test "another module builds a private_create record through its functions and reads it":
+    assert check_program(
+        prints(
+            "records_audio_use",
+            "records/audio_use",
+            { allocations = 74870 },
+            "48000 Hz x 2\n48000 Hz x 1\nTrue\nFalse\n",
+            2
+        )
+    )
+
+
+test "another module cannot build a private_create record with a literal":
+    assert reject_fixture(
+        "records_audio_reject",
+        "records/audio_reject",
+        diagnostic(
+            "8:21",
+            "Audio can only be created in module ./audio",
+            "build Audio values with a function ./audio exports, such as audio"
+        )
+    )
+
+
+test "payload-taking union constructors work as first-class pure functions":
+    assert check_program(
+        prints(
+            "variants_constructor_functions",
+            "variants/constructor_functions",
+            { allocations = 125715 },
+            "[Some(1), Some(2), Some(3)]\n[Some(4), Some(5)]\n[Text(\"hi\")]\n[Invalid(\"bad\"), Invalid(\"oops\")]\n18 7:ok 30 alphabeta\n[Some(\"x\"), Some(\"y\")]\n15 unit\nSome(42)\n[Some(1), Some(2)]\n[Some(10), Some(20), Some(30)]\n",
+            63
+        )
+    )
+
+
+test "a resource union has no value equality":
+    assert reject_fixture(
+        "variants_reader_equality",
+        "variants/reader_equality",
+        diagnostic(
+            "8:10",
+            "receiver does not implement Equatable",
+            "Equatable.equals is pure, so a Reader cannot implement Equatable; call a function that takes the Reader instead"
+        )
+    )
+
+
+test "a private union of another module is not in scope":
+    assert reject_fixture(
+        "variants_private_union",
+        "variants/private_union",
+        diagnostic(
+            "7:14",
+            "Hidden is not a union in scope",
+            "import the union from the module that declares it, as in `module_name: Hidden`"
+        )
+    )
+
+
+test "an alias cannot be followed by a union and its variant":
+    assert reject_fixture(
+        "variants_alias_union_variant",
+        "variants/alias_union_variant",
+        diagnostic(
+            "7:30",
+            "fields and methods are lower_snake_case",
+            "name the variant through its union, as in `Union.Variant`, or through the alias alone, as in `alias.Variant`; `alias.Union.Variant` is not a form"
+        )
+    )
+
+
+test "a qualified pattern must name a variant of the matched union":
+    assert reject_fixture(
+        "variants_wrong_union_pattern",
+        "variants/wrong_union_pattern",
+        diagnostic(
+            "9:9",
+            "WriteError.Full is a variant of WriteError, but the matched value has type ReadError",
+            "match a variant of ReadError, or match a value of type WriteError"
+        )
+    )
+
+
+-- UInt8 and Bytes
+test "UInt8 literals, wrapping arithmetic, conversions, ordering, storage and Bytes operations":
+    assert check_program(
+        fixture_program(
+            "uint8_and_bytes",
+            "uint8/and_bytes",
+            { allocations = 173044 },
+            once(0, UINT8_VALUES_OUTPUT + BYTES_OPERATIONS_OUTPUT, 152)
+        )
+    )
+
+
+test "a binary file round trip keeps NUL and 0xFF, and read_bytes fails as read_text does":
+    assert check_program_given_work_directory(
+        pure func(work_directory: String) -> Program: fixture_program(
+            "bytes_files",
+            "bytes/files",
+            { allocations = 259125 },
+            once_given([work_directory], 0, BYTES_FILES_OUTPUT, 23)
+        )
+    )
+
+
+test "appends grow a unique Bytes in place: the same allocations at 10,000 and 20,000 bytes":
+    assert check_program(
+        fixture_program("bytes_building", "bytes/building", { allocations = 72558 }, [
+            with_arguments("10,000 bytes", ["10000"], 0, "10000 10000 10000 10000\n", 8),
+            with_arguments("20,000 bytes", ["20000"], 0, "20000 20000 20000 20000\n", 8)
+        ])
+    )
+
+
+test "a UInt8 literal outside 0 to 255 is rejected at the literal":
+    assert reject_fixture(
+        "uint8_reject_range",
+        "uint8/reject_range",
+        diagnostic(
+            "2:19",
+            "300 does not fit in UInt8",
+            "UInt8 holds 0 to 255; use an Int for values outside it"
+        )
+    )
+
+
+test "a negative UInt8 literal is rejected at the literal":
+    assert reject_fixture(
+        "uint8_reject_negative",
+        "uint8/reject_negative",
+        diagnostic(
+            "2:19",
+            "-1 does not fit in UInt8",
+            "UInt8 holds 0 to 255; use an Int for values outside it"
+        )
+    )
+
+
+test "negating a UInt8 points to the wrapping subtraction":
+    assert reject_fixture(
+        "uint8_reject_negation",
+        "uint8/reject_negation",
+        diagnostic("3:15", "UInt8 has no negation", "write 0 - value for the wrapping result")
+    )
+
+
+test "UInt8 and Int do not mix, and the help names both conversions":
+    assert reject_fixture(
+        "uint8_reject_mixing",
+        "uint8/reject_mixing",
+        diagnostic(
+            "4:18",
+            "argument type does not match the parameter type",
+            "UInt8 and Int do not mix: convert the Int with to_uint8() (an Option), clamped_to_uint8() or wrapped_to_uint8(), or the UInt8 with to_int()"
+        )
+    )
+
+
+test "an Int local from a lone literal is suggested a UInt8 annotation":
+    assert reject_fixture(
+        "uint8_reject_unannotated",
+        "uint8/reject_unannotated",
+        diagnostic(
+            "4:21",
+            "argument type does not match the parameter type",
+            "Int and UInt8 do not mix: convert the UInt8 with to_int(), or the Int with to_uint8() (an Option), clamped_to_uint8() or wrapped_to_uint8(); or declare var total: UInt8 = 0"
+        )
+    )
+
+
+-- concrete authored traits
+test "prelude-selected library trait supports derived default and callable paths":
+    assert check_program(
+        rooted_program(
+            "traits_location",
+            "blorp/test/test_compile/trait_inputs/location/library",
+            "blorp/test/test_compile/trait_inputs/location/main.brp",
+            { allocations = 13459 },
+            once(23, "", 1)
+        )
+    )
+
+
+test "concrete equals uses an ordinary body and native entrypoint":
+    assert check_program(
+        rooted_program(
+            "traits_concrete",
+            "blorp/test/test_compile/trait_inputs/concrete/library",
+            "blorp/test/test_compile/trait_inputs/concrete/main.brp",
+            { allocations = 4277 },
+            once(23, "", 0)
+        )
+    )
+
+
+test "managed List receiver has balanced positive target allocations":
+    assert check_program(
+        rooted_program(
+            "traits_managed",
+            "blorp/test/test_compile/trait_inputs/concrete/library",
+            "blorp/test/test_compile/trait_inputs/concrete/managed.brp",
+            { allocations = 9117 },
+            once(23, "", 3)
+        )
+    )
+
+
+test "wrong implementation signature preserves missing/existing output":
+    assert reject_in_root(
+        "traits_reject_signature",
+        "blorp/test/test_compile/trait_inputs/concrete/library",
+        "blorp/test/test_compile/trait_inputs/concrete/reject_signature.brp",
+        diagnostic(
+            "7:15",
+            "implementation signature does not match the trait requirement",
+            "match the requirement's purity, parameter types and return type, replacing Self with the receiver"
+        )
+    )
+
+
+test "a library default a resource type inherits is checked though no call reaches it":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            RESOURCE_DEFAULTS + "library",
+            context.work_directory,
+            {
+                name = "resource_default_unreached",
+                source = RESOURCE_DEFAULTS + "reject_unreached_default.brp",
+                diagnostic = (
+                    diagnostic(
+                        "11:1",
+                        "the resource type Token cannot use Sink's default flush",
+                        "write flush in this implementation and pass the Token only to functions that take a Token, or do not implement Sink for Token"
+                    )
+                    + current
+                    + "/"
+                    + RESOURCE_DEFAULTS
+                    + "library/sink.brp:14:9: note: in Sink's default, with Self as Token: generic parameters and containers cannot mention the resource type Token\n"
+                )
+            }
+        )
+    )
+
+
+-- bounded defaults and contextual method values
+test "generic method values tell apart two unions over Int and keep written order":
+    assert check_program(
+        rooted_program(
+            "trait_bounds_dispatch",
+            "blorp/test/test_compile/trait_inputs/bounds/library",
+            "blorp/test/test_compile/trait_inputs/bounds/dispatch/main.brp",
+            { allocations = 21136 },
+            once(23, "left\nright\n", 3)
+        )
+    )
+
+
+test "default lexical scope and authored override remain distinct":
+    assert check_program(
+        rooted_program(
+            "trait_bounds_defaults",
+            "blorp/test/test_compile/trait_inputs/bounds/library",
+            "blorp/test/test_compile/trait_inputs/bounds/defaults/main.brp",
+            { allocations = 14619 },
+            once(23, "", 2)
+        )
+    )
+
+
+test "finite generic dispatch reaches real native values":
+    assert check_program(
+        rooted_program(
+            "trait_bounds_finite",
+            "blorp/test/test_compile/trait_inputs/bounds/library",
+            "blorp/test/test_compile/trait_inputs/bounds/finite/main.brp",
+            { allocations = 31698 },
+            once(23, "", 23)
+        )
+    )
+
+
+test "forty bounded != functions check without quadratic cost":
+    assert check_program(
+        prints(
+            "generic_many_bounded_inequality",
+            "generic/many_bounded/inequality",
+            { allocations = 142418 },
+            "Hello, World!\n",
+            0
+        )
+    )
+
+
+test "forty bounded == functions check without quadratic cost":
+    assert check_program(
+        prints(
+            "generic_many_bounded_equality",
+            "generic/many_bounded/equality",
+            { allocations = 140770 },
+            "Hello, World!\n",
+            0
+        )
+    )
+
+
+test "uncalled unbounded body rejects and preserves output":
+    assert reject_in_root(
+        "trait_bounds_reject_unbounded",
+        "blorp/test/test_compile/trait_inputs/bounds/library",
+        "blorp/test/test_compile/trait_inputs/bounds/reject_unbounded.brp",
+        diagnostic(
+            "6:5",
+            "type does not satisfy the required trait bound",
+            "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
+        )
+    )
+
+
+-- binding and constructor name rejections
+test "a capitalized bare typo is an unknown constructor, never a capture":
+    assert reject_unpublished(
+        "binding_names_typo",
+        "names/typo",
+        diagnostic(
+            "9:9",
+            "unknown constructor pattern",
+            "a capitalized name in a pattern must be a variant of the matched union; to bind a value, write it in lower_snake_case"
+        )
+    )
+
+
+test "a capitalized payload name is an unknown constructor, never a capture":
+    assert reject_unpublished(
+        "binding_names_capital_payload",
+        "names/capital_payload",
+        diagnostic(
+            "3:14",
+            "unknown constructor pattern",
+            "a capitalized name in a pattern must be a variant of the matched union; to bind a value, write it in lower_snake_case"
+        )
+    )
+
+
+test "a lowercase bare name in a match arm rejects without publishing C":
+    assert reject_unpublished(
+        "binding_names_lowercase_arm",
+        "names/lowercase_arm",
+        diagnostic(
+            "9:9",
+            "a bare name in a match arm is a constructor; use `_` to match anything",
+            "use a visible constructor of the matched union, or write `_` and use the match's scrutinee in the arm"
+        )
+    )
+
+
+test "parameter cannot hide a function":
+    assert reject_unpublished(
+        "binding_names_function_parameter",
+        "names/function_parameter",
+        (
+            diagnostic("5:15", "`helper` is already a function in this module", RENAME_HELP)
+            + previous_note("names/function_parameter", "1:11")
+        )
+    )
+
+
+test "local cannot hide a function":
+    assert reject_unpublished(
+        "binding_names_function_local",
+        "names/function_local",
+        (
+            diagnostic("6:5", "`helper` is already a function in this module", RENAME_HELP)
+            + previous_note("names/function_local", "1:11")
+        )
+    )
+
+
+test "var cannot hide a parameter":
+    assert reject_unpublished(
+        "binding_names_parameter_shadow",
+        "names/parameter_shadow",
+        (
+            diagnostic("2:9", "`value` is already a parameter in this function", RENAME_HELP)
+            + previous_note("names/parameter_shadow", "1:15")
+        )
+    )
+
+
+test "duplicate var keeps the first declaration note":
+    assert reject_unpublished(
+        "binding_names_duplicate_var",
+        "names/duplicate_var",
+        (
+            diagnostic("3:9", "`value` is already a local in this function", RENAME_HELP)
+            + previous_note("names/duplicate_var", "2:9")
+        )
+    )
+
+
+test "bare constructor needs its import":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            LIBRARY_ROOT,
+            context.work_directory,
+            {
+                name = "binding_names_unimported_main",
+                source = FIXTURES + "names/unimported/main.brp",
+                diagnostic = (
+                    diagnostic(
+                        "8:9",
+                        "Square is a constructor of Shape but is not imported",
+                        "write Shape.Square, or import Square with its union: Shape(Square)"
+                    )
+                    + current
+                    + "/"
+                    + previous_note("names/unimported/shapes", "3:5")
+                )
+            }
+        )
+    )
+
+
+test "nested constructor needs its import":
+    assert check_in_current_directory(
+        func(context: E2eContext, current: String): verify_unpublished_against(
+            context.compiler,
+            LIBRARY_ROOT,
+            context.work_directory,
+            {
+                name = "binding_names_unimported_nested",
+                source = FIXTURES + "names/unimported/nested.brp",
+                diagnostic = (
+                    diagnostic(
+                        "11:15",
+                        "Square is a constructor of Shape but is not imported",
+                        "write Shape.Square, or import Square with its union: Shape(Square)"
+                    )
+                    + current
+                    + "/"
+                    + previous_note("names/unimported/shapes", "3:5")
+                )
+            }
+        )
+    )
+
+
+-- stored callable values, in-place helpers and owned parameters
+test "stored callables (pure storage, heterogeneous, forwarded, Lists, receiver order, static env) and every in-place helper":
+    assert check_program(
+        prints(
+            "callable_values_all",
+            "callable_values/all",
+            { allocations = 94061 },
+            "left\ntext\nnumber\nnumber\nkept!\nkept!\nreceiver\nargument\n17\nitem 1\nitem 2\nitem 3\nitem 4\n4\n6 and 7\n",
+            27
+        )
+    )
+
+
+test "owned parameters, loop headers, exits, projections, condition copies and Result/Option propagation":
+    assert check_program(
+        prints(
+            "owned_parameters_all",
+            "owned_parameters/all",
+            { allocations = 134418 },
+            "4 from 7\n1 from 7\n5 from 0\n100 100\nitem3-0-pair3\nitem3-1-pair3\nitem3-2-pair3\nitem3 pair3 6\nkept0\ngrown0!!!\n3 3\n3 0 note5-three\n1 0 note2\nr0c0\nr0c1\nr0\nr1c0\nr1c1\nr1\n4 0\n0,2,\na0bb\n0,1,2,\n0,1,2,3, 0,2,3,\n1:1/2/1;2:2/3/2;3:3/4/3;\n100\nok 3\nnot a number: x\n2\nok 2\nnot a number: y\n2:42 none none short\n",
+            181
+        )
+    )
+
+
+test "the specialization index cannot be imported from its production module":
+    assert check_rejection(PRIVATE_SPECIALIZATION_INDEX)
+
+
+test "appending 64 modules builds no error for a file name each one has":
+    assert check_program(
+        prints(
+            "lookup_errors",
+            "lookup_errors/append_modules",
+            -- Observed 2163904 allocations after L2 syntax/parse/assemble additions; +15%.
+            { allocations = 2488490 },
+            "64 modules\n",
+            -- The program starts from the compiler's seeded name table, static data
+            -- since CTFE L4 (1,405 allocations when it was built at run time).
+            1091
+        )
+    )

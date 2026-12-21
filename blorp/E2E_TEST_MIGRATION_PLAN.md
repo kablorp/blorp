@@ -542,6 +542,15 @@ module, `test_compile/context_checks.brp`, adapts the multi-step `verify_*`
 programs to `e2e_context()`. `make -C blorp test-e2e-language` passed with 313
 tests.
 
+#### Landing 4a record
+
+Landed 2026-12-21. The eight suites became `<name>.test.brp`, selectable by
+name: 232 cases before and after (`surface` 120, `calls` 23, `data` 50, `int32`
+10, `dict` 9, `lists` 6, `operators` 6, `float32` 8). Every expected output and
+ceiling is unchanged. A new plain module, `test_compile/e2e_checks.brp`, holds
+the rejection and context checks the suites share. With 4a and 4b in, no
+e2e-language suite runs through the legacy runner.
+
 #### Landing 6 record
 
 Landed 2026-12-21. `test_main/cli.brp` became `cli.test.brp`: 114 cases, 114
