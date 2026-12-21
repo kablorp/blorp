@@ -1,23 +1,27 @@
--- End-to-end cases for network/tcp (NETWORKING_PLAN.md, sections 2 and 3), on
--- loopback and on ports the system chooses. fixtures/network/local.brp needs no
--- peer: it runs as a harness program, with exact stdout and a balanced strict
--- report whose count is not held, since it lists the process's descriptors and
--- an emulator's own descriptors are listed too. fixtures/network/client.brp
--- talks to fixtures/network/peer.c, which listens, starts the client with its
--- port, and serves it as each case's mode says. The client compiles once within
--- its ceiling, and each case runs its normal and its strict binary through the
--- peer with exact stdout. A strict run's report must balance, but its count is
--- not held: how many receives a payload takes depends on how the kernel
--- delivers it. fixtures/network/server.brp serves on a port the system chooses,
--- and fixtures/network/clients.c starts it, connects to it, and stops it with a
--- line on its standard input, which cancels its serve through `first:`, so it
--- returns, and its strict binary's report must balance.
--- fixtures/network/http_server.brp serves HTTP the same way, but stops at
--- SIGTERM, through wait_for_termination, and fixtures/network/http_clients.c
--- checks its replies byte for byte. fixtures/network/race_serve.brp needs no peer:
--- it races `serve` in `first:` on a listener it lends itself, against clients of
--- its own, and runs as a harness program like local.brp.
+---
+End-to-end cases for network/tcp (NETWORKING_PLAN.md, sections 2 and 3), on
+loopback and on ports the system chooses. fixtures/network/local.brp needs no
+peer: it runs as a harness program, with exact stdout and a balanced strict
+report whose count is not held, since it lists the process's descriptors and
+an emulator's own descriptors are listed too. fixtures/network/client.brp
+talks to fixtures/network/peer.c, which listens, starts the client with its
+port, and serves it as each case's mode says. The client compiles once within
+its ceiling, and each case runs its normal and its strict binary through the
+peer with exact stdout. A strict run's report must balance, but its count is
+not held: how many receives a payload takes depends on how the kernel
+delivers it. fixtures/network/server.brp serves on a port the system chooses,
+and fixtures/network/clients.c starts it, connects to it, and stops it with a
+line on its standard input, which cancels its serve through `first:`, so it
+returns, and its strict binary's report must balance.
+fixtures/network/http_server.brp serves HTTP the same way, but stops at
+SIGTERM, through wait_for_termination, and fixtures/network/http_clients.c
+checks its replies byte for byte. fixtures/network/race_serve.brp needs no peer:
+it races `serve` in `first:` on a listener it lends itself, against clients of
+its own, and runs as a harness program like local.brp.
+---
 import:
+    testing: TestFailure
+    ../driver/e2e: check_program
     ../driver/harness:
         CCompiler,
         CompileCeiling,
@@ -28,16 +32,11 @@ import:
         build_program,
         fixture_program,
         isolated,
-        reported,
         run_expecting,
-        strict_leak_check,
-        verify_program
+        strict_leak_check
     ../driver/reports: verify_accounting
-    ../driver/suites: TestSuite
-
-
--- A run that takes 5 s here takes 25 s on an emulated machine, where others run beside it.
-private RUN_TIMEOUT_MS: Int = 120000
+    ./e2e_native: check_with
+    ./network_peer: PeerCase, RUN_TIMEOUT_MS, run_through_peer
 
 
 private PEER_SOURCE: String = "blorp/test/test_compile/fixtures/network/peer.c"
@@ -128,47 +127,7 @@ private HTTP_CLIENT_STDOUT: String =
     |
 
 
--- One run of the client through the peer: the peer's own arguments, the
--- client's mode, and what the client prints.
-record PeerCase {
-    peer: List[String],
-    mode: String,
-    stdout: String
-}
-
-
 private ECHOED: String = "echoed 200000 bytes, the same bytes, from 127.0.0.1, on the port it connected to\n"
-
-
--- The peer's run exits 0, the client prints `case.stdout`, and standard error
--- is empty on the normal binary and a balanced report on the strict one.
-func run_through_peer(
-    peer: String,
-    binary: String,
-    strict: Bool,
-    case: PeerCase
-) -> Result[Void, String]:
-    name = "${binary}.${case.mode}"
-    started ?= isolated(peer, case.peer.concat([binary, case.mode]))
-
-    environment = if strict:
-        strict_leak_check()
-    else:
-        started.environment
-
-    ran ?= run_expecting(name, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
-
-    _: Void ?= if strict:
-        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${name}: ${error}")
-    else if ran.stderr == "":
-        Ok(void)
-    else:
-        Err("${name}: expected no stderr; got ${ran.stderr}")
-
-    if ran.stdout == case.stdout:
-        Ok(void)
-    else:
-        Err("${name}: expected stdout ${case.stdout}; got ${ran.stdout}")
 
 
 -- Builds the peer and the client, then runs each case on the client's normal
@@ -313,114 +272,106 @@ private func verify_served(
     run_clients(clients, binaries.strict, True, expected)
 
 
-pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
-    run_program = func(program: Program) -> Bool: reported(
-        verify_program(compiler, c_compiler, work_directory, program)
+private func check_peer_cases(cases: List[PeerCase]) -> Result[Void, TestFailure]:
+    check_with(
+        func(
+            compiler: String,
+            c_compiler: CCompiler,
+            work_directory: String
+        ) -> Result[Void, String]: verify_peer_cases(compiler, c_compiler, work_directory, cases)
     )
 
-    {
-        description = "Blorp TCP",
-        tests = [
-            (
-                "ports out of range, a port in use, a closed port and IPv4 to an IPv6 listener fail with their texts, localhost resolves alone and from two tasks at once, and scopes close their descriptors whether the body succeeds or fails",
-                func(): run_program(
-                    fixture_program("network_local", "network/local", LOCAL_CEILING, [
-                        {
-                            label = None,
-                            arguments = [],
-                            directory = None,
-                            descriptor_limit = None,
-                            environment = {},
-                            status = 0,
-                            stdout = LOCAL_STDOUT,
-                            stderr = "",
-                            report = BalancedAtAnyCount
-                        }
-                    ])
-                )
-            ),
-            (
-                "a program races serve in first: on a listener it lends, on a free port: an echo server and an HTTP server answer a client of their own, two serves on one listener answer each of two clients once, every race ends on the cancel, and no descriptor is left open",
-                func(): run_program(
-                    fixture_program(
-                        "network_race_serve",
-                        "network/race_serve",
-                        RACE_SERVE_CEILING,
-                        [
-                            {
-                                label = None,
-                                arguments = [],
-                                directory = None,
-                                descriptor_limit = None,
-                                environment = {},
-                                status = 0,
-                                stdout = RACE_SERVE_STDOUT,
-                                stderr = "",
-                                report = BalancedAtAnyCount
-                            }
-                        ]
-                    )
-                )
-            ),
-            (
-                "a client echoes more than a receive holds, alone and from two fibers, and a reset peer and one gone after its FIN are Reset without SIGPIPE",
-                func(): reported(
-                    verify_peer_cases(compiler, c_compiler, work_directory, PEER_CASES)
-                )
-            ),
-            (
-                "a server's handler and the environment it captured are borrowed by every connection's fiber: it echoes 20 clients at once, records each one's address and port, admits two at a time, serves on after a reset before its accept, and returns with every allocation released once its serve is cancelled",
-                func(): reported(
-                    verify_served(
-                        compiler,
-                        c_compiler,
-                        work_directory,
-                        CLIENTS_SOURCE,
-                        fixture_program("network_server", "network/server", SERVER_CEILING, []),
-                        SERVED_STDOUT
-                    )
-                )
-            ),
-            (
-                "an HTTP client reads each framing, tells each failure by its error, sends a POST once when the server closes without answering, reads an answer sent before its content, ends a cancelled send, follows redirects with the secrets of one origin left in it, and keeps one deadline for them all",
-                func(): run_program(
-                    fixture_program(
-                        "network_http_client",
-                        "network/http_client",
-                        HTTP_CLIENT_CEILING,
-                        [
-                            {
-                                label = None,
-                                arguments = [],
-                                directory = None,
-                                descriptor_limit = None,
-                                environment = {},
-                                status = 0,
-                                stdout = HTTP_CLIENT_STDOUT,
-                                stderr = "",
-                                report = BalancedAtAnyCount
-                            }
-                        ]
-                    )
-                )
-            ),
-            (
-                "an HTTP server dates each final reply, answers a GET, keeps a connection for the next request, answers pipelined requests in order, sends 100 before the content it was asked to, refuses a content length over its limit with 413, echoes content sent a byte at a time, answers 400 to a malformed request and reports it, closes a connection that sends nothing at the request timeout, answers a burst of 2,000 pipelined requests in order, sends content longer than its head's send whole, serves on after clients close, and at SIGTERM answers the request in flight with connection: close and returns 0",
-                func(): reported(
-                    verify_served(
-                        compiler,
-                        c_compiler,
-                        work_directory,
-                        HTTP_CLIENTS_SOURCE,
-                        fixture_program(
-                            "network_http_server",
-                            "network/http_server",
-                            HTTP_SERVER_CEILING,
-                            []
-                        ),
-                        HTTP_SERVED_STDOUT
-                    )
-                )
-            )
-        ]
-    }
+
+private func check_served(
+    clients_source: String,
+    server: Program,
+    expected: String
+) -> Result[Void, TestFailure]:
+    check_with(
+        func(
+            compiler: String,
+            c_compiler: CCompiler,
+            work_directory: String
+        ) -> Result[Void, String]: verify_served(
+            compiler,
+            c_compiler,
+            work_directory,
+            clients_source,
+            server,
+            expected
+        )
+    )
+
+
+test "ports out of range, a port in use, a closed port and IPv4 to an IPv6 listener fail with their texts, localhost resolves alone and from two tasks at once, and scopes close their descriptors whether the body succeeds or fails":
+    assert check_program(
+        fixture_program("network_local", "network/local", LOCAL_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = LOCAL_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "a program races serve in first: on a listener it lends, on a free port: an echo server and an HTTP server answer a client of their own, two serves on one listener answer each of two clients once, every race ends on the cancel, and no descriptor is left open":
+    assert check_program(
+        fixture_program("network_race_serve", "network/race_serve", RACE_SERVE_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = RACE_SERVE_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "a client echoes more than a receive holds, alone and from two fibers, and a reset peer and one gone after its FIN are Reset without SIGPIPE":
+    assert check_peer_cases(PEER_CASES)
+
+
+test "a server's handler and the environment it captured are borrowed by every connection's fiber: it echoes 20 clients at once, records each one's address and port, admits two at a time, serves on after a reset before its accept, and returns with every allocation released once its serve is cancelled":
+    assert check_served(
+        CLIENTS_SOURCE,
+        fixture_program("network_server", "network/server", SERVER_CEILING, []),
+        SERVED_STDOUT
+    )
+
+
+test "an HTTP client reads each framing, tells each failure by its error, sends a POST once when the server closes without answering, reads an answer sent before its content, ends a cancelled send, follows redirects with the secrets of one origin left in it, and keeps one deadline for them all":
+    assert check_program(
+        fixture_program("network_http_client", "network/http_client", HTTP_CLIENT_CEILING, [
+            {
+                label = None,
+                arguments = [],
+                directory = None,
+                descriptor_limit = None,
+                environment = {},
+                status = 0,
+                stdout = HTTP_CLIENT_STDOUT,
+                stderr = "",
+                report = BalancedAtAnyCount
+            }
+        ])
+    )
+
+
+test "an HTTP server dates each final reply, answers a GET, keeps a connection for the next request, answers pipelined requests in order, sends 100 before the content it was asked to, refuses a content length over its limit with 413, echoes content sent a byte at a time, answers 400 to a malformed request and reports it, closes a connection that sends nothing at the request timeout, answers a burst of 2,000 pipelined requests in order, sends content longer than its head's send whole, serves on after clients close, and at SIGTERM answers the request in flight with connection: close and returns 0":
+    assert check_served(
+        HTTP_CLIENTS_SOURCE,
+        fixture_program("network_http_server", "network/http_server", HTTP_SERVER_CEILING, []),
+        HTTP_SERVED_STDOUT
+    )

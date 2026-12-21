@@ -551,6 +551,29 @@ ceiling is unchanged. A new plain module, `test_compile/e2e_checks.brp`, holds
 the rejection and context checks the suites share. With 4a and 4b in, no
 e2e-language suite runs through the legacy runner.
 
+#### Landing 5 record
+
+Landed 2026-12-21. The thirteen e2e-platform compile suites became test files:
+117 cases before, 120 tests after, because `https` now lists all six of its
+cases and skips the other host's three (one of two same-named cases gained
+" (judged by Blorp)"). `streaming_files.brp` merged into `files.test.brp`, whose
+tree cases skip as root. The certificate and cipher fixtures stopped using
+`suites.brp`: their test programs are `--test-suite` files compiled against the
+copied library without `SUITES_SOURCE`, and the certificates program split into
+`signatures.test.brp` and a plain `data_files.brp`, still built with the strict
+flags and leak check before its data-file checks.
+
+Ceiling corrections (coordinator, under the standing delegation), each the
+measured compile plus 15%, because a test-file program compiles its runner and
+`assert`s where `run_suite` compiled less:
+
+| Fixture compile | Old ceiling | New ceiling | Measured |
+| --- | ---: | ---: | ---: |
+| digests | 192,150 | 303,478 | 263,894 |
+| cipher vectors | 850,016 | 993,593 | 863,994 |
+| signatures (new) | — | 956,464 | 831,708 |
+| certificate data files | 1,676,646 (whole program) | 1,500,565 | 1,304,839 |
+
 #### Landing 6 record
 
 Landed 2026-12-21. `test_main/cli.brp` became `cli.test.brp`: 114 cases, 114

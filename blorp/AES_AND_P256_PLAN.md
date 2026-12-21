@@ -33,7 +33,7 @@ TLS 1.3 site tried accepts what stage 1 offers" no longer holds.
 
 - **Stage 1** (TLS_PLAN, "Proposed solution"): the protocol is a pure value; the sending
   keys never leave `with_answer`; and the compiled ciphers must go one way for 64 secrets
-  at `-O0` and `-O2` (`test/test_compile/ciphers.brp`).
+  at `-O0` and `-O2` (`test/test_compile/ciphers.test.brp`).
 - **What stage 2 built** ([`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md)):
   `_elliptic.brp` verifies P-256 and P-384 signatures through `_big_numbers.brp`. Every
   input there is public, so it is variable-time, and it cannot hold a secret scalar.

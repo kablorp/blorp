@@ -1,14 +1,17 @@
--- End-to-end cases for https in network/http_client (TLS_PLAN.md and
--- CERTIFICATES_PLAN.md, "Testing"). fixtures/network/https.brp talks to
--- fixtures/network/tls_peer.c, a TLS server of the tests' own on loopback, which counts
--- each byte of a request that reaches it.
---
--- On macOS the system judges the server. One build is the program as it ships, so the
--- machine's own trust refuses the server. The other is built behind
--- fixtures/network/trusting.h, which adds the tests' root to each check: no keychain and
--- no trust setting changes. Elsewhere Blorp judges it by the machine's list of roots,
--- and fixtures/network/bundles.h stands in for that list.
+---
+End-to-end cases for https in network/http_client (TLS_PLAN.md and
+CERTIFICATES_PLAN.md, "Testing"). fixtures/network/https.brp talks to
+fixtures/network/tls_peer.c, a TLS server of the tests' own on loopback, which counts
+each byte of a request that reaches it.
+
+On macOS the system judges the server. One build is the program as it ships, so the
+machine's own trust refuses the server. The other is built behind
+fixtures/network/trusting.h, which adds the tests' root to each check: no keychain and
+no trust setting changes. Elsewhere Blorp judges it by the machine's list of roots,
+and fixtures/network/bundles.h stands in for that list.
+---
 import:
+    testing: TestFailure
     ../../src/common/codegen/links: HostSystem(MacOS), host_system
     ../driver/harness:
         CCompiler,
@@ -19,10 +22,9 @@ import:
         build_c_side,
         build_program_behind,
         fixture_program,
-        reported,
         run_program
-    ../driver/suites: TestSuite
-    ./network: PeerCase, run_through_peer
+    ./e2e_native: check_with
+    ./network_peer: PeerCase, run_through_peer
 
 
 private PEER_SOURCE: String = "blorp/test/test_compile/fixtures/network/tls_peer.c"
@@ -184,44 +186,25 @@ private func verify_fetches(
     run_through_peer(peer, binaries.strict, True, case)
 
 
-private CASES_TITLE: String = "a trusted server's answers are read whole or not at all, each refused certificate and each false proof has its fault and its alert and reads no byte of a request, the one deadline holds against a handshake, a record and warnings that never end and an upload that is read at once, slowly or never, a cancel halfway through the content is no answer, redirects keep secrets to one origin and never leave https for http, and a server may answer or close before it has read the request"
-
-
-private func macos_tests(
-    compiler: String,
-    c_compiler: CCompiler,
-    work_directory: String
-) -> List[(String, () -> Bool)]:
-    verify = func(name: String, headers: List[String], case: PeerCase) -> Bool: reported(
-        verify_fetches(compiler, c_compiler, work_directory, name, headers, case)
-    )
-
-    [
-        (
-            "the machine's own trust refuses a server whose root it does not know, which has then read no byte of a request",
-            func(): verify("network_https", [], {
-                peer = [],
-                mode = "own-trust",
-                stdout = OWN_TRUST_STDOUT
-            })
-        ),
-        (
-            CASES_TITLE,
-            func(): verify("network_https_cases", TRUSTING_HEADERS, {
-                peer = [],
-                mode = "cases",
-                stdout = CASES_ANSWERS + CASES_JUDGINGS + CASES_SERVERS
-            })
-        ),
-        (
-            "of 200 fetches at once each meets its own answer, refusal, cancel or deadline, the last two during the check, and no session, check, descriptor or allocation is left",
-            func(): verify("network_https_load", TRUSTING_HEADERS, {
-                peer = [],
-                mode = "load",
-                stdout = LOAD_STDOUT
-            })
+private func check_fetches(
+    name: String,
+    headers: List[String],
+    case: PeerCase
+) -> Result[Void, TestFailure]:
+    check_with(
+        func(
+            compiler: String,
+            c_compiler: CCompiler,
+            work_directory: String
+        ) -> Result[Void, String]: verify_fetches(
+            compiler,
+            c_compiler,
+            work_directory,
+            name,
+            headers,
+            case
         )
-    ]
+    )
 
 
 -- A machine that has `bundles` (bundles.h's letters) at the places where a list of roots
@@ -286,42 +269,72 @@ private func verify_bundles(
     run_program(binaries, BUNDLES_RUNS)
 
 
-private func other_tests(
-    compiler: String,
-    c_compiler: CCompiler,
-    work_directory: String
-) -> List[(String, () -> Bool)]:
-    verify = func(name: String, case: PeerCase) -> Bool: reported(
-        verify_fetches(compiler, c_compiler, work_directory, name, BUNDLES_HEADERS, case)
-    )
+-- The cases below are for the machine they run on: the first three where the
+-- system judges the server (macOS), the last three where Blorp does. Each is
+-- skipped on the other kind of machine.
+test "the machine's own trust refuses a server whose root it does not know, which has then read no byte of a request":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only: the system judges the server")
 
-    [
-        (
-            CASES_TITLE,
-            func(): verify("network_https_cases", {
-                peer = [],
-                mode = "cases",
-                stdout = CASES_ANSWERS + CASES_SERVERS
-            })
-        ),
-        (
-            "of 50 fetches at once each meets its own answer, refusal, cancel or deadline, and no session, descriptor or allocation is left",
-            func(): verify("network_https_load", {
-                peer = [],
-                mode = "load-judged-by-blorp",
-                stdout = LOAD_JUDGED_BY_BLORP_STDOUT
-            })
-        ),
-        (
-            "a list of roots is read from the first of its places that has one, and with none the fetch says so and looks nothing up",
-            func(): reported(verify_bundles(compiler, c_compiler, work_directory))
-        )
-    ]
+    assert check_fetches("network_https", [], {
+        peer = [],
+        mode = "own-trust",
+        stdout = OWN_TRUST_STDOUT
+    })
 
 
-func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
-    tests = match host_system():
-        MacOS: macos_tests(compiler, c_compiler, work_directory)
-        _: other_tests(compiler, c_compiler, work_directory)
+test "a trusted server's answers are read whole or not at all, each refused certificate and each false proof has its fault and its alert and reads no byte of a request, the one deadline holds against a handshake, a record and warnings that never end and an upload that is read at once, slowly or never, a cancel halfway through the content is no answer, redirects keep secrets to one origin and never leave https for http, and a server may answer or close before it has read the request":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only: the system judges the server")
 
-    { description = "Blorp https", tests = tests }
+    assert check_fetches("network_https_cases", TRUSTING_HEADERS, {
+        peer = [],
+        mode = "cases",
+        stdout = CASES_ANSWERS + CASES_JUDGINGS + CASES_SERVERS
+    })
+
+
+test "of 200 fetches at once each meets its own answer, refusal, cancel or deadline, the last two during the check, and no session, check, descriptor or allocation is left":
+    allow Process:
+        if host_system() != MacOS:
+            assert testing.skip("macOS only: the system judges the server")
+
+    assert check_fetches("network_https_load", TRUSTING_HEADERS, {
+        peer = [],
+        mode = "load",
+        stdout = LOAD_STDOUT
+    })
+
+
+test "a trusted server's answers are read whole or not at all, each refused certificate and each false proof has its fault and its alert and reads no byte of a request, the one deadline holds against a handshake, a record and warnings that never end and an upload that is read at once, slowly or never, a cancel halfway through the content is no answer, redirects keep secrets to one origin and never leave https for http, and a server may answer or close before it has read the request (judged by Blorp)":
+    allow Process:
+        if host_system() == MacOS:
+            assert testing.skip("not macOS: Blorp judges the server by the machine's list of roots")
+
+    assert check_fetches("network_https_cases", BUNDLES_HEADERS, {
+        peer = [],
+        mode = "cases",
+        stdout = CASES_ANSWERS + CASES_SERVERS
+    })
+
+
+test "of 50 fetches at once each meets its own answer, refusal, cancel or deadline, and no session, descriptor or allocation is left":
+    allow Process:
+        if host_system() == MacOS:
+            assert testing.skip("not macOS: Blorp judges the server by the machine's list of roots")
+
+    assert check_fetches("network_https_load", BUNDLES_HEADERS, {
+        peer = [],
+        mode = "load-judged-by-blorp",
+        stdout = LOAD_JUDGED_BY_BLORP_STDOUT
+    })
+
+
+test "a list of roots is read from the first of its places that has one, and with none the fetch says so and looks nothing up":
+    allow Process:
+        if host_system() == MacOS:
+            assert testing.skip("not macOS: Blorp judges the server by the machine's list of roots")
+
+    assert check_with(verify_bundles)

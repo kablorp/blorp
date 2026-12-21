@@ -1,0 +1,199 @@
+---
+End-to-end checks of what judges a server's certificate where the system does not. No
+program can import the library's internal modules, so each case copies the library, adds
+modules of its own from fixtures/certificates, and compiles a program against the copy.
+digests.test.brp and signatures.test.brp are test files whose cases are in those modules;
+data_files.brp checks the data files below.
+
+The data files are from scripts/certificates, and each line has the answer that Blorp must
+give. p256.txt, p384.txt and rsa.txt are signatures that openssl judged. claims.txt is what
+servers may send, with the rule that each line tries in its note, and changes.txt is one
+good claim with every field changed and signed again, with Go's answers but for those that
+changes.py names.
+---
+import:
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        CompileCeiling,
+        CompileInput(SingleSource, SuiteRoots),
+        NativeRun,
+        StrictReport(BalancedAtAnyCount),
+        isolated,
+        library_with,
+        once,
+        run_expecting,
+        strict_leak_check,
+        verify_program
+    ./e2e_native: check_with
+
+
+private FIXTURES: String = "blorp/test/test_compile/fixtures/certificates"
+-- For the longest data file, with sanitizers, on an emulated machine.
+private FILE_TIMEOUT_MS: Int = 120000
+
+
+-- The compile's measured cost, 263894, plus 15%. As a test file the cases cost more to
+-- compile than the old suite runner did (167087, ceiling 192150).
+private DIGESTS_CEILING: CompileCeiling = { allocations = 303478 }
+
+
+private DIGESTS_STDOUT: String =
+    |[PASS] ${FIXTURES}/digests.test.brp:13:1 "SHA-384 of the standard's examples"
+    |[PASS] ${FIXTURES}/digests.test.brp:17:1 "SHA-512 of the standard's examples"
+    |[PASS] ${FIXTURES}/digests.test.brp:21:1 "SHA-384 of every length to 300"
+    |[PASS] ${FIXTURES}/digests.test.brp:25:1 "SHA-512 of every length to 300"
+    |[PASS] ${FIXTURES}/digests.test.brp:29:1 "a digest has its hash's length"
+    |5 passed, 0 failed
+    |
+
+
+private func verify_digests(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    library ?= library_with(work_directory + "/digests_library", [FIXTURES + "/digest_cases.brp"])
+
+    verify_program(compiler, c_compiler, work_directory, {
+        name = "digests",
+        input = SuiteRoots(FIXTURES + "/digests.test.brp", []),
+        library_root = library,
+        ceiling = DIGESTS_CEILING,
+        runs = once(0, DIGESTS_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+
+-- The measured cost of compiling the reading cases, 831708, plus 15%.
+private SIGNATURES_CEILING: CompileCeiling = { allocations = 956464 }
+
+
+-- The compile's measured cost, 1304839, plus 15%.
+private DATA_FILES_CEILING: CompileCeiling = { allocations = 1500565 }
+
+
+private READING_STDOUT: String =
+    |[PASS] ${FIXTURES}/signatures.test.brp:18:1 "one whole element is read"
+    |[PASS] ${FIXTURES}/signatures.test.brp:22:1 "lengths that DER forbids are refused"
+    |[PASS] ${FIXTURES}/signatures.test.brp:26:1 "what fills a sequence"
+    |[PASS] ${FIXTURES}/signatures.test.brp:30:1 "whole numbers"
+    |[PASS] ${FIXTURES}/signatures.test.brp:34:1 "integers of either sign"
+    |[PASS] ${FIXTURES}/signatures.test.brp:38:1 "booleans, identifiers and bits"
+    |[PASS] ${FIXTURES}/signatures.test.brp:42:1 "numbers of every size to 528 bits"
+    |[PASS] ${FIXTURES}/signatures.test.brp:46:1 "what is no modulus or residue"
+    |[PASS] ${FIXTURES}/signatures.test.brp:50:1 "one over a number"
+    |[PASS] ${FIXTURES}/signatures.test.brp:54:1 "a point is a key only on its curve and in its length"
+    |10 passed, 0 failed
+    |
+
+
+-- Each data file, with what its lines are.
+private FILES: List[(String, String)] = [
+    ("p256", "signatures"),
+    ("p384", "signatures"),
+    ("rsa", "signatures"),
+    ("claims", "claims"),
+    ("changes", "claims")
+]
+
+
+private func check_file(binary: String, file: (String, String)) -> Result[Void, String]:
+    (name, kind) = file
+    run ?= isolated(binary, [kind, "${FIXTURES}/${name}.txt"])
+
+    ran ?= run_expecting(name, { run | environment = strict_leak_check() }, FILE_TIMEOUT_MS, 0)
+
+    if (
+        ran.stdout
+            .ends_with(" ${kind}; wrong: []\n")
+            .and(
+                ran.stdout
+                    .starts_with("0 ")
+                    .not()
+            )
+    ):
+        Ok(void)
+    else:
+        Err("${name}.txt: ${ran.stdout}")
+
+
+private func check_files(binary: String) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for file in FILES:
+        match outcome:
+            Ok(_): outcome = check_file(binary, file)
+            Err(_): void
+
+    outcome
+
+
+-- data_files.brp at -O1, from the C that `compile_allocations` left. At the -O0 of other
+-- fixtures the data files take over a minute.
+private func build_optimized(c_compiler: CCompiler, generated: String) -> Result[String, String]:
+    binary = generated + "_optimized"
+
+    build ?= isolated(c_compiler.path, [
+        "-std=c11",
+        "-w",
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-DBLORP_MEMORY_DIAGNOSTICS=1",
+        c_compiler.stack_probe,
+        generated + ".c",
+        "-lm",
+        "-lpthread",
+        "-o",
+        binary
+    ])
+
+    _ ?= run_expecting("data_files.c at -O1", build, COMPILATION_TIMEOUT_MS, 0)
+    Ok(binary)
+
+
+private func verify_certificates(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    library ?= library_with(work_directory + "/certificates_library", [
+        FIXTURES + "/claim_cases.brp",
+        FIXTURES + "/signature_cases.brp"
+    ])
+
+    _ ?= verify_program(compiler, c_compiler, work_directory, {
+        name = "certificates",
+        input = SuiteRoots(FIXTURES + "/signatures.test.brp", []),
+        library_root = library,
+        ceiling = SIGNATURES_CEILING,
+        runs = once(0, READING_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+    -- The claims' code is built as every program is, under -Werror, ASan and UBSan and
+    -- the strict leak report, and run once with no arguments, which it refuses with 2.
+    _ ?= verify_program(compiler, c_compiler, work_directory, {
+        name = "certificates_data_files",
+        input = SingleSource(FIXTURES + "/data_files.brp"),
+        library_root = library,
+        ceiling = DATA_FILES_CEILING,
+        runs = once(2, "", 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+    generated = work_directory + "/certificates_data_files"
+    binary ?= build_optimized(c_compiler, generated)
+    check_files(binary)
+
+
+test "SHA-384 and SHA-512 against the standard and Python":
+    assert check_with(verify_digests)
+
+
+test "DER, large numbers, signatures, and servers' certificates":
+    assert check_with(verify_certificates)
