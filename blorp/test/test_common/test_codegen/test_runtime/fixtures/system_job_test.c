@@ -6,15 +6,17 @@
  *   system_job_test run CASE inplace|job DIR  prints the case's result, which must be the same in both modes, in a DIR
  *                                             of its own; on a fiber each case runs at least one job on a helper
  *   system_job_test scheduler_calls           checks sleep's and elapsed()'s calls, which ask their task's scheduler
- *   system_job_test start_failures            checks that each tcp call and a judging of a server on a fiber report a
- *                                             helper that cannot start
- *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
- *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ *   system_job_test start_failures            checks that each tcp poller call without a poller and a judging of a
+ *                                             server without a helper report OutOfResources
+ *   system_job_test withdrawn_connect         checks that a parked connect a cancel ends fails with Cancelled
+ *   system_job_test withdrawn_receive         checks that a parked receive a cancel ends reports Cancelled
  *   system_job_test cancelled_connect_and_receive
  *                                             checks that a cancelled task's receive and connect each end Cancelled
- *                                             through the cancel that its submit carries to its helper
+ *                                             on the poller with zero blocking helpers
  *   system_job_test withdrawn_judging         checks that a judging of a server a cancel withdraws fails with Cancelled
- *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
+ *   system_job_test cancelled_send            checks that a cancel does not reach a parked send, which completes
+ *   system_job_test cancelled_discard_input   checks that a cancel does not reach a parked discard_input, which drains
+ *                                             to EOF and completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
  *   system_job_test withdrawn_read_line, withdrawn_read_exact, withdrawn_read_input
  *                                             check that a console read a cancel withdraws gives no input
@@ -32,17 +34,49 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
-static atomic_int helpers_started, fail_starts, cancel_at_start;
+#if defined(__APPLE__)
+#include <sys/event.h>
+#else
+#include <sys/epoll.h>
+#endif
+static atomic_int helpers_started, fail_starts, cancel_at_start, fail_poller_init;
 static void cancel_handed(void *helper);
+static void *blorp_carrier_worker(void *argument);
 static int counted_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
+    /* Worker carrier threads belong to the fiber scheduler, not the blocking/DNS/TLS helper pools. */
+    if (routine == blorp_carrier_worker) return pthread_create(thread, attributes, routine, argument);
     if (atomic_load(&fail_starts)) return EAGAIN;
     if (atomic_exchange(&cancel_at_start, 0)) cancel_handed(argument);
     atomic_fetch_add(&helpers_started, 1);
     return pthread_create(thread, attributes, routine, argument);
 }
+#if defined(__APPLE__)
+static int probe_kqueue(void) {
+    if (atomic_load(&fail_poller_init)) {
+        errno = EMFILE;
+        return -1;
+    }
+    return kqueue();
+}
+#define kqueue probe_kqueue
+#else
+static int probe_epoll_create1(int flags) {
+    if (atomic_load(&fail_poller_init)) {
+        errno = EMFILE;
+        return -1;
+    }
+    return epoll_create1(flags);
+}
+#define epoll_create1 probe_epoll_create1
+#endif
 #define pthread_create counted_pthread_create
 #include "system_job_runtime.c"
 #undef pthread_create
+#if defined(__APPLE__)
+#undef kqueue
+#else
+#undef epoll_create1
+#endif
 #include <assert.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -563,24 +597,80 @@ static int scheduler_calls(void) {
     return blorp_memory_finish(0);
 }
 
-/* ---- network jobs that cannot start (NETWORKING_PLAN.md, section 6) ------------------------------------------------ */
+/* ---- network ops without a poller or helper (NETWORKING_PLAN.md, section 6; Landing 8) ----------------------------- */
+
+/* A listen(1) socket with a full backlog so a nonblocking connect hits EINPROGRESS and parks on the poller. */
+enum { MOST_FILLERS = 8, PENDING_MILLISECONDS = 100 };
+static int fillers[MOST_FILLERS], filler_count;
+static int full_listener(int64_t *port) {
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof address;
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0 && listen(listener, 1) == 0);
+    assert(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
+    *port = ntohs(address.sin_port);
+    for (filler_count = 0; filler_count < MOST_FILLERS;) {
+        const int filler = socket(AF_INET, SOCK_STREAM, 0);
+        assert(filler >= 0 && fcntl(filler, F_SETFL, O_NONBLOCK) == 0);
+        fillers[filler_count++] = filler;
+        assert(connect(filler, (struct sockaddr *)&address, length) == 0 || errno == EINPROGRESS);
+        struct pollfd done = {filler, POLLOUT, 0};
+        if (poll(&done, 1, PENDING_MILLISECONDS) == 0) return listener;
+    }
+    assert(!"no connect waited behind the full backlog");
+    return -1;
+}
+static void close_full(int listener) {
+    for (int index = 0; index < filler_count; index++) assert(close(fillers[index]) == 0);
+    assert(close(listener) == 0);
+}
+static size_t fill_send_buffer(int fd) {
+    uint8_t chunk[4096];
+    memset(chunk, 0x41, sizeof chunk);
+    size_t total = 0;
+    for (;;) {
+        const ssize_t wrote = send(fd, chunk, sizeof chunk, BLORP_TCP_SEND_FLAGS);
+        if (wrote > 0) {
+            total += (size_t)wrote;
+            continue;
+        }
+        if (wrote < 0 && errno == EINTR) continue;
+        assert(wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        break;
+    }
+    /* Top up past SO_SNDLOWAT (2048 B on macOS) so even a small subsequent send() hits EAGAIN. */
+    for (;;) {
+        const ssize_t wrote = send(fd, chunk, 1, BLORP_TCP_SEND_FLAGS);
+        if (wrote > 0) {
+            total += (size_t)wrote;
+            continue;
+        }
+        if (wrote < 0 && errno == EINTR) continue;
+        assert(wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        break;
+    }
+    return total;
+}
 
 /* The judging of a claim with no parts: a call whose job never runs does not look at them. */
 #define JUDGE_NOTHING(error) blorp_tls_judge_call(NULL, NULL, 0, NULL, NULL, SECOND, error)
-/* With no helper able to start, each call that would wait on one fails with OutOfResources and the program goes on;
- * once one can, the next call runs. Its connection is made in place, before any helper exists, so no idle helper
- * takes the jobs. */
+/* With poller init failing (EMFILE) and no helper able to start, each TCP op that must wait fails softly with
+ * OutOfResources and TLS judging fails with BLORP_TLS_OUT_OF_RESOURCES. Once cleared, TCP runs on the poller with zero
+ * blocking helper threads started. */
 static void network_jobs_without_helpers(void *argument) {
     (void)argument;
     struct blorp_string *loopback = text_of("127.0.0.1");
-    int64_t port = 0, connection = -1, refused = -1, error = 0;
+    int64_t port = 0, full_port = 0, connection = -1, refused = -1, error = 0;
     const int64_t listener = tcp_listener(loopback, &port);
     assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
     const int peer = tcp_accept(listener);
+    const int full = full_listener(&full_port);
     probe_bytes reply = NULL, data = bytes_of("data", 4);
+    atomic_store(&fail_poller_init, 1);
     atomic_store(&fail_starts, 1);
-    assert(!blorp_tcp_connect_call(loopback, port, SECOND, &refused, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    assert(!blorp_tcp_connect_call(loopback, full_port, SECOND, &refused, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
+    (void)fill_send_buffer((int)connection);
     assert(!blorp_tcp_send_call(connection, data, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
     assert(!blorp_tcp_discard_input_call(connection, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
@@ -588,16 +678,18 @@ static void network_jobs_without_helpers(void *argument) {
     assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
     assert(!JUDGE_NOTHING(&error) && error == BLORP_TLS_OUT_OF_RESOURCES);
+    atomic_store(&fail_poller_init, 0);
     atomic_store(&fail_starts, 0);
     assert(atomic_load(&helpers_started) == 0);
     assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_NOTHING_YET);
-    assert(atomic_load(&helpers_started) == 1);
+    assert(atomic_load(&helpers_started) == 0);
     blorp_list_drop_0_b(data);
+    close_full(full);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
 
-/* ---- network jobs a cancel withdraws (FIBERS_PLAN.md, "Cancellation") ------------------------------------------- */
+/* ---- network jobs a cancel withdraws / cancels on the poller ----------------------------------------------------- */
 
 /* As a canceller that reaches a job between its hand-off and its helper's taking it: cancels the job `argument`, a
  * helper whose thread is about to start, holds, and if the cancel withdrew it, ends its wait and passes on the console
@@ -614,22 +706,39 @@ static void cancel_handed(void *argument) {
     if (result != BLORP_CANCEL_WITHDRAWN) return;
     assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
     struct blorp_task *const submitter = blorp_task_current();
-    if (blorp_admission.holder == submitter) blorp_admission_pass(submitter->scope->scheduler);
+    blorp_admission_release_holder(submitter);
 }
-/* Each starts the program's first helper, so each runs in a process of its own: no idle helper takes its job. */
+struct poller_cancel_state {
+    struct blorp_string *loopback;
+    int64_t port;
+    int64_t connection;
+    int64_t error;
+    uint8_t ok;
+};
+static void parked_connect_branch(void *argument) {
+    struct poller_cancel_state *const state = argument;
+    int64_t connection = -1;
+    state->ok = blorp_tcp_connect_call(state->loopback, state->port, 10 * SECOND, &connection, &state->error);
+}
 static void withdrawn_connect(void *argument) {
     (void)argument;
+    int64_t full_port = 0;
+    const int full = full_listener(&full_port);
     struct blorp_string *loopback = text_of("127.0.0.1");
-    int64_t port = 0, connection = -1, error = 0;
-    const int64_t listener = tcp_listener(loopback, &port);
-    atomic_store(&cancel_at_start, 1);
-    assert(!blorp_tcp_connect_call(loopback, port, SECOND, &connection, &error) && error == BLORP_TCP_CANCELLED);
-    assert(blorp_tcp_close(listener, &error));
+    struct poller_cancel_state state = {.loopback = loopback, .port = full_port};
+    struct blorp_race race;
+    struct blorp_task branch;
+    const int64_t timeout = 15 * 1000000;
+    blorp_race_open(&race, &timeout);
+    blorp_scope_start(&race.scope, &branch, parked_connect_branch, &state);
+    assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
+    assert(!state.ok && state.error == BLORP_TCP_CANCELLED);
+    assert(atomic_load(&helpers_started) == 0);
+    close_full(full);
     blorp_string_release(loopback);
 }
-/* In a task already cancelled, each submit carries the cancel, so its helper starts signalled, and no cancel comes
- * from elsewhere: a receive whose look finds nothing reports Cancelled, and a connect's wait sees the cancel before
- * the connection, which the cancel's priority in the socket wait decides even when both are ready. */
+/* In a task already cancelled, receive looks once and reports Cancelled, and connect yields and fails with Cancelled,
+ * both without starting any blocking helper. */
 static void cancelled_connect_and_receive(void *argument) {
     (void)argument;
     struct blorp_task *const self = blorp_task_current();
@@ -641,12 +750,18 @@ static void cancelled_connect_and_receive(void *argument) {
     const int peer = tcp_accept(listener);
     probe_bytes reply = NULL;
     assert(!blorp_tcp_receive_call(connection, SECOND, &reply, &error) && error == BLORP_TCP_RECEIVE_CANCELLED);
-    assert(atomic_load(&helpers_started) == 1);
+    assert(atomic_load(&helpers_started) == 0);
     assert(!blorp_tcp_connect_call(loopback, port, SECOND, &cancelled_connection, &error) && error == BLORP_TCP_CANCELLED);
+    assert(atomic_load(&helpers_started) == 0);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
-/* The peer sends nothing, so the look after the withdrawn wait finds nothing either. */
+static void parked_receive_branch(void *argument) {
+    struct poller_cancel_state *const state = argument;
+    probe_bytes reply = NULL;
+    state->ok = blorp_tcp_receive_call(state->connection, 10 * SECOND, &reply, &state->error);
+}
+/* The peer sends nothing, so cancelling the parked poller receive reports Cancelled with zero helpers. */
 static void withdrawn_receive(void *argument) {
     (void)argument;
     struct blorp_string *loopback = text_of("127.0.0.1");
@@ -654,9 +769,15 @@ static void withdrawn_receive(void *argument) {
     const int64_t listener = tcp_listener(loopback, &port);
     assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
     const int peer = tcp_accept(listener);
-    probe_bytes reply = NULL;
-    atomic_store(&cancel_at_start, 1);
-    assert(!blorp_tcp_receive_call(connection, SECOND, &reply, &error) && error == BLORP_TCP_RECEIVE_CANCELLED);
+    struct poller_cancel_state state = {.connection = connection};
+    struct blorp_race race;
+    struct blorp_task branch;
+    const int64_t timeout = 15 * 1000000;
+    blorp_race_open(&race, &timeout);
+    blorp_scope_start(&race.scope, &branch, parked_receive_branch, &state);
+    assert(blorp_race_wait(&race) == BLORP_RACE_TIMEOUT);
+    assert(!state.ok && state.error == BLORP_TCP_RECEIVE_CANCELLED);
+    assert(atomic_load(&helpers_started) == 0);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
@@ -822,7 +943,7 @@ static void launch_when_cancelled_starts_no_helper(void *argument) {
     (void)argument;
     struct blorp_task *const self = blorp_task_current();
     assert(self != NULL);
-    self->cancelled = 1;
+    atomic_store(&self->cancelled, 1);
     struct blorp_string *program = text_of("/bin/sh");
     probe_strings empty = empty_strings();
     probe_strings captured = NULL;
@@ -838,7 +959,36 @@ static void launch_when_cancelled_starts_no_helper(void *argument) {
     blorp_string_release(program);
 }
 
-/* A send runs to its end (FIBERS_PLAN.md, "Cancellation"): a cancel does not reach it, and the peer hears it. */
+/* A send runs to its end (FIBERS_PLAN.md, "Cancellation"): even when parked in the poller and cancelled by a race,
+ * it ignores cancellation, resumes once the peer drains, and delivers every byte with zero blocking helpers. */
+struct cancelled_send_state {
+    int64_t connection;
+    int peer;
+    size_t filled;
+    probe_bytes ping;
+    uint8_t ok;
+    int64_t error;
+};
+static void cancelled_send_branch(void *argument) {
+    struct cancelled_send_state *const state = argument;
+    state->ok = blorp_tcp_send_call(state->connection, state->ping, SECOND, &state->error);
+    assert(blorp_task_cancelled() == 1);
+}
+static void cancelled_send_canceller(void *argument) {
+    struct cancelled_send_state *const state = argument;
+    struct blorp_task *const self = blorp_task_current();
+    while (atomic_load(&blorp_poller.waiter_count) == 0) blorp_task_sleep(self, 1000000);
+    assert(blorp_race_claim(self) == 1);
+    /* Drain the filled buffer so the non-cancellable send resumes and delivers "ping". */
+    uint8_t chunk[4096];
+    size_t drained = 0;
+    while (drained < state->filled) {
+        const size_t want = state->filled - drained < sizeof chunk ? state->filled - drained : sizeof chunk;
+        const ssize_t got = recv(state->peer, chunk, want, 0);
+        assert(got > 0);
+        drained += (size_t)got;
+    }
+}
 static void cancelled_send(void *argument) {
     (void)argument;
     struct blorp_string *loopback = text_of("127.0.0.1");
@@ -847,11 +997,61 @@ static void cancelled_send(void *argument) {
     assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
     const int peer = tcp_accept(listener);
     probe_bytes ping = bytes_of("ping", 4);
-    atomic_store(&cancel_at_start, 1);
-    assert(blorp_tcp_send_call(connection, ping, SECOND, &error) && atomic_load(&handed_cancel) == BLORP_CANCEL_NOT_REACHED);
+    struct cancelled_send_state state = {
+        .connection = connection,
+        .peer = peer,
+        .filled = fill_send_buffer((int)connection),
+        .ping = ping
+    };
+    struct blorp_race race;
+    struct blorp_task b0, b1;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &b0, cancelled_send_branch, &state);
+    blorp_scope_start(&race.scope, &b1, cancelled_send_canceller, &state);
+    assert(blorp_race_wait(&race) == 1);
+    assert(state.ok == BLORP_FS_SUCCEEDED && atomic_load(&helpers_started) == 0);
     char heard[4];
     assert(recv(peer, heard, sizeof heard, MSG_WAITALL) == 4 && memcmp(heard, "ping", 4) == 0);
     blorp_list_drop_0_b(ping);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_string_release(loopback);
+}
+
+/* discard_input runs non-cancellably to EOF: even when parked in the poller and cancelled by a race, it ignores
+ * cancellation, drains bytes sent after the cancel, and completes on SHUT_WR with zero blocking helpers. */
+struct cancelled_discard_state {
+    int64_t connection;
+    int peer;
+    uint8_t ok;
+    int64_t error;
+};
+static void cancelled_discard_branch(void *argument) {
+    struct cancelled_discard_state *const state = argument;
+    state->ok = blorp_tcp_discard_input_call(state->connection, SECOND, &state->error);
+    assert(blorp_task_cancelled() == 1);
+}
+static void cancelled_discard_canceller(void *argument) {
+    struct cancelled_discard_state *const state = argument;
+    struct blorp_task *const self = blorp_task_current();
+    while (atomic_load(&blorp_poller.waiter_count) == 0) blorp_task_sleep(self, 1000000);
+    assert(blorp_race_claim(self) == 1);
+    assert(send(state->peer, "trailing", 8, 0) == 8 && shutdown(state->peer, SHUT_WR) == 0);
+}
+static void cancelled_discard_input(void *argument) {
+    (void)argument;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
+    const int peer = tcp_accept(listener);
+    struct cancelled_discard_state state = {.connection = connection, .peer = peer};
+    struct blorp_race race;
+    struct blorp_task b0, b1;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &b0, cancelled_discard_branch, &state);
+    blorp_scope_start(&race.scope, &b1, cancelled_discard_canceller, &state);
+    assert(blorp_race_wait(&race) == 1);
+    assert(state.ok == BLORP_FS_SUCCEEDED && atomic_load(&helpers_started) == 0);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
@@ -875,12 +1075,12 @@ struct console_branch {
     probe_bytes reply;
     probe_bytes buffered; /* the cancelled read_line's second read */
 };
-static int holder_read;
+static atomic_int holder_read;
 static void read_holding_admission(void *argument) {
     struct console_branch *const self = argument;
     int64_t error = 0;
     self->ok = blorp_console_read_line_call(&self->reply, &error);
-    holder_read = 1;
+    atomic_store(&holder_read, 1);
 }
 static void console_branch(void *argument) {
     struct console_branch *const self = argument;
@@ -888,14 +1088,16 @@ static void console_branch(void *argument) {
     if (self->which == READ_LINE) self->ok = blorp_console_read_line_call(&self->reply, &error);
     if (self->which == READ_EXACT) self->ok = blorp_console_read_exact_call(3, &self->reply, &error);
     if (self->which == READ_INPUT) self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
-    while (self->which == READ_LINE && !holder_read) blorp_task_sleep(&self->task, 0);
+    while (self->which == READ_LINE && !atomic_load(&holder_read)) blorp_task_sleep(&self->task, 0);
     if (self->which == READ_LINE) assert(blorp_console_read_line_call(&self->buffered, &error));
     if (self->which != CANCELLER) {
         assert(!blorp_race_claim(&self->task));
         return;
     }
     size_t waiting = 0;
+    blorp_kernel_lock(&blorp_admission.lock);
     for (const struct blorp_task *task = blorp_admission.waiting.head; task != NULL; task = task->next) waiting++;
+    blorp_kernel_unlock(&blorp_admission.lock);
     assert(waiting == CANCELLER && blorp_race_claim(&self->task));
     assert(write(input_writer, WRITTEN, strlen(WRITTEN)) == (ssize_t)strlen(WRITTEN));
 }
@@ -908,6 +1110,7 @@ static void race_console_reads(void *argument) {
     assert(blorp_race_wait(&race) == CANCELLER);
 }
 static int admission_wait_cancelled(void) {
+    setenv("BLORP_THREADS", "1", 1);
     alarm(CONSOLE_ALARM_SECONDS);
     int input[2];
     assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
@@ -952,7 +1155,7 @@ static void discard_branch_run(void *argument) {
     assert(write(discard_writer, "hello", 5) == 5);
     for (;;) {
         blorp_kernel_lock(&blorp_inbox.lock);
-        const int completed = blorp_inbox.queued.head != NULL;
+        const int completed = blorp_scheduler.pending_inbox.head != NULL;
         blorp_kernel_unlock(&blorp_inbox.lock);
         if (completed) break;
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
@@ -961,6 +1164,7 @@ static void discard_branch_run(void *argument) {
     assert(blorp_race_claim(&self->task));
 }
 static int read_input_completed_then_cancelled(void) {
+    setenv("BLORP_THREADS", "1", 1);
     alarm(CONSOLE_ALARM_SECONDS);
     int input[2];
     assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
@@ -1009,24 +1213,37 @@ static void discard_order_reader(void *argument) {
 static void discard_order_canceller(void *argument) {
     struct discard_order_race *const state = argument;
     /* Wait until the sibling read_line task has queued for admission behind our read_input. */
-    while (blorp_admission.waiting.head == NULL) blorp_task_sleep(&state->branches[1].task, 0);
-    assert(blorp_admission.holder == &state->branches[0].task);
-    assert(state->branches[0].task.wait == BLORP_TASK_WAIT_INPUT_JOB);
+    for (;;) {
+        blorp_kernel_lock(&blorp_admission.lock);
+        const int queued = blorp_admission.waiting.head != NULL;
+        blorp_kernel_unlock(&blorp_admission.lock);
+        if (queued) break;
+        blorp_task_sleep(&state->branches[1].task, 0);
+    }
+    assert(atomic_load(&blorp_admission.holder) == &state->branches[0].task);
+    blorp_task_lock(&state->branches[0].task);
+    const enum blorp_task_wait reader_wait = state->branches[0].task.wait;
+    blorp_task_unlock(&state->branches[0].task);
+    assert(reader_wait == BLORP_TASK_WAIT_INPUT_JOB);
+    blorp_kernel_lock(&blorp_admission.lock);
     assert(blorp_admission.waiting.head == &state->waiter->task);
+    blorp_kernel_unlock(&blorp_admission.lock);
     /* Feed "ab\n", wait until read_input's helper completes with Typed("ab\n") and enters the inbox,
      * then feed "cd\n" and win the race (cancelling read_input before it resumes). Admission must stay
      * held until read_input discards "ab\n" back to pending so the waiting read_line gets "ab\n" first. */
     assert(write(discard_writer, "ab\n", 3) == 3);
     for (;;) {
         blorp_kernel_lock(&blorp_inbox.lock);
-        const int completed = blorp_inbox.queued.head == &state->branches[0].task;
+        const int completed = blorp_scheduler.pending_inbox.head == &state->branches[0].task;
         blorp_kernel_unlock(&blorp_inbox.lock);
         if (completed) break;
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
         nanosleep(&pause, NULL);
     }
-    assert(blorp_admission.holder == &state->branches[0].task);
+    assert(atomic_load(&blorp_admission.holder) == &state->branches[0].task);
+    blorp_kernel_lock(&blorp_admission.lock);
     assert(blorp_admission.waiting.head == &state->waiter->task);
+    blorp_kernel_unlock(&blorp_admission.lock);
     assert(write(discard_writer, "cd\n", 3) == 3);
     assert(blorp_race_claim(&state->branches[1].task));
 }
@@ -1039,6 +1256,7 @@ static void discard_order_run_race(void *argument) {
     assert(blorp_race_wait(&race) == 1);
 }
 static int read_input_discard_preserves_order_for_waiting_read_line(void) {
+    setenv("BLORP_THREADS", "1", 1);
     alarm(CONSOLE_ALARM_SECONDS);
     int input[2];
     assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
@@ -1110,6 +1328,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "launch_when_cancelled_starts_no_helper") == 0)
         return on_a_fiber(launch_when_cancelled_starts_no_helper);
     if (argc == 2 && strcmp(argv[1], "cancelled_send") == 0) return on_a_fiber(cancelled_send);
+    if (argc == 2 && strcmp(argv[1], "cancelled_discard_input") == 0) return on_a_fiber(cancelled_discard_input);
     if (argc == 2 && strcmp(argv[1], "admission_wait_cancelled") == 0) return admission_wait_cancelled();
     if (argc == 2 && strcmp(argv[1], "read_input_completed_then_cancelled") == 0)
         return read_input_completed_then_cancelled();
@@ -1132,7 +1351,8 @@ int main(int argc, char **argv) {
         blorp_scope_open(&scope);
         blorp_scope_start(&scope, &task, run_case, &run);
         blorp_scope_wait(&scope);
-        assert(atomic_load(&helpers_started) > 0);
+        if (strcmp(argv[2], "tcp") == 0) assert(atomic_load(&helpers_started) == 0);
+        else assert(atomic_load(&helpers_started) > 0);
     } else {
         run_case(&run);
         assert(atomic_load(&helpers_started) == 0);

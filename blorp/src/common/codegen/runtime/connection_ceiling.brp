@@ -1,10 +1,13 @@
--- The connection ceiling (NETWORKING_PLAN.md, section 6): the most connections
--- that every serve in a process admits at once, which serve's admission reads
--- (TCP_ACCEPT_RUNTIME) and connection_ceiling() reports. It is taken once, at
--- the first of the two. Each limit that a connection holds some of gives a
--- term: what is left of the limit, less what the program's capped helpers may
--- hold of it, over what one connection holds. The least term, less a reserve
--- of 128 connections' worth, is the ceiling, and it is at least 1.
+-- The connection ceiling (NETWORKING_PLAN.md, section 6; POLLER_AND_CARRIERS_PLAN.md,
+-- Landing 8): the most connections that every serve in a process admits at
+-- once, which serve's admission reads (TCP_ACCEPT_RUNTIME) and
+-- connection_ceiling() reports. It is taken once, at the first of the two.
+-- Because all five TCP waiting operations park in the shared readiness poller
+-- rather than holding blocking-pool helper threads, each connection holds only
+-- its socket descriptor and (on Linux) its fiber stack + guard mappings. Each
+-- limit gives a term: what is left of the limit, less what the program's capped
+-- helpers may hold of it, over what one connection holds. The least term, less
+-- a reserve of 128 connections' worth, is the ceiling, and it is at least 1.
 --
 -- The readings, the formula and the capped helpers' share are functions of
 -- their own, so the runtime suite gives the formula fixed readings, the share
@@ -14,21 +17,19 @@ import:
     ./tls: TLS_JUDGINGS_MOST
 
 
--- The threads besides connections' that a program can start, as emit finds
--- them in its system calls and requirements: DNS lookups' and certificate
--- checks', which only macOS starts, each kind capped (dns_lookup_runtime,
--- tls_runtime), whose share the ceiling sets aside; and a pure pool's, which
--- the ceiling starts first so that they are counted as in use.
+-- The other subsystems whose descriptors and (on Linux) stack mappings the
+-- ceiling accounts for: DNS lookups' and macOS certificate checks' capped
+-- helpers (whose shares are reserved explicitly), and a pure pool (whose
+-- threads are started first so their mappings are counted as in use on Linux).
 --
 -- Emit passes them explicitly, from the same system calls that select the
 -- helpers' own fragments, so a program sets aside a share for exactly the
--- helpers it can start. The runtime cannot find them itself: their fragments
--- follow this one in the C, and a weak symbol or a probe at link time would be
--- a second, implicit record of which fragments were emitted.
+-- helpers it can start.
 fixed record OtherThreads {
     lookups: Bool,
     certificate_checks: Bool,
-    pure_pool: Bool
+    pure_pool: Bool,
+    fibers: Bool
 }
 
 
@@ -45,17 +46,11 @@ private CEILING_RUNTIME: String =
     |#include <sys/resource.h>
     |#include <unistd.h>
     |#include <dirent.h>
-    |#if defined(__APPLE__)
-    |#include <libproc.h>
-    |#include <sys/sysctl.h>
-    |#else
-    |#include <stdio.h>
-    |#endif
-    |/* What one connection holds of each limit (section 6): its helper's thread while it waits; its socket and its
-    |   helper's cancel pipe; and on Linux its fiber's stack and its helper's, each a mapping and its guard's. */
-    |enum {BLORP_CONNECTION_THREADS=1,BLORP_CONNECTION_DESCRIPTORS=3,BLORP_CONNECTION_MAPPINGS=4};
-    |/* Connections' worth of every limit kept for the rest of the process: a handler's own outgoing connections, its
-    |   files, and the program's other threads. */
+    |/* What one connection holds of each limit (Landing 8): its socket descriptor, and on Linux its fiber's stack and
+    |   guard mappings. Connections hold zero blocking-pool helper threads. */
+    |enum {BLORP_CONNECTION_DESCRIPTORS=1,BLORP_CONNECTION_MAPPINGS=2};
+    |/* Connections' worth of every limit kept for the rest of the process: the shared poller, bounded blocking pool
+    |   helpers, listeners, and handlers' own outgoing connections and files. */
     |enum {BLORP_CONNECTION_RESERVE=128};
     |/* A limit that a system does not have, that is unlimited, or that could not be read, whose term is left out. Every
     |   count is below it. */
@@ -64,19 +59,13 @@ private CEILING_RUNTIME: String =
     |enum {BLORP_CEILING_UNCOUNTED=-1};
     |/* Each limit the ceiling reads, and how much of it is in use, when it is taken. */
     |struct blorp_ceiling_readings {
-    |    int64_t process_threads;      /* this process's */
-    |    int64_t process_threads_most; /* macOS's kern.num_taskthreads */
-    |    int64_t user_threads_most;    /* Linux's RLIMIT_NPROC, on the user's threads, of which this process's are counted */
-    |    int64_t system_threads;       /* Linux: every thread on the system, from /proc/loadavg */
-    |    int64_t system_threads_most;  /* Linux's kernel.threads-max */
-    |    int64_t group_threads_left;   /* Linux: the least pids.max less pids.current of the process's cgroup and its ancestors */
     |    int64_t descriptors;          /* this process's open descriptors */
     |    int64_t descriptors_most;     /* RLIMIT_NOFILE, which a program with fibers raised as it started */
     |    int64_t mappings;             /* Linux: this process's memory mappings */
     |    int64_t mappings_most;        /* Linux's vm.max_map_count */
     |};
-    |/* What helpers other than connections' may hold at most of each limit, which connections cannot count on. */
-    |struct blorp_ceiling_share {int64_t threads;int64_t descriptors;int64_t mappings;};
+    |/* What capped helpers other than connections may hold at most of each limit, which connections cannot count on. */
+    |struct blorp_ceiling_share {int64_t descriptors;int64_t mappings;};
     |/* What is left of `most` with `used` of it in use: none when more is used. */
     |static int64_t blorp_ceiling_left(int64_t most,int64_t used){
     |if(most==BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
@@ -94,29 +83,22 @@ private CEILING_RUNTIME: String =
     |/* The ceiling from `readings`, with `share` set aside: the least term, less the reserve, and at least 1. A process
     |   none of whose limits could be read has no ceiling, BLORP_CEILING_NO_LIMIT. */
     |static int64_t blorp_connection_ceiling_of(struct blorp_ceiling_readings readings,struct blorp_ceiling_share share){
-    |const int64_t process_left=blorp_ceiling_least(blorp_ceiling_left(readings.process_threads_most,readings.process_threads),
-    |blorp_ceiling_left(readings.user_threads_most,readings.process_threads));
-    |const int64_t system_left=blorp_ceiling_least(blorp_ceiling_left(readings.system_threads_most,readings.system_threads),
-    |readings.group_threads_left);
-    |const int64_t threads=blorp_ceiling_term(blorp_ceiling_least(process_left,system_left),share.threads,BLORP_CONNECTION_THREADS);
     |const int64_t descriptors=blorp_ceiling_term(blorp_ceiling_left(readings.descriptors_most,readings.descriptors),share.descriptors,
     |BLORP_CONNECTION_DESCRIPTORS);
     |const int64_t mappings=blorp_ceiling_term(blorp_ceiling_left(readings.mappings_most,readings.mappings),share.mappings,
     |BLORP_CONNECTION_MAPPINGS);
-    |const int64_t least=blorp_ceiling_least(threads,blorp_ceiling_least(descriptors,mappings));
+    |const int64_t least=blorp_ceiling_least(descriptors,mappings);
     |if(least==BLORP_CEILING_NO_LIMIT)return BLORP_CEILING_NO_LIMIT;
     |return least>BLORP_CONNECTION_RESERVE?least-BLORP_CONNECTION_RESERVE:1;
     |}
-    |/* What one capped helper holds besides its thread: the two ends of its waiter's pipe, and on Linux its stack's
-    |   mapping and its guard's. */
+    |/* What one capped helper holds of each limit: the two ends of its waiter's pipe, and on Linux its stack's mapping
+    |   and its guard's. */
     |enum {BLORP_CAPPED_HELPER_DESCRIPTORS=2,BLORP_CAPPED_HELPER_MAPPINGS=2};
-    |/* What the capped helpers hold at most, of the kinds whose flags emit sets from the program's system calls: DNS
-    |   lookups (dns_lookup_runtime) and certificate checks (tls_runtime), each at most its cap of threads at once,
-    |   abandoned ones included. Certificate checks run on threads of their own only on macOS. */
-    |static struct blorp_ceiling_share blorp_ceiling_share_of(int lookups,int certificate_checks){
-    |struct blorp_ceiling_share share={0,0,0};
+    |/* What the capped helpers and worker carrier threads hold at most, of the kinds whose flags emit sets from the
+    |   program's system calls: DNS lookups, macOS certificate checks, and (on Linux) worker carrier stacks + guards. */
+    |static struct blorp_ceiling_share blorp_ceiling_share_of(int lookups,int certificate_checks,int carrier_threads){
+    |struct blorp_ceiling_share share={0,0};
     |if(lookups){
-    |share.threads+=${DNS_LOOKUPS_MOST};
     |share.descriptors+=${DNS_LOOKUPS_MOST}*BLORP_CAPPED_HELPER_DESCRIPTORS;
     |#if !defined(__APPLE__)
     |share.mappings+=${DNS_LOOKUPS_MOST}*BLORP_CAPPED_HELPER_MAPPINGS;
@@ -124,11 +106,12 @@ private CEILING_RUNTIME: String =
     |}
     |#if defined(__APPLE__)
     |if(certificate_checks){
-    |share.threads+=${TLS_JUDGINGS_MOST};
     |share.descriptors+=${TLS_JUDGINGS_MOST}*BLORP_CAPPED_HELPER_DESCRIPTORS;
     |}
+    |(void)carrier_threads;
     |#else
     |(void)certificate_checks;
+    |if(carrier_threads>0)share.mappings+=(int64_t)carrier_threads*BLORP_CAPPED_HELPER_MAPPINGS;
     |#endif
     |return share;
     |}
@@ -168,29 +151,14 @@ private CEILING_RUNTIME: String =
     |return listed>0?listed-1:BLORP_CEILING_UNCOUNTED;
     |}
     |#if defined(__APPLE__)
-    |static int64_t blorp_ceiling_process_threads_most(void){
-    |int most=0;
-    |size_t size=sizeof most;
-    |if(sysctlbyname("kern.num_taskthreads",&most,&size,NULL,0)!=0||most<=0)return BLORP_CEILING_NO_LIMIT;
-    |return most;
-    |}
-    |static int64_t blorp_ceiling_process_threads(void){
-    |struct proc_taskinfo task;
-    |if(proc_pidinfo(getpid(),PROC_PIDTASKINFO,0,&task,(int)sizeof task)!=(int)sizeof task)return BLORP_CEILING_UNCOUNTED;
-    |return task.pti_threadnum;
-    |}
     |static struct blorp_ceiling_readings blorp_ceiling_read(void){
     |return (struct blorp_ceiling_readings){
-    |.process_threads=blorp_ceiling_process_threads(),.process_threads_most=blorp_ceiling_process_threads_most(),
-    |.user_threads_most=BLORP_CEILING_NO_LIMIT,.system_threads=BLORP_CEILING_UNCOUNTED,.system_threads_most=BLORP_CEILING_NO_LIMIT,
-    |.group_threads_left=BLORP_CEILING_NO_LIMIT,.descriptors=blorp_ceiling_descriptors(),
-    |.descriptors_most=blorp_ceiling_resource_most(RLIMIT_NOFILE),.mappings=BLORP_CEILING_UNCOUNTED,
-    |.mappings_most=BLORP_CEILING_NO_LIMIT};
+    |.descriptors=blorp_ceiling_descriptors(),.descriptors_most=blorp_ceiling_resource_most(RLIMIT_NOFILE),
+    |.mappings=BLORP_CEILING_UNCOUNTED,.mappings_most=BLORP_CEILING_NO_LIMIT};
     |}
     |#else
-    |/* The most bytes read of a kernel file that holds text: /proc/self/status, the longest, is under 2 KiB. A path to a
-    |   cgroup's file, as PATH_MAX allows. The most bytes read of a file that holds one number. */
-    |enum {BLORP_CEILING_TEXT_BYTES=4096,BLORP_CEILING_PATH_BYTES=4096,BLORP_CEILING_NUMBER_BYTES=32};
+    |/* Chunk size for scanning /proc/self/maps and buffer size for single-number sysctl files. */
+    |enum {BLORP_CEILING_TEXT_BYTES=4096,BLORP_CEILING_NUMBER_BYTES=32};
     |/* Reads the file at `path` into `text`, at most `size` less 1 bytes, ended by a NUL. 0 when it cannot be read. */
     |static int blorp_ceiling_read_text(const char *path,char *text,size_t size){
     |const int descriptor=open(path,O_RDONLY|O_CLOEXEC);
@@ -223,37 +191,16 @@ private CEILING_RUNTIME: String =
     |}
     |return *text=='\0'||*text=='\n'||*text==' '||*text=='\t'?count:BLORP_CEILING_UNCOUNTED;
     |}
-    |/* The count the file at `path` holds, such as pids.current: BLORP_CEILING_UNCOUNTED when it cannot be read. */
+    |/* The count the file at `path` holds: BLORP_CEILING_UNCOUNTED when it cannot be read. */
     |static int64_t blorp_ceiling_read_count(const char *path){
     |char text[BLORP_CEILING_NUMBER_BYTES];
     |return blorp_ceiling_read_text(path,text,sizeof text)?blorp_ceiling_parse_count(text):BLORP_CEILING_UNCOUNTED;
     |}
-    |/* The limit the file at `path` holds, such as kernel.threads-max: BLORP_CEILING_NO_LIMIT when it cannot be read, or
-    |   holds no count, as a cgroup's "max" does. */
+    |/* The limit the file at `path` holds, such as vm.max_map_count: BLORP_CEILING_NO_LIMIT when it cannot be read or
+    |   holds no count. */
     |static int64_t blorp_ceiling_read_limit(const char *path){
     |const int64_t most=blorp_ceiling_read_count(path);
     |return most==BLORP_CEILING_UNCOUNTED?BLORP_CEILING_NO_LIMIT:most;
-    |}
-    |/* The line of `text` that starts with `key`, or NULL. */
-    |static const char *blorp_ceiling_line(const char *text,const char *key){
-    |const size_t length=strlen(key);
-    |for(const char *line=text;line!=NULL;line=strchr(line,'\n')){
-    |if(*line=='\n')line++;
-    |if(strncmp(line,key,length)==0)return line;
-    |}
-    |return NULL;
-    |}
-    |/* The process's threads, from /proc/self/status's `text`, on its line "Threads:" (proc(5)). */
-    |static int64_t blorp_ceiling_status_threads(const char *text){
-    |static const char key[]="Threads:";
-    |const char *const line=blorp_ceiling_line(text,key);
-    |return line==NULL?BLORP_CEILING_UNCOUNTED:blorp_ceiling_parse_count(line+sizeof key-1);
-    |}
-    |/* Every thread on the system, from /proc/loadavg's `text`: its fourth field is the threads running, a slash, and
-    |   all of them, and the three fields before it hold no slash (proc(5)). */
-    |static int64_t blorp_ceiling_system_threads(const char *text){
-    |const char *const slash=strchr(text,'/');
-    |return slash==NULL?BLORP_CEILING_UNCOUNTED:blorp_ceiling_parse_count(slash+1);
     |}
     |/* The lines of the file at `path`, such as /proc/self/maps, which has one per mapping. */
     |static int64_t blorp_ceiling_count_lines(const char *path){
@@ -273,44 +220,8 @@ private CEILING_RUNTIME: String =
     |(void)close(descriptor);
     |return lines;
     |}
-    |/* The least of pids.max less pids.current over the process's cgroup and each of its ancestors, in the cgroup v2
-    |   hierarchy mounted at `root`, as /proc/self/cgroup's `text` names the cgroup on its line "0::". BLORP_CEILING_NO_LIMIT
-    |   when none limits it, or there is no such line: a cgroup v1 pids controller is left out. */
-    |static int64_t blorp_ceiling_group_threads_left(const char *text,const char *root){
-    |static const char unified[]="0::";
-    |const char *const line=blorp_ceiling_line(text,unified);
-    |if(line==NULL)return BLORP_CEILING_NO_LIMIT;
-    |const char *const group=line+sizeof unified-1;
-    |char directory[BLORP_CEILING_PATH_BYTES];
-    |const int written=snprintf(directory,sizeof directory,"%s%.*s",root,(int)strcspn(group,"\n"),group);
-    |if(written<0||(size_t)written>=sizeof directory)return BLORP_CEILING_NO_LIMIT;
-    |const size_t root_length=strlen(root);
-    |size_t length=(size_t)written;
-    |int64_t least=BLORP_CEILING_NO_LIMIT;
-    |for(;;){
-    |while(length>root_length&&directory[length-1]=='/')directory[--length]='\0';
-    |char most_path[BLORP_CEILING_PATH_BYTES],current_path[BLORP_CEILING_PATH_BYTES];
-    |const int most_written=snprintf(most_path,sizeof most_path,"%s/pids.max",directory);
-    |const int current_written=snprintf(current_path,sizeof current_path,"%s/pids.current",directory);
-    |if(most_written<0||(size_t)most_written>=sizeof most_path||current_written<0||(size_t)current_written>=sizeof current_path)break;
-    |least=blorp_ceiling_least(least,blorp_ceiling_left(blorp_ceiling_read_limit(most_path),blorp_ceiling_read_count(current_path)));
-    |if(length<=root_length)break;
-    |/* The cgroup's path starts with a slash, so its parent's ends at the last one, and the root at the latest. */
-    |const size_t parent=(size_t)(strrchr(directory,'/')-directory);
-    |length=parent<root_length?root_length:parent;
-    |directory[length]='\0';
-    |}
-    |return least;
-    |}
     |static struct blorp_ceiling_readings blorp_ceiling_read(void){
-    |char text[BLORP_CEILING_TEXT_BYTES];
-    |const int64_t process_threads=blorp_ceiling_read_text("/proc/self/status",text,sizeof text)?blorp_ceiling_status_threads(text):BLORP_CEILING_UNCOUNTED;
-    |const int64_t system_threads=blorp_ceiling_read_text("/proc/loadavg",text,sizeof text)?blorp_ceiling_system_threads(text):BLORP_CEILING_UNCOUNTED;
-    |const int64_t group_threads_left=blorp_ceiling_read_text("/proc/self/cgroup",text,sizeof text)?blorp_ceiling_group_threads_left(text,"/sys/fs/cgroup"):BLORP_CEILING_NO_LIMIT;
     |return (struct blorp_ceiling_readings){
-    |.process_threads=process_threads,.process_threads_most=BLORP_CEILING_NO_LIMIT,
-    |.user_threads_most=blorp_ceiling_resource_most(RLIMIT_NPROC),.system_threads=system_threads,
-    |.system_threads_most=blorp_ceiling_read_limit("/proc/sys/kernel/threads-max"),.group_threads_left=group_threads_left,
     |.descriptors=blorp_ceiling_descriptors(),.descriptors_most=blorp_ceiling_resource_most(RLIMIT_NOFILE),
     |.mappings=blorp_ceiling_count_lines("/proc/self/maps"),.mappings_most=blorp_ceiling_read_limit("/proc/sys/vm/max_map_count")};
     |}
@@ -321,8 +232,8 @@ private CEILING_RUNTIME: String =
 
 
 -- Started before the ceiling is taken, the pure pool's threads are among the
--- process's that it counts as in use. Read instead, whether the pool had
--- started would race with a join that starts it.
+-- process's mappings that it counts as in use on Linux. Read instead, whether
+-- the pool had started would race with a join that starts it.
 private POOL_FIRST: String = "pthread_once(&blorp_join_once,blorp_join_start);\n"
 
 
@@ -343,7 +254,12 @@ pure func connection_ceiling_runtime(others: OtherThreads) -> String:
     else:
         ""
 
-    share = "blorp_ceiling_share_of(${others.lookups.c_flag()},${others.certificate_checks.c_flag()})"
+    carriers = if others.fibers:
+        "blorp_thread_count_configured()-1"
+    else:
+        "0"
+
+    share = "blorp_ceiling_share_of(${others.lookups.c_flag()},${others.certificate_checks.c_flag()},${carriers})"
 
     (
         CEILING_RUNTIME
@@ -352,7 +268,7 @@ pure func connection_ceiling_runtime(others: OtherThreads) -> String:
         + "blorp_connection_ceiling_taken=blorp_connection_ceiling_of(blorp_ceiling_read(),${share});\n"
         + "}\n"
         + "/* The connection ceiling, taken at the first call: the first serve's, or the first connection_ceiling()'s. */\n"
-        + "int64_t blorp_connection_ceiling(void){\n"
+        + "BLORP_NOINLINE int64_t blorp_connection_ceiling(void){\n"
         + "pthread_once(&blorp_connection_ceiling_once,blorp_connection_ceiling_take);\n"
         + "return blorp_connection_ceiling_taken;\n"
         + "}\n"

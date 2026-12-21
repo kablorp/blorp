@@ -875,7 +875,18 @@ arriving; here that request is cut off. The README says so.
 
 ### 6. The connection ceiling and the blocking pool (NW7)
 
-**What each open connection holds:**
+> **Landing 8 update (`POLLER_AND_CARRIERS_PLAN.md`):** All five waiting TCP
+> operations (`accept_each`, `receive`, `connect`, `send`, `discard_input`) now
+> park on the carrier-integrated readiness poller (`runtime/poller.brp`) with
+> zero blocking-pool helper threads per connection. Each connection holds 1
+> descriptor and (on Linux) 2 memory mappings (fiber stack + guard), so
+> `connection_ceiling.brp` drops the thread-limit terms and reads only
+> `RLIMIT_NOFILE` / open descriptors and (on Linux) `vm.max_map_count` /
+> `/proc/self/maps`. DNS lookups and macOS TLS certificate checks remain on
+> capped helper threads (`FallibleCancellable`) and reserve their descriptor
+> and mapping shares.
+
+**What each open connection held before Landing 8:**
 - a fiber stack;
 - its socket;
 - while its `receive` waits, a helper thread and that helper's cancel

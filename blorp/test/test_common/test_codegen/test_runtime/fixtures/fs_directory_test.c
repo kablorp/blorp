@@ -720,6 +720,20 @@ static int case_list_unknown_types(const char *root) {
         assert(events[index].descriptor == stream);
     }
     expect_clean(free_before);
+    /* An entry whose fstatat reports EBADF (as macOS /dev/fd does for kqueue fds) classifies as Other (4). */
+    begin();
+    unknown_types = 1;
+    inject(FSTATAT_CALL, 0, 1, EBADF);
+    listing_t *entries = NULL;
+    assert(list_string(string_of(directory), &entries) == 0);
+    assert(entries->length == 3);
+    int other_count = 0;
+    for (int64_t index = 0; index < entries->length; index++) {
+        other_count += (unsigned char)entries->values[index]->bytes[0] == 4;
+    }
+    assert(other_count == 1);
+    blorp_list_drop_0_s(entries);
+    expect_clean(free_before);
     return 0;
 }
 

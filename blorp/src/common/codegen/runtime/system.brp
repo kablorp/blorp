@@ -121,8 +121,6 @@ import:
     ./readiness: READINESS_RUNTIME, SOCKET_WAIT_RUNTIME, WAIT_OUTCOMES_RUNTIME
     ./sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
     ./tcp:
-        TCP_NOT_STARTED,
-        TCP_WITHDRAWN,
         TCP_HELPERS_RUNTIME,
         TCP_LISTEN_RUNTIME,
         TCP_CLOSE_RUNTIME,
@@ -237,7 +235,7 @@ SYSTEM_ENVIRONMENT_VARIABLE_RUNTIME: String =
 SYSTEM_RANDOM_SEED_RUNTIME: String =
     raw
         |#include <sys/random.h>
-        |uint8_t blorp_system_random_seed(int64_t *seed,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_system_random_seed(int64_t *seed,int64_t *error){
         |int64_t bits=0;
         |if(getentropy(&bits,sizeof bits)!=0){*error=blorp_fs_errno_code_within(errno,0);return BLORP_FS_FAILED;}
         |*seed=bits;
@@ -253,10 +251,19 @@ pure func system_symbol(operation: SystemOperation) -> String:
     "blorp_${operation.system_operation_label().replace(".", "_")}"
 
 
+-- TCP operations that park on POLLER_RUNTIME on a fiber instead of using the
+-- blocking pool (POLLER_AND_CARRIERS_PLAN.md, Landing 8).
+fixed union TcpPollerCall:
+    TcpConnectPoller
+    TcpReceivePoller
+    TcpSendPoller
+    TcpDiscardInputPoller
+
+
 -- How a system operation's call runs on a fiber (FIBERS_PLAN.md, "The C
 -- runtime"): in place, as a blocking job that native_jobs.brp generates from
--- this and the operation's one shape (system_symbol), or through its task's
--- scheduler, with no helper.
+-- this and the operation's one shape (system_symbol), through its task's
+-- scheduler, or through the shared readiness poller, with no helper.
 union SystemJob:
     InPlace -- never waits on a device or the file system
     Blocking(BlockingJob)
@@ -266,10 +273,9 @@ union SystemJob:
     -- Reads nanoseconds: on a fiber, its scheduler's clock, which is virtual
     -- under simulate; off one, the native in place.
     ClockReading
-    -- tcp.receive's: reads in place without blocking, and on a fiber waits for
-    -- its socket to be readable as a job that only waits, so that no helper
-    -- allocates its bytes (NETWORKING_PLAN.md, section 2).
-    TcpReceiveOnFiber
+    -- Runs nonblocking socket I/O on the fiber and parks in POLLER_RUNTIME only
+    -- when the socket is not yet ready.
+    TcpOnPoller(TcpPollerCall)
 
 
 -- A blocking job's kind (BLOCKING_RUNTIME's). A body has the native's shape plus
@@ -283,7 +289,6 @@ union BlockingJob:
     Bounded -- counts against the cap, and may queue
     Uncapped(UncappedJob) -- never counts against the cap, so never queues
     FileRead(FileReadBody) -- its body classifies, and leaves the cap on a stream
-    FallibleUnbounded(String) -- Unbounded, failing with this code when unstarted
     -- Cancellable with this body, failing with these codes when its wait ends
     -- without its run.
     FallibleCancellable(String, SoftFailureCodes)
@@ -435,16 +440,11 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         TestRecord:
             InPlace
         TcpConnect:
-            Blocking(
-                FallibleCancellable("blorp_tcp_connect_body", {
-                    not_started = TCP_NOT_STARTED,
-                    withdrawn = TCP_WITHDRAWN
-                })
-            )
+            TcpOnPoller(TcpConnectPoller)
         -- Waits beside the cancel for a thread of its own that runs the system's
         -- resolver, which no cancel reaches, so the helper leaves when the cancel
-        -- comes and the thread ends alone. Failing softly as a connect does: a
-        -- helper that cannot start it is OutOfResources.
+        -- comes and the thread ends alone. Failing softly: a helper that cannot
+        -- start it is OutOfResources.
         DnsLookup:
             Blocking(
                 FallibleCancellable("blorp_dns_lookup_body", {
@@ -461,10 +461,12 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
                 })
             )
         TcpReceive:
-            TcpReceiveOnFiber
-        -- Each waits for the peer until its timeout, and nothing cancels it.
-        TcpSend | TcpDiscardInput:
-            Blocking(FallibleUnbounded(TCP_NOT_STARTED))
+            TcpOnPoller(TcpReceivePoller)
+        -- Each waits for the peer until its timeout on the poller, and nothing cancels it.
+        TcpSend:
+            TcpOnPoller(TcpSendPoller)
+        TcpDiscardInput:
+            TcpOnPoller(TcpDiscardInputPoller)
         -- The file system: a write replaces a regular file through a new one beside
         -- it and refuses anything else, and an open never waits for a FIFO's writer.
         CurrentDirectory | ProcessFindProgram | FsOpenRead | FsClose | FsEntryKind | FsListDirectory:
@@ -624,8 +626,8 @@ private TCP_WAITING_SHARED: List[SharedFragment] = [
 
 -- tcp.accept_each's fragment (TCP_ACCEPT_RUNTIME), which a program that calls
 -- serve emits beside the scheduler, accepts sockets and waits for its listener
--- as the waiting operations do.
-TCP_ACCEPT_SHARED: List[SharedFragment] = TCP_WAITING_SHARED
+-- through the shared readiness poller (requiring neither WaitOutcomes nor SocketWait).
+TCP_ACCEPT_SHARED: List[SharedFragment] = [FsHelpers, ProcessHelpers, ClockHelpers, TcpHelpers]
 
 
 pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> SystemRuntime:

@@ -20,16 +20,27 @@ SCHEDULER_RUNTIME: String =
         |#include <stdlib.h>
         |#include <string.h>
         |#include <sys/random.h>
-        |/* Lock order. No canceller holds a lock against the task it cancels: the cancel walk runs on that task's carrier, which
-        |   resumes it only after the walk, so the task cannot leave its wait, and free its job, while the walk holds the job
-        |   (choice 1). No kernel lock is taken under the fork lock: run and exit_interrupted take only the terminal's claim under
-        |   its write side, and nothing takes the fork lock under the claim. The stdio locks come first: exit_interrupted holds
-        |   stdout's and stderr's from before its flush until the fork lock is released, so nothing may take a stdio lock under
-        |   the fork lock or the claim, and a defect found under either is reported after its release. Besides exit_interrupted's
-        |   stdio locks, only the fs readers' ended-pipe mutex and the terminal's set-up mutex may be held when the fork lock is
-        |   taken, so a helper's cancel pipe, made under it, is made after the pool's lock is released. The inbox lock, the
-        |   console line lock and the fiber cache lock are leaves. No fiber switches away holding a kernel lock, which
-        |   FIBER_RUNTIME refuses. */
+        |/* Lock order (never held across blorp_fiber_swap; never embed a blorp_kernel_lock in a dynamic scope/task/serving):
+        |   1. stdio locks (exit_interrupted)
+        |   2. fs ended-pipe / terminal setup mutex
+        |   3. blorp_process_fork_lock
+        |   4. terminal claim
+        |   (Barrier: never hold 1-4 while acquiring 6-8, and never call blorp_blocking_submit while holding 6-8.)
+        |   6. blorp_tree_lock (static): scope->last, open, cancelled, children, cancel_pins, parent_waiting, join,
+        |      task->innermost, finished.
+        |   7. blorp_task_locks[64] (static sharded, never nest two): task->wait, job, poller_wait, generation, fiber.
+        |   8. Leaf locks (never nest two): blorp_timers_lock, blorp_poller.lock, blorp_admission.lock,
+        |      blorp_tcp_places.lock, blorp_serving_locks[16], carrier->queue_lock, blorp_ready_lock, blorp_inbox.lock,
+        |      blorp_blocking_pool.lock, blorp_fiber_cache_lock.
+        |   9. blorp_carrier_idle.mutex (pure leaf: never acquires any lock 1-8 inside it). */
+        |#define BLORP_LOCK_4 BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER
+        |#define BLORP_LOCK_16 BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4
+        |enum {BLORP_TASK_LOCK_SHARDS=64};
+        |_Static_assert(BLORP_TASK_LOCK_SHARDS==64,"blorp_task_locks initializer expects 64 shards");
+        |static struct blorp_kernel_lock blorp_tree_lock=BLORP_KERNEL_LOCK_INITIALIZER;
+        |static struct blorp_kernel_lock blorp_task_locks[BLORP_TASK_LOCK_SHARDS]={BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16};
+        |static struct blorp_kernel_lock blorp_timers_lock=BLORP_KERNEL_LOCK_INITIALIZER;
+        |static struct blorp_kernel_lock blorp_ready_lock=BLORP_KERNEL_LOCK_INITIALIZER;
         |struct blorp_scope;
         |struct blorp_scheduler;
         |struct blorp_race;
@@ -43,6 +54,9 @@ SCHEDULER_RUNTIME: String =
         |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_INPUT_JOB,
         |    BLORP_TASK_WAIT_INPUT_FINISH,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER,
         |    BLORP_TASK_WAIT_POOL,BLORP_TASK_WAIT_PLACE
+        |#ifdef BLORP_POLLER_RUNTIME
+        |    ,BLORP_TASK_WAIT_POLLER
+        |#endif
         |};
         |/* A place on a scheduler's clock. It is in its scheduler's heap from its arming until the carrier fires it, or a cancel
         |   takes it out, before the wait it ends returns. */
@@ -76,27 +90,38 @@ SCHEDULER_RUNTIME: String =
         |    /* Its job from its submit until the wait for the job returns, while `wait` is BLORP_TASK_WAIT_JOB or
         |       BLORP_TASK_WAIT_INPUT_JOB, so the cancel walk cancels a job only once it is submitted. */
         |    struct blorp_blocking_job *job;
+        |#ifdef BLORP_POLLER_RUNTIME
+        |    struct blorp_poller_wait *poller_wait;
+        |#endif
         |#ifdef BLORP_MOCK_RUNTIME
         |    const struct blorp_mock_frame *mocks;
         |#endif
-        |    int cancelled;                 /* set by a cancel of its scope, or at its start in a cancelled one; never a stop */
+        |    atomic_int cancelled;          /* set by a cancel of its scope, or at its start in a cancelled one; never a stop */
+        |    int finished;                  /* set under blorp_tree_lock once the carrier has destroyed its fiber */
         |    int in_place_pool;             /* set after uncancelled read_input in a race so wrappers stay yield-free (5k) */
         |};
         |_Static_assert(offsetof(struct blorp_task,turn)==0,"a task's record starts with its turn");
-        |/* A block's tasks, in the frame that opened it. */
+        |static struct blorp_kernel_lock *blorp_task_lock_of(const struct blorp_task *task){
+        |return &blorp_task_locks[((uintptr_t)task>>6)&(BLORP_TASK_LOCK_SHARDS-1)];
+        |}
+        |static void blorp_task_lock(const struct blorp_task *task){blorp_kernel_lock(blorp_task_lock_of(task));}
+        |static void blorp_task_unlock(const struct blorp_task *task){blorp_kernel_unlock(blorp_task_lock_of(task));}
+        |/* A block's tasks, in the frame that opened it. Structure fields are guarded by blorp_tree_lock. */
         |struct blorp_scope {
         |    struct blorp_task *parent;     /* the task that opened it and waits for it; NULL where its scheduler's carrier waits */
-        |    struct blorp_scheduler *scheduler; /* the one its tasks start on, whose carrier alone runs them */
+        |    struct blorp_scheduler *scheduler; /* the one its tasks start on */
         |    struct blorp_race *race;       /* for a first: block, the race it belongs to; NULL for a concurrent: one */
         |    struct blorp_scope *outer;     /* its parent's innermost open scope before it opened */
         |    struct blorp_task *last;       /* its newest start, whose `sibling` links lead back to its first */
-        |    struct blorp_scope *pending;   /* while a cancel walks the tree: the next scope whose tasks the walk has to visit */
         |    size_t children;               /* its tasks started and not yet finished, and a race's deadline until it is spent */
-        |    uint64_t join;                 /* the parent's join wait, once it waits: only the last child's finish ends it */
+        |    size_t cancel_pins;            /* active cancel walks holding pointers into this scope; blocks wait/release */
+        |    uint64_t join;                 /* the parent's join wait, once it waits: only the last child/pin ends it */
+        |    int open;                      /* 1 from open until wait begins */
+        |    int parent_waiting;            /* 1 while parent has armed `join` and awaits completion */
         |    int cancelled;                 /* once set, every task it starts starts cancelled */
         |};
         |/* Where a race's deadline is. It counts among the race's children until it is spent, so the race's wait returns only
-        |   once the deadline has left its scheduler's heap, batch and ready queue. */
+        |   once the deadline has left its scheduler's heap, batch and ready queue. Guarded exclusively by blorp_timers_lock. */
         |enum blorp_deadline_place {
         |    BLORP_DEADLINE_ARMED,          /* in the heap */
         |    BLORP_DEADLINE_DUE,            /* fired: in its pass's batch or ready queue, until its turn */
@@ -112,7 +137,7 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_turn deadline;    /* first, so a deadline's turn is its race's record */
         |    struct blorp_scope scope;
         |    enum blorp_deadline_place deadline_place;
-        |    ptrdiff_t winner;              /* BLORP_RACE_UNDECIDED, the winning branch's index, or BLORP_RACE_TIMEOUT */
+        |    _Atomic ptrdiff_t winner;      /* BLORP_RACE_UNDECIDED, the winning branch's index, or BLORP_RACE_TIMEOUT */
         |};
         |_Static_assert(offsetof(struct blorp_race,deadline)==0,"a race's record starts with its deadline's turn");
         |/* Tasks linked through `next`, oldest first: the inbox, and the users waiting for admission. */
@@ -132,22 +157,36 @@ SCHEDULER_RUNTIME: String =
         |    size_t count;
         |    size_t capacity;
         |};
+        |/* Stack-backed pointer worklist for cancel walks and timer drains, spilling to malloc only past 16 entries. */
+        |enum {BLORP_PTR_ARRAY_INLINE=16};
+        |struct blorp_ptr_array {
+        |    void **items;
+        |    size_t count;
+        |    size_t capacity;
+        |    void *inline_items[BLORP_PTR_ARRAY_INLINE];
+        |};
         |/* The clock a scheduler reads: the monotonic one, or under simulate a virtual one, which starts at zero and moves only
         |   when nothing else can. */
         |enum blorp_clock {BLORP_CLOCK_MONOTONIC,BLORP_CLOCK_VIRTUAL};
-        |/* The carrier's alone: only the context that runs its loop, and the fibers it runs, touch it. The real one is static and
-        |   keeps its arrays for the life of the process; a simulated one lives in blorp_simulate's frame, carried by the
-        |   context that called it, and frees them when it returns (S4, design A). */
         |struct blorp_scheduler {
         |    struct blorp_turn_queue ready;
         |    struct blorp_turn_array batch;  /* woken since its last pass: by a routed completion, a fired timer or a cancel (choice 6) */
         |    struct blorp_turn_array timers; /* its sleeping tasks and armed deadlines: a binary min-heap by deadline, then sequence */
-        |    uint64_t armed;                 /* timers armed so far, which numbers the next one */
-        |    size_t jobs;                    /* blocking jobs and offloaded pool waits/tasks submitted whose completions have not run */
-        |    size_t live;                    /* its tasks started and not yet finished */
+        |    struct blorp_task_queue pending_inbox; /* helper wakes targeting this scheduler, guarded by blorp_inbox.lock */
+        |    atomic_size_t ready_count;      /* turns in `ready`, guarded by blorp_ready_lock */
+        |    atomic_size_t timers_count;     /* entries in `timers`, guarded by blorp_timers_lock */
+        |    atomic_size_t pending_inbox_count; /* tasks in `pending_inbox`, guarded by blorp_inbox.lock */
+        |    uint64_t armed;                 /* timers armed so far, which numbers the next one (blorp_timers_lock) */
+        |    atomic_size_t jobs;             /* blocking jobs and offloaded pool waits/tasks submitted whose completions have not run */
+        |#ifdef BLORP_POLLER_RUNTIME
+        |    atomic_size_t poller_waits;     /* active socket waits in blorp_poller owned by this scheduler */
+        |#endif
+        |    atomic_size_t live;             /* its tasks started and not yet finished */
+        |    atomic_size_t cancel_pins;      /* active cancel walks pinning scopes on this scheduler */
+        |    atomic_int running_carriers;    /* carriers currently running this scheduler (0 while suspended by simulate) */
         |    struct blorp_task *carrier;     /* the task whose fiber runs its loop, which called simulate; NULL on a thread's own context */
         |    struct blorp_task *deferred_holder; /* its console holder that gave way while this scheduler is suspended under simulate */
-        |    int64_t places;                 /* places under the connection ceiling that its tasks hold (TCP_ACCEPT_RUNTIME) */
+        |    int64_t places;                 /* places under the connection ceiling that its tasks hold (blorp_tcp_places.lock) */
         |    enum blorp_clock clock;
         |    int64_t now;                    /* the virtual clock: nanoseconds since simulate began */
         |    uint64_t random;                /* splitmix64's state, which draws its batches' orders */
@@ -157,23 +196,64 @@ SCHEDULER_RUNTIME: String =
         |/* Every scheduler's live tasks, which choice 1's check reads on any thread. A suspended scheduler's tasks stay live. */
         |static atomic_size_t blorp_fibers_live;
         |/* Console admission (choice 4): one console user at a time, process-wide, so two never read the console's input or
-        |   lend the terminal at once. The carriers' alone, so it takes no lock, as a ready queue does. */
+        |   lend the terminal at once. Guarded by blorp_admission.lock (level 8 leaf); `state` avoids reading holder->wait. */
+        |enum blorp_admission_state {
+        |    BLORP_ADMISSION_NONE,
+        |    BLORP_ADMISSION_ADMITTED,
+        |    BLORP_ADMISSION_JOB,
+        |    BLORP_ADMISSION_INPUT_JOB,
+        |    BLORP_ADMISSION_INPUT_FINISH
+        |};
         |static struct {
-        |    struct blorp_task *holder;      /* admitted, until the wait for its job ends */
-        |    struct blorp_task_queue waiting; /* users waiting for admission, the first to arrive first */
-        |} blorp_admission;
-        |/* Wakes from helpers. A helper's completion queues its parked waiter here, never on a scheduler, and the carrier routes
-        |   it. Static, so a program pays nothing for it before its first scope, and a simulated scheduler can die with its
-        |   frame without a helper's late notify reaching it. */
+        |    struct blorp_kernel_lock lock;
+        |    struct blorp_task *_Atomic holder; /* admitted, until the wait for its job ends */
+        |    enum blorp_admission_state state;
+        |    atomic_size_t wakes_in_flight;     /* waiters unlinked by pass_locked not yet queued onto their scheduler */
+        |    struct blorp_task_queue waiting;   /* users waiting for admission, the first to arrive first */
+        |} blorp_admission={.lock=BLORP_KERNEL_LOCK_INITIALIZER};
+        |/* Wakes from helpers. Static lock guards every scheduler's pending_inbox so each scheduler drains only its own wakes. */
         |static struct {
-        |    struct blorp_kernel_lock lock; /* guards `queued` */
-        |    struct blorp_task_queue queued;
-        |    struct blorp_idle idle;        /* where the carrier waits when nothing is ready */
+        |    struct blorp_kernel_lock lock;
+        |    struct blorp_idle idle;        /* where single-carrier and simulated carriers wait when nothing is ready */
         |} blorp_inbox={.lock=BLORP_KERNEL_LOCK_INITIALIZER};
         |static pthread_once_t blorp_inbox_once=PTHREAD_ONCE_INIT;
+        |/* Multi-carrier pool for the real scheduler (POLLER_AND_CARRIERS_PLAN.md, Landing 7c). Sized lazily on the first
+        |   outermost blorp_scope_wait from BLORP_THREADS; BLORP_THREADS=1 spawns 0 worker carriers. */
+        |enum {BLORP_CARRIER_POLL_INTERVAL=32,BLORP_CARRIER_LOCAL_CAP=256,BLORP_CARRIER_CACHE_LINE=128};
+        |struct blorp_carrier {
+        |    _Alignas(BLORP_CARRIER_CACHE_LINE) struct blorp_kernel_lock queue_lock; /* level 8 leaf */
+        |    struct blorp_turn_queue local_ready;
+        |    atomic_size_t local_count;
+        |    uint64_t random;
+        |    uint32_t turns_since_poll;
+        |    struct blorp_fiber_local_cache stack_cache;
+        |    int id;
+        |};
+        |_Static_assert(sizeof(struct blorp_carrier)%BLORP_CARRIER_CACHE_LINE==0,"blorp_carrier size must be a multiple of BLORP_CARRIER_CACHE_LINE");
+        |static struct blorp_carrier *blorp_carriers;
+        |static atomic_int blorp_carrier_count;
+        |static int blorp_carrier_count_get(void){return atomic_load_explicit(&blorp_carrier_count,memory_order_acquire);}
+        |static pthread_once_t blorp_carriers_once=PTHREAD_ONCE_INIT;
+        |static _Thread_local struct blorp_carrier *blorp_carrier_self;
+        |static BLORP_NOINLINE struct blorp_carrier *blorp_carrier_self_get(void){return blorp_carrier_self;}
+        |static BLORP_NOINLINE void blorp_carrier_self_set(struct blorp_carrier *carrier){blorp_carrier_self=carrier;}
+        |/* Level-9 pure leaf synchronization for multi-carrier idle, poller handoff, and scope-exit quiescence. */
+        |static struct {
+        |    pthread_mutex_t mutex;
+        |    pthread_cond_t wake;
+        |    pthread_cond_t quiesced;
+        |    _Atomic uint64_t epoch;
+        |    atomic_int sleepers;
+        |    atomic_int root_active;
+        |    int active_carriers;
+        |    int polling_carrier;
+        |    int timer_sleeper;
+        |} blorp_carrier_idle;
         |/* The task whose fiber is running on this thread; NULL on a thread's own context. Between the fibers a loop runs, its
         |   scheduler's carrier task. */
         |static _Thread_local struct blorp_task *blorp_task_running;
+        |BLORP_NOINLINE struct blorp_task *blorp_task_running_get(void){return blorp_task_running;}
+        |BLORP_NOINLINE void blorp_task_running_set(struct blorp_task *task){blorp_task_running=task;}
         |static _Noreturn void blorp_scheduler_broken(const char *rule){
         |fprintf(stderr,"error: scheduler invariant broken: %s\n",rule);
         |abort();
@@ -200,6 +280,14 @@ SCHEDULER_RUNTIME: String =
         |else queue->tail->next=turn;
         |queue->tail=turn;
         |}
+        |static struct blorp_turn *blorp_turn_queue_pop(struct blorp_turn_queue *queue){
+        |struct blorp_turn *const turn=queue->head;
+        |if(turn==NULL)return NULL;
+        |queue->head=turn->next;
+        |if(queue->head==NULL)queue->tail=NULL;
+        |turn->next=NULL;
+        |return turn;
+        |}
         |/* Appends `turn`, doubling the array when it is full. A failed growth stops the program, as the pool's failures do. */
         |enum {BLORP_TURN_ARRAY_FIRST=16};
         |static void blorp_turn_array_push(struct blorp_turn_array *array,struct blorp_turn *turn){
@@ -215,13 +303,134 @@ SCHEDULER_RUNTIME: String =
         |}
         |array->items[array->count++]=turn;
         |}
-        |/* Queues a completed task (helper wake or offloaded pool beside) into the inbox from any worker thread; the push is the
-        |   caller's last touch of `task`, and the notify touches only the inbox. */
-        |static void blorp_inbox_push(struct blorp_task *task){
-        |blorp_kernel_lock(&blorp_inbox.lock);
-        |blorp_task_queue_push(&blorp_inbox.queued,task);
-        |blorp_kernel_unlock(&blorp_inbox.lock);
+        |static void blorp_ptr_array_init(struct blorp_ptr_array *array){
+        |array->items=array->inline_items;
+        |array->count=0;
+        |array->capacity=BLORP_PTR_ARRAY_INLINE;
+        |}
+        |static void blorp_ptr_array_push(struct blorp_ptr_array *array,void *item){
+        |if(array->count==array->capacity){
+        |const size_t capacity=array->capacity*2;
+        |void **const next=(capacity<array->capacity||capacity>SIZE_MAX/sizeof *next)?NULL:malloc(capacity*sizeof *next);
+        |if(next==NULL){
+        |fprintf(stderr,"error: cannot grow scheduler worklist: malloc failed: %s\n",strerror(ENOMEM));
+        |abort();
+        |}
+        |memcpy(next,array->items,array->count*sizeof *next);
+        |if(array->items!=array->inline_items)free(array->items);
+        |array->items=next;
+        |array->capacity=capacity;
+        |}
+        |array->items[array->count++]=item;
+        |}
+        |static void blorp_ptr_array_free(struct blorp_ptr_array *array){
+        |if(array->items!=array->inline_items)free(array->items);
+        |}
+        |static void blorp_carrier_idle_wake(int broadcast){
+        |if(atomic_load_explicit(&blorp_carrier_count,memory_order_seq_cst)<=1)return;
+        |atomic_fetch_add_explicit(&blorp_carrier_idle.epoch,1,memory_order_seq_cst);
+        |if(atomic_load_explicit(&blorp_carrier_idle.sleepers,memory_order_seq_cst)==0){
+        |#ifdef BLORP_POLLER_RUNTIME
+        |blorp_poller_notify();
+        |#endif
+        |return;
+        |}
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |if(broadcast)pthread_cond_broadcast(&blorp_carrier_idle.wake);
+        |else pthread_cond_signal(&blorp_carrier_idle.wake);
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |}
+        |#ifdef BLORP_POLLER_RUNTIME
+        |static void blorp_carrier_wake_one_if_sleeping(void){
+        |blorp_carrier_idle_wake(0);
+        |}
+        |static int blorp_carrier_poll_still_idle(uint64_t observed_carrier){
+        |return atomic_load_explicit(&blorp_carrier_idle.epoch,memory_order_seq_cst)==observed_carrier&&
+        |atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_seq_cst)!=0;
+        |}
+        |static void blorp_carrier_leave_polling(void){
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |blorp_carrier_idle.active_carriers++;
+        |blorp_carrier_idle.polling_carrier=0;
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |}
+        |#endif
+        |static void blorp_carriers_wake(void){
         |blorp_idle_notify(&blorp_inbox.idle);
+        |blorp_carrier_idle_wake(0);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |blorp_poller_notify();
+        |#endif
+        |}
+        |static void blorp_carriers_wake_all(void){
+        |blorp_idle_notify(&blorp_inbox.idle);
+        |blorp_carrier_idle_wake(1);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |blorp_poller_notify();
+        |#endif
+        |}
+        |static void blorp_scheduler_push_global(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |blorp_turn_queue_push(&scheduler->ready,turn);
+        |atomic_fetch_add_explicit(&scheduler->ready_count,1,memory_order_acq_rel);
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |}
+        |static size_t blorp_carrier_push_local(struct blorp_carrier *self,struct blorp_turn *turn){
+        |blorp_kernel_lock(&self->queue_lock);
+        |blorp_turn_queue_push(&self->local_ready,turn);
+        |const size_t count=atomic_fetch_add_explicit(&self->local_count,1,memory_order_acq_rel)+1;
+        |blorp_kernel_unlock(&self->queue_lock);
+        |return count;
+        |}
+        |static void blorp_carrier_append_local(struct blorp_carrier *self,struct blorp_turn_queue extra,size_t count){
+        |blorp_kernel_lock(&self->queue_lock);
+        |if(self->local_ready.tail==NULL)self->local_ready=extra;
+        |else{self->local_ready.tail->next=extra.head;self->local_ready.tail=extra.tail;}
+        |atomic_fetch_add_explicit(&self->local_count,count,memory_order_acq_rel);
+        |blorp_kernel_unlock(&self->queue_lock);
+        |}
+        |static void blorp_scheduler_enqueue_turn(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |if(scheduler==&blorp_scheduler&&blorp_carrier_count_get()>1&&blorp_simulation_depth_get()==0){
+        |struct blorp_carrier *const self=blorp_carrier_self_get();
+        |if(self!=NULL&&atomic_load_explicit(&self->local_count,memory_order_relaxed)<BLORP_CARRIER_LOCAL_CAP){
+        |const size_t count=blorp_carrier_push_local(self,turn);
+        |if(blorp_task_running_get()!=NULL||count>1)blorp_carrier_idle_wake(0);
+        |return;
+        |}
+        |blorp_scheduler_push_global(scheduler,turn);
+        |if(atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)!=0)blorp_carrier_idle_wake(0);
+        |return;
+        |}
+        |blorp_scheduler_push_global(scheduler,turn);
+        |}
+        |static void blorp_scheduler_batch_push(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |if(scheduler==&blorp_scheduler&&blorp_carrier_count_get()>1){
+        |blorp_scheduler_push_global(scheduler,turn);
+        |return;
+        |}
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |blorp_turn_array_push(&scheduler->batch,turn);
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |}
+        |static void blorp_admission_job_done(struct blorp_task *task,int from_inbox);
+        |/* Enqueues `task` onto its own scheduler's pending_inbox without notifying carriers yet. */
+        |static void blorp_inbox_enqueue(struct blorp_task *task){
+        |struct blorp_scheduler *const scheduler=task->scope->scheduler;
+        |blorp_kernel_lock(&blorp_inbox.lock);
+        |blorp_task_queue_push(&scheduler->pending_inbox,task);
+        |atomic_fetch_add_explicit(&scheduler->pending_inbox_count,1,memory_order_seq_cst);
+        |blorp_kernel_unlock(&blorp_inbox.lock);
+        |}
+        |/* Pushes `task` onto its own scheduler's pending_inbox and wakes its carrier. */
+        |static void blorp_inbox_push_raw(struct blorp_task *task){
+        |blorp_inbox_enqueue(task);
+        |blorp_carriers_wake();
+        |}
+        |/* Queues a completed task (helper wake or offloaded pool beside) into its scheduler's pending_inbox from any worker
+        |   thread. Transitions console admission BEFORE pushing `task`, while `task` is still parked and guaranteed alive. */
+        |static void blorp_inbox_push(struct blorp_task *task){
+        |blorp_admission_job_done(task,1);
+        |blorp_inbox_push_raw(task);
         |}
         |/* For the blocking and join pools, whose won claim found `fiber` parked; on any thread. The fiber stays parked until the
         |   carrier routes its task, so the task's scope keeps its record alive. */
@@ -237,23 +446,26 @@ SCHEDULER_RUNTIME: String =
         |/* At a native's call site: the running task, whose fiber runs the native as a blocking job, or NULL off a fiber, where
         |   it runs in place, which choice 1 allows only while no fiber is live. */
         |struct blorp_task *blorp_task_current(void){
-        |struct blorp_task *const task=blorp_task_running;
+        |struct blorp_task *const task=blorp_task_running_get();
         |if(task==NULL)blorp_scheduler_require_idle();
         |return task;
         |}
         |/* cancelled()'s C: whether the running task was cancelled, and 0 off a fiber, where no cancel reaches. Without choice
         |   1's check, since a pure task may ask it on any thread. */
         |int blorp_task_cancelled(void){
-        |const struct blorp_task *const task=blorp_task_running;
-        |return task!=NULL&&task->cancelled;
+        |const struct blorp_task *const task=blorp_task_running_get();
+        |return task!=NULL&&atomic_load_explicit(&task->cancelled,memory_order_acquire);
         |}
         |/* splitmix64 (Steele, Lea and Flood, 2014): one 64-bit word of state, and a full period for every seed, 0 included,
         |   which simulate(0, ...) relies on. */
-        |static uint64_t blorp_scheduler_random(struct blorp_scheduler *scheduler){
-        |uint64_t mixed=(scheduler->random+=UINT64_C(0x9E3779B97F4A7C15));
+        |static uint64_t blorp_splitmix64(uint64_t *state){
+        |uint64_t mixed=(*state+=UINT64_C(0x9E3779B97F4A7C15));
         |mixed=(mixed^(mixed>>30))*UINT64_C(0xBF58476D1CE4E5B9);
         |mixed=(mixed^(mixed>>27))*UINT64_C(0x94D049BB133111EB);
         |return mixed^(mixed>>31);
+        |}
+        |static uint64_t blorp_scheduler_random(struct blorp_scheduler *scheduler){
+        |return blorp_splitmix64(&scheduler->random);
         |}
         |/* The real scheduler's PRNG, seeded once per process at its first outermost scope: by getentropy, as
         |   blorp_system_random_seed is, or by the clock when that fails, since a seed only spreads orders and must never
@@ -269,6 +481,7 @@ SCHEDULER_RUNTIME: String =
         |   shuffle. A batch of one draws nothing, so passes that wake one fiber at a time keep their order. A draw's modulo
         |   bias is below the batch's size over 2^64. */
         |static void blorp_batch_queue(struct blorp_scheduler *scheduler){
+        |blorp_kernel_lock(&blorp_ready_lock);
         |struct blorp_turn **const woken=scheduler->batch.items;
         |for(size_t left=scheduler->batch.count;left>1;left--){
         |const size_t chosen=(size_t)(blorp_scheduler_random(scheduler)%left);
@@ -277,7 +490,9 @@ SCHEDULER_RUNTIME: String =
         |woken[left-1]=swapped;
         |}
         |for(size_t index=0;index<scheduler->batch.count;index++)blorp_turn_queue_push(&scheduler->ready,woken[index]);
+        |if(scheduler->batch.count!=0)atomic_fetch_add_explicit(&scheduler->ready_count,scheduler->batch.count,memory_order_acq_rel);
         |scheduler->batch.count=0;
+        |blorp_kernel_unlock(&blorp_ready_lock);
         |}
         |/* ---- timers ---- */
         |/* Its clock's reading, in nanoseconds: the virtual one under simulate, and otherwise the monotonic clock. */
@@ -309,13 +524,18 @@ SCHEDULER_RUNTIME: String =
         |}
         |blorp_timers_place(heap,slot,turn);
         |}
-        |static void blorp_timers_push(struct blorp_turn_array *heap,struct blorp_turn *turn){
+        |static int blorp_timers_push_locked(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |struct blorp_turn_array *const heap=&scheduler->timers;
         |blorp_turn_array_push(heap,turn);
         |blorp_timers_settle(heap,heap->count-1);
+        |atomic_store_explicit(&scheduler->timers_count,heap->count,memory_order_release);
+        |return turn->timer.slot==0;
         |}
         |/* Takes `turn` out of the heap: the last turn fills its slot and settles there. */
-        |static void blorp_timers_remove(struct blorp_turn_array *heap,struct blorp_turn *turn){
+        |static void blorp_timers_remove(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |struct blorp_turn_array *const heap=&scheduler->timers;
         |struct blorp_turn *const last=heap->items[--heap->count];
+        |atomic_store_explicit(&scheduler->timers_count,heap->count,memory_order_release);
         |if(turn->timer.slot==heap->count)return;
         |heap->items[turn->timer.slot]=last;
         |blorp_timers_settle(heap,turn->timer.slot);
@@ -324,83 +544,149 @@ SCHEDULER_RUNTIME: String =
         |static int blorp_timers_hold(const struct blorp_turn_array *heap,const struct blorp_turn *turn){
         |return turn->timer.slot<heap->count&&heap->items[turn->timer.slot]==turn;
         |}
-        |/* Adds each turn whose deadline has come to the pass's batch, earliest first, so equal deadlines fire in one batch. A
-        |   sleeping task's wait ends here: the carrier runs no fiber meanwhile, so it is parked. A race's deadline only becomes
-        |   due, and decides the race at its turn, in the batch's drawn order, so a branch woken in the same pass may win
-        |   (choice 6). */
+        |static int blorp_timers_earliest(struct blorp_scheduler *scheduler,int64_t *due){
+        |blorp_kernel_lock(&blorp_timers_lock);
+        |const int has=scheduler->timers.count!=0;
+        |if(has)*due=scheduler->timers.items[0]->timer.due;
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |return has;
+        |}
+        |/* Adds each turn whose deadline has come to the pass's batch, earliest first, so equal deadlines fire in one batch. */
         |static void blorp_timers_fire(struct blorp_scheduler *scheduler){
+        |struct blorp_ptr_array fired;
+        |blorp_ptr_array_init(&fired);
+        |blorp_kernel_lock(&blorp_timers_lock);
         |struct blorp_turn_array *const heap=&scheduler->timers;
-        |if(heap->count==0)return;
+        |if(heap->count!=0){
         |const int64_t now=blorp_scheduler_now(scheduler);
         |while(heap->count!=0&&heap->items[0]->timer.due<=now){
         |struct blorp_turn *const turn=heap->items[0];
-        |blorp_timers_remove(heap,turn);
+        |blorp_timers_remove(scheduler,turn);
         |if(turn->kind==BLORP_TURN_DEADLINE){
         |((struct blorp_race *)turn)->deadline_place=BLORP_DEADLINE_DUE;
+        |blorp_ptr_array_push(&fired,turn);
         |}else{
         |struct blorp_task *const task=(struct blorp_task *)turn;
-        |if(blorp_wait_end(task->fiber,task->generation,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("a timer's wait was ended by another party");
+        |if(blorp_wait_end(task->fiber,task->generation,0)==BLORP_WAIT_QUEUE)blorp_ptr_array_push(&fired,turn);
         |}
-        |blorp_turn_array_push(&scheduler->batch,turn);
         |}
+        |}
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |for(size_t index=0;index<fired.count;index++)blorp_scheduler_batch_push(scheduler,fired.items[index]);
+        |if(fired.count!=0&&scheduler==&blorp_scheduler&&blorp_carrier_count_get()>1&&
+        |(fired.count>1||atomic_load_explicit(&scheduler->timers_count,memory_order_acquire)!=0
+        |#ifdef BLORP_POLLER_RUNTIME
+        |||blorp_poller_active()
+        |#endif
+        |))blorp_carrier_idle_wake(0);
+        |blorp_ptr_array_free(&fired);
         |}
         |/* ---- scopes and admission ---- */
-        |/* Counts one of `scope`'s children out: a finished task, or a race's spent deadline. The last one's count-down ends its
-        |   parent's join. Nothing else ends a join (change 5), so the claim is lost only when the parent has not armed it yet,
-        |   and its wait will find no children. */
+        |/* Finishes a blorp_tree_lock section after decrementing scope->children or scope->cancel_pins: if the scope is closed
+        |   with neither children nor pins left, wakes its waiting parent (or outermost root) outside blorp_tree_lock. */
+        |static void blorp_scope_finish_tree_unlock(struct blorp_scope *scope){
+        |if(scope->open||scope->children!=0||scope->cancel_pins!=0){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |return;
+        |}
+        |if(scope->parent==NULL){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_carriers_wake_all();
+        |return;
+        |}
+        |if(!scope->parent_waiting){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |return;
+        |}
+        |struct blorp_task *const parent=scope->parent;
+        |struct blorp_fiber *const parent_fiber=parent->fiber;
+        |struct blorp_scheduler *const scheduler=scope->scheduler;
+        |const uint64_t join=scope->join;
+        |scope->parent_waiting=0;
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(blorp_wait_end(parent_fiber,join,0)==BLORP_WAIT_QUEUE){
+        |blorp_scheduler_enqueue_turn(scheduler,&parent->turn);
+        |blorp_carriers_wake();
+        |}
+        |}
         |static void blorp_scope_count_down(struct blorp_scope *scope){
-        |if(--scope->children!=0||scope->parent==NULL)return;
-        |if(blorp_wait_end(scope->parent->fiber,scope->join,0)==BLORP_WAIT_QUEUE)blorp_turn_queue_push(&scope->scheduler->ready,&scope->parent->turn);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |scope->children--;
+        |blorp_scope_finish_tree_unlock(scope);
+        |}
+        |static void blorp_scope_unpin(struct blorp_scope *scope){
+        |struct blorp_scheduler *const scheduler=scope->scheduler;
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |const int is_root=scope->parent==NULL;
+        |scope->cancel_pins--;
+        |size_t left=1;
+        |if(is_root)left=atomic_fetch_sub_explicit(&scheduler->cancel_pins,1,memory_order_acq_rel)-1;
+        |blorp_scope_finish_tree_unlock(scope);
+        |if(!is_root)left=atomic_fetch_sub_explicit(&scheduler->cancel_pins,1,memory_order_acq_rel)-1;
+        |if(left==0)blorp_carriers_wake_all();
         |}
         |/* A fiber's first frame. When the task's work returns, the fiber finishes and its carrier counts it out of its scope. */
         |static void blorp_task_enter(void *argument){
         |struct blorp_task *const task=argument;
         |task->entry(task->argument);
         |}
-        |/* Makes `scope` `task`'s innermost open scope, where a cancel of the task finds it. It opens cancelled in a cancelled
-        |   task, so the tasks it starts start cancelled. */
-        |static void blorp_scope_push(struct blorp_task *task,struct blorp_scope *scope){
+        |/* Makes `scope` `task`'s innermost open scope under blorp_tree_lock. */
+        |static void blorp_scope_push_locked(struct blorp_task *task,struct blorp_scope *scope){
         |scope->outer=task->innermost;
-        |scope->cancelled=task->cancelled;
+        |scope->cancelled=atomic_load_explicit(&task->cancelled,memory_order_acquire);
         |task->innermost=scope;
         |}
-        |/* As `scope`'s wait returns. Blocks nest, so a task's scopes close newest first. */
-        |static void blorp_scope_pop(struct blorp_task *task,const struct blorp_scope *scope){
-        |if(task->innermost!=scope)blorp_scheduler_broken("a task waited on a scope other than its innermost open one");
+        |/* As `scope`'s wait returns under blorp_tree_lock. Blocks nest, so a task's scopes close newest first. */
+        |static void blorp_scope_pop_locked(struct blorp_task *task,const struct blorp_scope *scope){
+        |if(task->innermost!=scope){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_scheduler_broken("a task waited on a scope other than its innermost open one");
+        |}
         |task->innermost=scope->outer;
+        |}
+        |static void blorp_scope_open_inner(struct blorp_scope *scope,struct blorp_race *race){
+        |blorp_inbox_require_ready();
+        |struct blorp_task *const parent=blorp_task_running_get();
+        |if(parent==NULL){
+        |blorp_scheduler_require_idle();
+        |blorp_scheduler_seed();
+        |atomic_store_explicit(&blorp_scheduler.running_carriers,1,memory_order_release);
+        |*scope=(struct blorp_scope){.scheduler=&blorp_scheduler,.race=race,.open=1};
+        |return;
+        |}
+        |*scope=(struct blorp_scope){.parent=parent,.scheduler=parent->scope->scheduler,.race=race,.open=1};
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |blorp_scope_push_locked(parent,scope);
+        |if(race!=NULL&&scope->cancelled)atomic_store_explicit(&race->winner,BLORP_RACE_TIMEOUT,memory_order_release);
+        |blorp_kernel_unlock(&blorp_tree_lock);
         |}
         |/* Opens a block's scope, on its opener's scheduler. Off a fiber it is an outermost scope of the real scheduler, whose
         |   wait makes the calling thread the carrier. */
         |void blorp_scope_open(struct blorp_scope *scope){
-        |blorp_inbox_require_ready();
-        |struct blorp_task *const parent=blorp_task_running;
-        |if(parent==NULL){
-        |blorp_scheduler_require_idle();
-        |blorp_scheduler_seed();
-        |*scope=(struct blorp_scope){.scheduler=&blorp_scheduler};
-        |return;
+        |blorp_scope_open_inner(scope,NULL);
         |}
-        |*scope=(struct blorp_scope){.parent=parent,.scheduler=parent->scope->scheduler};
-        |blorp_scope_push(parent,scope);
-        |}
-        |/* On the scope's opener: makes `task`, whose fiber runs blorp_task_enter(task), a start of `scope`, which runs once the
-        |   opener waits or parks. In a cancelled scope the task starts cancelled, and still runs: a cancel is a question it
-        |   asks. */
+        |/* On the scope's opener: makes `task`, whose fiber runs blorp_task_enter(task), a start of `scope`. Links `task` and
+        |   increments `children` and `live` BEFORE enqueueing so another carrier can finish it immediately. */
         |static void blorp_scope_add(struct blorp_scope *scope,struct blorp_task *task,struct blorp_fiber *fiber,void (*entry)(void *argument),void *argument){
+        |if(scope->scheduler->clock==BLORP_CLOCK_MONOTONIC)blorp_fiber_allow_migration(fiber);
         |#ifdef BLORP_MOCK_RUNTIME
         |const struct blorp_mock_frame *const inherited_mocks=blorp_mock_head();
         |#endif
         |*task=(struct blorp_task){.turn={.kind=BLORP_TURN_TASK},.fiber=fiber,.scope=scope,.entry=entry,
-        |.argument=argument,.sibling=scope->last,
+        |.argument=argument
         |#ifdef BLORP_MOCK_RUNTIME
-        |.mocks=inherited_mocks,
+        |,.mocks=inherited_mocks
         |#endif
-        |.cancelled=scope->cancelled};
+        |};
+        |atomic_fetch_add_explicit(&scope->scheduler->live,1,memory_order_acq_rel);
+        |atomic_fetch_add_explicit(&blorp_fibers_live,1,memory_order_relaxed);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |task->sibling=scope->last;
+        |atomic_init(&task->cancelled,scope->cancelled);
         |scope->last=task;
         |scope->children++;
-        |scope->scheduler->live++;
-        |atomic_fetch_add_explicit(&blorp_fibers_live,1,memory_order_relaxed);
-        |blorp_turn_queue_push(&scope->scheduler->ready,&task->turn);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_scheduler_enqueue_turn(scope->scheduler,&task->turn);
         |}
         |/* On the scope's opener: starts entry(argument) as a fiber of `scope`. */
         |void blorp_scope_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument){
@@ -415,23 +701,29 @@ SCHEDULER_RUNTIME: String =
         |blorp_scope_add(scope,task,fiber,entry,argument);
         |return 1;
         |}
-        |/* On the carrier, after the fiber's last switch. The records of the scopes the task opened died with its frame, so one
-        |   it did not wait for would leave its children running on them. Its stack goes back to the cache before the task is
-        |   counted out, which only its carrier does, on its own context, so a scope that counts no children has none still
-        |   running (Spike K's design change 1). One carrier would hide a count-down moved onto the child's stack, since it
-        |   finishes a fiber before it runs anything else, so the rule is checked: with several carriers, the parent could
-        |   resume during the child's last switch. */
+        |/* On the carrier, after the fiber's last switch. Clears task->fiber under blorp_task_lock before destroying the stack,
+        |   then marks task->finished and counts down scope->children in the same blorp_tree_lock section. */
         |static void blorp_task_finish(struct blorp_task *task){
-        |struct blorp_scheduler *const scheduler=task->scope->scheduler;
-        |if(task->innermost!=NULL)blorp_scheduler_broken("a task finished without waiting for a scope it opened");
-        |if(blorp_admission.holder==task)blorp_scheduler_broken("a task finished while holding console admission");
-        |blorp_fiber_destroy(task->fiber);
+        |struct blorp_scope *const scope=task->scope;
+        |struct blorp_scheduler *const scheduler=scope->scheduler;
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |const int leaked_scope=task->innermost!=NULL;
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(leaked_scope)blorp_scheduler_broken("a task finished without waiting for a scope it opened");
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)==task)blorp_scheduler_broken("a task finished while holding console admission");
+        |blorp_task_lock(task);
+        |struct blorp_fiber *const fiber=task->fiber;
         |task->fiber=NULL;
+        |blorp_task_unlock(task);
+        |blorp_fiber_destroy(fiber);
         |/* Its carrier is the thread's own context, or the fiber of the task that called simulate. */
-        |if(blorp_task_running!=scheduler->carrier)blorp_scheduler_broken("a task was counted out of its scope before its fiber's last switch");
-        |scheduler->live--;
+        |if(blorp_task_running_get()!=scheduler->carrier)blorp_scheduler_broken("a task was counted out of its scope before its fiber's last switch");
+        |atomic_fetch_sub_explicit(&scheduler->live,1,memory_order_acq_rel);
         |atomic_fetch_sub_explicit(&blorp_fibers_live,1,memory_order_relaxed);
-        |blorp_scope_count_down(task->scope);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |task->finished=1;
+        |scope->children--;
+        |blorp_scope_finish_tree_unlock(scope);
         |}
         |/* Takes `user` out of the queue of users waiting for admission: from after `before`, or from its head when that is NULL. */
         |static void blorp_admission_unlink(struct blorp_task *before,struct blorp_task *user){
@@ -439,154 +731,247 @@ SCHEDULER_RUNTIME: String =
         |else before->next=user->next;
         |if(blorp_admission.waiting.tail==user)blorp_admission.waiting.tail=before;
         |}
-        |/* On a carrier, when the holder's job wait has ended, or when `running` resumes after a nested simulate: admission
-        |   passes to the first waiting user of `running`, the scheduler whose loop runs now, ending its admission wait, so its
-        |   job starts without waiting for the holder to resume. A user whose scheduler is suspended keeps its place until its
-        |   scheduler resumes and offers admission again (FIBERS_PLAN.md, "Console admission"). A waiting user parked in the
-        |   fiber run that queued it, and only this and a cancel end an admission wait, the cancel taking it out of the queue
-        |   first, so this one ends it and queues it. */
-        |static void blorp_admission_pass(struct blorp_scheduler *running){
+        |/* Under blorp_admission.lock: passes admission to the first waiter whose scheduler has running_carriers > 0, ends its
+        |   wait, and returns it so the caller wakes it outside locks. Aborts on BLORP_WAIT_LOST (preserving admission_lost). */
+        |static struct blorp_task *blorp_admission_pass_locked(enum blorp_wait_claim *claim_out){
+        |*claim_out=BLORP_WAIT_LOST;
         |struct blorp_task *before=NULL;
         |struct blorp_task *next=blorp_admission.waiting.head;
-        |while(next!=NULL&&next->scope->scheduler!=running){
+        |while(next!=NULL&&atomic_load_explicit(&next->scope->scheduler->running_carriers,memory_order_acquire)==0){
         |before=next;
         |next=next->next;
         |}
-        |blorp_admission.holder=next;
-        |if(next==NULL)return;
-        |blorp_admission_unlink(before,next);
-        |if(blorp_wait_end(next->fiber,next->generation,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("an admission wait was ended by another party");
-        |blorp_turn_queue_push(&running->ready,&next->turn);
+        |atomic_store_explicit(&blorp_admission.holder,next,memory_order_release);
+        |if(next==NULL){
+        |blorp_admission.state=BLORP_ADMISSION_NONE;
+        |return NULL;
         |}
-        |/* Handles a helper-completed console holder: passes admission on for plain jobs, or transitions read_input to
-        |   BLORP_TASK_WAIT_INPUT_FINISH so admission stays held until its discard check runs on resume. Unlike an unstarted
-        |   admitted user, a finished read_input holds uncommitted stdin bytes on its fiber stack, so it never defers to a
-        |   nested scheduler. */
-        |static void blorp_admission_job_done(struct blorp_task *task,struct blorp_scheduler *running){
-        |if(task!=blorp_admission.holder)return;
-        |if(task->wait==BLORP_TASK_WAIT_JOB){
-        |blorp_admission_pass(running);
-        |}else if(task->wait==BLORP_TASK_WAIT_INPUT_JOB){
+        |blorp_admission.state=BLORP_ADMISSION_ADMITTED;
+        |blorp_admission_unlink(before,next);
+        |const enum blorp_wait_claim claim=blorp_wait_end(next->fiber,next->generation,0);
+        |if(claim==BLORP_WAIT_LOST){
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_scheduler_broken("an admission wait was ended by another party");
+        |}
+        |if(claim==BLORP_WAIT_QUEUE)atomic_fetch_add_explicit(&blorp_admission.wakes_in_flight,1,memory_order_acq_rel);
+        |*claim_out=claim;
+        |return next;
+        |}
+        |static void blorp_admission_wake(struct blorp_task *woken,enum blorp_wait_claim claim,int from_inbox){
+        |if(woken==NULL||claim!=BLORP_WAIT_QUEUE)return;
+        |if(from_inbox)blorp_inbox_enqueue(woken);
+        |else blorp_scheduler_enqueue_turn(woken->scope->scheduler,&woken->turn);
+        |atomic_fetch_sub_explicit(&blorp_admission.wakes_in_flight,1,memory_order_acq_rel);
+        |blorp_carriers_wake();
+        |}
+        |/* Releases console admission if `task` currently holds it, passing it to the next runnable waiter outside locks. */
+        |static void blorp_admission_release_holder(struct blorp_task *task){
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)!=task)return;
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)==task)woken=blorp_admission_pass_locked(&claim);
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_admission_wake(woken,claim,0);
+        |}
+        |/* Handles a completed console holder: passes admission on for plain jobs, or transitions read_input to
+        |   BLORP_TASK_WAIT_INPUT_FINISH so admission stays held until its discard check runs on resume. */
+        |static void blorp_admission_job_done(struct blorp_task *task,int from_inbox){
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)!=task)return;
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_task_lock(task);
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)==task){
+        |if(blorp_admission.state==BLORP_ADMISSION_JOB){
+        |woken=blorp_admission_pass_locked(&claim);
+        |}else if(blorp_admission.state==BLORP_ADMISSION_INPUT_JOB){
+        |blorp_admission.state=BLORP_ADMISSION_INPUT_FINISH;
         |task->wait=BLORP_TASK_WAIT_INPUT_FINISH;
         |}
         |}
-        |/* Whether a console user of `scheduler` waits for admission, read from the queue, which alone records it. */
-        |static int blorp_admission_awaited(const struct blorp_scheduler *scheduler){
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(task);
+        |blorp_admission_wake(woken,claim,from_inbox);
+        |}
+        |/* Whether a console user of `scheduler` waits for admission; caller holds blorp_admission.lock. */
+        |static int blorp_admission_awaited_locked(const struct blorp_scheduler *scheduler){
         |for(const struct blorp_task *task=blorp_admission.waiting.head;task!=NULL;task=task->next)if(task->scope->scheduler==scheduler)return 1;
         |return 0;
         |}
-        |/* Whether a wake of one of its tasks is on its way from outside its loop: a job of its own in flight, or a console user
-        |   of its own waiting for admission while the holder's job is in flight, whose end passes it on. An unstarted admitted
-        |   holder is ready on this scheduler or gave way to it (blorp_root_wait); a holder in BLORP_TASK_WAIT_INPUT_FINISH is
-        |   ready on its own scheduler and never gives way, so a nested scheduler attempting console I/O sees holder_in_flight==0. */
+        |/* Whether a wake of one of its tasks is on its way from outside its loop: a job or poller wait of its own in flight,
+        |   or a console user of its own waiting for admission while the holder's job is in flight or running on another carrier. */
         |static int blorp_scheduler_in_flight(const struct blorp_scheduler *scheduler){
-        |const struct blorp_task *const holder=blorp_admission.holder;
-        |const int holder_in_flight=holder!=NULL&&(holder->wait==BLORP_TASK_WAIT_JOB||holder->wait==BLORP_TASK_WAIT_INPUT_JOB);
-        |return scheduler->jobs!=0||(holder_in_flight&&blorp_admission_awaited(scheduler));
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(atomic_load_explicit(&scheduler->poller_waits,memory_order_acquire)!=0)return 1;
+        |#endif
+        |if(atomic_load_explicit(&scheduler->jobs,memory_order_acquire)!=0)return 1;
+        |if(atomic_load_explicit(&scheduler->cancel_pins,memory_order_acquire)!=0)return 1;
+        |int in_flight=0;
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.wakes_in_flight,memory_order_acquire)!=0){
+        |in_flight=1;
+        |}else{
+        |struct blorp_task *const holder=atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed);
+        |const int holder_active=holder!=NULL&&(blorp_admission.state==BLORP_ADMISSION_JOB||
+        |blorp_admission.state==BLORP_ADMISSION_INPUT_JOB||
+        |(holder->scope->scheduler!=scheduler&&atomic_load_explicit(&holder->scope->scheduler->running_carriers,memory_order_acquire)>0));
+        |if(holder_active&&blorp_admission_awaited_locked(scheduler))in_flight=1;
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |return in_flight;
         |}
         |/* ---- cancellation ---- */
-        |/* Ends `task`'s wait with `outcome` for a cancel, if nothing ended it first: a timer that fired, or admission passed on.
-        |   A waiter parks as soon as it arms, so one that a cancel reaches is parked. Returns whether the cancel ended it. */
-        |static int blorp_task_cancel_claim(struct blorp_task *task,int64_t outcome){
-        |const enum blorp_wait_claim claim=blorp_wait_end(task->fiber,task->generation,outcome);
-        |if(claim==BLORP_WAIT_WOKEN)blorp_scheduler_broken("a cancelled task's wait was armed and not parked");
-        |return claim==BLORP_WAIT_QUEUE;
-        |}
-        |/* Ends the wait of `task`, which a cancel reached, where a cancel ends it, and queues it in the batch, as a wake. A
-        |   sleep's timer leaves the heap, so the sleep returns early. A console read's or launch's wait for admission leaves
-        |   the queue, so its job never runs: it never held admission, so nothing passes on. A wait for a place ends, and its
-        |   waiter leaves its queue itself. For a job wait, blorp_blocking_cancel
-        |   withdraws a queued or handed cancellable or file-read job (ending its wait here and passing admission on if it held it)
-        |   or signals a running one so its helper ends the wait; bounded, unbounded and pool waits run to their end. A join is
-        |   never claimed (Spike K's design change 5): the walk cancels the task's scopes, and the join ends when they finish. */
-        |static void blorp_task_cancel_wait(struct blorp_task *task){
+        |/* Cancels a task's active wait under blorp_task_lock(task) (level 7), taking at most one level-8 leaf lock, and
+        |   enqueues any woken task or admission successor outside all locks. */
+        |static void blorp_task_cancel_locked(struct blorp_task *task){
         |struct blorp_scheduler *const scheduler=task->scope->scheduler;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |struct blorp_task *woken_admission=NULL;
+        |enum blorp_wait_claim admission_claim=BLORP_WAIT_LOST;
+        |blorp_task_lock(task);
+        |if(task->fiber!=NULL){
         |switch(task->wait){
         |case BLORP_TASK_WAIT_TIMER:
-        |if(!blorp_task_cancel_claim(task,0))return;
-        |blorp_timers_remove(&scheduler->timers,&task->turn);
+        |blorp_kernel_lock(&blorp_timers_lock);
+        |if(blorp_timers_hold(&scheduler->timers,&task->turn)){
+        |claim=blorp_wait_end(task->fiber,task->generation,0);
+        |if(claim!=BLORP_WAIT_LOST)blorp_timers_remove(scheduler,&task->turn);
+        |}
+        |blorp_kernel_unlock(&blorp_timers_lock);
         |break;
         |case BLORP_TASK_WAIT_READ_ADMISSION:
         |case BLORP_TASK_WAIT_LAUNCH_ADMISSION:{
-        |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))return;
+        |blorp_kernel_lock(&blorp_admission.lock);
         |struct blorp_task *before=NULL;
         |struct blorp_task *user=blorp_admission.waiting.head;
         |for(;user!=NULL&&user!=task;user=user->next)before=user;
-        |if(user==NULL)blorp_scheduler_broken("a cancelled console user was not waiting for admission");
-        |blorp_admission_unlink(before,task);
+        |if(user!=NULL){
+        |claim=blorp_wait_end(task->fiber,task->generation,BLORP_BLOCKING_CANCELLED);
+        |if(claim!=BLORP_WAIT_LOST)blorp_admission_unlink(before,task);
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
         |break;
         |}
         |case BLORP_TASK_WAIT_JOB:
         |case BLORP_TASK_WAIT_INPUT_JOB:
-        |if(blorp_blocking_cancel(task->job)!=BLORP_CANCEL_WITHDRAWN)return;
-        |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))blorp_scheduler_broken("a withdrawn job's wait was ended by another party");
-        |if(task==blorp_admission.holder)blorp_admission_pass(scheduler);
+        |if(task->job!=NULL&&blorp_blocking_cancel(task->job)==BLORP_CANCEL_WITHDRAWN){
+        |claim=blorp_wait_end(task->fiber,task->generation,BLORP_BLOCKING_CANCELLED);
+        |if(claim==BLORP_WAIT_LOST){
+        |blorp_task_unlock(task);
+        |blorp_scheduler_broken("a withdrawn job's wait was ended by another party");
+        |}
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)==task){
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)==task){
+        |woken_admission=blorp_admission_pass_locked(&admission_claim);
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |}
+        |}
         |break;
         |case BLORP_TASK_WAIT_PLACE:
-        |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))return;
+        |claim=blorp_wait_end(task->fiber,task->generation,BLORP_BLOCKING_CANCELLED);
         |break;
+        |#ifdef BLORP_POLLER_RUNTIME
+        |case BLORP_TASK_WAIT_POLLER:
+        |claim=blorp_poller_cancel(task);
+        |break;
+        |#endif
         |case BLORP_TASK_WAIT_POOL:
         |case BLORP_TASK_WAIT_INPUT_FINISH:
         |case BLORP_TASK_WAIT_JOIN:
         |case BLORP_TASK_NOT_WAITING:
-        |return;
+        |break;
         |}
-        |blorp_turn_array_push(&scheduler->batch,&task->turn);
         |}
-        |/* A cancel's, as it reaches a race's scope: a race not yet decided gives Timeout, "the deadline came first, or the
-        |   block was cancelled", and a decided one keeps its winner. Its deadline leaves the heap; one already due keeps its
-        |   turn, which finds the race decided. */
-        |static void blorp_race_cancel(struct blorp_race *race){
-        |if(race->winner==BLORP_RACE_UNDECIDED)race->winner=BLORP_RACE_TIMEOUT;
-        |if(race->deadline_place!=BLORP_DEADLINE_ARMED)return;
-        |blorp_timers_remove(&race->scope.scheduler->timers,&race->deadline);
+        |blorp_task_unlock(task);
+        |blorp_admission_wake(woken_admission,admission_claim,0);
+        |if(claim==BLORP_WAIT_QUEUE){
+        |blorp_scheduler_batch_push(scheduler,&task->turn);
+        |blorp_carriers_wake();
+        |}
+        |}
+        |/* Disarms a race's deadline if still armed under blorp_timers_lock, then counts it out of its scope. */
+        |static void blorp_race_disarm_deadline(struct blorp_race *race){
+        |int removed=0;
+        |blorp_kernel_lock(&blorp_timers_lock);
+        |if(race->deadline_place==BLORP_DEADLINE_ARMED){
+        |blorp_timers_remove(race->scope.scheduler,&race->deadline);
         |race->deadline_place=BLORP_DEADLINE_SPENT;
-        |blorp_scope_count_down(&race->scope);
+        |removed=1;
         |}
-        |/* On the scope's carrier: cancels `scope` and every scope under it. It sets each scope's flag and each unfinished
-        |   task's but a claiming branch's, ends each task's wait where a cancel ends one, and decides each race not yet
-        |   decided as Timeout. A scope already cancelled is passed by, so each is visited once. The walk never recurses:
-        |   nesting is bounded only by memory, and it may run on a fiber's small stack. It loops over a worklist of the scopes
-        |   it has cancelled and not yet visited, threaded through their `pending` links. A scope reached is one its
-        |   scheduler's tasks opened: a task that called simulate runs the nested loop and is never cancelled meanwhile, as its
-        |   scheduler is suspended. */
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |if(removed)blorp_scope_count_down(&race->scope);
+        |}
+        |/* Cancels `scope` and every open scope under it on the same scheduler. Pins every visited scope under blorp_tree_lock
+        |   so no scope can return from wait and no finished task can be freed while waits and deadlines are cancelled outside
+        |   blorp_tree_lock. */
         |static void blorp_scope_cancel(struct blorp_scope *scope){
-        |if(scope->cancelled)return;
+        |struct blorp_task *const self=blorp_task_running_get();
+        |struct blorp_scheduler *const scheduler=scope->scheduler;
+        |struct blorp_ptr_array walk,pinned,races,tasks;
+        |blorp_ptr_array_init(&walk);
+        |blorp_ptr_array_init(&pinned);
+        |blorp_ptr_array_init(&races);
+        |blorp_ptr_array_init(&tasks);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |if(!scope->cancelled&&(scope->open||scope->children!=0||scope->cancel_pins!=0)){
         |scope->cancelled=1;
-        |scope->pending=NULL;
-        |for(struct blorp_scope *visited=scope;visited!=NULL;){
-        |struct blorp_scope *pending=visited->pending;
-        |if(visited->scheduler!=scope->scheduler)blorp_scheduler_broken("a cancel reached a scope of another scheduler");
-        |if(visited->race!=NULL)blorp_race_cancel(visited->race);
+        |scope->cancel_pins++;
+        |atomic_fetch_add_explicit(&scheduler->cancel_pins,1,memory_order_acq_rel);
+        |blorp_ptr_array_push(&pinned,scope);
+        |blorp_ptr_array_push(&walk,scope);
+        |}
+        |while(walk.count!=0){
+        |struct blorp_scope *const visited=walk.items[--walk.count];
+        |if(visited->scheduler!=scheduler){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_scheduler_broken("a cancel reached a scope of another scheduler");
+        |}
+        |if(visited->race!=NULL){
+        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
+        |(void)atomic_compare_exchange_strong_explicit(&visited->race->winner,&expected,BLORP_RACE_TIMEOUT,memory_order_acq_rel,memory_order_acquire);
+        |blorp_ptr_array_push(&races,visited->race);
+        |}
         |for(struct blorp_task *task=visited->last;task!=NULL;task=task->sibling){
-        |if(task->fiber==NULL)continue; /* finished, with every scope it opened waited on */
-        |/* The running task is the branch whose claim decided its race, once its work returned: it waits on nothing, and it
-        |   is not cancelled. */
-        |if(task!=blorp_task_running){
-        |task->cancelled=1;
-        |blorp_task_cancel_wait(task);
+        |if(task->finished)continue;
+        |if(task!=self){
+        |atomic_store_explicit(&task->cancelled,1,memory_order_release);
+        |blorp_ptr_array_push(&tasks,task);
         |}
         |for(struct blorp_scope *open=task->innermost;open!=NULL;open=open->outer){
-        |if(open->cancelled)continue;
+        |if(open->cancelled||(!open->open&&open->children==0&&open->cancel_pins==0))continue;
         |open->cancelled=1;
-        |open->pending=pending;
-        |pending=open;
+        |open->cancel_pins++;
+        |atomic_fetch_add_explicit(&scheduler->cancel_pins,1,memory_order_acq_rel);
+        |blorp_ptr_array_push(&pinned,open);
+        |blorp_ptr_array_push(&walk,open);
         |}
         |}
-        |visited=pending;
         |}
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_ptr_array_free(&walk);
+        |for(size_t index=0;index<races.count;index++)blorp_race_disarm_deadline(races.items[index]);
+        |for(size_t index=0;index<tasks.count;index++)blorp_task_cancel_locked(tasks.items[index]);
+        |for(size_t index=0;index<pinned.count;index++)blorp_scope_unpin(pinned.items[index]);
+        |blorp_ptr_array_free(&races);
+        |blorp_ptr_array_free(&tasks);
+        |blorp_ptr_array_free(&pinned);
         |}
         |/* ---- deciding races ---- */
         |/* Decides `race` for `winner` unless it is decided, and cancels its branches. Returns whether this decided it. */
         |static int blorp_race_decide(struct blorp_race *race,ptrdiff_t winner){
-        |if(race->winner!=BLORP_RACE_UNDECIDED)return 0;
-        |race->winner=winner;
+        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
+        |if(!atomic_compare_exchange_strong_explicit(&race->winner,&expected,winner,memory_order_acq_rel,memory_order_acquire))return 0;
         |blorp_scope_cancel(&race->scope);
         |return 1;
         |}
         |/* A race's deadline's turn, in its pass's drawn order: it decides the race as Timeout unless a branch has. */
         |static void blorp_deadline_take(struct blorp_race *race){
+        |blorp_kernel_lock(&blorp_timers_lock);
         |race->deadline_place=BLORP_DEADLINE_SPENT;
+        |blorp_kernel_unlock(&blorp_timers_lock);
         |(void)blorp_race_decide(race,BLORP_RACE_TIMEOUT);
         |blorp_scope_count_down(&race->scope);
         |}
@@ -595,17 +980,11 @@ SCHEDULER_RUNTIME: String =
         |static struct blorp_fiber_context *blorp_scheduler_context(const struct blorp_scheduler *scheduler){
         |return scheduler->carrier==NULL?blorp_fiber_thread_context():&scheduler->carrier->fiber->context;
         |}
-        |/* Runs each turn of a pass's batch, from `turn` on: a task until it parks, yields or finishes, a race's deadline, or a
-        |   mixed block's pool turn. A turn in the batch is not parked, so no party queues it elsewhere, and its link is read
-        |   before it runs. */
-        |static void blorp_carrier_pass(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
-        |struct blorp_fiber_context *const context=blorp_scheduler_context(scheduler);
-        |while(turn!=NULL){
-        |struct blorp_turn *const next=turn->next;
+        |/* Runs one turn on `context`: a race deadline, a mixed block's pool turn, or a task fiber. */
+        |static void blorp_carrier_run_one(struct blorp_scheduler *scheduler,struct blorp_fiber_context *context,struct blorp_turn *turn){
         |if(turn->kind==BLORP_TURN_DEADLINE){
         |blorp_deadline_take((struct blorp_race *)turn);
-        |turn=next;
-        |continue;
+        |return;
         |}
         |struct blorp_task *const task=(struct blorp_task *)turn;
         |if(task->scope->scheduler!=scheduler)blorp_scheduler_broken("a task ran under a scheduler other than its own");
@@ -613,83 +992,477 @@ SCHEDULER_RUNTIME: String =
         |/* Non-NULL entry runs beside inline (1 thread or simulate), clearing blorp_task_running so pure work runs off any fiber;
         |   NULL marks an offloaded pool completion routed back through the inbox, accounting for its pending job. */
         |if(task->entry!=NULL){
-        |blorp_task_running=NULL;
+        |blorp_task_running_set(NULL);
         |task->entry(task->argument);
-        |blorp_task_running=scheduler->carrier;
+        |blorp_task_running_set(scheduler->carrier);
         |}else{
-        |scheduler->jobs--;
+        |atomic_fetch_sub_explicit(&scheduler->jobs,1,memory_order_acq_rel);
         |}
         |blorp_scope_count_down(task->scope);
-        |turn=next;
-        |continue;
+        |return;
         |}
-        |blorp_task_running=task;
+        |blorp_task_running_set(task);
         |const enum blorp_fiber_stop stop=blorp_fiber_run(context,task->fiber);
-        |blorp_task_running=scheduler->carrier;
+        |blorp_task_running_set(scheduler->carrier);
         |/* A console user's park that found its job's wait already ended yields, and its admission transitions here. */
-        |if(stop==BLORP_FIBER_STOP_YIELDED)blorp_admission_job_done(task,scheduler);
-        |if(stop==BLORP_FIBER_STOP_YIELDED)blorp_turn_queue_push(&scheduler->ready,turn);
-        |else if(stop==BLORP_FIBER_STOP_FINISHED)blorp_task_finish(task);
+        |if(stop==BLORP_FIBER_STOP_YIELDED){
+        |blorp_admission_job_done(task,0);
+        |if(scheduler==&blorp_scheduler&&blorp_carrier_count_get()>1&&atomic_load_explicit(&scheduler->timers_count,memory_order_acquire)!=0){
+        |blorp_timers_fire(scheduler);
+        |}
+        |blorp_scheduler_enqueue_turn(scheduler,turn);
+        |}else if(stop==BLORP_FIBER_STOP_FINISHED){
+        |blorp_task_finish(task);
+        |}
+        |}
+        |static void blorp_carrier_pass(struct blorp_scheduler *scheduler,struct blorp_turn *turn){
+        |struct blorp_fiber_context *const context=blorp_scheduler_context(scheduler);
+        |while(turn!=NULL){
+        |struct blorp_turn *const next=turn->next;
+        |blorp_carrier_run_one(scheduler,context,turn);
         |turn=next;
         |}
         |}
-        |/* Moves the inbox's wakes to their own schedulers' batches: a scheduler suspended under this loop runs its own once it
-        |   resumes. A routed holder's job has ended, so plain admission passes on before the holder resumes, while a read_input
-        |   holder enters BLORP_TASK_WAIT_INPUT_FINISH until its discard check finishes on resume. */
+        |/* Drains ONLY `running`'s own pending_inbox into `running`'s batch (or global ready in multi-carrier). */
         |static void blorp_inbox_route(struct blorp_scheduler *running){
         |blorp_kernel_lock(&blorp_inbox.lock);
-        |const struct blorp_task_queue routed=blorp_inbox.queued;
-        |blorp_inbox.queued=(struct blorp_task_queue){NULL,NULL};
+        |const struct blorp_task_queue routed=running->pending_inbox;
+        |running->pending_inbox=(struct blorp_task_queue){NULL,NULL};
+        |atomic_store_explicit(&running->pending_inbox_count,0,memory_order_release);
         |blorp_kernel_unlock(&blorp_inbox.lock);
+        |size_t count=0;
         |for(struct blorp_task *task=routed.head;task!=NULL;){
         |struct blorp_task *const next=task->next;
-        |blorp_admission_job_done(task,running);
-        |blorp_turn_array_push(&task->scope->scheduler->batch,&task->turn);
+        |task->next=NULL;
+        |blorp_scheduler_batch_push(running,&task->turn);
+        |count++;
         |task=next;
         |}
+        |if(count>1&&running==&blorp_scheduler&&blorp_carrier_count_get()>1)blorp_carrier_idle_wake(0);
         |}
-        |/* The carrier (choice 1): the context that waits on an outermost scope, or on a simulated scheduler's root, runs every
-        |   fiber of its scheduler until the scope's children have finished. That is the waiting thread's own context, or the
-        |   fiber of the task that called simulate, whose own scheduler is suspended meanwhile (S4, design A). Each pass routes
-        |   the inbox, fires the expired timers, queues that batch, then runs the turns ready when it began. With none ready, a
-        |   virtual clock jumps to its earliest deadline once nothing of its own is in flight, so a sleep takes no real time
-        |   and a job takes no virtual time; otherwise the carrier idles until a helper queues a task or, on the monotonic
-        |   clock, the earliest deadline comes. With nothing in flight and no timer armed, every fiber waits and nothing can
-        |   wake one. */
+        |static int blorp_scope_still_active(const struct blorp_scope *scope){
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |const int active=scope->children!=0||scope->cancel_pins!=0;
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |return active;
+        |}
+        |static struct blorp_turn *blorp_scheduler_take_ready(struct blorp_scheduler *scheduler){
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |struct blorp_turn *const head=scheduler->ready.head;
+        |scheduler->ready=(struct blorp_turn_queue){NULL,NULL};
+        |atomic_store_explicit(&scheduler->ready_count,0,memory_order_release);
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |return head;
+        |}
+        |static int blorp_scheduler_has_queued_work(const struct blorp_scheduler *scheduler){
+        |if(atomic_load_explicit(&scheduler->pending_inbox_count,memory_order_acquire)!=0)return 1;
+        |if(atomic_load_explicit(&scheduler->ready_count,memory_order_acquire)!=0)return 1;
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |const int has_batch=scheduler->batch.count!=0;
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |return has_batch;
+        |}
+        |/* ---- multi-carrier pool and work stealing ---- */
+        |static int blorp_carriers_has_any_work_atomic(void){
+        |if(atomic_load_explicit(&blorp_scheduler.ready_count,memory_order_acquire)!=0)return 1;
+        |if(atomic_load_explicit(&blorp_scheduler.pending_inbox_count,memory_order_seq_cst)!=0)return 1;
+        |const int count=blorp_carrier_count_get();
+        |if(count<=1)return 0;
+        |for(int index=0;index<count;index++){
+        |if(atomic_load_explicit(&blorp_carriers[index].local_count,memory_order_acquire)!=0)return 1;
+        |}
+        |return 0;
+        |}
+        |static struct blorp_turn *blorp_carrier_pop_global(struct blorp_carrier *self){
+        |if(atomic_load_explicit(&blorp_scheduler.ready_count,memory_order_acquire)==0)return NULL;
+        |struct blorp_turn *first=NULL;
+        |struct blorp_turn_queue extra={NULL,NULL};
+        |size_t extra_count=0;
+        |int more=0;
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |first=blorp_turn_queue_pop(&blorp_scheduler.ready);
+        |if(first!=NULL){
+        |const size_t avail=atomic_load_explicit(&blorp_scheduler.ready_count,memory_order_relaxed)-1;
+        |size_t want=avail/(size_t)blorp_carrier_count_get();
+        |if(want>16)want=16;
+        |const size_t local_now=atomic_load_explicit(&self->local_count,memory_order_relaxed);
+        |const size_t room=local_now<BLORP_CARRIER_LOCAL_CAP?BLORP_CARRIER_LOCAL_CAP-local_now:0;
+        |if(want>room)want=room;
+        |while(extra_count<want){
+        |struct blorp_turn *const item=blorp_turn_queue_pop(&blorp_scheduler.ready);
+        |if(item==NULL)break;
+        |blorp_turn_queue_push(&extra,item);
+        |extra_count++;
+        |}
+        |atomic_fetch_sub_explicit(&blorp_scheduler.ready_count,1+extra_count,memory_order_acq_rel);
+        |more=blorp_scheduler.ready.head!=NULL;
+        |}
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |if(extra_count!=0)blorp_carrier_append_local(self,extra,extra_count);
+        |if(more)blorp_carrier_idle_wake(0);
+        |return first;
+        |}
+        |static struct blorp_turn *blorp_carrier_steal(struct blorp_carrier *self){
+        |const int count=blorp_carrier_count_get();
+        |const int start=(int)(blorp_splitmix64(&self->random)%(uint64_t)count);
+        |for(int offset=0;offset<count;offset++){
+        |struct blorp_carrier *const victim=&blorp_carriers[(start+offset)%count];
+        |if(victim==self)continue;
+        |if(atomic_load_explicit(&victim->local_count,memory_order_acquire)==0)continue;
+        |struct blorp_turn *first=NULL;
+        |struct blorp_turn_queue extra={NULL,NULL};
+        |size_t extra_count=0;
+        |blorp_kernel_lock(&victim->queue_lock);
+        |const size_t avail=atomic_load_explicit(&victim->local_count,memory_order_relaxed);
+        |first=avail>0?blorp_turn_queue_pop(&victim->local_ready):NULL;
+        |if(first!=NULL){
+        |const size_t steal=(avail+1)/2;
+        |for(size_t index=1;index<steal;index++){
+        |struct blorp_turn *const item=blorp_turn_queue_pop(&victim->local_ready);
+        |if(item==NULL)break;
+        |blorp_turn_queue_push(&extra,item);
+        |extra_count++;
+        |}
+        |atomic_fetch_sub_explicit(&victim->local_count,1+extra_count,memory_order_acq_rel);
+        |}
+        |blorp_kernel_unlock(&victim->queue_lock);
+        |if(first==NULL)continue;
+        |if(extra_count!=0){
+        |blorp_carrier_append_local(self,extra,extra_count);
+        |blorp_carrier_idle_wake(0);
+        |}
+        |return first;
+        |}
+        |return NULL;
+        |}
+        |static struct blorp_turn *blorp_carrier_next_turn(struct blorp_carrier *self){
+        |if(!atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire))return NULL;
+        |const int periodic=(++self->turns_since_poll>=BLORP_CARRIER_POLL_INTERVAL);
+        |if(periodic){
+        |self->turns_since_poll=0;
+        |if(atomic_load_explicit(&blorp_scheduler.pending_inbox_count,memory_order_acquire)!=0)blorp_inbox_route(&blorp_scheduler);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(blorp_poller_active())blorp_poller_poll_nowait();
+        |#endif
+        |if(atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0)blorp_timers_fire(&blorp_scheduler);
+        |struct blorp_turn *const fair=blorp_carrier_pop_global(self);
+        |if(fair!=NULL)return fair;
+        |}
+        |if(atomic_load_explicit(&self->local_count,memory_order_relaxed)!=0){
+        |blorp_kernel_lock(&self->queue_lock);
+        |struct blorp_turn *const turn=blorp_turn_queue_pop(&self->local_ready);
+        |if(turn!=NULL)atomic_fetch_sub_explicit(&self->local_count,1,memory_order_acq_rel);
+        |blorp_kernel_unlock(&self->queue_lock);
+        |if(turn!=NULL)return turn;
+        |}
+        |if(atomic_load_explicit(&blorp_scheduler.pending_inbox_count,memory_order_acquire)!=0)blorp_inbox_route(&blorp_scheduler);
+        |if(atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0)blorp_timers_fire(&blorp_scheduler);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(blorp_poller_active())blorp_poller_poll_nowait();
+        |#endif
+        |struct blorp_turn *turn=blorp_carrier_pop_global(self);
+        |if(turn!=NULL)return turn;
+        |return blorp_carrier_steal(self);
+        |}
+        |static int blorp_carrier_atomics_stuck(void){
+        |return atomic_load_explicit(&blorp_scheduler.live,memory_order_acquire)!=0&&
+        |atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)==0&&
+        |atomic_load_explicit(&blorp_scheduler.jobs,memory_order_acquire)==0&&
+        |atomic_load_explicit(&blorp_scheduler.cancel_pins,memory_order_acquire)==0&&
+        |atomic_load_explicit(&blorp_admission.wakes_in_flight,memory_order_acquire)==0
+        |#ifdef BLORP_POLLER_RUNTIME
+        |&&atomic_load_explicit(&blorp_scheduler.poller_waits,memory_order_acquire)==0
+        |#endif
+        |;
+        |}
+        |/* Race-free idle park, poller handoff, and deadlock check for multi-carrier real scheduler. Returns 1 while `self`
+        |   remains counted in active_carriers; returns 0 for a worker carrier that released its count when root_active hit 0. */
+        |static int blorp_carrier_park_or_poll(struct blorp_carrier *self,const struct blorp_scope *root_scope){
+        |if(self->stack_cache.count!=0)blorp_fiber_local_cache_flush(&self->stack_cache);
+        |const uint64_t observed_carrier=atomic_load_explicit(&blorp_carrier_idle.epoch,memory_order_seq_cst);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |const uint64_t observed_inbox=blorp_idle_epoch(&blorp_inbox.idle);
+        |const uint64_t observed_poller=blorp_poller_wake_epoch();
+        |#endif
+        |int64_t earliest_due=0;
+        |int has_timer=0;
+        |if(root_scope!=NULL||atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)!=0){
+        |if(root_scope!=NULL&&!blorp_scope_still_active(root_scope))return 1;
+        |if(atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0){
+        |has_timer=blorp_timers_earliest(&blorp_scheduler,&earliest_due);
+        |if(has_timer&&earliest_due<=blorp_clock_now())return 1;
+        |}
+        |}
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |const int root_live=atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire);
+        |if(root_scope==NULL&&!root_live){
+        |blorp_carrier_idle.active_carriers--;
+        |if(blorp_carrier_idle.active_carriers==0&&blorp_carrier_idle.polling_carrier==0&&blorp_carrier_idle.timer_sleeper==0){
+        |pthread_cond_broadcast(&blorp_carrier_idle.quiesced);
+        |}
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |return 0;
+        |}
+        |if(atomic_load_explicit(&blorp_carrier_idle.epoch,memory_order_seq_cst)!=observed_carrier||blorp_carriers_has_any_work_atomic()){
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |return 1;
+        |}
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(root_live&&blorp_poller_active()&&blorp_poller_try_acquire_polling()){
+        |blorp_carrier_idle.active_carriers--;
+        |blorp_carrier_idle.polling_carrier=1;
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |const int64_t remaining=has_timer?earliest_due-blorp_clock_now():0;
+        |blorp_poller_wait_multi(observed_inbox,observed_poller,observed_carrier,remaining>0?remaining:0,has_timer);
+        |return 1;
+        |}
+        |#endif
+        |blorp_carrier_idle.active_carriers--;
+        |if(blorp_carrier_idle.active_carriers==0&&blorp_carrier_idle.polling_carrier==0&&root_live&&blorp_carrier_atomics_stuck()){
+        |/* Re-verify outside level-9 mutex (to respect level-8 blorp_admission.lock), then confirm under mutex. */
+        |blorp_carrier_idle.active_carriers++;
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |if((root_scope==NULL||blorp_scope_still_active(root_scope))&&
+        |!blorp_scheduler_in_flight(&blorp_scheduler)&&
+        |atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)==0&&
+        |!blorp_carriers_has_any_work_atomic()){
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |const int stuck=blorp_carrier_idle.active_carriers==1&&blorp_carrier_idle.polling_carrier==0&&
+        |atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)!=0&&
+        |atomic_load_explicit(&blorp_carrier_idle.epoch,memory_order_seq_cst)==observed_carrier&&
+        |!blorp_carriers_has_any_work_atomic()&&blorp_carrier_atomics_stuck();
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |if(stuck)blorp_scheduler_broken("every fiber waits and nothing can wake one");
+        |}
+        |return 1;
+        |}
+        |atomic_fetch_add_explicit(&blorp_carrier_idle.sleepers,1,memory_order_seq_cst);
+        |const int should_sleep=atomic_load_explicit(&blorp_carrier_idle.epoch,memory_order_seq_cst)==observed_carrier&&
+        |!blorp_carriers_has_any_work_atomic()&&root_live
+        |#ifdef BLORP_POLLER_RUNTIME
+        |&&(!blorp_poller_active()||blorp_carrier_idle.polling_carrier!=0||blorp_poller_idle_waiting())
+        |#endif
+        |;
+        |if(should_sleep){
+        |if(root_live&&has_timer&&!blorp_carrier_idle.timer_sleeper&&!blorp_carrier_idle.polling_carrier){
+        |blorp_carrier_idle.timer_sleeper=1;
+        |const int64_t remaining=earliest_due-blorp_clock_now();
+        |if(remaining>0)(void)blorp_cond_timedwait_ns(&blorp_carrier_idle.wake,&blorp_carrier_idle.mutex,remaining);
+        |blorp_carrier_idle.timer_sleeper=0;
+        |if(atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)!=0&&
+        |atomic_load_explicit(&blorp_carrier_idle.sleepers,memory_order_relaxed)>1&&
+        |!blorp_carrier_idle.polling_carrier&&
+        |(atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0
+        |#ifdef BLORP_POLLER_RUNTIME
+        |||blorp_poller_active()
+        |#endif
+        |))pthread_cond_signal(&blorp_carrier_idle.wake);
+        |}else{
+        |pthread_cond_wait(&blorp_carrier_idle.wake,&blorp_carrier_idle.mutex);
+        |}
+        |}
+        |atomic_fetch_sub_explicit(&blorp_carrier_idle.sleepers,1,memory_order_relaxed);
+        |if(root_scope==NULL&&!atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)){
+        |if(blorp_carrier_idle.active_carriers==0&&blorp_carrier_idle.polling_carrier==0&&blorp_carrier_idle.timer_sleeper==0){
+        |pthread_cond_broadcast(&blorp_carrier_idle.quiesced);
+        |}
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |return 0;
+        |}
+        |blorp_carrier_idle.active_carriers++;
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |return 1;
+        |}
+        |static void *blorp_carrier_worker(void *argument){
+        |const int code=pthread_sigmask(SIG_SETMASK,&blorp_blocking_mask,NULL);
+        |if(code!=0)blorp_fiber_fail("pthread_sigmask",code,NULL);
+        |struct blorp_carrier *const self=argument;
+        |struct blorp_fiber_context *const context=blorp_fiber_thread_context();
+        |blorp_carrier_self_set(self);
+        |blorp_fiber_local_cache_set(&self->stack_cache);
+        |int counted=0;
+        |for(;;){
+        |if(!counted){
+        |blorp_fiber_local_cache_flush(&self->stack_cache);
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |atomic_fetch_add_explicit(&blorp_carrier_idle.sleepers,1,memory_order_seq_cst);
+        |while(!atomic_load_explicit(&blorp_carrier_idle.root_active,memory_order_acquire)){
+        |pthread_cond_wait(&blorp_carrier_idle.wake,&blorp_carrier_idle.mutex);
+        |}
+        |atomic_fetch_sub_explicit(&blorp_carrier_idle.sleepers,1,memory_order_relaxed);
+        |blorp_carrier_idle.active_carriers++;
+        |counted=1;
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |}
+        |struct blorp_turn *const turn=blorp_carrier_next_turn(self);
+        |if(turn!=NULL)blorp_carrier_run_one(&blorp_scheduler,context,turn);
+        |else if(!blorp_carrier_park_or_poll(self,NULL))counted=0;
+        |}
+        |return NULL;
+        |}
+        |static void blorp_carriers_start_once(void){
+        |const int count=blorp_thread_count_configured();
+        |if(count<=1){
+        |atomic_store_explicit(&blorp_carrier_count,1,memory_order_seq_cst);
+        |return;
+        |}
+        |/* Start the blocking pool before spawning workers so blorp_blocking_mask is initialized. */
+        |blorp_blocking_start();
+        |const char *step="pthread_mutex_init";
+        |int code=pthread_mutex_init(&blorp_carrier_idle.mutex,NULL);
+        |if(code!=0)blorp_fiber_fail(step,code,NULL);
+        |#if defined(__linux__)
+        |pthread_condattr_t attr;
+        |step="pthread_condattr_init";
+        |code=pthread_condattr_init(&attr);
+        |if(code!=0)blorp_fiber_fail(step,code,NULL);
+        |step="pthread_condattr_setclock";
+        |code=pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
+        |if(code==0){step="pthread_cond_init";code=pthread_cond_init(&blorp_carrier_idle.wake,&attr);}
+        |if(code==0)code=pthread_cond_init(&blorp_carrier_idle.quiesced,&attr);
+        |(void)pthread_condattr_destroy(&attr);
+        |#else
+        |step="pthread_cond_init";
+        |code=pthread_cond_init(&blorp_carrier_idle.wake,NULL);
+        |if(code==0)code=pthread_cond_init(&blorp_carrier_idle.quiesced,NULL);
+        |#endif
+        |if(code!=0)blorp_fiber_fail(step,code,NULL);
+        |const size_t carrier_bytes=(size_t)count*sizeof *blorp_carriers;
+        |blorp_carriers=aligned_alloc(BLORP_CARRIER_CACHE_LINE,carrier_bytes);
+        |if(blorp_carriers==NULL)blorp_fiber_fail("aligned_alloc",ENOMEM,NULL);
+        |memset(blorp_carriers,0,carrier_bytes);
+        |for(int index=0;index<count;index++){
+        |struct blorp_carrier *const c=&blorp_carriers[index];
+        |c->id=index;
+        |c->random=blorp_scheduler.random^((uint64_t)(index+1)*UINT64_C(0x9E3779B97F4A7C15));
+        |atomic_init(&c->queue_lock.state,BLORP_KERNEL_LOCK_FREE);
+        |atomic_init(&c->local_count,0);
+        |code=pthread_mutex_init(&c->queue_lock.sleep,NULL);
+        |if(code!=0)blorp_fiber_fail("pthread_mutex_init",code,NULL);
+        |code=pthread_cond_init(&c->queue_lock.wake,NULL);
+        |if(code!=0)blorp_fiber_fail("pthread_cond_init",code,NULL);
+        |}
+        |/* Publish count with seq_cst ordering AFTER blorp_carrier_idle and blorp_carriers are initialized: pairs in a
+        |   Dekker handshake with pending_inbox_count so an offloaded pool worker calling blorp_carrier_idle_wake before
+        |   scope_wait either sees count > 1 (and initialized sync state) or Carrier 0 sees pending_inbox_count > 0. */
+        |atomic_store_explicit(&blorp_carrier_count,count,memory_order_seq_cst);
+        |for(int index=1;index<count;index++){
+        |const char *start_step=NULL;
+        |code=blorp_thread_start(blorp_carrier_worker,&blorp_carriers[index],&start_step);
+        |if(code!=0)blorp_fiber_fail(start_step,code,NULL);
+        |}
+        |}
+        |static void blorp_carrier_run_multi(const struct blorp_scope *scope){
+        |blorp_batch_queue(&blorp_scheduler);
+        |struct blorp_carrier *const self=&blorp_carriers[0];
+        |struct blorp_fiber_context *const context=blorp_fiber_thread_context();
+        |blorp_carrier_self_set(self);
+        |blorp_fiber_local_cache_set(&self->stack_cache);
+        |atomic_store_explicit(&blorp_scheduler.running_carriers,blorp_carrier_count_get(),memory_order_release);
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |atomic_store_explicit(&blorp_carrier_idle.root_active,1,memory_order_release);
+        |blorp_carrier_idle.active_carriers++;
+        |atomic_fetch_add_explicit(&blorp_carrier_idle.epoch,1,memory_order_seq_cst);
+        |pthread_cond_broadcast(&blorp_carrier_idle.wake);
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |while(blorp_scope_still_active(scope)){
+        |struct blorp_turn *const turn=blorp_carrier_next_turn(self);
+        |if(turn!=NULL)blorp_carrier_run_one(&blorp_scheduler,context,turn);
+        |else (void)blorp_carrier_park_or_poll(self,scope);
+        |}
+        |blorp_fiber_local_cache_flush(&self->stack_cache);
+        |blorp_fiber_local_cache_set(NULL);
+        |blorp_carrier_self_set(NULL);
+        |if(atomic_load_explicit(&blorp_scheduler.live,memory_order_acquire)!=0){
+        |blorp_scheduler_broken("an outermost scope's wait returned with other fibers live");
+        |}
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |atomic_store_explicit(&blorp_carrier_idle.root_active,0,memory_order_release);
+        |blorp_carrier_idle.active_carriers--;
+        |atomic_fetch_add_explicit(&blorp_carrier_idle.epoch,1,memory_order_seq_cst);
+        |pthread_cond_broadcast(&blorp_carrier_idle.wake);
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |blorp_poller_notify();
+        |#endif
+        |pthread_mutex_lock(&blorp_carrier_idle.mutex);
+        |while(blorp_carrier_idle.active_carriers!=0||blorp_carrier_idle.polling_carrier!=0||blorp_carrier_idle.timer_sleeper!=0){
+        |pthread_cond_wait(&blorp_carrier_idle.quiesced,&blorp_carrier_idle.mutex);
+        |}
+        |pthread_mutex_unlock(&blorp_carrier_idle.mutex);
+        |atomic_store_explicit(&blorp_scheduler.running_carriers,0,memory_order_release);
+        |int64_t unused_due=0;
+        |if(blorp_timers_earliest(&blorp_scheduler,&unused_due)){
+        |blorp_scheduler_broken("an outermost scope's wait returned with a timer armed");
+        |}
+        |}
         |static void blorp_carrier_run(const struct blorp_scope *scope){
         |struct blorp_scheduler *const scheduler=scope->scheduler;
-        |struct blorp_turn_array *const timers=&scheduler->timers;
-        |while(scope->children!=0){
-        |/* Read before looking for work, so a helper's notify after the look is not lost. */
+        |if(scheduler==&blorp_scheduler){
+        |if(pthread_once(&blorp_carriers_once,blorp_carriers_start_once)!=0)blorp_scheduler_broken("carrier pool initialization failed");
+        |if(blorp_carrier_count_get()>1){
+        |blorp_carrier_run_multi(scope);
+        |return;
+        |}
+        |}
+        |for(;;){
+        |/* Read epochs BEFORE checking scope activity, queues, or timers so no concurrent wake or timer tightening is lost. */
         |const uint64_t observed=blorp_idle_epoch(&blorp_inbox.idle);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |const uint64_t observed_poller=blorp_poller_wake_epoch();
+        |#endif
+        |if(!blorp_scope_still_active(scope))break;
         |blorp_inbox_route(scheduler);
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(blorp_poller_active())blorp_poller_poll_nowait();
+        |#endif
         |blorp_timers_fire(scheduler);
         |blorp_batch_queue(scheduler);
-        |struct blorp_turn *const turn=scheduler->ready.head;
+        |struct blorp_turn *const turn=blorp_scheduler_take_ready(scheduler);
         |if(turn!=NULL){
-        |scheduler->ready=(struct blorp_turn_queue){NULL,NULL};
         |blorp_carrier_pass(scheduler,turn);
         |continue;
         |}
         |const int in_flight=blorp_scheduler_in_flight(scheduler);
-        |if(!in_flight&&timers->count==0)blorp_scheduler_broken("every fiber waits and nothing can wake one");
-        |if(timers->count==0)blorp_idle_wait(&blorp_inbox.idle,observed);
+        |int64_t next_due=0;
+        |const int has_timer=blorp_timers_earliest(scheduler,&next_due);
+        |if(!in_flight&&!has_timer){
+        |if(!blorp_scope_still_active(scope)||blorp_idle_epoch(&blorp_inbox.idle)!=observed||blorp_scheduler_has_queued_work(scheduler))continue;
+        |blorp_scheduler_broken("every fiber waits and nothing can wake one");
+        |}
+        |#ifdef BLORP_POLLER_RUNTIME
+        |if(blorp_poller_active()){
+        |if(scheduler->clock==BLORP_CLOCK_VIRTUAL){
+        |if(!in_flight)scheduler->now=next_due;
+        |else blorp_poller_wait_idle(scheduler,observed,observed_poller,0,0);
+        |}else{
+        |int64_t remaining=0;
+        |if(has_timer){
+        |remaining=next_due-blorp_clock_now();
+        |if(remaining<=0)continue;
+        |}
+        |blorp_poller_wait_idle(scheduler,observed,observed_poller,remaining,has_timer);
+        |}
+        |continue;
+        |}
+        |#endif
+        |if(!has_timer)blorp_idle_wait(&blorp_inbox.idle,observed);
         |else if(scheduler->clock==BLORP_CLOCK_MONOTONIC){
-        |const int64_t remaining=timers->items[0]->timer.due-blorp_clock_now();
+        |const int64_t remaining=next_due-blorp_clock_now();
         |if(remaining>0)(void)blorp_idle_wait_for(&blorp_inbox.idle,observed,remaining);
         |}else if(in_flight)blorp_idle_wait(&blorp_inbox.idle,observed); /* a job takes no virtual time */
-        |else scheduler->now=timers->items[0]->timer.due;
+        |else scheduler->now=next_due;
         |}
-        |/* Every live fiber of a scheduler descends from the outermost scope it runs under, so none is live now, and none is
-        |   ready or asleep, since such a task is live. Two outermost scopes opened before either started a task both pass
-        |   choice 1's check, and the first one's wait would leave the other's fibers with no carrier. A suspended scheduler's
-        |   fibers are still live, so the count is this scheduler's own. */
-        |if(scheduler->live!=0)blorp_scheduler_broken("an outermost scope's wait returned with other fibers live");
-        |if(timers->count!=0)blorp_scheduler_broken("an outermost scope's wait returned with a timer armed");
+        |if(scheduler==&blorp_scheduler)atomic_store_explicit(&blorp_scheduler.running_carriers,0,memory_order_release);
+        |if(atomic_load_explicit(&scheduler->live,memory_order_acquire)!=0)blorp_scheduler_broken("an outermost scope's wait returned with other fibers live");
+        |int64_t unused_due=0;
+        |if(blorp_timers_earliest(scheduler,&unused_due))blorp_scheduler_broken("an outermost scope's wait returned with a timer armed");
         |}
         |/* On `self`'s fiber: ends its own wait and parks, so its carrier queues it again and runs the others ready first. */
         |static void blorp_task_yield(struct blorp_task *self){
+        |blorp_task_lock(self);
         |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_task_unlock(self);
         |(void)blorp_wait_end(self->fiber,blorp_wait_arm(self->fiber),0);
         |blorp_fiber_park(self->fiber);
         |}
@@ -698,45 +1471,77 @@ SCHEDULER_RUNTIME: String =
         |void blorp_scope_wait(struct blorp_scope *scope){
         |struct blorp_task *const self=scope->parent;
         |if(self==NULL){
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |scope->open=0;
+        |blorp_kernel_unlock(&blorp_tree_lock);
         |blorp_carrier_run(scope);
         |return;
         |}
-        |if(scope->children!=0){
+        |int park=0;
+        |uint64_t join=0;
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |scope->open=0;
+        |if(scope->children==0&&scope->cancel_pins==0){
+        |blorp_scope_pop_locked(self,scope);
+        |}else{
+        |blorp_task_lock(self);
         |self->wait=BLORP_TASK_WAIT_JOIN;
-        |scope->join=blorp_wait_arm(self->fiber);
-        |blorp_fiber_park(self->fiber);
-        |(void)blorp_wait_outcome(self->fiber,scope->join);
-        |/* Only the last child's count-down ends a join; a cancel never claims one (change 5). */
-        |if(scope->children!=0)blorp_scheduler_broken("a scope's join ended before its last child finished");
+        |join=blorp_wait_arm(self->fiber);
+        |blorp_task_unlock(self);
+        |scope->join=join;
+        |scope->parent_waiting=1;
+        |park=1;
         |}
-        |blorp_scope_pop(self,scope);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(park){
+        |blorp_fiber_park(self->fiber);
+        |(void)blorp_wait_outcome(self->fiber,join);
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_task_unlock(self);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |if(scope->children!=0||scope->cancel_pins!=0){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_scheduler_broken("a scope's join ended before its last child finished");
+        |}
+        |blorp_scope_pop_locked(self,scope);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |}
         |}
         |/* ---- races ---- */
-        |/* Opens a race in the caller's frame, as blorp_scope_open opens a scope; its branches are its scope's starts, branch i
-        |   the i-th. With a timeout, in nanoseconds on its scheduler's clock, it arms a deadline; NULL arms none. A deadline that
-        |   has come already, at 0 or less, still fires only in the next pass, after the tasks ready before it: so a branch that
-        |   finishes without waiting wins, and one that waits at all, even a yield, gives Timeout. Opened in a cancelled task, it
-        |   is decided at once as Timeout, and its branches start cancelled. */
         |void blorp_race_open(struct blorp_race *race,const int64_t *timeout){
-        |*race=(struct blorp_race){.deadline={.kind=BLORP_TURN_DEADLINE},.deadline_place=BLORP_DEADLINE_SPENT,.winner=BLORP_RACE_UNDECIDED};
-        |blorp_scope_open(&race->scope);
-        |race->scope.race=race;
-        |if(race->scope.cancelled){
-        |race->winner=BLORP_RACE_TIMEOUT;
-        |return;
-        |}
+        |*race=(struct blorp_race){.deadline={.kind=BLORP_TURN_DEADLINE},.deadline_place=BLORP_DEADLINE_SPENT};
+        |atomic_init(&race->winner,BLORP_RACE_UNDECIDED);
+        |blorp_scope_open_inner(&race->scope,race);
         |if(timeout==NULL)return;
         |struct blorp_scheduler *const scheduler=race->scope.scheduler;
+        |int tightened=0;
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |if(race->scope.cancelled){
+        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
+        |(void)atomic_compare_exchange_strong_explicit(&race->winner,&expected,BLORP_RACE_TIMEOUT,memory_order_acq_rel,memory_order_acquire);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |return;
+        |}
+        |blorp_kernel_lock(&blorp_timers_lock);
         |const int64_t now=blorp_scheduler_now(scheduler);
         |race->deadline.timer=(struct blorp_timer){.due=*timeout>INT64_MAX-now?INT64_MAX:now+*timeout,.sequence=scheduler->armed++};
-        |blorp_timers_push(&scheduler->timers,&race->deadline);
+        |tightened=blorp_timers_push_locked(scheduler,&race->deadline);
         |race->deadline_place=BLORP_DEADLINE_ARMED;
         |race->scope.children++;
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(tightened){
+        |if(scheduler==&blorp_scheduler)blorp_carriers_wake_all();
+        |#ifdef BLORP_POLLER_RUNTIME
+        |else blorp_poller_notify();
+        |#endif
+        |}
         |}
         |/* On a branch's fiber, after its work returns: 1 if this branch decided the race, so the trampoline keeps its result,
         |   or 0 if the race was decided already, so the trampoline drops it. Deciding it cancels the other branches. */
         |int blorp_race_claim(struct blorp_task *self){
-        |if(blorp_task_running!=self)blorp_scheduler_broken("a branch claimed its race off its own fiber");
+        |if(blorp_task_running_get()!=self)blorp_scheduler_broken("a branch claimed its race off its own fiber");
         |if(self->scope->race==NULL)blorp_scheduler_broken("a task of a concurrent: block claimed a race");
         |size_t index=0;
         |for(const struct blorp_task *before=self->sibling;before!=NULL;before=before->sibling)index++;
@@ -746,62 +1551,149 @@ SCHEDULER_RUNTIME: String =
         |   the winner's index, or BLORP_RACE_TIMEOUT. */
         |ptrdiff_t blorp_race_wait(struct blorp_race *race){
         |blorp_scope_wait(&race->scope);
-        |if(blorp_timers_hold(&race->scope.scheduler->timers,&race->deadline))blorp_scheduler_broken("a race's wait returned with its deadline in the heap");
-        |if(race->deadline_place!=BLORP_DEADLINE_SPENT)blorp_scheduler_broken("a race's wait returned before its deadline was spent");
-        |if(race->winner==BLORP_RACE_UNDECIDED)blorp_scheduler_broken("a race's wait returned with nothing deciding it");
-        |return race->winner;
+        |blorp_kernel_lock(&blorp_timers_lock);
+        |const int still_held=blorp_timers_hold(&race->scope.scheduler->timers,&race->deadline);
+        |const enum blorp_deadline_place place=race->deadline_place;
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |if(still_held)blorp_scheduler_broken("a race's wait returned with its deadline in the heap");
+        |if(place!=BLORP_DEADLINE_SPENT)blorp_scheduler_broken("a race's wait returned before its deadline was spent");
+        |const ptrdiff_t winner=atomic_load_explicit(&race->winner,memory_order_acquire);
+        |if(winner==BLORP_RACE_UNDECIDED)blorp_scheduler_broken("a race's wait returned with nothing deciding it");
+        |return winner;
         |}
         |/* ---- waits ---- */
-        |/* On `self`'s fiber: runs `job`, whose run and kind the caller set, on a helper, and parks until its completion ends the
-        |   wait. Returns the wait's outcome: BLORP_BLOCKING_COMPLETED, or BLORP_BLOCKING_NOT_STARTED for a job that reports a
-        |   failed start. The job, and what it borrows, live until this returns. It is in flight until then, so the carrier
-        |   idles rather than stop while a helper holds it. A cancelled task's job is submitted signalled (decision 6): one
-        |   that can see a cancel starts with its cancel readable, so a stream ends at the cut and a regular file reads as
-        |   usual. */
+        |/* On `self`'s fiber: runs `job` on a helper, and parks until its completion ends the wait. Avoids holding any kernel
+        |   lock across blorp_blocking_submit (which may take blorp_process_fork_lock, level 3). */
         |static int64_t blorp_task_run_job_as(struct blorp_task *self,struct blorp_blocking_job *job,enum blorp_task_wait wait_kind){
         |struct blorp_scheduler *const scheduler=self->scope->scheduler;
+        |blorp_task_lock(self);
+        |const int cancelled=atomic_load_explicit(&self->cancelled,memory_order_acquire);
         |job->waiter=self->fiber;
         |job->generation=blorp_wait_arm(self->fiber);
-        |scheduler->jobs++;
-        |blorp_blocking_submit(job,self->cancelled);
+        |blorp_task_unlock(self);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)==self){
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)==self&&blorp_admission.state==BLORP_ADMISSION_ADMITTED){
+        |blorp_admission.state=wait_kind==BLORP_TASK_WAIT_INPUT_JOB?BLORP_ADMISSION_INPUT_JOB:BLORP_ADMISSION_JOB;
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |}
+        |atomic_fetch_add_explicit(&scheduler->jobs,1,memory_order_acq_rel);
+        |blorp_blocking_submit(job,cancelled);
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim woken_claim=BLORP_WAIT_LOST;
+        |blorp_task_lock(self);
+        |if(!cancelled&&atomic_load_explicit(&self->cancelled,memory_order_acquire)&&blorp_blocking_cancel(job)==BLORP_CANCEL_WITHDRAWN){
+        |if(blorp_wait_end(self->fiber,job->generation,BLORP_BLOCKING_CANCELLED)==BLORP_WAIT_LOST){
+        |blorp_task_unlock(self);
+        |blorp_scheduler_broken("a withdrawn job's wait was ended by another party");
+        |}
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->job=NULL;
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)==self){
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)==self)woken=blorp_admission_pass_locked(&woken_claim);
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |}
+        |}else{
         |/* Published to a cancel only once submitted, which blorp_blocking_cancel checks. */
         |self->wait=wait_kind;
         |self->generation=job->generation;
         |self->job=job;
+        |}
+        |blorp_task_unlock(self);
+        |blorp_admission_wake(woken,woken_claim,0);
         |blorp_fiber_park(self->fiber);
         |const int64_t outcome=blorp_wait_outcome(self->fiber,job->generation);
+        |blorp_task_lock(self);
         |if(wait_kind==BLORP_TASK_WAIT_INPUT_JOB&&outcome==BLORP_BLOCKING_COMPLETED){
-        |if(self->wait!=BLORP_TASK_WAIT_INPUT_FINISH)blorp_scheduler_broken("a completed console input resumed without holding admission");
+        |if(self->wait!=BLORP_TASK_WAIT_INPUT_FINISH){
+        |blorp_task_unlock(self);
+        |blorp_scheduler_broken("a completed console input resumed without holding admission");
+        |}
         |}else{
         |self->wait=BLORP_TASK_NOT_WAITING;
         |}
         |self->job=NULL;
-        |scheduler->jobs--;
+        |blorp_task_unlock(self);
+        |atomic_fetch_sub_explicit(&scheduler->jobs,1,memory_order_acq_rel);
         |return outcome;
         |}
         |int64_t blorp_task_run_job(struct blorp_task *self,struct blorp_blocking_job *job){
         |return blorp_task_run_job_as(self,job,BLORP_TASK_WAIT_JOB);
         |}
-        |/* On `self`'s fiber, for a console user's job (choice 4): waits for admission while another user holds it, as
-        |   `admission`'s kind of wait, then runs `job` under `wait_kind`, returning its wait's outcome. Plain jobs pass
-        |   admission on once their wait ends; read_input (BLORP_TASK_WAIT_INPUT_JOB) keeps admission through
-        |   BLORP_TASK_WAIT_INPUT_FINISH until blorp_task_release_console_admission runs after its discard check. */
+        |/* On `self`'s fiber, for a console user's job (choice 4): waits for admission while another user holds it, then runs
+        |   `job` under `wait_kind`, returning its wait's outcome. */
         |static int64_t blorp_task_run_console_job(struct blorp_task *self,struct blorp_blocking_job *job,enum blorp_task_wait admission,enum blorp_task_wait wait_kind){
-        |if(blorp_admission.holder==NULL){
-        |blorp_admission.holder=self;
+        |int admitted_now=0;
+        |int bail_cancelled=0;
+        |uint64_t generation=0;
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |const int cancelled=atomic_load_explicit(&self->cancelled,memory_order_acquire);
+        |struct blorp_task *const holder=atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed);
+        |if(cancelled&&(admission==BLORP_TASK_WAIT_LAUNCH_ADMISSION||wait_kind==BLORP_TASK_WAIT_INPUT_JOB||holder!=NULL)){
+        |bail_cancelled=1;
+        |}else if(holder==NULL){
+        |atomic_store_explicit(&blorp_admission.holder,self,memory_order_release);
+        |blorp_admission.state=BLORP_ADMISSION_ADMITTED;
+        |admitted_now=1;
         |}else{
-        |blorp_task_queue_push(&blorp_admission.waiting,self);
+        |generation=blorp_wait_arm(self->fiber);
         |self->wait=admission;
-        |self->generation=blorp_wait_arm(self->fiber);
-        |blorp_fiber_park(self->fiber);
-        |if(blorp_wait_outcome(self->fiber,self->generation)==BLORP_BLOCKING_CANCELLED){
-        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->generation=generation;
+        |blorp_task_queue_push(&blorp_admission.waiting,self);
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |if(bail_cancelled){
+        |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
-        |if(blorp_admission.holder!=self)blorp_scheduler_broken("a console user resumed without admission");
-        |if((admission==BLORP_TASK_WAIT_LAUNCH_ADMISSION||wait_kind==BLORP_TASK_WAIT_INPUT_JOB)&&self->cancelled){
-        |blorp_admission_pass(self->scope->scheduler);
+        |if(!admitted_now){
+        |for(;;){
+        |blorp_fiber_park(self->fiber);
+        |const int64_t outcome=blorp_wait_outcome(self->fiber,generation);
+        |blorp_task_lock(self);
         |self->wait=BLORP_TASK_NOT_WAITING;
+        |if(outcome==BLORP_BLOCKING_CANCELLED){
+        |blorp_task_unlock(self);
+        |return BLORP_BLOCKING_CANCELLED;
+        |}
+        |int rewait=0;
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |struct blorp_task *const current=atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed);
+        |if(current!=self){
+        |if(self->scope->scheduler->deferred_holder==self){
+        |self->scope->scheduler->deferred_holder=NULL;
+        |if(current==NULL){
+        |atomic_store_explicit(&blorp_admission.holder,self,memory_order_release);
+        |blorp_admission.state=BLORP_ADMISSION_ADMITTED;
+        |}else if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |return BLORP_BLOCKING_CANCELLED;
+        |}else{
+        |generation=blorp_wait_arm(self->fiber);
+        |self->wait=admission;
+        |self->generation=generation;
+        |self->next=blorp_admission.waiting.head;
+        |blorp_admission.waiting.head=self;
+        |if(blorp_admission.waiting.tail==NULL)blorp_admission.waiting.tail=self;
+        |rewait=1;
+        |}
+        |}else{
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |blorp_scheduler_broken("a console user resumed without admission");
+        |}
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |if(!rewait)break;
+        |}
+        |if((admission==BLORP_TASK_WAIT_LAUNCH_ADMISSION||wait_kind==BLORP_TASK_WAIT_INPUT_JOB)&&atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_admission_release_holder(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
         |}
@@ -809,7 +1701,7 @@ SCHEDULER_RUNTIME: String =
         |}
         |/* A launch job (process.capture_command): starts nothing once cancelled, yielding once. */
         |int64_t blorp_task_run_launch(struct blorp_task *self,struct blorp_blocking_job *job){
-        |if(self->cancelled){
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
         |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
@@ -819,7 +1711,9 @@ SCHEDULER_RUNTIME: String =
         |   returning BLORP_BLOCKING_CANCELLED after a yield; with admission free it runs, signalled, so a buffered line is
         |   delivered (decision 6). */
         |int64_t blorp_task_run_console_read(struct blorp_task *self,struct blorp_blocking_job *job){
-        |if(!self->cancelled||blorp_admission.holder==NULL)return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_JOB);
+        |if(!atomic_load_explicit(&self->cancelled,memory_order_acquire)||atomic_load_explicit(&blorp_admission.holder,memory_order_acquire)==NULL){
+        |return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_JOB);
+        |}
         |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
@@ -828,7 +1722,7 @@ SCHEDULER_RUNTIME: String =
         |   completion until blorp_task_release_console_admission runs right after the discard check so no queued reader sees
         |   an incomplete buffer. */
         |int64_t blorp_task_run_console_input(struct blorp_task *self,struct blorp_blocking_job *job){
-        |if(self->cancelled){
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
         |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
@@ -836,37 +1730,66 @@ SCHEDULER_RUNTIME: String =
         |}
         |/* On a completed read_input fiber, right after its discard check: releases the held console admission. */
         |void blorp_task_release_console_admission(struct blorp_task *self){
-        |if(blorp_admission.holder!=self||self->wait!=BLORP_TASK_WAIT_INPUT_FINISH)blorp_scheduler_broken("a console input released admission it did not hold");
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |if(atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed)!=self||self->wait!=BLORP_TASK_WAIT_INPUT_FINISH){
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |blorp_scheduler_broken("a console input released admission it did not hold");
+        |}
         |self->wait=BLORP_TASK_NOT_WAITING;
-        |if(self->scope->race!=NULL&&!self->cancelled)self->in_place_pool=1;
-        |blorp_admission_pass(self->scope->scheduler);
+        |woken=blorp_admission_pass_locked(&claim);
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_task_unlock(self);
+        |if(self->scope->race!=NULL&&!atomic_load_explicit(&self->cancelled,memory_order_acquire))self->in_place_pool=1;
+        |blorp_admission_wake(woken,claim,0);
         |}
         |/* A terminal run's job: starts nothing once cancelled, never waits for admission once cancelled, and if granted
         |   admission in the same pass as a cancel passes admission on without starting a child. */
         |int64_t blorp_task_run_console_launch(struct blorp_task *self,struct blorp_blocking_job *job){
-        |if(self->cancelled){
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
         |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
         |return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_JOB);
         |}
-        |/* On `self`'s fiber: parks on its scheduler's clock for `nanoseconds`, so a sleep holds no thread. Its timer leaves the
-        |   heap when the carrier fires it, or a cancel ends the sleep, before this returns. A sleep of 0 or less, or one in a
-        |   cancelled task, yields once, letting the others run. */
+        |/* On `self`'s fiber: parks on its scheduler's clock for `nanoseconds`, so a sleep holds no thread. */
         |void blorp_task_sleep(struct blorp_task *self,int64_t nanoseconds){
-        |if(nanoseconds<=0||self->cancelled){
+        |if(nanoseconds<=0||atomic_load_explicit(&self->cancelled,memory_order_acquire)){
         |blorp_task_yield(self);
         |return;
         |}
         |struct blorp_scheduler *const scheduler=self->scope->scheduler;
-        |const uint64_t generation=blorp_wait_arm(self->fiber);
-        |const int64_t now=blorp_scheduler_now(scheduler);
+        |uint64_t generation=0;
+        |int tightened=0;
+        |blorp_task_lock(self);
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_unlock(self);
+        |blorp_task_yield(self);
+        |return;
+        |}
+        |generation=blorp_wait_arm(self->fiber);
         |self->wait=BLORP_TASK_WAIT_TIMER;
         |self->generation=generation;
+        |blorp_kernel_lock(&blorp_timers_lock);
+        |const int64_t now=blorp_scheduler_now(scheduler);
         |self->turn.timer=(struct blorp_timer){.due=now>INT64_MAX-nanoseconds?INT64_MAX:now+nanoseconds,.sequence=scheduler->armed++};
-        |blorp_timers_push(&scheduler->timers,&self->turn);
+        |tightened=blorp_timers_push_locked(scheduler,&self->turn);
+        |blorp_kernel_unlock(&blorp_timers_lock);
+        |blorp_task_unlock(self);
+        |if(tightened){
+        |if(scheduler==&blorp_scheduler)blorp_carriers_wake_all();
+        |#ifdef BLORP_POLLER_RUNTIME
+        |else blorp_poller_notify();
+        |#endif
+        |}
         |blorp_fiber_park(self->fiber);
         |(void)blorp_wait_outcome(self->fiber,generation);
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_task_unlock(self);
         |}
         |/* Under simulate, `task`'s scheduler's virtual clock, into *now, and 1; on the real scheduler 0, since its clock is the
         |   monotonic one that elapsed() reads in place. */
@@ -876,48 +1799,75 @@ SCHEDULER_RUNTIME: String =
         |*now=scheduler->now;
         |return 1;
         |}
-        |/* ---- simulate (S4, design A) ---- */
-        |/* A simulated scheduler, in the caller's frame, carried by the calling context: the thread's own off a fiber, or the
-        |   calling task's fiber, whose own scheduler is suspended until the simulated one's root has been waited on. Its clock
-        |   starts at zero, and its PRNG at `seed`. */
+        |/* ---- simulate (S4, design A; isolated single-carrier, D4) ---- */
         |void blorp_scheduler_start(struct blorp_scheduler *scheduler,uint64_t seed){
-        |*scheduler=(struct blorp_scheduler){.carrier=blorp_task_running,.clock=BLORP_CLOCK_VIRTUAL,.random=seed};
+        |*scheduler=(struct blorp_scheduler){.carrier=blorp_task_running_get(),.clock=BLORP_CLOCK_VIRTUAL,.random=seed};
+        |atomic_init(&scheduler->running_carriers,1);
         |}
-        |/* Opens a root scope of `scheduler`, which its carrier waits on by running its loop. On a fiber it is the carrier task's
-        |   innermost open scope, so a cancelled caller opens it cancelled, and the body starts cancelled (FIBERS_PLAN.md,
-        |   "Cancellation"); off one it is outermost, so choice 1's check applies. */
+        |/* Opens an isolated root scope of `scheduler`: copies caller's cancel flag on entry, without linking onto
+        |   caller->innermost so outer multi-carrier cancels never cross into a simulated scheduler's stack frame. */
         |void blorp_root_open(struct blorp_scope *root,struct blorp_scheduler *scheduler){
         |blorp_inbox_require_ready();
         |struct blorp_task *const caller=scheduler->carrier;
-        |*root=(struct blorp_scope){.scheduler=scheduler};
+        |*root=(struct blorp_scope){.scheduler=scheduler,.open=1};
         |if(caller==NULL)blorp_scheduler_require_idle();
-        |else blorp_scope_push(caller,root);
+        |else root->cancelled=atomic_load_explicit(&caller->cancelled,memory_order_acquire);
         |}
-        |/* Runs the root's loop with this thread's pool work serial. An unstarted holder admitted but not yet resumed starts no
-        |   job until its scheduler, suspended until the loop ends, runs it, so it gives way to the loop's users and gets
-        |   admission back, ahead of every waiter, before it can resume (decision 2). A holder in BLORP_TASK_WAIT_INPUT_FINISH
-        |   keeps uncommitted stdin bytes on its fiber stack, so it retains admission across the nested loop. Otherwise, as the
-        |   suspended scheduler resumes, a console user of its own that kept its place gets admission if it is free. */
+        |/* Runs the root's loop with this thread's pool work serial. Defers an outer unstarted ADMITTED holder iff `outer`'s
+        |   running_carriers drops to 0. */
         |void blorp_root_wait(struct blorp_scope *root){
         |struct blorp_task *const caller=root->scheduler->carrier;
         |struct blorp_scheduler *const outer=caller==NULL?&blorp_scheduler:caller->scope->scheduler;
-        |struct blorp_task *const holder=blorp_admission.holder;
-        |if(holder!=NULL&&(holder->wait==BLORP_TASK_WAIT_READ_ADMISSION||holder->wait==BLORP_TASK_WAIT_LAUNCH_ADMISSION)){
-        |if(holder->scope->scheduler->deferred_holder!=NULL)blorp_scheduler_broken("a scheduler held two deferred console admissions");
-        |holder->scope->scheduler->deferred_holder=holder;
-        |blorp_admission.holder=NULL;
-        |}
-        |blorp_thread_simulation_depth++;
-        |blorp_carrier_run(root);
-        |blorp_thread_simulation_depth--;
-        |if(caller!=NULL)blorp_scope_pop(caller,root);
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |root->open=0;
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(caller!=NULL){
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |const int remaining=atomic_fetch_sub_explicit(&outer->running_carriers,1,memory_order_acq_rel)-1;
+        |if(remaining==0){
+        |struct blorp_task *const holder=atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed);
+        |if(holder!=NULL&&holder->scope->scheduler==outer&&blorp_admission.state==BLORP_ADMISSION_ADMITTED){
         |if(outer->deferred_holder!=NULL){
-        |if(blorp_admission.holder!=NULL)blorp_scheduler_broken("a simulated console user held admission after its loop");
-        |blorp_admission.holder=outer->deferred_holder;
-        |outer->deferred_holder=NULL;
-        |}else if(blorp_admission.holder==NULL){
-        |blorp_admission_pass(outer);
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_scheduler_broken("a scheduler held two deferred console admissions");
         |}
+        |outer->deferred_holder=holder;
+        |atomic_store_explicit(&blorp_admission.holder,NULL,memory_order_release);
+        |blorp_admission.state=BLORP_ADMISSION_NONE;
+        |}
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |if(outer==&blorp_scheduler&&blorp_carrier_count_get()>1&&(blorp_carriers_has_any_work_atomic()||
+        |atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0
+        |#ifdef BLORP_POLLER_RUNTIME
+        |||blorp_poller_active()
+        |#endif
+        |))blorp_carrier_idle_wake(0);
+        |}
+        |blorp_simulation_depth_enter();
+        |blorp_carrier_run(root);
+        |blorp_simulation_depth_leave();
+        |struct blorp_task *woken=NULL;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_kernel_lock(&blorp_admission.lock);
+        |atomic_store_explicit(&root->scheduler->running_carriers,0,memory_order_release);
+        |if(caller!=NULL)atomic_fetch_add_explicit(&outer->running_carriers,1,memory_order_acq_rel);
+        |struct blorp_task *const holder=atomic_load_explicit(&blorp_admission.holder,memory_order_relaxed);
+        |if(holder!=NULL&&holder->scope->scheduler==root->scheduler){
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_scheduler_broken("a simulated console user held admission after its loop");
+        |}
+        |if(caller!=NULL&&outer->deferred_holder!=NULL){
+        |if(holder==NULL){
+        |atomic_store_explicit(&blorp_admission.holder,outer->deferred_holder,memory_order_release);
+        |blorp_admission.state=BLORP_ADMISSION_ADMITTED;
+        |outer->deferred_holder=NULL;
+        |}
+        |}else if(holder==NULL){
+        |woken=blorp_admission_pass_locked(&claim);
+        |}
+        |blorp_kernel_unlock(&blorp_admission.lock);
+        |blorp_admission_wake(woken,claim,0);
         |}
         |/* simulate's runtime half: runs body(argument) as the first task of a scheduler of its own, with a virtual clock and
         |   every choice drawn from `seed`, and returns once it, and every task under it, has finished. */
@@ -942,21 +1892,33 @@ SCHEDULER_RUNTIME: String =
 -- only by a program that calls serve, so every other program's C is as it was.
 SCHEDULER_RELEASE_RUNTIME: String =
     raw
-        |/* On the carrier: takes each finished start of `scope`, one whose `fiber` is NULL, out of its starts in one pass,
-        |   and hands it to `release`, which may free its record. A race's scope is never released from, since
-        |   blorp_race_claim counts a branch's siblings. The cancel walk, the one other reader of a scope's starts, skips a
-        |   finished task, so it loses nothing; the scope's `children` count was settled when each task finished. */
-        |static void blorp_scope_release_finished(struct blorp_scope *scope,void (*release)(struct blorp_task *task)){
+        |/* Unlinks each finished start of `scope` under blorp_tree_lock when no cancel walk pins `scope`, frees them outside
+        |   locks via `release`, and returns how many were freed. */
+        |static int64_t blorp_scope_release_finished(struct blorp_scope *scope,void (*release)(struct blorp_task *task)){
         |if(scope->race!=NULL)blorp_scheduler_broken("finished tasks were released from a race's scope");
+        |struct blorp_task *freed=NULL;
+        |int64_t count=0;
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |if(scope->cancel_pins==0){
         |for(struct blorp_task **link=&scope->last;*link!=NULL;){
         |struct blorp_task *const task=*link;
-        |if(task->fiber!=NULL){
+        |if(!task->finished){
         |link=&task->sibling;
         |continue;
         |}
         |*link=task->sibling;
-        |release(task);
+        |task->sibling=freed;
+        |freed=task;
+        |count++;
         |}
+        |}
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |for(struct blorp_task *task=freed;task!=NULL;){
+        |struct blorp_task *const next=task->sibling;
+        |release(task);
+        |task=next;
+        |}
+        |return count;
         |}
         |
 
@@ -975,7 +1937,7 @@ SCHEDULER_POOL_RUNTIME: String =
         |};
         |_Static_assert(offsetof(struct blorp_task_pool_wait,group)==0,"a pool wait starts with its join group");
         |static enum blorp_pool_mode blorp_task_pool_mode(void){
-        |const struct blorp_task *const self=blorp_task_running;
+        |const struct blorp_task *const self=blorp_task_running_get();
         |if(self==NULL)return BLORP_POOL_DIRECT;
         |return self->in_place_pool?BLORP_POOL_SERIAL:BLORP_POOL_PARK;
         |}
@@ -986,16 +1948,20 @@ SCHEDULER_POOL_RUNTIME: String =
         |if(blorp_wait_end(fiber,generation,0)==BLORP_WAIT_QUEUE)blorp_kernel_queue(fiber);
         |}
         |static void blorp_task_park_pool(struct blorp_join_root *roots,int count){
-        |struct blorp_task *const self=blorp_task_running;
+        |struct blorp_task *const self=blorp_task_running_get();
         |struct blorp_scheduler *const scheduler=self->scope->scheduler;
         |struct blorp_task_pool_wait wait={.group={.finish=blorp_task_pool_done},.fiber=self->fiber,.generation=blorp_wait_arm(self->fiber)};
+        |blorp_task_lock(self);
         |self->wait=BLORP_TASK_WAIT_POOL;
-        |scheduler->jobs++;
+        |blorp_task_unlock(self);
+        |atomic_fetch_add_explicit(&scheduler->jobs,1,memory_order_acq_rel);
         |blorp_join_submit_roots(roots,count,&wait.group);
         |blorp_fiber_park(self->fiber);
         |(void)blorp_wait_outcome(self->fiber,wait.generation);
+        |blorp_task_lock(self);
         |self->wait=BLORP_TASK_NOT_WAITING;
-        |scheduler->jobs--;
+        |blorp_task_unlock(self);
+        |atomic_fetch_sub_explicit(&scheduler->jobs,1,memory_order_acq_rel);
         |}
         |struct blorp_pool_task {
         |    struct blorp_task task;
@@ -1020,10 +1986,12 @@ SCHEDULER_POOL_RUNTIME: String =
         |}
         |void blorp_scope_start_pool(struct blorp_scope *scope,struct blorp_pool_task *work,void (*first)(void *argument),void (*second)(void *argument),void *argument){
         |*work=(struct blorp_pool_task){.task={.turn={.kind=BLORP_TURN_POOL},.scope=scope},.roots={{.run=first,.job=argument},{.run=second,.job=argument}}};
+        |blorp_kernel_lock(&blorp_tree_lock);
         |scope->children++;
-        |if(blorp_thread_simulation_depth==0&&blorp_join_can_offload()){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |if(blorp_simulation_depth_get()==0&&blorp_join_can_offload()){
         |work->group.finish=blorp_scope_pool_done;
-        |scope->scheduler->jobs++;
+        |atomic_fetch_add_explicit(&scope->scheduler->jobs,1,memory_order_acq_rel);
         |blorp_join_submit_roots(work->roots,second==NULL?1:2,&work->group);
         |return;
         |}
@@ -1032,6 +2000,6 @@ SCHEDULER_POOL_RUNTIME: String =
         |#ifdef BLORP_MOCK_RUNTIME
         |work->task.mocks=blorp_mock_head();
         |#endif
-        |blorp_turn_queue_push(&scope->scheduler->ready,&work->task.turn);
+        |blorp_scheduler_enqueue_turn(scope->scheduler,&work->task.turn);
         |}
         |

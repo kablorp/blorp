@@ -389,6 +389,35 @@ static void connect_refused(void) {
     require(error == BLORP_TCP_REFUSED);
     blorp_string_release(loopback);
 }
+/* Spurious READY wakes while connect() is still in progress (SO_ERROR == 0, getpeername == ENOTCONN) retry until
+ * real readiness or the deadline, never returning a half-connected socket, and stop at once if the deadline passed. */
+static int spurious_ready_then_timeout(int descriptor, const int64_t *deadline, void *context,
+                                       enum blorp_readiness *readiness, int64_t *error) {
+    (void)descriptor;
+    (void)deadline;
+    (void)error;
+    int *const calls = context;
+    (*calls)++;
+    *readiness = *calls <= 2 ? BLORP_READINESS_READY : BLORP_READINESS_TIMED_OUT;
+    return 1;
+}
+static void connect_spurious_readiness_retries(void) {
+    int64_t port = 0, connection = -1, error = 0;
+    const int listener = full_listener(&port);
+    const int before = open_descriptors();
+    struct blorp_string *const loopback = text_of("127.0.0.1");
+    int calls = 0;
+    require(blorp_tcp_connect_with(loopback, port, 5000 * MILLISECOND, &connection, &error,
+                                   spurious_ready_then_timeout, &calls) == BLORP_FS_FAILED);
+    require(calls == 3 && error == BLORP_TCP_TIMED_OUT && open_descriptors() == before);
+    calls = 0;
+    error = 0;
+    require(blorp_tcp_connect_with(loopback, port, 0, &connection, &error,
+                                   spurious_ready_then_timeout, &calls) == BLORP_FS_FAILED);
+    require(calls == 1 && error == BLORP_TCP_TIMED_OUT && open_descriptors() == before);
+    blorp_string_release(loopback);
+    close_full(listener);
+}
 
 /* ---- send ------------------------------------------------------------------------------------------------------- */
 
@@ -516,7 +545,7 @@ struct case_entry {
 static const struct case_entry CASES[] = {
     ENTRY(receive_delivers_bytes_before_cancelled), ENTRY(receive_nothing_yet_at_its_deadline),
     ENTRY(receive_end_of_input_and_reset), ENTRY(receive_large_chunk_past_stack_buffer), ENTRY(receive_above_fd_setsize), ENTRY(connect_cancelled_and_timed_out),
-    ENTRY(connect_refused),
+    ENTRY(connect_refused), ENTRY(connect_spurious_readiness_retries),
     ENTRY(send_to_a_peer_that_never_reads), ENTRY(send_deadline_spans_partial_writes), ENTRY(send_after_the_peer_has_gone),
     ENTRY(sockets_and_listeners), ENTRY(finish_and_discard)};
 

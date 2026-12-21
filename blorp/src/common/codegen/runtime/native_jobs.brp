@@ -6,8 +6,8 @@
 -- blorp_blocking_job and holds the borrowed arguments and the caller's
 -- out-parameters, a run function, and a `_call` that runs the native in place
 -- off a fiber and as its task's job on one. A timer's and a clock reading's
--- `_call` asks its task's scheduler instead, and tcp.receive's reads on its
--- fiber around a job that only waits (tcp.brp). A program without fiber blocks
+-- `_call` asks its task's scheduler instead, and waiting TCP operations park on
+-- the shared readiness poller (tcp.brp). A program without fiber blocks
 -- names each native itself and emits none of this. Emit selects and calls.
 import:
     ../../analysis/namespace/builtins:
@@ -38,19 +38,24 @@ import:
         uncapped_kind_name
     ./list: list_root_allocation, list_slot_store
     ./system:
-        BlockingJob(Bounded, Uncapped, FileRead, FallibleUnbounded, FallibleCancellable),
+        BlockingJob(Bounded, Uncapped, FileRead, FallibleCancellable),
         CancellableCall(VoidWait, CaptureLaunch, ConsoleUser),
         ConsoleUse(ConsoleRead, TerminalRead, ConsoleLaunch),
         FileReadBody(FileReadTextBody, FileReadBytesBody, FileNextLinesBody, FileReadChunkBody),
         NativeListTypes,
-        SystemJob(InPlace, Blocking, Timer, ClockReading, TcpReceiveOnFiber),
+        SystemJob(InPlace, Blocking, Timer, ClockReading, TcpOnPoller),
+        TcpPollerCall(TcpConnectPoller, TcpReceivePoller, TcpSendPoller, TcpDiscardInputPoller),
         UncappedJob(Unbounded, Cancellable),
         call_returns,
         file_read_body_symbol,
         job_body_runtime,
         system_job,
         system_symbol
-    ./tcp: tcp_receive_call_runtime
+    ./tcp:
+        TCP_CONNECT_CALL_RUNTIME,
+        TCP_DISCARD_INPUT_CALL_RUNTIME,
+        tcp_receive_call_runtime,
+        tcp_send_call_runtime
 
 
 -- A native that a call site names, as its job sees it.
@@ -119,7 +124,7 @@ pure func has_fiber_call(native: CalledNative) -> Bool:
         SystemCallNative(operation):
             match operation.system_job():
                 InPlace: False
-                Blocking(_) | Timer | ClockReading | TcpReceiveOnFiber: True
+                Blocking(_) | Timer | ClockReading | TcpOnPoller(_): True
         AudioCallNative(_) | PrintNative | PrintErrorNative:
             native
                 .native_job()
@@ -173,7 +178,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
     match native:
         SystemCallNative(operation):
             match operation.system_job():
-                InPlace | Timer | ClockReading | TcpReceiveOnFiber:
+                InPlace | Timer | ClockReading | TcpOnPoller(_):
                     None
                 Blocking(kind):
                     signature = operation.system_signature()
@@ -211,7 +216,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
 private pure func job_kind(job: BlockingJob) -> String:
     match job:
         Bounded: "BLORP_JOB_BOUNDED"
-        Uncapped(Unbounded) | FallibleUnbounded(_): uncapped_kind_name(UnboundedKind)
+        Uncapped(Unbounded): uncapped_kind_name(UnboundedKind)
         Uncapped(Cancellable(_, _)) | FallibleCancellable(_, _): uncapped_kind_name(CancellableKind)
         FileRead(_): "BLORP_JOB_FILE_READ"
 
@@ -295,7 +300,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     initializers = names.map(pure func(name: String) -> String: ".${name}=${name}")
 
     (body, cancel_unused) = match job.kind:
-        Bounded | Uncapped(Unbounded) | FallibleUnbounded(_):
+        Bounded | Uncapped(Unbounded):
             ("${symbol}(${held.join(",")})", "(void)cancel;")
         Uncapped(Cancellable(called, _)) | FallibleCancellable(called, _):
             ("${called}(${held.append("cancel").join(",")})", "")
@@ -315,7 +320,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
             "blorp_task_run_console_input"
         Uncapped(Cancellable(_, ConsoleUser(ConsoleLaunch))):
             "blorp_task_run_console_launch"
-        Bounded | Uncapped(Unbounded) | Uncapped(Cancellable(_, VoidWait)) | FileRead(_) | FallibleUnbounded(_) | FallibleCancellable(_, _):
+        Bounded | Uncapped(Unbounded) | Uncapped(Cancellable(_, VoidWait)) | FileRead(_) | FallibleCancellable(_, _):
             "blorp_task_run_job"
 
     -- A job answers each outcome of its wait in turn (FIBERS_PLAN.md,
@@ -335,10 +340,10 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     gives_back = match job.kind:
         Uncapped(Cancellable(_, ConsoleUser(TerminalRead))):
             [
-                "if(self.ok==BLORP_FS_SUCCEEDED&&task->cancelled)blorp_terminal_read_input_discard(result_0);",
+                "if(self.ok==BLORP_FS_SUCCEEDED&&atomic_load_explicit(&task->cancelled,memory_order_acquire))blorp_terminal_read_input_discard(result_0);",
                 "blorp_task_release_console_admission(task);"
             ]
-        Bounded | Uncapped(_) | FileRead(_) | FallibleUnbounded(_) | FallibleCancellable(_, _):
+        Bounded | Uncapped(_) | FileRead(_) | FallibleCancellable(_, _):
             []
 
     (kind_fields, outcomes) = match job.kind:
@@ -351,11 +356,6 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
             )
         FileRead(called):
             (plain_kind, answers_cancel(called.file_read_cancelled_reply_runtime(lists)))
-        FallibleUnbounded(code):
-            (
-                soft_failing_kind_fields(UnboundedKind),
-                [fails_when(not_started, error, code), runs_to_its_end]
-            )
         FallibleCancellable(_, codes):
             (
                 soft_failing_kind_fields(CancellableKind),
@@ -401,7 +401,7 @@ pure func native_jobs_runtime(jobs: List[NativeJob], lists: NativeListTypes) -> 
     for job in jobs:
         match job.kind:
             FileRead(body): bodies = bodies.append(body)
-            Bounded | Uncapped(_) | FallibleUnbounded(_) | FallibleCancellable(_, _): void
+            Bounded | Uncapped(_) | FallibleCancellable(_, _): void
 
     (
         bodies.job_body_runtime(lists)
@@ -412,10 +412,10 @@ pure func native_jobs_runtime(jobs: List[NativeJob], lists: NativeListTypes) -> 
 
 
 -- The `_call` of `operation` when its task's scheduler serves it on a fiber,
--- with no helper (system_job's Timer and ClockReading), or when it reads on
--- its fiber (TcpReceiveOnFiber), for after its own fragment; empty for any other
--- operation. Off a fiber, and for a reading on the real scheduler, it runs the
--- native in place.
+-- with no helper (system_job's Timer and ClockReading), or when it parks in the
+-- readiness poller (TcpOnPoller), for after its own fragment; empty for any
+-- other operation. Off a fiber, and for a reading on the real scheduler, it
+-- runs the native in place.
 pure func scheduler_call_runtime(operation: SystemOperation, lists: NativeListTypes) -> String:
     symbol = operation.system_symbol()
 
@@ -437,7 +437,11 @@ pure func scheduler_call_runtime(operation: SystemOperation, lists: NativeListTy
                 "return ${symbol}(nanoseconds,error);",
                 "}\n"
             ].join("\n")
-        TcpReceiveOnFiber:
-            tcp_receive_call_runtime(lists.bytes)
+        TcpOnPoller(call):
+            match call:
+                TcpConnectPoller: TCP_CONNECT_CALL_RUNTIME
+                TcpReceivePoller: tcp_receive_call_runtime(lists.bytes)
+                TcpSendPoller: tcp_send_call_runtime(lists.bytes)
+                TcpDiscardInputPoller: TCP_DISCARD_INPUT_CALL_RUNTIME
         InPlace | Blocking(_):
             ""

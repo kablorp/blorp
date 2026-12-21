@@ -1,0 +1,666 @@
+-- Shared readiness poller (POLLER_AND_CARRIERS_PLAN.md, Landing 8): a
+-- carrier-integrated kqueue (macOS) / epoll + eventfd (Linux) poller that
+-- parks fibers on nonblocking socket descriptors without holding a blocking
+-- helper thread per connection. Supports multiple concurrent waiters per
+-- descriptor (NW8a: two serve fibers on one Listener), per-slot generation
+-- tags against stale events across cancel and fd reuse, a separate monotonic
+-- deadline min-heap so virtual clocks under simulate stay isolated, lazy
+-- retryable initialization, a TSan-clean seq_cst Dekker wakeup handshake with
+-- blorp_inbox_push, and an exclusive polling token ready for Landing 7's
+-- multi-carrier pool.
+--
+-- Emit places POLLER_HEADER_RUNTIME right before SCHEDULER_RUNTIME and
+-- POLLER_RUNTIME right after SCHEDULER_RUNTIME only when a fiber program uses
+-- poller-backed network waits.
+
+
+-- Forward declarations and feature flag placed before SCHEDULER_RUNTIME.
+POLLER_HEADER_RUNTIME: String =
+    raw
+        |
+        |#define BLORP_POLLER_RUNTIME 1
+        |enum blorp_poller_event {BLORP_POLL_READ=1,BLORP_POLL_WRITE=2};
+        |/* Extends readiness outcomes with soft resource exhaustion (EMFILE/ENOMEM/ENOSPC). */
+        |enum blorp_poller_result {
+        |    BLORP_POLLER_READY,
+        |    BLORP_POLLER_TIMED_OUT,
+        |    BLORP_POLLER_CANCELLED,
+        |    BLORP_POLLER_OUT_OF_RESOURCES,
+        |    BLORP_POLLER_UNKNOWN
+        |};
+        |struct blorp_poller_wait;
+        |struct blorp_task;
+        |struct blorp_scheduler;
+        |static int blorp_poller_active(void);
+        |static int blorp_poller_idle_waiting(void);
+        |static int blorp_poller_try_acquire_polling(void);
+        |static uint64_t blorp_poller_wake_epoch(void);
+        |static void blorp_poller_notify(void);
+        |static BLORP_NOINLINE void blorp_poller_poll_nowait(void);
+        |static void blorp_poller_wait_idle(const struct blorp_scheduler *scheduler,uint64_t observed_inbox,uint64_t observed_poller,int64_t timer_timeout_ns,int has_timer);
+        |static void blorp_poller_wait_multi(uint64_t observed_inbox,uint64_t observed_poller,uint64_t observed_carrier,int64_t timer_timeout_ns,int has_timer);
+        |static enum blorp_wait_claim blorp_poller_cancel(struct blorp_task *task);
+        |
+
+
+-- Full poller implementation placed right after SCHEDULER_RUNTIME.
+POLLER_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <fcntl.h>
+        |#include <limits.h>
+        |#include <stdatomic.h>
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |#include <time.h>
+        |#include <unistd.h>
+        |#if defined(__APPLE__)
+        |#include <sys/event.h>
+        |#else
+        |#include <sys/epoll.h>
+        |#include <sys/eventfd.h>
+        |#endif
+        |/* One day in seconds: caps kevent tv_sec and epoll_wait ms to avoid platform limits and int overflow. */
+        |enum {BLORP_POLLER_BATCH=64,BLORP_POLLER_LONGEST_SLEEP_SECONDS=86400,BLORP_POLLER_NS_PER_MS=1000000,BLORP_POLLER_NS_PER_SECOND=1000000000};
+        |/* Sentinel epoll_event.data.u64 for wake_fd (valid descriptors are non-negative int32). */
+        |#define BLORP_POLLER_WAKE_TAG UINT64_MAX
+        |/* Lives on the waiting fiber's stack (zero heap allocation per wait). Unlinked from its slot and deadline heap under
+        |   blorp_poller.lock before blorp_poller_wait returns. */
+        |struct blorp_poller_wait {
+        |    struct blorp_task *task;
+        |    int fd;
+        |    int events;
+        |    int cancellable;
+        |    int has_deadline;
+        |    int64_t deadline;
+        |    uint64_t deadline_seq;
+        |    uint64_t generation;
+        |    int armed;
+        |    struct blorp_poller_wait *prev;
+        |    struct blorp_poller_wait *next;
+        |    size_t deadline_slot;
+        |};
+        |/* Per-descriptor waiter lists (NW8a: multiple serve fibers may watch one Listener fd) and generation tags that drop
+        |   stale events from an in-flight kevent/epoll_wait across cancel and descriptor reuse. */
+        |struct blorp_poller_slot {
+        |    struct blorp_poller_wait *readers;
+        |    struct blorp_poller_wait *writers;
+        |    int registered_mask;
+        |#if defined(__APPLE__)
+        |    uintptr_t read_gen;
+        |    uintptr_t write_gen;
+        |#else
+        |    uint32_t gen;
+        |#endif
+        |};
+        |static struct {
+        |    struct blorp_kernel_lock lock;
+        |    atomic_int fd;
+        |#if !defined(__APPLE__)
+        |    atomic_int wake_fd;
+        |#endif
+        |    struct blorp_poller_slot *slots;
+        |    size_t slots_capacity;
+        |    struct blorp_poller_wait **deadlines;
+        |    size_t deadlines_count;
+        |    size_t deadlines_capacity;
+        |    uint64_t deadline_armed;
+        |    atomic_size_t waiter_count;
+        |    atomic_int sleeping;
+        |    atomic_int polling;
+        |    atomic_int idle_waiting;
+        |    _Atomic uint64_t wake_epoch;
+        |} blorp_poller={
+        |    .lock=BLORP_KERNEL_LOCK_INITIALIZER,
+        |    .fd=-1
+        |#if !defined(__APPLE__)
+        |    ,.wake_fd=-1
+        |#endif
+        |};
+        |static int blorp_poller_active(void){
+        |return atomic_load_explicit(&blorp_poller.waiter_count,memory_order_acquire)!=0;
+        |}
+        |static int blorp_poller_idle_waiting(void){
+        |return atomic_load_explicit(&blorp_poller.idle_waiting,memory_order_seq_cst)!=0;
+        |}
+        |static int blorp_poller_try_acquire_polling(void){
+        |if(atomic_load_explicit(&blorp_poller.fd,memory_order_acquire)<0)return 0;
+        |return atomic_exchange_explicit(&blorp_poller.polling,1,memory_order_acquire)==0;
+        |}
+        |static uint64_t blorp_poller_wake_epoch(void){
+        |return atomic_load_explicit(&blorp_poller.wake_epoch,memory_order_seq_cst);
+        |}
+        |/* Wakes a carrier sleeping in kevent/epoll_wait without taking blorp_poller.lock. Both EVFILT_USER and eventfd
+        |   preserve a pending wake if the carrier has not entered the syscall yet. */
+        |static BLORP_NOINLINE void blorp_poller_wake(void){
+        |const int fd=atomic_load_explicit(&blorp_poller.fd,memory_order_acquire);
+        |if(fd<0)return;
+        |#if defined(__APPLE__)
+        |struct kevent trigger;
+        |EV_SET(&trigger,1,EVFILT_USER,0,NOTE_TRIGGER,0,NULL);
+        |const struct timespec zero_ts={0,0};
+        |int rc;
+        |do rc=kevent(fd,&trigger,1,NULL,0,&zero_ts); while(rc<0&&errno==EINTR);
+        |(void)rc;
+        |#else
+        |const int wake_fd=atomic_load_explicit(&blorp_poller.wake_fd,memory_order_acquire);
+        |if(wake_fd<0)return;
+        |const uint64_t one=1;
+        |ssize_t wrote;
+        |do wrote=write(wake_fd,&one,sizeof one); while(wrote<0&&errno==EINTR);
+        |(void)wrote;
+        |#endif
+        |}
+        |/* Unified seq_cst Dekker notify: called after pushing to inbox, tightening a deadline/timer root, or waking a carrier. */
+        |static void blorp_poller_notify(void){
+        |atomic_fetch_add_explicit(&blorp_poller.wake_epoch,1,memory_order_seq_cst);
+        |if(atomic_load_explicit(&blorp_poller.sleeping,memory_order_seq_cst)!=0)blorp_poller_wake();
+        |}
+        |/* Lazy, retryable poller initialization under blorp_poller.lock: transient EMFILE/ENOMEM fails softly instead of
+        |   sticking permanently as pthread_once would. */
+        |static BLORP_NOINLINE enum blorp_poller_result blorp_poller_ensure_ready(void){
+        |if(atomic_load_explicit(&blorp_poller.fd,memory_order_relaxed)>=0)return BLORP_POLLER_READY;
+        |#if defined(__APPLE__)
+        |/* Never pass a kqueue fd to blorp_process_private: F_DUPFD_CLOEXEC fails on kqueue fds on macOS, and XNU closes
+        |   kqueue fds in forked children automatically. */
+        |const int kq=kqueue();
+        |if(kq<0){
+        |return errno==EMFILE||errno==ENFILE||errno==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |if(fcntl(kq,F_SETFD,FD_CLOEXEC)!=0){
+        |const int number=errno;
+        |(void)close(kq);
+        |return number==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |struct kevent reg,res;
+        |EV_SET(&reg,1,EVFILT_USER,EV_ADD|EV_CLEAR|EV_RECEIPT,0,0,NULL);
+        |const struct timespec zero_ts={0,0};
+        |int rc;
+        |do rc=kevent(kq,&reg,1,&res,1,&zero_ts); while(rc<0&&errno==EINTR);
+        |if(rc!=1||(res.flags&EV_ERROR)==0||res.data!=0){
+        |const int number=rc<0?errno:rc==1?(int)res.data:0;
+        |(void)close(kq);
+        |return number==ENOMEM||number==EMFILE||number==ENFILE?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |atomic_store_explicit(&blorp_poller.fd,kq,memory_order_release);
+        |#else
+        |const int epfd=epoll_create1(EPOLL_CLOEXEC);
+        |if(epfd<0){
+        |return errno==EMFILE||errno==ENFILE||errno==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |const int efd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+        |if(efd<0){
+        |const int number=errno;
+        |(void)close(epfd);
+        |return number==EMFILE||number==ENFILE||number==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |struct epoll_event ev;
+        |memset(&ev,0,sizeof ev);
+        |ev.events=EPOLLIN;
+        |ev.data.u64=BLORP_POLLER_WAKE_TAG;
+        |if(epoll_ctl(epfd,EPOLL_CTL_ADD,efd,&ev)!=0){
+        |const int number=errno;
+        |(void)close(efd);
+        |(void)close(epfd);
+        |return number==ENOSPC||number==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |atomic_store_explicit(&blorp_poller.wake_fd,efd,memory_order_release);
+        |atomic_store_explicit(&blorp_poller.fd,epfd,memory_order_release);
+        |#endif
+        |return BLORP_POLLER_READY;
+        |}
+        |/* Grows the fd-indexed slot table under blorp_poller.lock, outside the Blorp allocator. */
+        |static int blorp_poller_ensure_slot(int fd){
+        |const size_t needed=(size_t)fd+1;
+        |if(needed<=blorp_poller.slots_capacity)return 1;
+        |size_t capacity=blorp_poller.slots_capacity==0?64:blorp_poller.slots_capacity;
+        |while(capacity<needed){
+        |if(capacity>SIZE_MAX/2){capacity=needed;break;}
+        |capacity*=2;
+        |}
+        |if(capacity>SIZE_MAX/sizeof *blorp_poller.slots)return 0;
+        |struct blorp_poller_slot *const grown=realloc(blorp_poller.slots,capacity*sizeof *grown);
+        |if(grown==NULL)return 0;
+        |memset(grown+blorp_poller.slots_capacity,0,(capacity-blorp_poller.slots_capacity)*sizeof *grown);
+        |blorp_poller.slots=grown;
+        |blorp_poller.slots_capacity=capacity;
+        |return 1;
+        |}
+        |/* ---- monotonic deadline min-heap (guarded by blorp_poller.lock) ---- */
+        |static int blorp_poller_deadline_before(const struct blorp_poller_wait *left,const struct blorp_poller_wait *right){
+        |if(left->deadline!=right->deadline)return left->deadline<right->deadline;
+        |return left->deadline_seq<right->deadline_seq;
+        |}
+        |static void blorp_poller_deadline_place(size_t slot,struct blorp_poller_wait *wait){
+        |blorp_poller.deadlines[slot]=wait;
+        |wait->deadline_slot=slot;
+        |}
+        |static void blorp_poller_deadline_settle(size_t slot){
+        |struct blorp_poller_wait *const wait=blorp_poller.deadlines[slot];
+        |while(slot>0&&blorp_poller_deadline_before(wait,blorp_poller.deadlines[(slot-1)/2])){
+        |blorp_poller_deadline_place(slot,blorp_poller.deadlines[(slot-1)/2]);
+        |slot=(slot-1)/2;
+        |}
+        |for(size_t child=2*slot+1;child<blorp_poller.deadlines_count;child=2*slot+1){
+        |if(child+1<blorp_poller.deadlines_count&&blorp_poller_deadline_before(blorp_poller.deadlines[child+1],blorp_poller.deadlines[child]))child++;
+        |if(!blorp_poller_deadline_before(blorp_poller.deadlines[child],wait))break;
+        |blorp_poller_deadline_place(slot,blorp_poller.deadlines[child]);
+        |slot=child;
+        |}
+        |blorp_poller_deadline_place(slot,wait);
+        |}
+        |static int blorp_poller_deadline_reserve(void){
+        |if(blorp_poller.deadlines_count<blorp_poller.deadlines_capacity)return 1;
+        |const size_t capacity=blorp_poller.deadlines_capacity==0?16:blorp_poller.deadlines_capacity*2;
+        |if(capacity<blorp_poller.deadlines_capacity||capacity>SIZE_MAX/sizeof *blorp_poller.deadlines)return 0;
+        |struct blorp_poller_wait **const grown=realloc(blorp_poller.deadlines,capacity*sizeof *grown);
+        |if(grown==NULL)return 0;
+        |blorp_poller.deadlines=grown;
+        |blorp_poller.deadlines_capacity=capacity;
+        |return 1;
+        |}
+        |static void blorp_poller_deadline_push(struct blorp_poller_wait *wait){
+        |wait->deadline_seq=++blorp_poller.deadline_armed;
+        |const size_t slot=blorp_poller.deadlines_count++;
+        |blorp_poller_deadline_place(slot,wait);
+        |blorp_poller_deadline_settle(slot);
+        |}
+        |static void blorp_poller_deadline_remove(struct blorp_poller_wait *wait){
+        |const size_t slot=wait->deadline_slot;
+        |struct blorp_poller_wait *const last=blorp_poller.deadlines[--blorp_poller.deadlines_count];
+        |if(slot==blorp_poller.deadlines_count)return;
+        |blorp_poller_deadline_place(slot,last);
+        |blorp_poller_deadline_settle(slot);
+        |}
+        |/* ---- OS poller registration under blorp_poller.lock ---- */
+        |#if defined(__APPLE__)
+        |static enum blorp_poller_result blorp_poller_sync_filter(int pfd,int fd,int16_t filter,int bit,int want,int *mask,uintptr_t *gen){
+        |if((want&bit)==(*mask&bit))return BLORP_POLLER_READY;
+        |const struct timespec zero_ts={0,0};
+        |struct kevent ch,res;
+        |const uintptr_t next_gen=*gen+1==0?1:*gen+1;
+        |if((want&bit)!=0){
+        |EV_SET(&ch,(uintptr_t)fd,filter,EV_ADD|EV_ONESHOT|EV_RECEIPT,0,0,(void *)next_gen);
+        |int rc;
+        |do rc=kevent(pfd,&ch,1,&res,1,&zero_ts); while(rc<0&&errno==EINTR);
+        |if(rc!=1||(res.flags&EV_ERROR)==0||res.data!=0){
+        |const int number=rc<0?errno:rc==1?(int)res.data:0;
+        |return number==ENOMEM||number==EMFILE||number==ENFILE?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |*gen=next_gen;
+        |*mask|=bit;
+        |}else{
+        |EV_SET(&ch,(uintptr_t)fd,filter,EV_DELETE,0,0,NULL);
+        |int rc;
+        |do rc=kevent(pfd,&ch,1,NULL,0,&zero_ts); while(rc<0&&errno==EINTR);
+        |(void)rc;
+        |*gen=next_gen;
+        |*mask&=~bit;
+        |}
+        |return BLORP_POLLER_READY;
+        |}
+        |#endif
+        |static BLORP_NOINLINE enum blorp_poller_result blorp_poller_sync_slot(int fd,struct blorp_poller_slot *slot){
+        |const int pfd=atomic_load_explicit(&blorp_poller.fd,memory_order_relaxed);
+        |const int want=(slot->readers!=NULL?BLORP_POLL_READ:0)|(slot->writers!=NULL?BLORP_POLL_WRITE:0);
+        |if(want==slot->registered_mask)return BLORP_POLLER_READY;
+        |#if defined(__APPLE__)
+        |const enum blorp_poller_result r=blorp_poller_sync_filter(pfd,fd,EVFILT_READ,BLORP_POLL_READ,want,&slot->registered_mask,&slot->read_gen);
+        |if(r!=BLORP_POLLER_READY)return r;
+        |return blorp_poller_sync_filter(pfd,fd,EVFILT_WRITE,BLORP_POLL_WRITE,want,&slot->registered_mask,&slot->write_gen);
+        |#else
+        |if(want==0){
+        |int rc;
+        |do rc=epoll_ctl(pfd,EPOLL_CTL_DEL,fd,NULL); while(rc<0&&errno==EINTR);
+        |(void)rc;
+        |slot->gen=slot->gen+1==0?1:slot->gen+1;
+        |slot->registered_mask=0;
+        |return BLORP_POLLER_READY;
+        |}
+        |const uint32_t next_gen=slot->gen+1==0?1:slot->gen+1;
+        |struct epoll_event ev;
+        |memset(&ev,0,sizeof ev);
+        |ev.events=((want&BLORP_POLL_READ)!=0?EPOLLIN:0)|((want&BLORP_POLL_WRITE)!=0?EPOLLOUT:0);
+        |ev.data.u64=((uint64_t)next_gen<<32)|(uint64_t)(uint32_t)fd;
+        |const int op=slot->registered_mask==0?EPOLL_CTL_ADD:EPOLL_CTL_MOD;
+        |int rc;
+        |do rc=epoll_ctl(pfd,op,fd,&ev); while(rc<0&&errno==EINTR);
+        |if(rc!=0){
+        |return errno==ENOSPC||errno==ENOMEM?BLORP_POLLER_OUT_OF_RESOURCES:BLORP_POLLER_UNKNOWN;
+        |}
+        |slot->gen=next_gen;
+        |slot->registered_mask=want;
+        |return BLORP_POLLER_READY;
+        |#endif
+        |}
+        |static void blorp_poller_list_push(struct blorp_poller_wait **head,struct blorp_poller_wait *wait){
+        |wait->prev=NULL;
+        |wait->next=*head;
+        |if(*head!=NULL)(*head)->prev=wait;
+        |*head=wait;
+        |}
+        |static void blorp_poller_list_unlink(struct blorp_poller_wait **head,struct blorp_poller_wait *wait){
+        |if(wait->prev!=NULL)wait->prev->next=wait->next;
+        |else *head=wait->next;
+        |if(wait->next!=NULL)wait->next->prev=wait->prev;
+        |wait->prev=NULL;
+        |wait->next=NULL;
+        |}
+        |/* Unlinks one armed wait from its fd list, deadline heap, and OS registration under blorp_poller.lock. */
+        |static void blorp_poller_unlink_locked(struct blorp_poller_wait *wait){
+        |if(!wait->armed)return;
+        |struct blorp_poller_slot *const slot=&blorp_poller.slots[wait->fd];
+        |if(wait->events==BLORP_POLL_READ)blorp_poller_list_unlink(&slot->readers,wait);
+        |else blorp_poller_list_unlink(&slot->writers,wait);
+        |if(wait->has_deadline)blorp_poller_deadline_remove(wait);
+        |wait->armed=0;
+        |atomic_fetch_sub_explicit(&blorp_poller.waiter_count,1,memory_order_release);
+        |(void)blorp_poller_sync_slot(wait->fd,slot);
+        |}
+        |/* Drains a whole ready list under blorp_poller.lock, claiming each waiter via blorp_wait_end while still locked so its
+        |   stack record stays alive across the claim, and appends BLORP_WAIT_QUEUE winners to `woken`. */
+        |static void blorp_poller_wake_list_locked(struct blorp_poller_wait *list,struct blorp_task_queue *woken){
+        |for(struct blorp_poller_wait *wait=list;wait!=NULL;){
+        |struct blorp_poller_wait *const next=wait->next;
+        |wait->prev=NULL;
+        |wait->next=NULL;
+        |if(wait->has_deadline)blorp_poller_deadline_remove(wait);
+        |wait->armed=0;
+        |atomic_fetch_sub_explicit(&blorp_poller.waiter_count,1,memory_order_release);
+        |struct blorp_task *const task=wait->task;
+        |if(blorp_wait_end(task->fiber,wait->generation,(int64_t)BLORP_POLLER_READY)==BLORP_WAIT_QUEUE){
+        |blorp_task_queue_push(woken,task);
+        |}
+        |wait=next;
+        |}
+        |}
+        |/* Fires every poller deadline <= `now` under blorp_poller.lock, appending BLORP_WAIT_QUEUE winners to `woken`. */
+        |static void blorp_poller_fire_deadlines_locked(int64_t now,struct blorp_task_queue *woken){
+        |while(blorp_poller.deadlines_count>0&&blorp_poller.deadlines[0]->deadline<=now){
+        |struct blorp_poller_wait *const wait=blorp_poller.deadlines[0];
+        |blorp_poller_unlink_locked(wait);
+        |struct blorp_task *const task=wait->task;
+        |if(blorp_wait_end(task->fiber,wait->generation,(int64_t)BLORP_POLLER_TIMED_OUT)==BLORP_WAIT_QUEUE){
+        |blorp_task_queue_push(woken,task);
+        |}
+        |}
+        |}
+        |/* Routes winners collected under blorp_poller.lock into their own schedulers (outside blorp_poller.lock). On
+        |   multi-carrier, keeps the first real-scheduler task on the polling carrier's local queue to avoid condvar ping-pong. */
+        |static void blorp_poller_route_woken(struct blorp_task_queue woken){
+        |if(woken.head==NULL)return;
+        |size_t real_count=0;
+        |int woke_other=0;
+        |struct blorp_carrier *const self=(blorp_carrier_count_get()>1&&blorp_simulation_depth_get()==0)?blorp_carrier_self_get():NULL;
+        |for(struct blorp_task *task=woken.head;task!=NULL;){
+        |struct blorp_task *const next=task->next;
+        |task->next=NULL;
+        |struct blorp_scheduler *const target=task->scope->scheduler;
+        |if(target==&blorp_scheduler&&self!=NULL){
+        |if(real_count==0&&atomic_load_explicit(&self->local_count,memory_order_relaxed)<BLORP_CARRIER_LOCAL_CAP){
+        |(void)blorp_carrier_push_local(self,&task->turn);
+        |}else{
+        |blorp_scheduler_push_global(target,&task->turn);
+        |}
+        |real_count++;
+        |}else{
+        |blorp_scheduler_batch_push(target,&task->turn);
+        |if(target==&blorp_scheduler)real_count++;
+        |else woke_other=1;
+        |}
+        |task=next;
+        |}
+        |if(real_count>1||(real_count==1&&self==NULL))blorp_carrier_idle_wake(0);
+        |if(woke_other)blorp_idle_notify(&blorp_inbox.idle);
+        |}
+        |/* Processes OS events returned by kevent/epoll_wait and fires expired monotonic deadlines. */
+        |#if defined(__APPLE__)
+        |static void blorp_poller_fire_filter_locked(struct blorp_poller_slot *slot,int bit,uintptr_t *gen,struct blorp_poller_wait **head,uintptr_t tag,struct blorp_task_queue *woken){
+        |if((slot->registered_mask&bit)==0||tag!=*gen)return;
+        |slot->registered_mask&=~bit;
+        |*gen=*gen+1==0?1:*gen+1;
+        |struct blorp_poller_wait *const list=*head;
+        |*head=NULL;
+        |blorp_poller_wake_list_locked(list,woken);
+        |}
+        |static BLORP_NOINLINE void blorp_poller_process(const struct kevent *events,int count){
+        |struct blorp_task_queue woken={NULL,NULL};
+        |const int64_t now=blorp_clock_now();
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |for(int index=0;index<count;index++){
+        |if(events[index].filter==EVFILT_USER)continue;
+        |const int fd=(int)events[index].ident;
+        |if(fd<0||(size_t)fd>=blorp_poller.slots_capacity)continue;
+        |struct blorp_poller_slot *const slot=&blorp_poller.slots[fd];
+        |const uintptr_t tag=(uintptr_t)events[index].udata;
+        |if(events[index].filter==EVFILT_READ)blorp_poller_fire_filter_locked(slot,BLORP_POLL_READ,&slot->read_gen,&slot->readers,tag,&woken);
+        |else if(events[index].filter==EVFILT_WRITE)blorp_poller_fire_filter_locked(slot,BLORP_POLL_WRITE,&slot->write_gen,&slot->writers,tag,&woken);
+        |}
+        |blorp_poller_fire_deadlines_locked(now,&woken);
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |blorp_poller_route_woken(woken);
+        |}
+        |#else
+        |static BLORP_NOINLINE void blorp_poller_process(const struct epoll_event *events,int count){
+        |struct blorp_task_queue woken={NULL,NULL};
+        |const int wake_fd=atomic_load_explicit(&blorp_poller.wake_fd,memory_order_acquire);
+        |for(int index=0;index<count;index++){
+        |if(events[index].data.u64==BLORP_POLLER_WAKE_TAG&&wake_fd>=0){
+        |uint64_t drained;
+        |ssize_t got;
+        |do got=read(wake_fd,&drained,sizeof drained); while(got<0&&errno==EINTR);
+        |(void)got;
+        |break;
+        |}
+        |}
+        |const int64_t now=blorp_clock_now();
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |for(int index=0;index<count;index++){
+        |if(events[index].data.u64==BLORP_POLLER_WAKE_TAG)continue;
+        |const int fd=(int)(uint32_t)events[index].data.u64;
+        |const uint32_t tag=(uint32_t)(events[index].data.u64>>32);
+        |if(fd<0||(size_t)fd>=blorp_poller.slots_capacity)continue;
+        |struct blorp_poller_slot *const slot=&blorp_poller.slots[fd];
+        |if(slot->registered_mask==0||tag!=slot->gen)continue;
+        |const int fire_read=(events[index].events&(EPOLLIN|EPOLLERR|EPOLLHUP))!=0;
+        |const int fire_write=(events[index].events&(EPOLLOUT|EPOLLERR|EPOLLHUP))!=0;
+        |struct blorp_poller_wait *readers=NULL;
+        |struct blorp_poller_wait *writers=NULL;
+        |if(fire_read){readers=slot->readers;slot->readers=NULL;}
+        |if(fire_write){writers=slot->writers;slot->writers=NULL;}
+        |(void)blorp_poller_sync_slot(fd,slot);
+        |if(readers!=NULL)blorp_poller_wake_list_locked(readers,&woken);
+        |if(writers!=NULL)blorp_poller_wake_list_locked(writers,&woken);
+        |}
+        |blorp_poller_fire_deadlines_locked(now,&woken);
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |blorp_poller_route_woken(woken);
+        |}
+        |#endif
+        |/* Nonblocking drain at the top of a carrier pass (gated by the exclusive polling token). */
+        |static BLORP_NOINLINE void blorp_poller_poll_nowait(void){
+        |const int pfd=atomic_load_explicit(&blorp_poller.fd,memory_order_acquire);
+        |if(pfd<0)return;
+        |if(atomic_exchange_explicit(&blorp_poller.polling,1,memory_order_acquire)!=0)return;
+        |#if defined(__APPLE__)
+        |struct kevent events[BLORP_POLLER_BATCH];
+        |const struct timespec zero_ts={0,0};
+        |int got;
+        |do got=kevent(pfd,NULL,0,events,BLORP_POLLER_BATCH,&zero_ts); while(got<0&&errno==EINTR);
+        |blorp_poller_process(events,got>0?got:0);
+        |#else
+        |struct epoll_event events[BLORP_POLLER_BATCH];
+        |int got;
+        |do got=epoll_wait(pfd,events,BLORP_POLLER_BATCH,0); while(got<0&&errno==EINTR);
+        |blorp_poller_process(events,got>0?got:0);
+        |#endif
+        |atomic_store_explicit(&blorp_poller.polling,0,memory_order_release);
+        |}
+        |/* Shared blocking OS wait while caller holds blorp_poller.polling == 1. Returns event count >= 0, or -1 if skipped
+        |   because an epoch moved or a timeout already expired. */
+        |#if defined(__APPLE__)
+        |typedef struct kevent blorp_poller_os_event;
+        |#else
+        |typedef struct epoll_event blorp_poller_os_event;
+        |#endif
+        |static BLORP_NOINLINE int blorp_poller_block_once(int pfd,uint64_t observed_inbox,uint64_t observed_poller,int has_carrier,uint64_t observed_carrier,int64_t timer_timeout_ns,int has_timer,blorp_poller_os_event *events){
+        |int has_timeout=has_timer;
+        |int64_t timeout_ns=timer_timeout_ns;
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |if(blorp_poller.deadlines_count>0){
+        |const int64_t now=blorp_clock_now();
+        |const int64_t due=blorp_poller.deadlines[0]->deadline;
+        |const int64_t remaining=due<=now?0:due-now;
+        |if(!has_timeout||remaining<timeout_ns){has_timeout=1;timeout_ns=remaining;}
+        |}
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |if(has_timeout&&timeout_ns<=0)return 0;
+        |atomic_store_explicit(&blorp_poller.sleeping,1,memory_order_seq_cst);
+        |if(atomic_load_explicit(&blorp_inbox.idle.epoch,memory_order_seq_cst)!=observed_inbox||
+        |atomic_load_explicit(&blorp_poller.wake_epoch,memory_order_seq_cst)!=observed_poller||
+        |(has_carrier&&!blorp_carrier_poll_still_idle(observed_carrier))){
+        |atomic_store_explicit(&blorp_poller.sleeping,0,memory_order_relaxed);
+        |return -1;
+        |}
+        |#if defined(__APPLE__)
+        |struct timespec wait_ts;
+        |const struct timespec *timeout_arg=NULL;
+        |if(has_timeout){
+        |int64_t sec=timeout_ns/BLORP_POLLER_NS_PER_SECOND;
+        |int64_t nsec=timeout_ns%BLORP_POLLER_NS_PER_SECOND;
+        |if(sec>BLORP_POLLER_LONGEST_SLEEP_SECONDS){sec=BLORP_POLLER_LONGEST_SLEEP_SECONDS;nsec=0;}
+        |wait_ts=(struct timespec){.tv_sec=(time_t)sec,.tv_nsec=(long)nsec};
+        |timeout_arg=&wait_ts;
+        |}
+        |const int got=kevent(pfd,NULL,0,events,BLORP_POLLER_BATCH,timeout_arg);
+        |#else
+        |int wait_ms=-1;
+        |if(has_timeout){
+        |const int64_t cap_ns=(int64_t)BLORP_POLLER_LONGEST_SLEEP_SECONDS*BLORP_POLLER_NS_PER_SECOND;
+        |const int64_t clamped=timeout_ns>cap_ns?cap_ns:timeout_ns;
+        |/* Round up so epoll_wait never fires a deadline early. */
+        |wait_ms=(int)((clamped+BLORP_POLLER_NS_PER_MS-1)/BLORP_POLLER_NS_PER_MS);
+        |if(wait_ms<1)wait_ms=1;
+        |}
+        |const int got=epoll_wait(pfd,events,BLORP_POLLER_BATCH,wait_ms);
+        |#endif
+        |atomic_store_explicit(&blorp_poller.sleeping,0,memory_order_relaxed);
+        |return got>0?got:0;
+        |}
+        |/* Single-carrier / simulate blocking idle wait in the poller. */
+        |static void blorp_poller_wait_idle(const struct blorp_scheduler *scheduler,uint64_t observed_inbox,uint64_t observed_poller,int64_t timer_timeout_ns,int has_timer){
+        |(void)scheduler;
+        |const int pfd=atomic_load_explicit(&blorp_poller.fd,memory_order_acquire);
+        |if(pfd<0||atomic_exchange_explicit(&blorp_poller.polling,1,memory_order_acquire)!=0){
+        |if(has_timer)(void)blorp_idle_wait_for(&blorp_inbox.idle,observed_inbox,timer_timeout_ns);
+        |else blorp_idle_wait(&blorp_inbox.idle,observed_inbox);
+        |return;
+        |}
+        |atomic_store_explicit(&blorp_poller.idle_waiting,1,memory_order_seq_cst);
+        |blorp_poller_os_event events[BLORP_POLLER_BATCH];
+        |const int got=blorp_poller_block_once(pfd,observed_inbox,observed_poller,0,0,timer_timeout_ns,has_timer,events);
+        |if(got>=0)blorp_poller_process(events,got);
+        |atomic_store_explicit(&blorp_poller.idle_waiting,0,memory_order_seq_cst);
+        |atomic_store_explicit(&blorp_poller.polling,0,memory_order_release);
+        |if(blorp_poller_active())blorp_carrier_wake_one_if_sleeping();
+        |}
+        |/* Multi-carrier blocking wait: caller ALREADY acquired blorp_poller.polling == 1 and marked itself polling_carrier.
+        |   Re-increments active_carriers BEFORE draining events and releasing polling, then hands off poller/timer duty if work woke. */
+        |static void blorp_poller_wait_multi(uint64_t observed_inbox,uint64_t observed_poller,uint64_t observed_carrier,int64_t timer_timeout_ns,int has_timer){
+        |const int pfd=atomic_load_explicit(&blorp_poller.fd,memory_order_acquire);
+        |blorp_poller_os_event events[BLORP_POLLER_BATCH];
+        |const int got=pfd>=0?blorp_poller_block_once(pfd,observed_inbox,observed_poller,1,observed_carrier,timer_timeout_ns,has_timer,events):-1;
+        |blorp_carrier_leave_polling();
+        |if(got>=0)blorp_poller_process(events,got);
+        |atomic_store_explicit(&blorp_poller.polling,0,memory_order_release);
+        |if(blorp_poller_active())blorp_idle_notify(&blorp_inbox.idle);
+        |if((blorp_poller_active()||atomic_load_explicit(&blorp_scheduler.timers_count,memory_order_acquire)!=0)&&blorp_carriers_has_any_work_atomic()){
+        |blorp_carrier_wake_one_if_sleeping();
+        |}
+        |}
+        |/* Cancels a task's active poller wait if cancellable. Returns BLORP_WAIT_QUEUE when the caller must enqueue `task`. */
+        |static enum blorp_wait_claim blorp_poller_cancel(struct blorp_task *task){
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |struct blorp_poller_wait *const wait=task->poller_wait;
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |if(wait!=NULL&&wait->armed&&wait->cancellable){
+        |blorp_poller_unlink_locked(wait);
+        |claim=blorp_wait_end(task->fiber,wait->generation,(int64_t)BLORP_POLLER_CANCELLED);
+        |}
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |return claim;
+        |}
+        |/* On `self`'s fiber: parks until `fd` is ready for `event` (BLORP_POLL_READ or BLORP_POLL_WRITE), monotonic `deadline`
+        |   (if non-NULL) expires, or (if `cancellable`) the task is cancelled. Always unlinks `wait` before returning. */
+        |static enum blorp_poller_result blorp_poller_wait(struct blorp_task *self,int fd,enum blorp_poller_event event,const int64_t *deadline,int cancellable){
+        |if(fd<0||(event!=BLORP_POLL_READ&&event!=BLORP_POLL_WRITE))return BLORP_POLLER_UNKNOWN;
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire))return BLORP_POLLER_CANCELLED;
+        |if(deadline!=NULL&&*deadline<=blorp_clock_now()){
+        |blorp_task_yield(self);
+        |return BLORP_POLLER_TIMED_OUT;
+        |}
+        |struct blorp_scheduler *const scheduler=self->scope->scheduler;
+        |struct blorp_poller_wait wait={
+        |.task=self,
+        |.fd=fd,
+        |.events=(int)event,
+        |.cancellable=cancellable,
+        |.has_deadline=deadline!=NULL,
+        |.deadline=deadline!=NULL?*deadline:0
+        |};
+        |int tightened=0;
+        |blorp_task_lock(self);
+        |if(cancellable&&atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_unlock(self);
+        |return BLORP_POLLER_CANCELLED;
+        |}
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |enum blorp_poller_result setup=blorp_poller_ensure_ready();
+        |if(setup==BLORP_POLLER_READY&&(!blorp_poller_ensure_slot(fd)||(wait.has_deadline&&!blorp_poller_deadline_reserve()))){
+        |setup=BLORP_POLLER_OUT_OF_RESOURCES;
+        |}
+        |if(setup==BLORP_POLLER_READY){
+        |struct blorp_poller_slot *const slot=&blorp_poller.slots[fd];
+        |if(event==BLORP_POLL_READ)blorp_poller_list_push(&slot->readers,&wait);
+        |else blorp_poller_list_push(&slot->writers,&wait);
+        |setup=blorp_poller_sync_slot(fd,slot);
+        |if(setup!=BLORP_POLLER_READY){
+        |if(event==BLORP_POLL_READ)blorp_poller_list_unlink(&slot->readers,&wait);
+        |else blorp_poller_list_unlink(&slot->writers,&wait);
+        |}else{
+        |wait.generation=blorp_wait_arm(self->fiber);
+        |wait.armed=1;
+        |if(wait.has_deadline){
+        |blorp_poller_deadline_push(&wait);
+        |tightened=wait.deadline_slot==0;
+        |}
+        |atomic_fetch_add_explicit(&blorp_poller.waiter_count,1,memory_order_release);
+        |atomic_fetch_add_explicit(&scheduler->poller_waits,1,memory_order_acq_rel);
+        |self->wait=BLORP_TASK_WAIT_POLLER;
+        |self->generation=wait.generation;
+        |self->poller_wait=&wait;
+        |}
+        |}
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |blorp_task_unlock(self);
+        |if(setup!=BLORP_POLLER_READY)return setup;
+        |if(tightened)blorp_poller_notify();
+        |if(blorp_carrier_count_get()>1&&atomic_load_explicit(&blorp_poller.polling,memory_order_acquire)==0&&blorp_carriers_has_any_work_atomic()){
+        |blorp_carrier_wake_one_if_sleeping();
+        |}
+        |blorp_fiber_park(self->fiber);
+        |const enum blorp_poller_result outcome=(enum blorp_poller_result)blorp_wait_outcome(self->fiber,wait.generation);
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(&blorp_poller.lock);
+        |if(wait.armed)blorp_poller_unlink_locked(&wait);
+        |atomic_fetch_sub_explicit(&scheduler->poller_waits,1,memory_order_acq_rel);
+        |self->poller_wait=NULL;
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_kernel_unlock(&blorp_poller.lock);
+        |blorp_task_unlock(self);
+        |return outcome;
+        |}
+        |

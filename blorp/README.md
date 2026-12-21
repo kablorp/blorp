@@ -1619,12 +1619,17 @@ func main() -> Int:
     0
 ```
 
-This prints `fetch a` and `fetch bb`, in either order, then `1 2 9`. Every
-fiber runs on one thread, the one that waits for the outermost block, so
-fibers take turns rather than run at once. A call that can wait, such as
-`print`, a file read or `process.capture`, runs as its fiber's job on a
-blocking helper thread: the fiber waits and the others run, so one fiber's
-`capture` can wait on a pipe that another fiber's opens. `time.sleep` parks its fiber without a helper, and pure pool work called from
+This prints `fetch a` and `fetch bb`, in either order, then `1 2 9`. Outside
+`simulate`, fibers run across a pool of carrier threads sized by `BLORP_THREADS`
+(one per online processor when unset, or just the calling thread at
+`BLORP_THREADS=1`), stealing ready work from each other so concurrent fibers
+run in parallel across cores. TCP waits (`tcp.accept_each`, `tcp.receive`,
+`tcp.connect`, `tcp.send`, `tcp.discard_input`) park on a shared readiness
+poller (`kqueue` on macOS, `epoll` on Linux) without holding a helper thread.
+Other calls that can wait, such as `print`, a file read or `process.capture`,
+run as their fiber's job on a blocking helper thread: the fiber waits and the
+others run, so one fiber's `capture` can wait on a pipe that another fiber's
+opens. `time.sleep` parks its fiber without a helper, and pure pool work called from
 a fiber (`parallel` pipelines and pure `concurrent:` blocks) also parks the
 fiber and runs on the thread pool when the pool has more than one thread
 outside `simulate`, so other fibers and timers continue meanwhile. When
@@ -1744,12 +1749,14 @@ are the same at every thread count. Only a library module may declare the
 natives `concurrency.parallel_map` and `concurrency.parallel_filter`
 ("concurrency.parallel_map is private to the standard library").
 
-The pool starts at a program's first pure block of two or more tasks, its first
-mixed block with a pure task, or its first non-empty parallel map or filter
-(outside `simulate`), and `BLORP_THREADS` sets how many threads it
-runs, the calling thread included: one per online processor when it is unset
-or empty, none beside the caller for `1`, and at most 64. Any other value
-stops the program before it runs any of its code, with
+The pure pool starts at a program's first pure block of two or more tasks, its
+first mixed block with a pure task, or its first non-empty parallel map or
+filter (outside `simulate`); the fiber scheduler's worker carrier threads start
+lazily at the first outermost fiber block (outside `simulate`). `BLORP_THREADS`
+sets how many threads each runs, the calling thread included: one per online
+processor when it is unset or empty, none beside the caller for `1`, and at
+most 64. Any other value stops any program that uses the pool or fibers before
+it runs any of its code, with
 `error: BLORP_THREADS must be a positive integer or unset` and status 1. A
 pool thread's stack follows `RLIMIT_STACK`, bounded by the platform's minimum
 and an 8 MiB ceiling. A parallel map or filter also nests three
@@ -1985,11 +1992,13 @@ practical limits, measured in
 `CONCURRENCY_PLAN.md` at the default stack limit, `RLIMIT_STACK` (`ulimit -s`)
 of 8 MiB, which sets each stack's size:
 
-- **One carrier.** Fibers run on one carrier thread, so sequential computation
-  directly on a fiber delays other fibers and timers until the fiber waits;
-  heavy pure work belongs in a pure task, `parallel` pipeline, or pure
-  `concurrent:` block, which runs on the pool while fibers park ("The
-  concurrency MVP").
+- **Carrier threads.** Outside `simulate`, fibers run across `BLORP_THREADS`
+  carrier threads (one per online processor when unset, up to 64), stealing
+  ready fibers from each other so concurrent fibers run in parallel across
+  cores. Each fiber still runs cooperatively between waits, `BLORP_THREADS=1`
+  and `simulate` run fibers on one thread, and data-parallel pure work still
+  belongs in a `parallel` pipeline or pure `concurrent:` block
+  (`POLLER_AND_CARRIERS_PLAN.md`).
 - **Stack reservation.** A pool thread's or fiber's stack follows the process
   stack limit, bounded by the platform's minimum and an 8 MiB ceiling and
   rounded to whole pages. It sits behind a 64 KiB guard; only touched pages are
@@ -2001,10 +2010,14 @@ of 8 MiB, which sets each stack's size:
   default `vm.max_map_count` of 65,530 allows about 32,700 live fibers; past it,
   starting one stops the program with a message that names the limit
   ("Landing 4b results").
-- **The stack cache.** Up to 64 stacks of ended fibers are kept, with the pages
-  their fibers touched, for the next fibers: at most 512 MiB of address space.
-- **The helper pool.** A fiber's blocking natives (files, the console,
-  processes) run on helper threads, at most 16 bounded jobs at once. Each helper
+- **The stack cache.** Each active carrier keeps a local cache of up to 16
+  ended fiber stacks and flushes it back into the shared 64-stack global cache
+  (unmapping overflow) whenever the carrier idles or an outermost block ends,
+  so idle address space stays bounded at 64 stacks (at most 512 MiB).
+- **The helper pool and readiness poller.** TCP waits park on a shared
+  `kqueue`/`epoll` readiness poller without holding a helper thread. Other
+  blocking natives (files, the console, processes, DNS, TLS certificate checks)
+  run on helper threads, at most 16 bounded jobs at once. Each helper
   holds two descriptors, and helpers retire after ten idle seconds
   (`FIBERS_PLAN.md`'s "5c2 results"). Since a burst still starts a helper for
   each waiting job, a program with fiber blocks raises its soft limit on open

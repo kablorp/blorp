@@ -12,6 +12,7 @@ import:
         FLOAT_PARSE_RUNTIME,
         FLOAT_RUNTIME,
         FLOAT_STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/poller: POLLER_HEADER_RUNTIME, POLLER_RUNTIME
     ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
     ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
     ../../../../src/common/codegen/runtime/string:
@@ -361,13 +362,40 @@ pure test func a_serving_program_sets_aside_its_capped_helpers_share() -> Result
 
     pooled ?= compile_library(SERVE_DECLARATION + serves_beside_pool)
 
-    assert alone.emits_ceiling({ lookups = False, certificate_checks = False, pure_pool = False })
-    assert alone.has_text("blorp_ceiling_share_of(0,0)")
-    assert looking.emits_ceiling({ lookups = True, certificate_checks = False, pure_pool = False })
-    assert looking.has_text("blorp_ceiling_share_of(1,0)")
-    assert judging.emits_ceiling({ lookups = True, certificate_checks = True, pure_pool = False })
-    assert judging.has_text("blorp_ceiling_share_of(1,1)")
-    assert pooled.emits_ceiling({ lookups = False, certificate_checks = False, pure_pool = True })
+    assert alone.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert alone.has_text("blorp_ceiling_share_of(0,0,blorp_thread_count_configured()-1)")
+    assert alone.has_text("(void)blorp_thread_count_configured();")
+
+    assert looking.emits_ceiling({
+        lookups = True,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert looking.has_text("blorp_ceiling_share_of(1,0,blorp_thread_count_configured()-1)")
+
+    assert judging.emits_ceiling({
+        lookups = True,
+        certificate_checks = True,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert judging.has_text("blorp_ceiling_share_of(1,1,blorp_thread_count_configured()-1)")
+
+    assert pooled.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = True,
+        fibers = True
+    })
 
     assert pooled.has_text(
         "pthread_once(&blorp_join_once,blorp_join_start);\nblorp_connection_ceiling_taken="
@@ -393,7 +421,14 @@ pure test func asking_for_the_ceiling_emits_it_and_a_lookup_alone_does_not() -> 
     asking ?= compile_library(asks)
     looking ?= compile_library(looks)
 
-    assert asking.emits_ceiling({ lookups = False, certificate_checks = False, pure_pool = False })
+    assert asking.emits_ceiling({
+        lookups = False,
+        certificate_checks = False,
+        pure_pool = False,
+        fibers = True
+    })
+
+    assert asking.has_text("blorp_ceiling_share_of(0,0,blorp_thread_count_configured()-1)")
     assert asking.has_text("uint8_t blorp_tcp_connection_ceiling(int64_t *ceiling,int64_t *error)")
     assert asking.has_text("blorp_blocking_start();")
     assert looking.has_text("blorp_connection_ceiling") == False
@@ -446,6 +481,95 @@ pure test func a_program_without_fibers_emits_no_job() -> Result[Void, TestFailu
     assert output.has_text("_call(") == False
     assert output.has_text("_job{") == False
     assert output.has_text("blorp_task_current") == False
+    assert output.has_text(POLLER_HEADER_RUNTIME) == False
+    assert output.has_text(POLLER_RUNTIME) == False
+    Ok(void)
+
+
+-- A fiber program without TCP omits POLLER_RUNTIME, a non-fiber TCP program
+-- omits POLLER_RUNTIME, and a fiber program with serve or waiting TCP ops
+-- sandwiches SCHEDULER_RUNTIME between POLLER_HEADER_RUNTIME and POLLER_RUNTIME
+-- without emitting blocking-pool jobs for TCP ops.
+pure test func poller_runtime_is_emitted_only_for_fiber_programs_with_tcp_waits() -> Result[Void, TestFailure]:
+    tcp_receive_decl: String =
+        |func native_receive(descriptor: Int, nanoseconds: Int) -> Result[List[UInt8], Int]:
+        |    builtin("tcp.receive", resource)
+        |
+
+    tcp_connect_decl: String =
+        |func native_connect(address: String, port: Int, nanoseconds: Int) -> Result[Int, Int]:
+        |    builtin("tcp.connect", Network)
+        |
+
+    tcp_send_decl: String =
+        |func native_send(descriptor: Int, data: List[UInt8], nanoseconds: Int) -> Result[Void, Int]:
+        |    builtin("tcp.send", resource)
+        |
+
+    tcp_discard_decl: String =
+        |func native_discard_input(descriptor: Int, nanoseconds: Int) -> Result[Void, Int]:
+        |    builtin("tcp.discard_input", resource)
+        |
+
+    plain_tcp = tcp_receive_decl + "func main() -> Int:\n    saved = native_receive(3, 1)\n    0\n"
+
+    fiber_receive = (
+        tcp_receive_decl
+        + "func poll_one() -> Int:\n    saved = native_receive(3, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = poll_one()\n        b = poll_one()\n    a\n"
+    )
+
+    fiber_connect = (
+        tcp_connect_decl
+        + "func dial_one() -> Int:\n    saved = native_connect(\"127.0.0.1\", 80, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = dial_one()\n        b = dial_one()\n    a\n"
+    )
+
+    fiber_send = (
+        tcp_send_decl
+        + "func send_one() -> Int:\n    saved = native_send(3, [], 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = send_one()\n        b = send_one()\n    a\n"
+    )
+
+    fiber_discard = (
+        tcp_discard_decl
+        + "func discard_one() -> Int:\n    saved = native_discard_input(3, 1)\n    1\n"
+        + "func main() -> Int:\n    concurrent:\n        a = discard_one()\n        b = discard_one()\n    a\n"
+    )
+
+    fibers_only ?= compile_library(ANNOUNCE_DECLARATION + FIBER_MAIN)
+    non_fiber_tcp ?= compile_library(plain_tcp)
+    fiber_with_receive ?= compile_library(fiber_receive)
+    fiber_with_connect ?= compile_library(fiber_connect)
+    fiber_with_send ?= compile_library(fiber_send)
+    fiber_with_discard ?= compile_library(fiber_discard)
+
+    serving ?= compile_library(
+        SERVE_DECLARATION + "func main() -> Int:\n    native_accept_each(3, 1, ignore)\n    0\n"
+    )
+
+    assert fibers_only.has_text(POLLER_HEADER_RUNTIME) == False
+    assert fibers_only.has_text(POLLER_RUNTIME) == False
+    assert non_fiber_tcp.has_text(POLLER_HEADER_RUNTIME) == False
+    assert non_fiber_tcp.has_text(POLLER_RUNTIME) == False
+    assert fiber_with_receive.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_receive.has_text(POLLER_RUNTIME)
+    assert fiber_with_receive.has_text("blorp_tcp_receive_wait_poller")
+    assert fiber_with_receive.has_text("struct blorp_tcp_receive_job") == False
+    assert fiber_with_connect.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_connect.has_text(POLLER_RUNTIME)
+    assert fiber_with_connect.has_text("blorp_tcp_connect_wait_poller")
+    assert fiber_with_connect.has_text("struct blorp_tcp_connect_job") == False
+    assert fiber_with_send.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_send.has_text(POLLER_RUNTIME)
+    assert fiber_with_send.has_text("blorp_tcp_send_wait_poller")
+    assert fiber_with_send.has_text("struct blorp_tcp_send_job") == False
+    assert fiber_with_discard.has_text(POLLER_HEADER_RUNTIME)
+    assert fiber_with_discard.has_text(POLLER_RUNTIME)
+    assert fiber_with_discard.has_text("blorp_tcp_discard_wait_poller")
+    assert fiber_with_discard.has_text("struct blorp_tcp_discard_input_job") == False
+    assert serving.has_text(POLLER_HEADER_RUNTIME)
+    assert serving.has_text(POLLER_RUNTIME)
     Ok(void)
 
 
@@ -486,6 +610,30 @@ pure test func pool_and_mixed_block_select_only_their_runtime_bridges() -> Resul
     assert mixed_c.has_text("blorp_scope_start_pool(")
     assert mixed_c.has_text("blorp_task_park_pool(")
     assert mixed_c.has_text("blorp_scope_run_started") == False
+    Ok(void)
+
+
+-- ConcurrentList fan-out workers claim indices atomically so multi-carrier
+-- execution cannot race on the shared cursor.
+pure test func concurrently_emits_atomic_worker_index() -> Result[Void, TestFailure]:
+    source: String =
+        |func print(value: String) -> Void:
+        |    builtin("string.print", Console)
+        |func fiber_map(values: List[a], limit: Int, transform: (a) -> b) -> List[b]:
+        |    builtin("concurrency.fiber_map", scheduler)
+        |func touch(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func main() -> Int:
+        |    out = fiber_map([1, 2], 2, touch)
+        |    0
+        |
+
+    output ?= compile_library(source)
+
+    assert output.has_text("_Atomic int64_t next;")
+    assert output.has_text("atomic_fetch_add_explicit(&slots->next,1,memory_order_relaxed)")
+    assert output.has_text("atomic_init(&job.next,0);")
     Ok(void)
 
 
@@ -584,8 +732,16 @@ pure test "a program without fibers emits no job":
     assert a_program_without_fibers_emits_no_job()
 
 
+pure test "the readiness poller is emitted only for fiber programs with waiting TCP operations":
+    assert poller_runtime_is_emitted_only_for_fiber_programs_with_tcp_waits()
+
+
 pure test "pool and mixed blocks select only the fiber-pool bridge they need":
     assert pool_and_mixed_block_select_only_their_runtime_bridges()
+
+
+pure test "ConcurrentList fan-out workers claim indices atomically":
+    assert concurrently_emits_atomic_worker_index()
 
 
 pure test "an accept job whose callback borrows nothing has no struct and passes NULL":

@@ -9,14 +9,13 @@
 -- 5952's form, which inet_pton reads as AF_INET or AF_INET6. IpAddress writes
 -- `:` only in IPv6 text, so the text reads as exactly one of them.
 --
--- No network helper allocates. A connect, send or discard job waits on its
--- helper with its buffers on the stack, and receive reads on the fiber, around
--- a job that only waits (tcp_receive_call_runtime). So no helper touches a
--- malloc arena of its own (NETWORKING_PLAN.md, "What N2 takes from it").
+-- No network helper allocates. All five waiting TCP operations run their
+-- nonblocking syscalls directly on the fiber and park in the shared readiness
+-- poller (POLLER_RUNTIME) when a socket is not yet ready, holding zero helper
+-- threads per connection (POLLER_AND_CARRIERS_PLAN.md, Landing 8).
 
 
 import:
-    ./blocking: UncappedKind(CancellableKind), soft_failing_kind_fields
     ./list: list_root_allocation
 
 
@@ -92,7 +91,7 @@ TCP_HELPERS_RUNTIME: String =
         |   are; -1 with errno, and nothing left open, when it cannot be made. Linux sets both flags as it makes the socket.
         |   macOS makes it under the fork lock's read side, as blorp_process_pipe does, so no child forked meanwhile
         |   inherits it, and sets SO_NOSIGPIPE, so a send to a peer that has gone is EPIPE and never SIGPIPE. */
-        |int blorp_tcp_socket(int family){
+        |BLORP_NOINLINE int blorp_tcp_socket(int family){
         |#if defined(__APPLE__)
         |blorp_process_fork_lock_read();
         |const int descriptor=blorp_process_private(socket(family,SOCK_STREAM,0));
@@ -123,20 +122,13 @@ TCP_HELPERS_RUNTIME: String =
         |
 
 
--- The codes a tcp native's job fails it with (NETWORKING_PLAN.md, section 6):
--- OutOfResources when no helper could start it, and, for a connect, which a
--- cancel may withdraw before a helper takes it, ConnectError's Cancelled.
-TCP_NOT_STARTED: String = "BLORP_TCP_OUT_OF_RESOURCES"
-TCP_WITHDRAWN: String = "BLORP_TCP_CANCELLED"
-
-
 -- A listener, with SO_REUSEADDR, as Go and Rust's standard library set on Unix,
 -- so a restarted server listens again at once, and a backlog of SOMAXCONN. An
 -- IPv6 listener sets IPV6_V6ONLY, so that ANY_IPV6 means the same on macOS and
 -- Linux. A port of 0 is bind(2)'s own: the system chooses a free one.
 TCP_LISTEN_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_listen(const struct blorp_string *text,int64_t port,int64_t *listener,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_listen(const struct blorp_string *text,int64_t port,int64_t *listener,int64_t *error){
         |union blorp_tcp_address address;
         |const socklen_t length=blorp_tcp_address(text,port,&address);
         |const int descriptor=blorp_tcp_socket(address.any.sa_family);
@@ -162,7 +154,7 @@ TCP_LISTEN_RUNTIME: String =
 -- close another one.
 TCP_CLOSE_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_close(int64_t descriptor,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_close(int64_t descriptor,int64_t *error){
         |if(close((int)descriptor)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
         |return BLORP_FS_SUCCEEDED;
         |}
@@ -170,41 +162,70 @@ TCP_CLOSE_RUNTIME: String =
 
 
 -- A connected socket with TCP_NODELAY, as Go sets, since a server writes whole
--- responses. Its job's body waits for the connect beside the cancel, which is
--- -1 in place, until the deadline. A cancel, the deadline or a failure closes
--- the socket it made. A connect that a signal interrupts goes on, as one in
--- progress does. When the wait could not watch the socket, SO_ERROR may still
--- be 0, so getpeername says whether it connected.
+-- responses. Wait is parameterized: off a fiber it calls blorp_wait_socket
+-- beside an optional cancel pipe (-1 in place), and on a fiber it parks in
+-- blorp_poller_wait (TCP_CONNECT_CALL_RUNTIME). A cancel, the deadline or a
+-- failure closes the socket it made. When SO_ERROR is 0, getpeername confirms
+-- the connection completed; an ENOTCONN after READY keeps waiting until the
+-- deadline so a stale readiness wake cannot return a half-connected socket.
 TCP_CONNECT_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_connect_body(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error,int cancel){
-        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
-        |union blorp_tcp_address address;
-        |const socklen_t length=blorp_tcp_address(text,port,&address);
-        |const int descriptor=blorp_tcp_socket(address.any.sa_family);
-        |if(descriptor<0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);return BLORP_FS_FAILED;}
+        |typedef int (*blorp_tcp_connect_wait)(int descriptor,const int64_t *deadline,void *context,enum blorp_readiness *readiness,int64_t *error);
+        |static int blorp_tcp_connect_wait_here(int descriptor,const int64_t *deadline,void *context,enum blorp_readiness *readiness,int64_t *error){
+        |(void)error;
+        |*readiness=blorp_wait_socket(descriptor,POLLOUT,*(const int *)context,deadline);
+        |return 1;
+        |}
+        |/* Out of line so __errno_location() is never hoisted across a fiber-migrating wait(). */
+        |static BLORP_NOINLINE int blorp_tcp_connect_try(const union blorp_tcp_address *address,socklen_t length,int *descriptor_out,int64_t *code){
+        |const int descriptor=blorp_tcp_socket(address->any.sa_family);
+        |if(descriptor<0){*code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);return -1;}
         |const int on=1;
-        |int64_t code=0;
         |if(setsockopt(descriptor,IPPROTO_TCP,TCP_NODELAY,&on,sizeof on)!=0){
-        |code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
-        |}else if(connect(descriptor,&address.any,length)!=0){
-        |if(errno==EINPROGRESS||errno==EINTR){
-        |const enum blorp_readiness readiness=blorp_wait_socket(descriptor,POLLOUT,cancel,&deadline);
-        |if(readiness==BLORP_READINESS_CANCELLED){
-        |code=BLORP_TCP_CANCELLED;
-        |}else if(readiness==BLORP_READINESS_TIMED_OUT){
-        |code=BLORP_TCP_TIMED_OUT;
-        |}else{
+        |*code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
+        |(void)close(descriptor);
+        |return -1;
+        |}
+        |if(connect(descriptor,&address->any,length)==0){*descriptor_out=descriptor;return 0;}
+        |if(errno==EINPROGRESS||errno==EINTR){*descriptor_out=descriptor;return 1;}
+        |*code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
+        |(void)close(descriptor);
+        |return -1;
+        |}
+        |static BLORP_NOINLINE int blorp_tcp_connect_check(int descriptor,enum blorp_readiness readiness,int64_t *code){
         |int failure=0;
         |socklen_t size=sizeof failure;
         |if(getsockopt(descriptor,SOL_SOCKET,SO_ERROR,&failure,&size)!=0)failure=errno;
+        |if(failure!=0){*code=blorp_tcp_error(failure,BLORP_TCP_CONNECT_KINDS);return -1;}
         |union blorp_tcp_address peer;
         |socklen_t peer_length=sizeof peer;
-        |if(failure==0&&readiness!=BLORP_READINESS_READY&&getpeername(descriptor,&peer.any,&peer_length)!=0)failure=errno;
-        |if(failure!=0)code=blorp_tcp_error(failure,BLORP_TCP_CONNECT_KINDS);
+        |if(getpeername(descriptor,&peer.any,&peer_length)==0)return 0;
+        |const int peer_errno=errno;
+        |if(readiness==BLORP_READINESS_READY&&peer_errno==ENOTCONN)return 1;
+        |*code=blorp_tcp_error(peer_errno,BLORP_TCP_CONNECT_KINDS);
+        |return -1;
         |}
-        |}else{
-        |code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
+        |static uint8_t blorp_tcp_connect_with(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error,blorp_tcp_connect_wait wait,void *context){
+        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+        |union blorp_tcp_address address;
+        |const socklen_t length=blorp_tcp_address(text,port,&address);
+        |int descriptor=-1;
+        |int64_t code=0;
+        |const int tried=blorp_tcp_connect_try(&address,length,&descriptor,&code);
+        |if(tried<0){*error=code;return BLORP_FS_FAILED;}
+        |if(tried>0){
+        |for(;;){
+        |enum blorp_readiness readiness=BLORP_READINESS_UNKNOWN;
+        |if(!wait(descriptor,&deadline,context,&readiness,&code))break;
+        |if(readiness==BLORP_READINESS_CANCELLED){code=BLORP_TCP_CANCELLED;break;}
+        |if(readiness==BLORP_READINESS_TIMED_OUT){code=BLORP_TCP_TIMED_OUT;break;}
+        |const int checked=blorp_tcp_connect_check(descriptor,readiness,&code);
+        |if(checked==0)break;
+        |if(checked>0){
+        |if(blorp_clock_now()>=deadline){code=BLORP_TCP_TIMED_OUT;break;}
+        |continue;
+        |}
+        |break;
         |}
         |}
         |if(code!=0){
@@ -215,8 +236,38 @@ TCP_CONNECT_RUNTIME: String =
         |*connection=descriptor;
         |return BLORP_FS_SUCCEEDED;
         |}
+        |uint8_t blorp_tcp_connect_body(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error,int cancel){
+        |return blorp_tcp_connect_with(text,port,nanoseconds,connection,error,blorp_tcp_connect_wait_here,&cancel);
+        |}
         |uint8_t blorp_tcp_connect(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error){
         |return blorp_tcp_connect_body(text,port,nanoseconds,connection,error,-1);
+        |}
+        |
+
+
+-- tcp.connect's `_call` on a fiber: pre-cancelled tasks yield once and return
+-- Cancelled without opening a socket; otherwise nonblocking connect runs on the
+-- fiber and parks on BLORP_POLL_WRITE in POLLER_RUNTIME on EINPROGRESS/EINTR.
+TCP_CONNECT_CALL_RUNTIME: String =
+    raw
+        |static int blorp_tcp_connect_wait_poller(int descriptor,const int64_t *deadline,void *context,enum blorp_readiness *readiness,int64_t *error){
+        |const enum blorp_poller_result result=blorp_poller_wait((struct blorp_task *)context,descriptor,BLORP_POLL_WRITE,deadline,1);
+        |if(result==BLORP_POLLER_OUT_OF_RESOURCES){*error=BLORP_TCP_OUT_OF_RESOURCES;return 0;}
+        |if(result==BLORP_POLLER_READY)*readiness=BLORP_READINESS_READY;
+        |else if(result==BLORP_POLLER_TIMED_OUT)*readiness=BLORP_READINESS_TIMED_OUT;
+        |else if(result==BLORP_POLLER_CANCELLED)*readiness=BLORP_READINESS_CANCELLED;
+        |else *readiness=BLORP_READINESS_UNKNOWN;
+        |return 1;
+        |}
+        |static uint8_t blorp_tcp_connect_call(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error){
+        |struct blorp_task *const self=blorp_task_current();
+        |if(self==NULL)return blorp_tcp_connect(text,port,nanoseconds,connection,error);
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_yield(self);
+        |*error=BLORP_TCP_CANCELLED;
+        |return BLORP_FS_FAILED;
+        |}
+        |return blorp_tcp_connect_with(text,port,nanoseconds,connection,error,blorp_tcp_connect_wait_poller,self);
         |}
         |
 
@@ -276,8 +327,8 @@ pure func tcp_receive_runtime(byte_list_type: String) -> String:
     |*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);
     |return BLORP_TCP_LOOK_FAILED;
     |}
-    |/* How receive waits for its socket once a look found it empty: in place below, and on a fiber as a job of its own
-    |   (tcp_receive_call_runtime in native_jobs.brp). 1, with the readiness; or 0, with the error, when the wait could
+    |/* How receive waits for its socket once a look found it empty: in place below, and on a fiber through
+    |   POLLER_RUNTIME (tcp_receive_call_runtime). 1, with the readiness; or 0, with the error, when the wait could
     |   not be made. */
     |typedef int (*blorp_tcp_receive_wait)(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error);
     |static int blorp_tcp_receive_wait_here(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
@@ -309,61 +360,89 @@ pure func tcp_receive_runtime(byte_list_type: String) -> String:
     |
 
 
--- tcp.receive's `_call` (system_job's TcpReceiveOnFiber), for after the pool,
--- the scheduler and receive's own fragment: off a fiber it receives in place,
--- and on one it reads on the fiber around a job whose helper only waits beside
--- its cancel, so that no helper allocates. The job fails softly, as a Fallible
--- one does: a helper that cannot start it is OutOfResources, and a cancel that
--- withdraws it ends the wait as one that reaches it would, so the last look
--- still delivers bytes already buffered before Cancelled. Its run is its own,
--- not a native's body, so it names the pool's kind itself.
+-- tcp.receive's `_call` on a fiber: reads inline via blorp_tcp_look and parks
+-- on BLORP_POLL_READ in POLLER_RUNTIME only when empty. Preserves
+-- bytes-before-cancel and maps poller resource exhaustion to OutOfResources.
 pure func tcp_receive_call_runtime(byte_list_type: String) -> String:
-    |struct blorp_tcp_receive_wait_job{struct blorp_blocking_job job;int descriptor;const int64_t *deadline;enum blorp_readiness readiness;};
-    |static void blorp_tcp_receive_wait_job_run(struct blorp_blocking_job *job,int cancel){
-    |struct blorp_tcp_receive_wait_job *const self=(struct blorp_tcp_receive_wait_job *)job;
-    |self->readiness=blorp_wait_socket(self->descriptor,POLLIN,cancel,self->deadline);
-    |}
-    |static int blorp_tcp_receive_wait_job(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
-    |struct blorp_tcp_receive_wait_job self={.job={.run=blorp_tcp_receive_wait_job_run,${soft_failing_kind_fields(CancellableKind)}},.descriptor=descriptor,.deadline=deadline,.readiness=BLORP_READINESS_UNKNOWN};
-    |const int64_t outcome=blorp_task_run_job(blorp_task_current(),&self.job);
-    |if(outcome==BLORP_BLOCKING_NOT_STARTED){*error=${TCP_NOT_STARTED};return 0;}
-    |*readiness=outcome==BLORP_BLOCKING_COMPLETED?self.readiness:BLORP_READINESS_CANCELLED;
+    |static int blorp_tcp_receive_wait_poller(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+    |const enum blorp_poller_result result=blorp_poller_wait(blorp_task_current(),descriptor,BLORP_POLL_READ,deadline,1);
+    |if(result==BLORP_POLLER_OUT_OF_RESOURCES){*error=BLORP_TCP_OUT_OF_RESOURCES;return 0;}
+    |if(result==BLORP_POLLER_READY)*readiness=BLORP_READINESS_READY;
+    |else if(result==BLORP_POLLER_TIMED_OUT)*readiness=BLORP_READINESS_TIMED_OUT;
+    |else if(result==BLORP_POLLER_CANCELLED)*readiness=BLORP_READINESS_CANCELLED;
+    |else *readiness=BLORP_READINESS_UNKNOWN;
     |return 1;
     |}
     |static uint8_t blorp_tcp_receive_call(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
     |if(blorp_task_current()==NULL)return blorp_tcp_receive(descriptor,nanoseconds,reply,error);
-    |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_job);
+    |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_poller);
     |}
     |
 
 
 -- Every byte of `data`, or a failure, within one deadline that bounds the whole
 -- send across partial writes, so a reader that drains a little at a time
--- cannot hold it past its timeout. A send is never cancelled: on a fiber it is
--- an Unbounded job, and its timeout bounds it.
+-- cannot hold it past its timeout. A send is never cancelled: on a fiber it
+-- tries nonblocking send() inline and parks on BLORP_POLL_WRITE with
+-- cancellable = 0 only when the kernel send buffer is full.
 pure func tcp_send_runtime(byte_list_type: String) -> String:
-    |uint8_t blorp_tcp_send(int64_t descriptor,${byte_list_type} data,int64_t nanoseconds,int64_t *error){
+    |typedef int (*blorp_tcp_send_wait)(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error);
+    |static int blorp_tcp_send_wait_here(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+    |(void)error;
+    |*readiness=blorp_wait_socket(descriptor,POLLOUT,-1,deadline);
+    |return 1;
+    |}
+    |/* Out of line so __errno_location() is never hoisted across a fiber-migrating wait(). */
+    |static BLORP_NOINLINE ssize_t blorp_tcp_send_try(int descriptor,const uint8_t *bytes,size_t count,int *number){
+    |ssize_t written;
+    |do written=send(descriptor,bytes,count,BLORP_TCP_SEND_FLAGS); while(written<0&&errno==EINTR);
+    |if(written<0)*number=errno;
+    |return written;
+    |}
+    |static uint8_t blorp_tcp_send_with(int64_t descriptor,${byte_list_type} data,int64_t nanoseconds,int64_t *error,blorp_tcp_send_wait wait){
     |const int64_t deadline=blorp_clock_deadline(nanoseconds);
     |const size_t length=(size_t)data->length;
     |size_t sent=0;
     |while(sent<length){
     |const size_t remaining=length-sent;
-    |const ssize_t written=send((int)descriptor,data->values+sent,remaining<BLORP_FS_REQUEST_MAXIMUM?remaining:BLORP_FS_REQUEST_MAXIMUM,BLORP_TCP_SEND_FLAGS);
+    |int number=0;
+    |const ssize_t written=blorp_tcp_send_try((int)descriptor,data->values+sent,remaining<BLORP_FS_REQUEST_MAXIMUM?remaining:BLORP_FS_REQUEST_MAXIMUM,&number);
     |if(written>=0){sent+=(size_t)written;continue;}
-    |if(errno==EINTR)continue;
-    |if(errno!=EAGAIN&&errno!=EWOULDBLOCK){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
-    |const enum blorp_readiness readiness=blorp_wait_socket((int)descriptor,POLLOUT,-1,&deadline);
+    |if(number!=EAGAIN&&number!=EWOULDBLOCK){*error=blorp_tcp_error(number,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
+    |enum blorp_readiness readiness=BLORP_READINESS_UNKNOWN;
+    |if(!wait((int)descriptor,&deadline,&readiness,error))return BLORP_FS_FAILED;
     |if(readiness==BLORP_READINESS_TIMED_OUT){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
     |if(readiness==BLORP_READINESS_UNKNOWN){*error=blorp_fs_other_os_code(EAGAIN);return BLORP_FS_FAILED;}
     |}
     |return BLORP_FS_SUCCEEDED;
+    |}
+    |uint8_t blorp_tcp_send(int64_t descriptor,${byte_list_type} data,int64_t nanoseconds,int64_t *error){
+    |return blorp_tcp_send_with(descriptor,data,nanoseconds,error,blorp_tcp_send_wait_here);
+    |}
+    |
+
+
+-- tcp.send's `_call` on a fiber: parks non-cancellably on BLORP_POLL_WRITE in
+-- POLLER_RUNTIME only when send() returns EAGAIN/EWOULDBLOCK.
+pure func tcp_send_call_runtime(byte_list_type: String) -> String:
+    |static int blorp_tcp_send_wait_poller(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+    |const enum blorp_poller_result result=blorp_poller_wait(blorp_task_current(),descriptor,BLORP_POLL_WRITE,deadline,0);
+    |if(result==BLORP_POLLER_OUT_OF_RESOURCES){*error=BLORP_TCP_OUT_OF_RESOURCES;return 0;}
+    |if(result==BLORP_POLLER_READY)*readiness=BLORP_READINESS_READY;
+    |else if(result==BLORP_POLLER_TIMED_OUT)*readiness=BLORP_READINESS_TIMED_OUT;
+    |else *readiness=BLORP_READINESS_UNKNOWN;
+    |return 1;
+    |}
+    |static uint8_t blorp_tcp_send_call(int64_t descriptor,${byte_list_type} data,int64_t nanoseconds,int64_t *error){
+    |if(blorp_task_current()==NULL)return blorp_tcp_send(descriptor,data,nanoseconds,error);
+    |return blorp_tcp_send_with(descriptor,data,nanoseconds,error,blorp_tcp_send_wait_poller);
     |}
     |
 
 
 TCP_FINISH_SENDING_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_finish_sending(int64_t descriptor,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_finish_sending(int64_t descriptor,int64_t *error){
         |if(shutdown((int)descriptor,SHUT_WR)!=0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
         |return BLORP_FS_SUCCEEDED;
         |}
@@ -371,32 +450,81 @@ TCP_FINISH_SENDING_RUNTIME: String =
 
 
 -- Reads and drops what the peer sends until its end, an error, or the
--- deadline, which also bounds a peer that never stops sending. Its buffer is on
--- the stack, so on a helper it allocates nothing.
+-- deadline, which also bounds a peer that never stops sending. The 4 KiB
+-- discard buffer lives in a BLORP_NOINLINE helper so parked fibers never retain
+-- it on their stack.
 TCP_DISCARD_INPUT_RUNTIME: String =
     raw
-        |enum {BLORP_TCP_DISCARD_STEP=4096};
-        |uint8_t blorp_tcp_discard_input(int64_t descriptor,int64_t nanoseconds,int64_t *error){
-        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+        |enum {BLORP_TCP_DISCARD_STEP=4096,BLORP_TCP_DISCARD_BURST=16};
+        |enum blorp_tcp_discard_step {BLORP_TCP_DISCARD_MORE,BLORP_TCP_DISCARD_EMPTY,BLORP_TCP_DISCARD_END,BLORP_TCP_DISCARD_FAILED};
+        |/* Out of line so the 4 KiB buffer leaves the fiber's frame before wait() parks. */
+        |static BLORP_NOINLINE enum blorp_tcp_discard_step blorp_tcp_discard_drain(int descriptor,int64_t *error){
         |uint8_t dropped[BLORP_TCP_DISCARD_STEP];
+        |ssize_t received;
+        |do received=recv(descriptor,dropped,sizeof dropped,0); while(received<0&&errno==EINTR);
+        |if(received==0)return BLORP_TCP_DISCARD_END;
+        |if(received>0)return BLORP_TCP_DISCARD_MORE;
+        |if(errno==EAGAIN||errno==EWOULDBLOCK)return BLORP_TCP_DISCARD_EMPTY;
+        |*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);
+        |return BLORP_TCP_DISCARD_FAILED;
+        |}
+        |typedef int (*blorp_tcp_discard_wait)(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error);
+        |static int blorp_tcp_discard_wait_here(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+        |(void)error;
+        |*readiness=blorp_wait_socket(descriptor,POLLIN,-1,deadline);
+        |return 1;
+        |}
+        |static uint8_t blorp_tcp_discard_input_with(int64_t descriptor,int64_t nanoseconds,int64_t *error,blorp_tcp_discard_wait wait,void (*yield_burst)(void)){
+        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+        |int drained_steps=0;
         |for(;;){
-        |const ssize_t received=recv((int)descriptor,dropped,sizeof dropped,0);
-        |if(received==0)return BLORP_FS_SUCCEEDED;
-        |if(received<0&&errno==EINTR)continue;
-        |if(received<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
+        |const enum blorp_tcp_discard_step step=blorp_tcp_discard_drain((int)descriptor,error);
+        |if(step==BLORP_TCP_DISCARD_END)return BLORP_FS_SUCCEEDED;
+        |if(step==BLORP_TCP_DISCARD_FAILED)return BLORP_FS_FAILED;
         |if(blorp_clock_now()>=deadline){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
-        |if(received>0)continue;
-        |const enum blorp_readiness readiness=blorp_wait_socket((int)descriptor,POLLIN,-1,&deadline);
+        |if(step==BLORP_TCP_DISCARD_MORE){
+        |/* Yield every 64 KiB on a fiber so a flooding peer cannot monopolize the carrier until deadline. */
+        |if(yield_burst!=NULL&&++drained_steps>=BLORP_TCP_DISCARD_BURST){drained_steps=0;yield_burst();}
+        |continue;
+        |}
+        |drained_steps=0;
+        |enum blorp_readiness readiness=BLORP_READINESS_UNKNOWN;
+        |if(!wait((int)descriptor,&deadline,&readiness,error))return BLORP_FS_FAILED;
         |if(readiness==BLORP_READINESS_TIMED_OUT){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
         |if(readiness==BLORP_READINESS_UNKNOWN){*error=blorp_fs_other_os_code(EAGAIN);return BLORP_FS_FAILED;}
         |}
+        |}
+        |uint8_t blorp_tcp_discard_input(int64_t descriptor,int64_t nanoseconds,int64_t *error){
+        |return blorp_tcp_discard_input_with(descriptor,nanoseconds,error,blorp_tcp_discard_wait_here,NULL);
+        |}
+        |
+
+
+-- tcp.discard_input's `_call` on a fiber: parks non-cancellably on
+-- BLORP_POLL_READ in POLLER_RUNTIME so shutdown linger finishes cleanly.
+TCP_DISCARD_INPUT_CALL_RUNTIME: String =
+    raw
+        |static int blorp_tcp_discard_wait_poller(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+        |const enum blorp_poller_result result=blorp_poller_wait(blorp_task_current(),descriptor,BLORP_POLL_READ,deadline,0);
+        |if(result==BLORP_POLLER_OUT_OF_RESOURCES){*error=BLORP_TCP_OUT_OF_RESOURCES;return 0;}
+        |if(result==BLORP_POLLER_READY)*readiness=BLORP_READINESS_READY;
+        |else if(result==BLORP_POLLER_TIMED_OUT)*readiness=BLORP_READINESS_TIMED_OUT;
+        |else *readiness=BLORP_READINESS_UNKNOWN;
+        |return 1;
+        |}
+        |static void blorp_tcp_discard_yield_poller(void){
+        |blorp_task_yield(blorp_task_current());
+        |}
+        |static uint8_t blorp_tcp_discard_input_call(int64_t descriptor,int64_t nanoseconds,int64_t *error){
+        |if(blorp_task_current()==NULL)return blorp_tcp_discard_input(descriptor,nanoseconds,error);
+        |return blorp_tcp_discard_input_with(descriptor,nanoseconds,error,blorp_tcp_discard_wait_poller,blorp_tcp_discard_yield_poller);
         |}
         |
 
 
 TCP_LOCAL_PORT_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_local_port(int64_t descriptor,int64_t *port,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_local_port(int64_t descriptor,int64_t *port,int64_t *error){
         |union blorp_tcp_address address;
         |socklen_t length=sizeof address;
         |if(getsockname((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
@@ -414,7 +542,7 @@ TCP_LOCAL_PORT_RUNTIME: String =
 -- for completeness.
 TCP_PEER_ADDRESS_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_peer_address(int64_t descriptor,struct blorp_string **text,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_peer_address(int64_t descriptor,struct blorp_string **text,int64_t *error){
         |union blorp_tcp_address address;
         |socklen_t length=sizeof address;
         |if(getpeername((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
@@ -432,7 +560,7 @@ TCP_PEER_ADDRESS_RUNTIME: String =
 
 TCP_PEER_PORT_RUNTIME: String =
     raw
-        |uint8_t blorp_tcp_peer_port(int64_t descriptor,int64_t *port,int64_t *error){
+        |BLORP_NOINLINE uint8_t blorp_tcp_peer_port(int64_t descriptor,int64_t *port,int64_t *error){
         |union blorp_tcp_address address;
         |socklen_t length=sizeof address;
         |if(getpeername((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
@@ -462,8 +590,8 @@ TCP_CONNECTION_CEILING_RUNTIME: String =
 -- The acceptor opens a scope of its own and starts each connection's handler
 -- there, so it alone starts, counts and frees them, and it waits for them all
 -- before it ends. It accepts on its fiber, as receive reads on one: only an
--- empty listener waits, through a job whose helper only waits beside its
--- cancel, so no helper accepts and none allocates. A handler is given only its
+-- empty listener parks in POLLER_RUNTIME, so no blocking helper accepts and
+-- none allocates. A handler is given only its
 -- connection's descriptor: the library reads the peer on the handler's fiber
 -- (TCP_PEER_ADDRESS_RUNTIME).
 --
@@ -520,7 +648,7 @@ TCP_ACCEPT_RUNTIME: String =
     |   fork lock's read side, as blorp_process_pipe sets them. TAKEN with it; otherwise what accept's errno asks for. A
     |   connection that cannot be set up, or whose peer is not an IP address, went before it could be served: it is
     |   closed, and the acceptor tries again. */
-    |static enum blorp_tcp_accept_next blorp_tcp_accept(int listener,int *accepted){
+    |static BLORP_NOINLINE enum blorp_tcp_accept_next blorp_tcp_accept(int listener,int *accepted){
     |union blorp_tcp_address peer;
     |memset(&peer,0,sizeof peer);
     |socklen_t length=sizeof peer;
@@ -544,25 +672,14 @@ TCP_ACCEPT_RUNTIME: String =
     |*accepted=descriptor;
     |return BLORP_TCP_ACCEPT_TAKEN;
     |}
-    |/* The listener's wait for a pending connection, as a job of its own whose helper only waits beside its cancel, and
-    |   fails softly, as receive's does. READY; CANCELLED when a cancel ended or withdrew it; or UNKNOWN when no helper could
-    |   start it, or the wait could not watch the listener. */
-    |struct blorp_tcp_accept_wait_job{struct blorp_blocking_job job;int listener;enum blorp_readiness readiness;};
-    |static void blorp_tcp_accept_wait_run(struct blorp_blocking_job *job,int cancel){
-    |struct blorp_tcp_accept_wait_job *const self=(struct blorp_tcp_accept_wait_job *)job;
-    |self->readiness=blorp_wait_socket(self->listener,POLLIN,cancel,NULL);
-    |}
-    |static enum blorp_readiness blorp_tcp_accept_wait(struct blorp_task *self,int listener){
-    |struct blorp_tcp_accept_wait_job wait={.job={.run=blorp_tcp_accept_wait_run,${soft_failing_kind_fields(CancellableKind)}},.listener=listener,.readiness=BLORP_READINESS_UNKNOWN};
-    |const int64_t outcome=blorp_task_run_job(self,&wait.job);
-    |if(outcome==BLORP_BLOCKING_COMPLETED)return wait.readiness;
-    |return outcome==BLORP_BLOCKING_NOT_STARTED?BLORP_READINESS_UNKNOWN:BLORP_READINESS_CANCELLED;
-    |}
     |/* The backoff after an accept that ran out of something, in nanoseconds: from 5 ms, doubling to 1 s, as Go's
     |   Server.Serve sleeps. A connection served starts it again from 5 ms. */
     |enum {BLORP_TCP_BACK_OFF_FIRST=5000000,BLORP_TCP_BACK_OFF_MOST=1000000000};
-    |/* One serve, in blorp_tcp_accept_each's frame, which outlives its acceptor and every handler. Only its acceptor and
-    |   its handlers touch it, all on one carrier, so it takes no lock. */
+    |/* One serve, in blorp_tcp_accept_each's frame, which outlives its acceptor and every handler. Static sharded
+    |   blorp_serving_locks (level 8 leaf) guards `live`, `ended`, `admitting`, and `admission`. */
+    |enum {BLORP_SERVING_LOCK_SHARDS=16};
+    |_Static_assert(BLORP_SERVING_LOCK_SHARDS==16,"blorp_serving_locks initializer expects 16 shards");
+    |static struct blorp_kernel_lock blorp_serving_locks[BLORP_SERVING_LOCK_SHARDS]={BLORP_LOCK_16};
     |struct blorp_tcp_serving {
     |    struct blorp_task acceptor;
     |    int listener;
@@ -574,18 +691,16 @@ TCP_ACCEPT_RUNTIME: String =
     |    void (*handle)(void *job,int64_t descriptor);
     |    void *job;                     /* what the handler borrows, which the trampoline `handle` lends it */
     |};
-    |/* Every serve's admission (section 6): the connections that serves admitted and whose handlers have not returned,
-    |   which never exceed the connection ceiling, and the acceptors that wait for a place, first come first served. A
-    |   client's own connections are not counted. Only the carrier touches it, so it takes no lock, as console admission
-    |   takes none. Each scheduler counts the places its own tasks hold: while simulate runs a scheduler's loop, the
-    |   schedulers it suspends can free none of theirs. Acceptors queue only while every place is held, and a place is
-    |   freed only once the queue is empty, so a scheduler that simulate starts while acceptors queue holds no place,
-    |   and every waiter in the queue is the running scheduler's. */
+    |static struct blorp_kernel_lock *blorp_serving_lock_of(const struct blorp_tcp_serving *serving){
+    |return &blorp_serving_locks[((uintptr_t)serving>>6)&(BLORP_SERVING_LOCK_SHARDS-1)];
+    |}
+    |/* Every serve's admission (section 6): guarded by blorp_tcp_places.lock (level 8 leaf), along with scheduler->places. */
     |static struct {
+    |    struct blorp_kernel_lock lock;
     |    int64_t live;                    /* handlers started in every serve whose work has not returned */
     |    struct blorp_task_queue waiting; /* acceptors waiting for a place, the first to arrive first, and any that a
     |                                        cancel ended and that have not yet left */
-    |} blorp_tcp_places;
+    |} blorp_tcp_places={.lock=BLORP_KERNEL_LOCK_INITIALIZER};
     |/* A place wait's outcome when a handler's end passes its place on; a cancel's is BLORP_BLOCKING_CANCELLED. */
     |enum {BLORP_TCP_PLACED=1};
     |/* Whether an acceptor has a place: or a cancel came first; or there is none it can wait for, since the schedulers
@@ -594,59 +709,97 @@ TCP_ACCEPT_RUNTIME: String =
     |/* Takes `waiter` out of the queue of acceptors waiting for a place, if it is still there: a handler's end that found
     |   its wait ended by a cancel took it out already. */
     |static void blorp_tcp_place_leave(struct blorp_task *waiter){
+    |blorp_kernel_lock(&blorp_tcp_places.lock);
     |struct blorp_task *before=NULL;
     |struct blorp_task *queued=blorp_tcp_places.waiting.head;
     |for(;queued!=NULL&&queued!=waiter;queued=queued->next)before=queued;
-    |if(queued==NULL)return;
+    |if(queued!=NULL){
     |if(before==NULL)blorp_tcp_places.waiting.head=waiter->next;
     |else before->next=waiter->next;
     |if(blorp_tcp_places.waiting.tail==waiter)blorp_tcp_places.waiting.tail=before;
     |}
-    |/* Gives up a place that a task of `running` held: it passes to the first waiting acceptor whose wait no cancel has
-    |   ended, which this queues as a wake, or else it is free. A waiter still in the queue has not run since it parked,
-    |   so its record is live. */
+    |blorp_kernel_unlock(&blorp_tcp_places.lock);
+    |}
+    |/* Gives up a place that a task of `running` held: it passes to the first runnable waiting acceptor whose wait no cancel
+    |   has ended, transferring `places` between schedulers if needed, or else frees it. */
     |static void blorp_tcp_place_free(struct blorp_scheduler *running){
-    |struct blorp_task *waiter;
-    |while((waiter=blorp_tcp_places.waiting.head)!=NULL){
-    |if(waiter->scope->scheduler!=running)blorp_scheduler_broken("an acceptor of a suspended scheduler waited for a place");
-    |blorp_tcp_places.waiting.head=waiter->next;
-    |if(blorp_tcp_places.waiting.head==NULL)blorp_tcp_places.waiting.tail=NULL;
-    |const enum blorp_wait_claim claim=blorp_wait_end(waiter->fiber,waiter->generation,BLORP_TCP_PLACED);
-    |if(claim==BLORP_WAIT_WOKEN)blorp_scheduler_broken("an acceptor waiting for a place was armed and not parked");
-    |if(claim==BLORP_WAIT_QUEUE){
-    |blorp_turn_array_push(&running->batch,&waiter->turn);
-    |return;
+    |struct blorp_task *woken=NULL;
+    |struct blorp_scheduler *dest=NULL;
+    |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+    |blorp_kernel_lock(&blorp_tcp_places.lock);
+    |struct blorp_task *before=NULL;
+    |struct blorp_task *waiter=blorp_tcp_places.waiting.head;
+    |while(waiter!=NULL){
+    |struct blorp_scheduler *const target=waiter->scope->scheduler;
+    |if(atomic_load_explicit(&target->running_carriers,memory_order_acquire)==0){
+    |before=waiter;
+    |waiter=waiter->next;
+    |continue;
     |}
+    |struct blorp_task *const next=waiter->next;
+    |if(before==NULL)blorp_tcp_places.waiting.head=next;
+    |else before->next=next;
+    |if(blorp_tcp_places.waiting.tail==waiter)blorp_tcp_places.waiting.tail=before;
+    |claim=blorp_wait_end(waiter->fiber,waiter->generation,BLORP_TCP_PLACED);
+    |if(claim!=BLORP_WAIT_LOST){
+    |if(target!=running){
+    |running->places--;
+    |target->places++;
     |}
+    |woken=waiter;
+    |dest=target;
+    |break;
+    |}
+    |waiter=next;
+    |}
+    |if(woken==NULL){
     |blorp_tcp_places.live--;
     |running->places--;
     |}
+    |blorp_kernel_unlock(&blorp_tcp_places.lock);
+    |if(woken!=NULL&&claim==BLORP_WAIT_QUEUE){
+    |blorp_scheduler_batch_push(dest,&woken->turn);
+    |blorp_carriers_wake();
+    |}
+    |}
     |/* Takes a place for the connection that the acceptor `self` accepted: at once while fewer than the ceiling are live,
-    |   and otherwise once a handler's end passes its place on, first come first served. It parks only while its own
-    |   scheduler holds a place, at least one, so a task of the scheduler that it waits on holds it and the carrier never
-    |   finds every fiber waiting (section 3, rule 2). When the schedulers that simulate suspends hold every place, none
-    |   can come until this scheduler's loop ends, so there is none, and serve backs off as for a fiber it cannot make. */
+    |   and otherwise once a handler's end passes its place on, first come first served. */
     |static enum blorp_tcp_place blorp_tcp_place_take(struct blorp_task *self){
     |struct blorp_scheduler *const running=self->scope->scheduler;
-    |if(blorp_tcp_places.live<blorp_connection_ceiling()){
+    |const int64_t ceiling=blorp_connection_ceiling();
+    |uint64_t generation=0;
+    |int park=0;
+    |enum blorp_tcp_place immediate=BLORP_TCP_PLACE_TAKEN;
+    |blorp_task_lock(self);
+    |blorp_kernel_lock(&blorp_tcp_places.lock);
+    |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+    |immediate=BLORP_TCP_PLACE_CANCELLED;
+    |}else if(blorp_tcp_places.live<ceiling){
     |blorp_tcp_places.live++;
     |running->places++;
-    |return BLORP_TCP_PLACE_TAKEN;
-    |}
-    |if(running->places==0)return BLORP_TCP_PLACE_NONE;
-    |const uint64_t generation=blorp_wait_arm(self->fiber);
+    |}else if(running->places==0){
+    |immediate=BLORP_TCP_PLACE_NONE;
+    |}else{
+    |generation=blorp_wait_arm(self->fiber);
     |self->wait=BLORP_TASK_WAIT_PLACE;
     |self->generation=generation;
     |blorp_task_queue_push(&blorp_tcp_places.waiting,self);
+    |park=1;
+    |}
+    |blorp_kernel_unlock(&blorp_tcp_places.lock);
+    |blorp_task_unlock(self);
+    |if(!park)return immediate;
     |blorp_fiber_park(self->fiber);
     |const int placed=blorp_wait_outcome(self->fiber,generation)==BLORP_TCP_PLACED;
+    |blorp_task_lock(self);
     |self->wait=BLORP_TASK_NOT_WAITING;
+    |blorp_task_unlock(self);
     |if(!placed){
     |blorp_tcp_place_leave(self);
     |return BLORP_TCP_PLACE_CANCELLED;
     |}
     |/* A cancel that came after the place was passed on found the wait ended: the place goes on to the next. */
-    |if(self->cancelled){
+    |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
     |blorp_tcp_place_free(running);
     |return BLORP_TCP_PLACE_CANCELLED;
     |}
@@ -667,37 +820,70 @@ TCP_ACCEPT_RUNTIME: String =
     |struct blorp_tcp_accepted *const accepted=argument;
     |struct blorp_tcp_serving *const serving=accepted->serving;
     |serving->handle(serving->job,accepted->descriptor);
+    |blorp_tcp_place_free(serving->acceptor.scope->scheduler);
+    |int wake=0;
+    |uint64_t admission=0;
+    |struct blorp_kernel_lock *const lock=blorp_serving_lock_of(serving);
+    |blorp_kernel_lock(lock);
     |serving->live--;
     |serving->ended++;
-    |blorp_tcp_place_free(serving->acceptor.scope->scheduler);
-    |if(!serving->admitting)return;
+    |if(serving->admitting){
     |serving->admitting=0;
-    |if(blorp_wait_end(serving->acceptor.fiber,serving->admission,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("serve's acceptor was not parked for admission");
-    |blorp_turn_array_push(&serving->acceptor.scope->scheduler->batch,&serving->acceptor.turn);
+    |wake=1;
+    |admission=serving->admission;
+    |}
+    |blorp_kernel_unlock(lock);
+    |if(!wake)return;
+    |const enum blorp_wait_claim claim=blorp_wait_end(serving->acceptor.fiber,admission,0);
+    |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("serve's acceptor was not parked for admission");
+    |if(claim==BLORP_WAIT_QUEUE){
+    |blorp_scheduler_batch_push(serving->acceptor.scope->scheduler,&serving->acceptor.turn);
+    |blorp_carriers_wake();
+    |}
     |}
     |/* Frees a finished handler's record, which blorp_scope_release_finished has taken out of the acceptor's scope. */
     |static void blorp_tcp_accepted_release(struct blorp_task *task){
     |free((struct blorp_tcp_accepted *)task);
     |}
-    |/* Frees the records of the handlers in the acceptor's scope that their carrier has finished. A handler's work returns
-    |   on the carrier that finishes it right after, before any other turn, so each handler `ended` counts is finished by
-    |   the time the acceptor runs. */
+    |/* Frees the records of the handlers in the acceptor's scope that their carrier has finished, subtracting only the exact
+    |   count released so concurrent finishes or cancel_pins never drop an unfreed record. */
     |static void blorp_tcp_accepted_free(struct blorp_tcp_serving *serving,struct blorp_scope *handlers){
-    |if(serving->ended==0)return;
-    |blorp_scope_release_finished(handlers,blorp_tcp_accepted_release);
-    |serving->ended=0;
+    |struct blorp_kernel_lock *const lock=blorp_serving_lock_of(serving);
+    |blorp_kernel_lock(lock);
+    |const int64_t ended=serving->ended;
+    |blorp_kernel_unlock(lock);
+    |if(ended==0)return;
+    |const int64_t released=blorp_scope_release_finished(handlers,blorp_tcp_accepted_release);
+    |if(released==0)return;
+    |blorp_kernel_lock(lock);
+    |serving->ended-=released;
+    |blorp_kernel_unlock(lock);
     |}
-    |/* Parks the acceptor until a handler's end admits another connection. It parks only while `limit` handlers are live,
-    |   at least one, so a handler is always pending work and the carrier never finds every fiber waiting (section 3,
-    |   rule 2). The wait's kind is a join's, which a cancel leaves. */
-    |static void blorp_tcp_accept_admit(struct blorp_tcp_serving *serving){
+    |/* Checks `serving->live >= serving->limit` atomically and parks the acceptor until a handler's end admits another
+    |   connection. Returns 1 if it parked, 0 if below limit. */
+    |static int blorp_tcp_accept_admit(struct blorp_tcp_serving *serving){
     |struct blorp_task *const self=&serving->acceptor;
+    |struct blorp_kernel_lock *const lock=blorp_serving_lock_of(serving);
+    |uint64_t admission=0;
+    |blorp_task_lock(self);
+    |blorp_kernel_lock(lock);
+    |if(serving->live<serving->limit){
+    |blorp_kernel_unlock(lock);
+    |blorp_task_unlock(self);
+    |return 0;
+    |}
     |self->wait=BLORP_TASK_WAIT_JOIN;
-    |serving->admission=blorp_wait_arm(self->fiber);
+    |admission=blorp_wait_arm(self->fiber);
+    |serving->admission=admission;
     |serving->admitting=1;
+    |blorp_kernel_unlock(lock);
+    |blorp_task_unlock(self);
     |blorp_fiber_park(self->fiber);
-    |(void)blorp_wait_outcome(self->fiber,serving->admission);
+    |(void)blorp_wait_outcome(self->fiber,admission);
+    |blorp_task_lock(self);
     |self->wait=BLORP_TASK_NOT_WAITING;
+    |blorp_task_unlock(self);
+    |return 1;
     |}
     |/* The next backoff after `back_off`, 0 before the first. */
     |static int64_t blorp_tcp_back_off_after(int64_t back_off){
@@ -706,13 +892,7 @@ TCP_ACCEPT_RUNTIME: String =
     |return 2*back_off;
     |}
     |/* Starts a handler in `handlers` for the connection a taken accept returned, once it has a place under the ceiling.
-    |   AGAIN once it is started, or when a cancel came first, which closes the connection. BACK_OFF when there is no
-    |   place to wait for, or its record or its fiber cannot be made, which closes the connection and gives up any place
-    |   (section 3, step 3). The place is taken after the accept, so a serve that waits for one holds the connection it
-    |   accepted, for two reasons. A serve that waited for a place before accepting would hold the place, or its turn for
-    |   one, with nothing to serve. And a serve with no place to wait for sheds the connection in hand, so that, as an
-    |   empty listener is waited on, its backoffs under simulate's clock, where a backoff takes no time, are bounded by
-    |   the connections that come. */
+    |   Increments `serving->live` BEFORE blorp_scope_try_start so a handler finishing on another carrier cannot underflow it. */
     |static enum blorp_tcp_accept_next blorp_tcp_accepted_start(struct blorp_tcp_serving *serving,struct blorp_scope *handlers,int descriptor){
     |const enum blorp_tcp_place place=blorp_tcp_place_take(&serving->acceptor);
     |if(place!=BLORP_TCP_PLACE_TAKEN){
@@ -723,10 +903,14 @@ TCP_ACCEPT_RUNTIME: String =
     |if(accepted!=NULL){
     |accepted->serving=serving;
     |accepted->descriptor=descriptor;
-    |if(blorp_scope_try_start(handlers,&accepted->task,blorp_tcp_accepted_run,accepted)){
+    |struct blorp_kernel_lock *const lock=blorp_serving_lock_of(serving);
+    |blorp_kernel_lock(lock);
     |serving->live++;
-    |return BLORP_TCP_ACCEPT_AGAIN;
-    |}
+    |blorp_kernel_unlock(lock);
+    |if(blorp_scope_try_start(handlers,&accepted->task,blorp_tcp_accepted_run,accepted))return BLORP_TCP_ACCEPT_AGAIN;
+    |blorp_kernel_lock(lock);
+    |serving->live--;
+    |blorp_kernel_unlock(lock);
     |free(accepted);
     |}
     |(void)close(descriptor);
@@ -743,16 +927,14 @@ TCP_ACCEPT_RUNTIME: String =
     |struct blorp_scope handlers;
     |int64_t back_off=0;
     |blorp_scope_open(&handlers);
-    |while(!self->cancelled){
+    |while(!atomic_load_explicit(&self->cancelled,memory_order_acquire)){
     |blorp_tcp_accepted_free(serving,&handlers);
-    |if(serving->live>=serving->limit){
-    |blorp_tcp_accept_admit(serving);
-    |continue;
-    |}
+    |if(blorp_tcp_accept_admit(serving))continue;
     |int descriptor=-1;
     |enum blorp_tcp_accept_next next=blorp_tcp_accept(serving->listener,&descriptor);
     |if(next==BLORP_TCP_ACCEPT_EMPTY){
-    |if(blorp_tcp_accept_wait(self,serving->listener)!=BLORP_READINESS_UNKNOWN)continue;
+    |const enum blorp_poller_result waited=blorp_poller_wait(self,serving->listener,BLORP_POLL_READ,NULL,1);
+    |if(waited==BLORP_POLLER_READY||waited==BLORP_POLLER_CANCELLED)continue;
     |next=BLORP_TCP_ACCEPT_BACK_OFF;
     |}
     |if(next==BLORP_TCP_ACCEPT_TAKEN){

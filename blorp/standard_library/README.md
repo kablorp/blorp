@@ -1442,9 +1442,8 @@ However large `limit` is, every `serve` in the process together runs at most
 first come, first served. At the ceiling, each `serve` that waits for a place holds
 the one connection it has accepted, and the rest wait in the listener's queue; a
 `serve` cancelled while it waits closes that connection unserved. The ceiling is
-what the process's limits on threads, descriptors and, on Linux, memory mappings
-allow, less 128 connections' worth kept for everything else, and at least 1:
-about 8,000 on macOS, and on Linux whatever the system's settings allow. It is
+what the process's limits on descriptors and, on Linux, memory mappings
+allow, less 128 connections' worth kept for everything else, and at least 1. It is
 taken once, at the first `serve` or the first call to `connection_ceiling()`.
 
 Keep handlers light. The 128 connections' worth covers a handler's own modest
@@ -1452,7 +1451,7 @@ work, such as a file read, and a handler's own outgoing connections come out of
 it too: past it, a connect or a fetch fails softly with `OutOfResources`. A
 handler that starts fibers of its own, or blocking work other than `tcp`'s, can
 still exhaust the process. Memory is the program's to bound: each connection
-reserves 16 MiB of address space, which is committed only as it is touched,
+reserves 8 MiB of address space, which is committed only as it is touched,
 and what a handler keeps is its own, as [HTTP servers](#http-servers) shows for
 a request.
 
@@ -1524,12 +1523,14 @@ exact union, as the file modules' do, and its `Stringable` text says what to do:
 | Union | Variants |
 | --- | --- |
 | `ListenError` | `InvalidPort`, `AddressInUse`, `AddressNotAvailable` (not an address of this machine), `PermissionDenied` (EACCES or denied by a permission check), `OutOfResources` (no descriptor), `OtherOs(Int)` |
-| `ConnectError` | `InvalidPort`, `Refused`, `Unreachable`, `TimedOut`, `Cancelled` (the task was cancelled while connecting), `PermissionDenied` (denied by a permission check), `OutOfResources` (no descriptor, memory or thread to connect with), `OtherOs(Int)` |
-| `ConnectionError` | `Reset` (the peer reset or closed the connection), `TimedOut` (a send did not finish in time), `OutOfResources` (no thread or memory to wait with), `OtherOs(Int)` |
+| `ConnectError` | `InvalidPort`, `Refused`, `Unreachable`, `TimedOut`, `Cancelled` (the task was cancelled while connecting), `PermissionDenied` (denied by a permission check), `OutOfResources` (no descriptor or memory to connect with), `OtherOs(Int)` |
+| `ConnectionError` | `Reset` (the peer reset or closed the connection), `TimedOut` (a send did not finish in time), `OutOfResources` (no descriptor or memory to wait with), `OtherOs(Int)` |
 
 `OtherOs` keeps the platform's errno number. Inside a `concurrent:` block, a
-connect, receive, send or discard waits on a helper thread; when none can start,
-the call fails with `OutOfResources` and the program goes on.
+connect, receive, send, discard or accept waits on the shared readiness poller
+(`kqueue` on macOS, `epoll` on Linux) without holding a helper thread per
+connection; if the poller cannot open or grow, the call fails with
+`OutOfResources` (or backs off, for `serve`) and the program goes on.
 
 Every socket is close-on-exec, so a program `process` starts does not inherit
 it. A listener sets `SO_REUSEADDR`, so a restarted server can listen at once, and
@@ -2087,7 +2088,7 @@ second signal ends it at once.
   `limits.body_bytes` while its body arrives, and 192 KiB of pipelined requests not
   yet read: about 2.4 MB with `DEFAULT_LIMITS`, so about 2.4 GB at a `limit` of 1,000.
   The response `answer` makes comes on top. Choose `limit` from the memory the server
-  can spare: `connection_ceiling()` bounds threads and descriptors, not memory.
+  can spare: `connection_ceiling()` bounds descriptors and mappings, not memory.
 - **A refused request** gets the status its `Rejection` names, such as 413 for a
   body over `limits.body_bytes`, with `connection: close`. A request that times out
   or is cut off mid-way is closed with no answer.
@@ -2104,10 +2105,12 @@ second signal ends it at once.
   The branch returns once every handler has.
 - **Every final response carries a `date`,** refusals included: the system's wall
   clock as the response is written. `100 Continue` has none.
-- **`answer` may be impure,** and runs on the same core as every other connection's:
-  a long computation stalls them all, so give heavy pure work to `parallel` or a pure
-  task. The handler reads the clock, so the program allows `Clock` as well as
-  `Network`.
+- **`answer` may be impure,** and runs across `BLORP_THREADS` carrier threads
+  (one per online processor by default). A long computation ties up one carrier
+  until it waits — stalling other connections only at `BLORP_THREADS=1` or when
+  every carrier is busy — so data-parallel pure work still belongs in `parallel`
+  or a pure task. The handler reads the clock, so the program allows `Clock` as
+  well as `Network`.
 - **No state is shared between requests:** each call of `answer` sees only its own
   request, until channels arrive.
 
@@ -2281,7 +2284,8 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   response is read, so a server that answers at length without reading can stall
   both until the timeout. On Linux the certificate check is Blorp's own work, not a
   wait: it takes 1 to 10 ms at `-O2`, and up to a quarter of a second under `blorp run`,
-  and other tasks wait meanwhile.
+  occupying one carrier thread while it runs (stalling other tasks only at
+  `BLORP_THREADS=1` or when all carriers are busy).
 - **Permissions.** A fetch needs `Network` and `Clock`; a permission denial
   from `send`, `lookup`, or `with_connection` surfaces as
   `HttpError.PermissionDenied`. A program's tests need

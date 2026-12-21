@@ -583,8 +583,17 @@ done.
     that waited `idle_timeout`, and a copy of each response's body. The README
     now says how to serve clients the server does not trust (the plan's "The
     server's attack review").
-  - **Next:** nothing in this plan is due; landing 8 waits for a workload that
-    needs it.
+  - **Landing 8 & Landing 7 done**
+    ([`POLLER_AND_CARRIERS_PLAN.md`](POLLER_AND_CARRIERS_PLAN.md), 2026-12-21):
+    shared `kqueue`/`epoll` readiness poller for all 5 TCP waits (L8a–L8b,
+    simplifying `connection_ceiling.brp`), `BLORP_NOINLINE` TLS/`errno` audit
+    and migratable fibers (L7a), thread-safe scheduler core under a static
+    acyclic lock hierarchy (L7b), and a dedicated `BLORP_THREADS` carrier pool
+    with work stealing and per-carrier stack caches (L7c). `http-load` at 1,000
+    conns reaches 113.8k req/s (101% of C, -43% instructions, -41% peak heap),
+    and CPU-bound HTTP handlers scale 2.01x at 2 threads, 3.93x at 4 threads,
+    and 5.21x at 8 threads.
+  - **Next:** nothing in this plan is due.
 
 - **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It

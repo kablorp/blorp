@@ -992,6 +992,198 @@ static int nested_carried(void) {
     blorp_fiber_destroy(outer_fiber);
     return 0;
 }
+
+/* ---- cross-thread fiber migration torture (POLLER_AND_CARRIERS_PLAN.md, L7a) ------------------------------------ */
+
+enum {
+    MIGRATE_THREADS_MAX = 4,
+    MIGRATE_FIBERS = 32,
+    MIGRATE_ROUNDS = 300,
+    MIGRATE_OVERFLOW_FIBERS = BLORP_FIBER_CACHED_STACKS + 16,
+    MIGRATE_QUEUE_CAP = 256,
+    MIGRATE_ERRNO_BASE = 1000
+};
+static _Thread_local int migrate_carrier_id = -1;
+static BLORP_NOINLINE int migrate_carrier_id_get(void) { return migrate_carrier_id; }
+static BLORP_NOINLINE void migrate_carrier_id_set(int id) { migrate_carrier_id = id; }
+static BLORP_NOINLINE int migrate_errno_get(void) { return errno; }
+static BLORP_NOINLINE void migrate_errno_set(int value) { errno = value; }
+/* Forces an escaping stack buffer so ASan detect_stack_use_after_return=1 allocates a real FakeStack frame
+ * that migrates across OS threads with the fiber. */
+static BLORP_NOINLINE void migrate_touch_frame(unsigned char *buf, size_t len, unsigned char tag) {
+    memset(buf, tag, len);
+    KEEP_FRAME(buf);
+}
+static BLORP_NOINLINE void migrate_verify_frame(const unsigned char *buf, size_t len, unsigned char tag) {
+    for (size_t index = 0; index < len; index++) assert(buf[index] == tag);
+}
+struct migrate_fiber_arg {
+    struct blorp_fiber *fiber;
+    int id;
+    int rounds;
+    int last_carrier;
+    int migrations;
+    _Atomic uint64_t parked_gen;
+};
+static struct blorp_kernel_lock migrate_queue_lock = BLORP_KERNEL_LOCK_INITIALIZER;
+static struct blorp_kernel_lock migrate_scratch_lock = BLORP_KERNEL_LOCK_INITIALIZER;
+static struct blorp_fiber *migrate_queue[MIGRATE_QUEUE_CAP];
+static int migrate_q_head, migrate_q_count;
+static struct blorp_idle migrate_idle;
+static atomic_int migrate_live;
+static atomic_int migrate_ready;
+static int migrate_target_threads;
+static atomic_int migrate_total_migrations;
+static uint64_t migrate_scratch_total;
+static struct migrate_fiber_arg *migrate_args;
+static int migrate_arg_count;
+
+static void migrate_push(struct blorp_fiber *fiber) {
+    blorp_kernel_lock(&migrate_queue_lock);
+    assert(migrate_q_count < MIGRATE_QUEUE_CAP);
+    migrate_queue[(migrate_q_head + migrate_q_count++) % MIGRATE_QUEUE_CAP] = fiber;
+    blorp_kernel_unlock(&migrate_queue_lock);
+    blorp_idle_notify(&migrate_idle);
+}
+static struct blorp_fiber *migrate_pop(void) {
+    struct blorp_fiber *fiber = NULL;
+    blorp_kernel_lock(&migrate_queue_lock);
+    if (migrate_q_count > 0) {
+        fiber = migrate_queue[migrate_q_head];
+        migrate_q_head = (migrate_q_head + 1) % MIGRATE_QUEUE_CAP;
+        migrate_q_count--;
+    }
+    blorp_kernel_unlock(&migrate_queue_lock);
+    return fiber;
+}
+static void migrate_fiber_entry(void *argument) {
+    struct migrate_fiber_arg *const arg = argument;
+    unsigned char frame[128];
+    const unsigned char tag = (unsigned char)(0x30 + (arg->id & 0x3f));
+    migrate_touch_frame(frame, sizeof frame, tag);
+    for (int round = 0; round < arg->rounds; round++) {
+        const int before = migrate_carrier_id_get();
+        assert(before >= 0 && before < MIGRATE_THREADS_MAX);
+        assert(migrate_errno_get() == MIGRATE_ERRNO_BASE + before);
+        assert(arg->fiber->context.thread == blorp_fiber_thread_context());
+        if (arg->last_carrier >= 0 && arg->last_carrier != before) arg->migrations++;
+        arg->last_carrier = before;
+
+        blorp_kernel_lock(&migrate_scratch_lock);
+        migrate_scratch_total++;
+        blorp_kernel_unlock(&migrate_scratch_lock);
+
+        const uint64_t gen = blorp_wait_arm(arg->fiber);
+        assert(gen > 0);
+        if ((round & 1) == 0) {
+            assert(blorp_wait_end(arg->fiber, gen, (int64_t)gen) == BLORP_WAIT_WOKEN);
+        } else {
+            atomic_store_explicit(&arg->parked_gen, gen, memory_order_release);
+        }
+        blorp_fiber_park(arg->fiber);
+        assert(blorp_wait_outcome(arg->fiber, gen) == (int64_t)gen);
+
+        const int after = migrate_carrier_id_get();
+        assert(after >= 0 && after < MIGRATE_THREADS_MAX);
+        assert(migrate_errno_get() == MIGRATE_ERRNO_BASE + after);
+        assert(arg->fiber->context.thread == blorp_fiber_thread_context());
+        migrate_verify_frame(frame, sizeof frame, tag);
+        if (arg->last_carrier != after) arg->migrations++;
+        arg->last_carrier = after;
+    }
+    atomic_fetch_add_explicit(&migrate_total_migrations, arg->migrations, memory_order_relaxed);
+}
+static void *migrate_waker_main(void *argument) {
+    (void)argument;
+    uint64_t seen[MIGRATE_OVERFLOW_FIBERS] = {0};
+    while (atomic_load(&migrate_live) > 0) {
+        int found = 0;
+        for (int index = 0; index < migrate_arg_count; index++) {
+            const uint64_t gen = atomic_load_explicit(&migrate_args[index].parked_gen, memory_order_acquire);
+            if (gen == seen[index]) continue;
+            seen[index] = gen;
+            found = 1;
+            const enum blorp_wait_claim claim = blorp_wait_end(migrate_args[index].fiber, gen, (int64_t)gen);
+            assert(claim != BLORP_WAIT_LOST);
+            if (claim == BLORP_WAIT_QUEUE) migrate_push(migrate_args[index].fiber);
+        }
+        if (!found) sched_yield();
+    }
+    return NULL;
+}
+static void *migrate_carrier_main(void *argument) {
+    const int id = (int)(intptr_t)argument;
+    migrate_carrier_id_set(id);
+    struct blorp_fiber_context *const self_ctx = blorp_fiber_thread_context();
+    /* Wait until every carrier is running so carrier 0 cannot drain all fibers before peers start. */
+    atomic_fetch_add_explicit(&migrate_ready, 1, memory_order_release);
+    while (atomic_load_explicit(&migrate_ready, memory_order_acquire) < migrate_target_threads) sched_yield();
+    for (;;) {
+        const uint64_t observed = blorp_idle_epoch(&migrate_idle);
+        struct blorp_fiber *const fiber = migrate_pop();
+        if (fiber == NULL) {
+            if (atomic_load(&migrate_live) == 0) return NULL;
+            blorp_idle_wait(&migrate_idle, observed);
+            continue;
+        }
+        atomic_fetch_add_explicit(&progress, 1, memory_order_relaxed);
+        migrate_errno_set(MIGRATE_ERRNO_BASE + id);
+        const enum blorp_fiber_stop stop = blorp_fiber_run(self_ctx, fiber);
+        migrate_errno_set(MIGRATE_ERRNO_BASE + id);
+        if (stop == BLORP_FIBER_STOP_YIELDED) {
+            migrate_push(fiber);
+        } else if (stop == BLORP_FIBER_STOP_FINISHED) {
+            blorp_fiber_destroy(fiber);
+            if (atomic_fetch_sub(&migrate_live, 1) == 1) blorp_idle_notify(&migrate_idle);
+        }
+    }
+}
+static void migrate_run_wave(int threads, int fiber_count, int rounds) {
+    migrate_args = calloc((size_t)fiber_count, sizeof *migrate_args);
+    assert(migrate_args != NULL);
+    migrate_arg_count = fiber_count;
+    migrate_q_head = 0;
+    migrate_q_count = 0;
+    migrate_scratch_total = 0;
+    migrate_target_threads = threads;
+    atomic_store(&migrate_ready, 0);
+    atomic_store(&migrate_live, fiber_count);
+    for (int index = 0; index < fiber_count; index++) {
+        migrate_args[index].id = index;
+        migrate_args[index].rounds = rounds;
+        migrate_args[index].last_carrier = -1;
+        atomic_init(&migrate_args[index].parked_gen, 0);
+        struct blorp_fiber *const fiber = blorp_fiber_create(migrate_fiber_entry, &migrate_args[index]);
+        blorp_fiber_allow_migration(fiber);
+        migrate_args[index].fiber = fiber;
+        migrate_push(fiber);
+    }
+    pthread_t carriers_ids[MIGRATE_THREADS_MAX], waker;
+    watch();
+    assert(pthread_create(&waker, NULL, migrate_waker_main, NULL) == 0);
+    for (int index = 0; index < threads; index++)
+        assert(pthread_create(&carriers_ids[index], NULL, migrate_carrier_main, (void *)(intptr_t)index) == 0);
+    for (int index = 0; index < threads; index++) assert(pthread_join(carriers_ids[index], NULL) == 0);
+    assert(pthread_join(waker, NULL) == 0);
+    unwatch();
+    assert(migrate_scratch_total == (uint64_t)fiber_count * (uint64_t)rounds);
+    free(migrate_args);
+    migrate_args = NULL;
+}
+static int migrate_stress(int threads) {
+    if (threads < 1 || threads > MIGRATE_THREADS_MAX) return 2;
+    start_idle(&migrate_idle);
+    atomic_store(&migrate_total_migrations, 0);
+    /* Wave 1: sustained migration across threads exercising TLS, errno, kernel locks, and ASan FakeStacks. */
+    migrate_run_wave(threads, MIGRATE_FIBERS, MIGRATE_ROUNDS);
+    if (threads > 1) assert(atomic_load(&migrate_total_migrations) > 0);
+    /* Waves 2 & 3: exceed BLORP_FIBER_CACHED_STACKS so stacks unmap and fresh mmaps reuse clean ASan shadow. */
+    const int unmaps_before = atomic_load(&unmaps);
+    migrate_run_wave(threads, MIGRATE_OVERFLOW_FIBERS, 4);
+    assert(atomic_load(&unmaps) >= unmaps_before + (MIGRATE_OVERFLOW_FIBERS - BLORP_FIBER_CACHED_STACKS));
+    migrate_run_wave(threads, MIGRATE_OVERFLOW_FIBERS, 4);
+    return 0;
+}
 /* `inner`, first run under `outer`, switches back to it without parking, and outer switches back to the main thread.
  * The main thread then resumes inner itself, and inner parks: its resumer is not its carrier. */
 static void inner_switches_then_parks(void *argument) {
@@ -1054,6 +1246,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "idle_clock_error") == 0) return idle_deadline(IDLE_CLOCK_ERROR);
     if (strcmp(mode, "stack_limits") == 0) return stack_limits();
     if (strcmp(mode, "nested_carried") == 0) return nested_carried();
+    if (strcmp(mode, "migrate_stress") == 0 && argc == 3) return migrate_stress(atoi(argv[2]));
     /* The rest must stop the program with a message. */
     struct blorp_fiber *fiber;
     if (strcmp(mode, "woke_unclaimed") == 0) {
@@ -1090,6 +1283,10 @@ int main(int argc, char **argv) {
         fiber = blorp_fiber_create(nothing, NULL);
         blorp_fiber_switch(thread, &fiber->context);
         blorp_fiber_switch(thread, &fiber->context);
+    } else if (strcmp(mode, "allow_migration_started") == 0) {
+        parked = blorp_fiber_create(park_once, &parked);
+        blorp_fiber_switch(thread, &parked->context);
+        blorp_fiber_allow_migration(parked);
     } else {
         return 2;
     }

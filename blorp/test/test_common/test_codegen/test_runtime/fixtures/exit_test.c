@@ -231,10 +231,7 @@ static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout) {
 
 /* On a fiber: lets the carrier run the others once before continuing. */
 static void yield(void) {
-    struct blorp_task *const self = blorp_task_running;
-    self->wait = BLORP_TASK_NOT_WAITING;
-    (void)blorp_wait_end(self->fiber, blorp_wait_arm(self->fiber), 0);
-    blorp_fiber_park(self->fiber);
+    blorp_task_yield(blorp_task_running_get());
 }
 /* "<tag><who> <seq> " padded with dots to the case's width; print adds the newline. */
 static void print_line(char tag, int who, int seq) {
@@ -317,14 +314,18 @@ static void check_at_exit(void) {
     for (const struct blorp_helper *helper = blorp_blocking_pool.retired; helper != NULL; helper = helper->next_idle) retired++;
     const int queued = blorp_blocking_pool.queued != NULL;
     blorp_kernel_unlock(&blorp_blocking_pool.lock);
-    if (idle + retired != atomic_load(&helpers_started) || handed != 0 || queued)
-        say("at exit: %d helpers, %d idle, %d retired, %d handed a job, %d queued\n", atomic_load(&helpers_started), idle,
+    const int carriers = blorp_carrier_count_get();
+    const int worker_carriers = carriers > 1 ? carriers - 1 : 0;
+    const int started_helpers = atomic_load(&helpers_started) - worker_carriers;
+    if (idle + retired != started_helpers || handed != 0 || queued)
+        say("at exit: %d helpers, %d idle, %d retired, %d handed a job, %d queued\n", started_helpers, idle,
             retired, handed, queued);
     if (the_case->tail_stall && !atomic_load(&tail_stalled)) say("at exit: no helper was stalled in its tail\n");
     if (has_reports() && (atomic_load(&cooked) == 0 || (atomic_load(&drains) != 0) != (the_case->terminal == REPORTS_LEFT)))
         say("at exit: %d give-backs and %d report drains\n", atomic_load(&cooked), atomic_load(&drains));
 }
 static int child_main(void) {
+    if (the_case->tail_stall) setenv("BLORP_THREADS", "1", 1);
     alarm(the_case->wait == WAIT_BLOCKED ? BLOCKED_ALARM_SECONDS : ALARM_SECONDS);
     main_thread = pthread_self();
     if (the_case->sigint_blocked) {

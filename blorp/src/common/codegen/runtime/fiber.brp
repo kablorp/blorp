@@ -13,6 +13,13 @@ KERNEL_LOCK_RUNTIME: String =
         |#include <stdio.h>
         |#include <stdlib.h>
         |#include <string.h>
+        |#ifndef BLORP_NOINLINE
+        |#if defined(__GNUC__)
+        |#define BLORP_NOINLINE __attribute__((noinline))
+        |#else
+        |#define BLORP_NOINLINE
+        |#endif
+        |#endif
         |/* Spins, then yields, then blocks: Spike K's design change 4, in the three phases of Go's runtime locks. A waiter
         |   reads the word until it looks free and only then tries to take it, so the holder keeps its cache line. After
         |   BLORP_KERNEL_LOCK_SPINS rounds it yields the processor, which lets a holder that was preempted run, and after
@@ -32,7 +39,8 @@ KERNEL_LOCK_RUNTIME: String =
         |/* The kernel locks this thread holds. FIBER_RUNTIME refuses a fiber's switch away while it holds one, as Go's scheduler
         |   refuses to switch while its thread holds runtime locks ("schedule: holding locks"). */
         |static _Thread_local int blorp_kernel_locks_held;
-        |void blorp_kernel_lock(struct blorp_kernel_lock *lock){
+        |static BLORP_NOINLINE int blorp_kernel_locks_held_count(void){return blorp_kernel_locks_held;}
+        |BLORP_NOINLINE void blorp_kernel_lock(struct blorp_kernel_lock *lock){
         |blorp_kernel_locks_held++;
         |for(int round=0;round<BLORP_KERNEL_LOCK_SPINS+BLORP_KERNEL_LOCK_YIELDS;round++){
         |int expected=BLORP_KERNEL_LOCK_FREE;
@@ -50,7 +58,7 @@ KERNEL_LOCK_RUNTIME: String =
         |pthread_mutex_unlock(&lock->sleep);
         |}
         |}
-        |void blorp_kernel_unlock(struct blorp_kernel_lock *lock){
+        |BLORP_NOINLINE void blorp_kernel_unlock(struct blorp_kernel_lock *lock){
         |blorp_kernel_locks_held--;
         |if(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_FREE,memory_order_release)!=BLORP_KERNEL_LOCK_SLEEPERS)return;
         |pthread_mutex_lock(&lock->sleep);
@@ -67,8 +75,9 @@ KERNEL_LOCK_RUNTIME: String =
 -- wait word that exactly one party ends, and the idle wait of a thread with
 -- nothing to run.
 -- It follows Spike K's runtime, with the changes "Landing 4b results" and
--- "Landing 4c results" record. Fibers stay on the carrier that first ran them:
--- a thread's own context, or a fiber that carries a nested scheduler (S4).
+-- "Landing 4c results" record. Pinned fibers (the default, and simulate's)
+-- stay on the carrier and thread that first ran them; real-scheduler fibers
+-- opt into migration via blorp_fiber_allow_migration.
 -- It comes after THREAD_RUNTIME and KERNEL_LOCK_RUNTIME, and a program with it
 -- also needs PROCESS_POSIX_PRELUDE, since glibc declares MAP_ANON and
 -- MAP_NORESERVE under -std=c11 only with _DEFAULT_SOURCE. A program with a
@@ -197,6 +206,25 @@ FIBER_RUNTIME: String =
         |if(clock_gettime(clock,&now)!=0)blorp_fiber_broken("monotonic idle clock read failed");
         |return now;
         |}
+        |/* Waits on `wake` under locked `mutex` for at most `nanoseconds` (clamped to 1 day to avoid time_t overflow).
+        |   Returns 0 if woken, ETIMEDOUT if elapsed. */
+        |int blorp_cond_timedwait_ns(pthread_cond_t *wake,pthread_mutex_t *mutex,int64_t nanoseconds){
+        |if(nanoseconds<=0)return ETIMEDOUT;
+        |const int64_t day=(int64_t)86400*BLORP_IDLE_NS_PER_SECOND;
+        |const int64_t clamped=nanoseconds>day?day:nanoseconds;
+        |#if defined(__APPLE__)
+        |struct timespec remaining={(time_t)(clamped/BLORP_IDLE_NS_PER_SECOND),(long)(clamped%BLORP_IDLE_NS_PER_SECOND)};
+        |const int code=pthread_cond_timedwait_relative_np(wake,mutex,&remaining);
+        |#else
+        |struct timespec deadline=blorp_idle_now();
+        |const long fraction=deadline.tv_nsec+(long)(clamped%BLORP_IDLE_NS_PER_SECOND);
+        |deadline.tv_sec+=(time_t)(clamped/BLORP_IDLE_NS_PER_SECOND)+(time_t)(fraction/BLORP_IDLE_NS_PER_SECOND);
+        |deadline.tv_nsec=fraction%BLORP_IDLE_NS_PER_SECOND;
+        |const int code=pthread_cond_timedwait(wake,mutex,&deadline);
+        |#endif
+        |if(code!=0&&code!=ETIMEDOUT)blorp_fiber_broken("timed condition wait failed");
+        |return code;
+        |}
         |/* Gives up at one elapsed deadline. Spurious wakes recompute the remaining time, never restart the duration. */
         |int blorp_idle_wait_for(struct blorp_idle *idle,uint64_t observed,int64_t nanoseconds){
         |if(nanoseconds<=0)return atomic_load_explicit(&idle->epoch,memory_order_acquire)!=observed;
@@ -256,6 +284,7 @@ FIBER_RUNTIME: String =
         |    struct blorp_fiber_context *carrier;  /* the context that first ran it with blorp_fiber_run: its thread's own,
         |                                             or a fiber's that carries a nested scheduler (S4) */
         |    enum blorp_fiber_state state;
+        |    int pinned;                           /* 1: stay on first thread and carrier (simulate/pinned); 0: migratable */
         |#ifdef BLORP_FIBER_ASAN
         |    void *fake_stack;                     /* ASan's frames for this context while it is suspended */
         |    const void *stack_bottom;
@@ -395,7 +424,14 @@ FIBER_RUNTIME: String =
         |   holds (CONCURRENCY_PLAN.md, "Landing 4b results"). 64 is enough for a burst of short fibers on one carrier to
         |   reuse stacks, and small enough that the worst case, 64 stacks of the maximum 8 MiB, is 512 MiB of address
         |   space, which only the pages those fibers touched make resident. */
-        |enum {BLORP_FIBER_CACHED_STACKS=64};
+        |enum {BLORP_FIBER_CACHED_STACKS=64,BLORP_FIBER_LOCAL_CACHE_CAP=16};
+        |struct blorp_fiber_local_cache {
+        |    struct blorp_fiber *slots[BLORP_FIBER_LOCAL_CACHE_CAP];
+        |    int count;
+        |};
+        |static _Thread_local struct blorp_fiber_local_cache *blorp_fiber_local_cache_ptr;
+        |static BLORP_NOINLINE struct blorp_fiber_local_cache *blorp_fiber_local_cache_get(void){return blorp_fiber_local_cache_ptr;}
+        |BLORP_NOINLINE void blorp_fiber_local_cache_set(struct blorp_fiber_local_cache *cache){blorp_fiber_local_cache_ptr=cache;}
         |static struct blorp_kernel_lock blorp_fiber_cache_lock=BLORP_KERNEL_LOCK_INITIALIZER;
         |static struct blorp_fiber *blorp_fiber_cache[BLORP_FIBER_CACHED_STACKS];
         |static int blorp_fiber_cache_count;
@@ -417,7 +453,7 @@ FIBER_RUNTIME: String =
         |/* One mapping, read and write and committed only where touched; its lowest BLORP_THREAD_GUARD_BYTES then become the
         |   guard. That splits it in two, the fewest a guard page allows (CONCURRENCY_PLAN.md, "Fiber limits"). NULL, with
         |   nothing left mapped and why in `failure`, when it cannot be mapped or guarded. */
-        |static struct blorp_fiber *blorp_fiber_map(struct blorp_fiber_failure *failure){
+        |static BLORP_NOINLINE struct blorp_fiber *blorp_fiber_map(struct blorp_fiber_failure *failure){
         |int flags=MAP_PRIVATE|MAP_ANON;
         |#ifdef MAP_NORESERVE
         |flags|=MAP_NORESERVE;
@@ -446,9 +482,10 @@ FIBER_RUNTIME: String =
         |return (struct blorp_fiber *)(mapping+blorp_fiber_mapping_bytes-BLORP_FIBER_RECORD_BYTES);
         |}
         |/* ---- fibers ---- */
-        |static _Thread_local struct blorp_fiber_context blorp_fiber_thread={.state=BLORP_FIBER_RUNNING};
-        |/* The calling thread's own context, so a carrier can switch from its native stack to a fiber and back. */
-        |struct blorp_fiber_context *blorp_fiber_thread_context(void){
+        |static _Thread_local struct blorp_fiber_context blorp_fiber_thread={.state=BLORP_FIBER_RUNNING,.pinned=1};
+        |/* The calling thread's own context, so a carrier can switch from its native stack to a fiber and back. Out of line
+        |   so an optimizer never caches a thread-local address across a migrating fiber switch. */
+        |BLORP_NOINLINE struct blorp_fiber_context *blorp_fiber_thread_context(void){
         |struct blorp_fiber_context *const thread=&blorp_fiber_thread;
         |/* Set on the first call, which runs on the thread's own context: nothing else runs on a thread before it has switched
         |   away from this one. */
@@ -460,19 +497,22 @@ FIBER_RUNTIME: String =
         |}
         |return thread;
         |}
-        |/* Switches from `from` to `to`, leaving `from` in `left`: suspended, or finished when its entry has returned. A C
-        |   compiler may keep a thread-local's address in a register across this call. That is sound because a context runs
-        |   only on the thread it first ran on, which this checks: fibers stay on their carrier until landing 7, which needs
-        |   accessors that read thread-locals again (CONCURRENCY_PLAN.md, "Thread-locals"). */
-        |static void blorp_fiber_transfer(struct blorp_fiber_context *from,struct blorp_fiber_context *to,enum blorp_fiber_state left){
+        |/* Switches from `from` to `to`, leaving `from` in `left`: suspended, or finished when its entry has returned. Out of
+        |   line and reloads thread context via BLORP_NOINLINE helpers so migrating fibers never carry a cached thread-local
+        |   address across blorp_fiber_swap. */
+        |static BLORP_NOINLINE void blorp_fiber_transfer(struct blorp_fiber_context *from,struct blorp_fiber_context *to,enum blorp_fiber_state left){
+        |struct blorp_fiber_context *const current_thread=blorp_fiber_thread_context();
         |if(from->state!=BLORP_FIBER_RUNNING)blorp_fiber_broken("a switch must leave the running context");
-        |if(from->thread!=&blorp_fiber_thread)blorp_fiber_broken("a switch must leave the context running on this thread");
+        |if(from->thread!=current_thread)blorp_fiber_broken("a switch must leave the context running on this thread");
         |/* A fiber that switched away holding a kernel lock could stop its carrier: the next fiber to take the lock would sleep
         |   the carrier, where only the holder can release it. */
-        |if(from!=&blorp_fiber_thread&&blorp_kernel_locks_held!=0)blorp_fiber_broken("a fiber switched away holding a kernel lock");
+        |if(from!=current_thread&&blorp_kernel_locks_held_count()!=0)blorp_fiber_broken("a fiber switched away holding a kernel lock");
         |if(to->state!=BLORP_FIBER_NEW&&to->state!=BLORP_FIBER_SUSPENDED)blorp_fiber_broken("a switch must resume a new or suspended fiber");
         |if(to->thread==NULL)to->thread=from->thread;
-        |else if(to->thread!=from->thread)blorp_fiber_broken("a fiber must stay on the thread it first ran on");
+        |else if(to->thread!=from->thread){
+        |if(to->pinned)blorp_fiber_broken("a fiber must stay on the thread it first ran on");
+        |to->thread=from->thread;
+        |}
         |from->state=left;
         |to->state=BLORP_FIBER_RUNNING;
         |to->resumer=from;
@@ -510,14 +550,20 @@ FIBER_RUNTIME: String =
         |struct blorp_fiber *blorp_fiber_try_create(void (*entry)(void *argument),void *argument,struct blorp_fiber_failure *failure){
         |pthread_once(&blorp_fiber_once,blorp_fiber_start_runtime);
         |struct blorp_fiber *fiber=NULL;
+        |struct blorp_fiber_local_cache *const local=blorp_fiber_local_cache_get();
+        |if(local!=NULL&&local->count>0){
+        |fiber=local->slots[--local->count];
+        |}else{
         |blorp_kernel_lock(&blorp_fiber_cache_lock);
         |if(blorp_fiber_cache_count>0)fiber=blorp_fiber_cache[--blorp_fiber_cache_count];
         |blorp_kernel_unlock(&blorp_fiber_cache_lock);
+        |}
         |const int reused=fiber!=NULL;
         |if(!reused)fiber=blorp_fiber_map(failure);
         |if(fiber==NULL)return NULL;
         |memset(&fiber->context,0,sizeof fiber->context);
         |fiber->context.state=BLORP_FIBER_NEW;
+        |fiber->context.pinned=1;
         |fiber->entry=entry;
         |fiber->argument=argument;
         |atomic_store_explicit(&fiber->park,BLORP_PARK_NONE,memory_order_relaxed);
@@ -561,9 +607,15 @@ FIBER_RUNTIME: String =
         |if(fiber==NULL)blorp_fiber_fail(failure.step,failure.code,failure.help);
         |return fiber;
         |}
+        |/* Opts a newly created fiber in to migrating across carriers and OS threads (real-scheduler fibers). */
+        |void blorp_fiber_allow_migration(struct blorp_fiber *fiber){
+        |if(fiber->context.state!=BLORP_FIBER_NEW)blorp_fiber_broken("migration can only be enabled on a new fiber");
+        |fiber->context.pinned=0;
+        |}
         |/* Returns a fiber's stack to the cache, or unmaps it when the cache is full. Only for a fiber that is new or whose
-        |   entry returned: a suspended one still has frames, which may own memory. */
-        |void blorp_fiber_destroy(struct blorp_fiber *fiber){
+        |   entry returned: a suspended one still has frames, which may own memory. Never poisons a stack that will be
+        |   unmapped, since fresh mmaps reuse clean shadow without unpoisoning. */
+        |BLORP_NOINLINE void blorp_fiber_destroy(struct blorp_fiber *fiber){
         |if(fiber->context.state!=BLORP_FIBER_NEW&&fiber->context.state!=BLORP_FIBER_FINISHED)blorp_fiber_broken("only a new or finished fiber can be destroyed");
         |/* A fiber parks once for each wait it arms, so its last wait has rested; one armed or ended could still be ended or
         |   woken by a winner in flight, after its record goes to another fiber or is unmapped. */
@@ -576,6 +628,15 @@ FIBER_RUNTIME: String =
         |   redzones are still poisoned. They are the only ones, so cleaning them leaves the shadow as a fresh mapping's. */
         |__asan_unpoison_memory_region(fiber->context.stack_pointer,(size_t)((char *)fiber-(char *)fiber->context.stack_pointer));
         |#endif
+        |struct blorp_fiber_local_cache *const local=blorp_fiber_local_cache_get();
+        |if(local!=NULL&&local->count<BLORP_FIBER_LOCAL_CACHE_CAP){
+        |fiber->context.state=BLORP_FIBER_CACHED;
+        |#ifdef BLORP_FIBER_ASAN
+        |__asan_poison_memory_region(fiber->context.stack_bottom,fiber->context.stack_size);
+        |#endif
+        |local->slots[local->count++]=fiber;
+        |return;
+        |}
         |blorp_kernel_lock(&blorp_fiber_cache_lock);
         |const int cached=blorp_fiber_cache_count<BLORP_FIBER_CACHED_STACKS;
         |if(cached){
@@ -595,6 +656,29 @@ FIBER_RUNTIME: String =
         |abort();
         |}
         |}
+        |/* Flushes a carrier's local stack cache into the global 64-slot cache, unpoisoning and unmapping any overflow so idle
+        |   carriers keep Linux VMA mappings bounded. */
+        |BLORP_NOINLINE void blorp_fiber_local_cache_flush(struct blorp_fiber_local_cache *local){
+        |if(local->count==0)return;
+        |struct blorp_fiber *unmap[BLORP_FIBER_LOCAL_CACHE_CAP];
+        |int unmap_count=0;
+        |blorp_kernel_lock(&blorp_fiber_cache_lock);
+        |while(local->count>0){
+        |struct blorp_fiber *const fiber=local->slots[--local->count];
+        |if(blorp_fiber_cache_count<BLORP_FIBER_CACHED_STACKS)blorp_fiber_cache[blorp_fiber_cache_count++]=fiber;
+        |else unmap[unmap_count++]=fiber;
+        |}
+        |blorp_kernel_unlock(&blorp_fiber_cache_lock);
+        |for(int index=0;index<unmap_count;index++){
+        |#ifdef BLORP_FIBER_ASAN
+        |__asan_unpoison_memory_region(unmap[index]->context.stack_bottom,unmap[index]->context.stack_size);
+        |#endif
+        |if(munmap(blorp_fiber_mapping(unmap[index]),blorp_fiber_mapping_bytes)!=0){
+        |fprintf(stderr,"error: cannot release a fiber's stack: munmap failed: %s\n",strerror(errno));
+        |abort();
+        |}
+        |}
+        |}
         |/* ---- parking ---- */
         |/* How a fiber stopped running, as its carrier sees it. */
         |enum blorp_fiber_stop {
@@ -605,11 +689,14 @@ FIBER_RUNTIME: String =
         |/* On `carrier`, the running context: runs `fiber` until it parks, yields or finishes. A park is published here, after
         |   the switch saved the fiber, as Go's gopark releases its lock after mcall: a waker that sees PARKED may queue the
         |   fiber at once, and its context is whole. The carrier is the thread's own context, or a fiber that runs a nested
-        |   scheduler's loop (S4, design A). A fiber stays under the carrier that first ran it, as it stays on its thread, so
-        |   only that carrier ever publishes its park. */
+        |   scheduler's loop (S4, design A). Pinned fibers stay under the carrier that first ran them; migratable fibers update
+        |   their carrier on each resume. */
         |enum blorp_fiber_stop blorp_fiber_run(struct blorp_fiber_context *carrier,struct blorp_fiber *fiber){
         |if(fiber->context.carrier==NULL)fiber->context.carrier=carrier;
-        |else if(fiber->context.carrier!=carrier)blorp_fiber_broken("a fiber must stay under the carrier it first ran under");
+        |else if(fiber->context.carrier!=carrier){
+        |if(fiber->context.pinned)blorp_fiber_broken("a fiber must stay under the carrier it first ran under");
+        |fiber->context.carrier=carrier;
+        |}
         |/* The fiber's switch back makes it the carrier's resumer. A carrier that is itself a fiber parks and finishes back to
         |   its own resumer, the context that ran it, so that is put back. */
         |struct blorp_fiber_context *const resumer=carrier->resumer;

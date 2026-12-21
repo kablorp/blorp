@@ -280,10 +280,10 @@ static void left_half(void *job) { (void)job; halves[halves_run++] = 0; }
 static void right_half(void *job) { (void)job; halves[halves_run++] = 1; }
 static void whole_range(void *job, int64_t low, int64_t high) { (void)job; piece_low = low; piece_high = high; }
 static int serial_under_simulate(void) {
-    blorp_thread_simulation_depth = 1;
+    blorp_simulation_depth_enter();
     blorp_join(left_half, right_half, NULL);
     blorp_join_range(whole_range, NULL, 1000);
-    blorp_thread_simulation_depth = 0;
+    blorp_simulation_depth_leave();
     assert(halves_run == 2 && halves[0] == 0 && halves[1] == 1 && piece_low == 0 && piece_high == 1000);
     assert(atomic_load(&threads_created) == 0);
     return 0;

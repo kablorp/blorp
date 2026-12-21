@@ -211,6 +211,7 @@ import:
         native_jobs_runtime,
         native_symbol,
         scheduler_call_runtime
+    ../runtime/poller: POLLER_HEADER_RUNTIME, POLLER_RUNTIME
     ../runtime/process: PROCESS_POSIX_PRELUDE
     ../runtime/scheduler: SCHEDULER_POOL_RUNTIME, SCHEDULER_RELEASE_RUNTIME, SCHEDULER_RUNTIME
     ../runtime/string:
@@ -227,10 +228,12 @@ import:
     ../runtime/system:
         NativeListTypes,
         SharedFragment(ClockHelpers, ProcessHelpers, SigpipeGuard, StdoutExit, TerminalEntry),
+        SystemJob(TcpOnPoller),
         SystemRuntime,
         TCP_ACCEPT_SHARED,
         SHARED_FRAGMENTS,
         shared_fragment_runtime,
+        system_job,
         system_runtime
     ../runtime/tcp: TCP_ACCEPT_RUNTIME
     ../runtime/termination: termination_ending_runtime
@@ -3074,18 +3077,18 @@ private pure func append_fiber_list_job(
         "return 0;"
 
     Ok(
-        "${output}struct ${job}{${values} values;${result_field}int64_t next;${lent.member}};"
+        "${output}struct ${job}{${values} values;${result_field}_Atomic int64_t next;${lent.member}};"
             .concat(
                 "static void ${job}_worker(void *argument){struct ${job} *const slots=argument;"
             )
             .concat(
-                "while(slots->next<slots->values->length){const int64_t index=slots->next;slots->next=index+1;${step}}}"
+                "for(;;){const int64_t index=atomic_fetch_add_explicit(&slots->next,1,memory_order_relaxed);if(index>=slots->values->length)break;${step}}}"
             )
             .concat(
                 "static ${result_type} ${job}_run(${values} values,int64_t limit${lent.parameter}){const int64_t count=values->length;"
             )
             .concat(
-                "if(count==0)return ${empty_return};${setup}struct ${job} job={.values=values${result_init},.next=0${lent.initializer}};"
+                "if(count==0)return ${empty_return};${setup}struct ${job} job={.values=values${result_init}${lent.initializer}};atomic_init(&job.next,0);"
             )
             .concat("int64_t workers=limit<1?1:limit;if(workers>count)workers=count;")
             .concat("if(workers==1){${job}_worker(&job);}else{")
@@ -5089,6 +5092,7 @@ private fixed record RuntimeRequirements {
     simulates: Bool,
     accepts_connections: Bool,
     connection_ceiling: Bool,
+    poller: Bool,
     audio_output: Bool,
     audio_push_frames: Bool
 }
@@ -5170,6 +5174,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         -- serve admits by the connection ceiling, as tcp.connection_ceiling
         -- reports it.
         connection_ceiling = accepts_connections,
+        -- serve and the four waiting TCP operations park in POLLER_RUNTIME when
+        -- fibers are present.
+        poller = accepts_connections,
         audio_output = False,
         audio_push_frames = False
     }
@@ -5278,8 +5285,16 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 }
             -- Shared system helpers name String storage even when the selected
             -- operation has only Int or byte-list parameters and results.
-            SystemCall(_, _):
-                requirements = { requirements | string_types = True }
+            -- Poller-backed TCP ops derive poller selection directly from system_job().
+            SystemCall(system_operation, _):
+                needs_poller = match system_operation.system_job():
+                    TcpOnPoller(_): True
+                    _: False
+
+                requirements = { requirements |
+                    string_types = True,
+                    poller = requirements.poller.or(needs_poller)
+                }
             AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_):
                 requirements = { requirements | audio_output = True }
             AudioCall(AudioPushFrames):
@@ -6860,13 +6875,22 @@ pure func emit_program(
             enters_terminal = enters_terminal.or(shared == TerminalEntry)
 
     -- The scheduler, which submits a fiber's blocking natives to the pool, follows
-    -- the process helpers the pool calls.
+    -- the process helpers the pool calls. A program with fibers and poller-backed
+    -- TCP waits sandwiches SCHEDULER_RUNTIME between POLLER_HEADER_RUNTIME and
+    -- POLLER_RUNTIME; programs without both emit zero poller C.
     if requirements.fibers:
         fragments = fragments
             .append(KERNEL_LOCK_RUNTIME)
             .append(FIBER_RUNTIME)
             .append(BLOCKING_RUNTIME)
-            .append(SCHEDULER_RUNTIME)
+
+        if requirements.poller:
+            fragments = fragments.append(POLLER_HEADER_RUNTIME)
+
+        fragments = fragments.append(SCHEDULER_RUNTIME)
+
+        if requirements.poller:
+            fragments = fragments.append(POLLER_RUNTIME)
 
         if requirements.thread_pool:
             fragments = fragments.append(SCHEDULER_POOL_RUNTIME)
@@ -6883,7 +6907,8 @@ pure func emit_program(
             connection_ceiling_runtime({
                 lookups = system_operations.contains(DnsLookup),
                 certificate_checks = system_operations.contains(TlsJudge),
-                pure_pool = requirements.thread_pool
+                pure_pool = requirements.thread_pool,
+                fibers = requirements.fibers
             })
         )
 
@@ -7087,13 +7112,11 @@ pure func emit_program(
                 .function_number()
                 .c_name()
 
-            -- A program that uses the pool, through a join or a parallel map,
-            -- rejects a bad BLORP_THREADS before any of its own code runs, as
-            -- the memory start does BLORP_LEAK_CHECK; the pool's threads still
-            -- start at the first join or map. One that reads the clock takes
-            -- its origin there, so elapsed() counts from program start.
-            pool_start = if requirements.thread_pool:
-                "(void)blorp_join_requested_threads();"
+            -- A program that uses the thread pool or fiber scheduler rejects a bad
+            -- BLORP_THREADS before any of its own code runs, as memory start does
+            -- BLORP_LEAK_CHECK; threads still start lazily on first use.
+            pool_start = if requirements.thread_pool.or(requirements.fibers):
+                "(void)blorp_thread_count_configured();"
             else:
                 ""
 
