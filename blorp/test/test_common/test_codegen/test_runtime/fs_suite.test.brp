@@ -1,0 +1,1015 @@
+import:
+    first: First(Finished, Timeout)
+    process: command, output
+    testing: TestFailure, TestStop(Failed)
+    time: milliseconds
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
+    ../../../../src/common/codegen/runtime/fs:
+        FS_HELPERS_RUNTIME,
+        FS_STREAM_RUNTIME,
+        FS_READER_END_RUNTIME,
+        FS_READ_RUNTIME,
+        FS_READ_TEXT_RUNTIME,
+        fs_read_bytes_runtime,
+        FS_WRITE_RUNTIME,
+        FS_WRITE_TEXT_RUNTIME,
+        FS_WRITER_RUNTIME,
+        fs_writer_write_all_runtime,
+        fs_read_chunk_runtime,
+        fs_write_bytes_runtime,
+        FS_ENTRY_KIND_RUNTIME,
+        FS_CREATE_DIRECTORY_RUNTIME,
+        FS_CREATE_DIRECTORIES_RUNTIME,
+        FS_REMOVE_FILE_RUNTIME,
+        FS_REMOVE_DIRECTORY_RUNTIME,
+        FS_RENAME_RUNTIME,
+        fs_list_directory_runtime,
+        FS_REMOVE_DIRECTORY_TREE_RUNTIME,
+        FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME,
+        FS_OPEN_READ_RUNTIME,
+        fs_next_lines_runtime,
+        FS_CLOSE_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME, PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/readiness: READINESS_RUNTIME, WAIT_OUTCOMES_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        bytes_to_text_runtime,
+        STRING_RUNTIME,
+        string_to_bytes_runtime
+    ../../../../src/common/codegen/runtime/system:
+        FileReadBody(FileReadTextBody, FileReadBytesBody, FileNextLinesBody, FileReadChunkBody),
+        SYSTEM_CURRENT_DIRECTORY_RUNTIME,
+        SYSTEM_ENVIRONMENT_VARIABLE_RUNTIME,
+        job_body_runtime
+    ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME, THREAD_START_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(StringType, IntegerType)
+    ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: path_of, write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ./probe_cache: cached_probe
+
+
+private IDENTITY_TOOL: String = "/usr/bin/id"
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 30000
+
+
+-- Builds blorp/test/test_common/test_codegen/test_runtime/fixtures/<name>_test.c, which includes the
+-- fragments as <name>_runtime.c and calls their C functions directly. Each
+-- probe gets the fragments in the order a program calling its operations
+-- emits them: `aggregates` are the layouts those operations use. `pool`, when
+-- given, is the fragments of a probe that runs jobs, which the probe includes as
+-- <name>_pool.c after its system calls stop being renamed, so that the pool
+-- makes the calls it means to.
+private func ready(
+    c_compiler: CCompiler,
+    directory: String,
+    name: String,
+    aggregates: String,
+    operations: String,
+    pool: Option[String]
+) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        fragments = (
+            PROCESS_POSIX_PRELUDE
+            + MEMORY_RUNTIME
+            + STRING_RUNTIME
+            + "\n"
+            + aggregates
+            + FS_HELPERS_RUNTIME
+            + operations
+        )
+
+        _ ?= write_file(directory + "/" + name + "_runtime.c", fragments)
+
+        _ ?= match pool:
+            Some(text): write_file(directory + "/" + name + "_pool.c", text)
+            None: Ok(void)
+
+        executable = directory + "/" + name + "_test"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            c_compiler.stack_probe,
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/" + name + "_test.c",
+            "-o",
+            executable,
+            "-lm",
+            "-lpthread"
+        ])
+
+        built ?= run_expecting(name + " native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err(name + " native build: " + built.stderr)
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory])
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, CASE_TIMEOUT_MS, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, True).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+-- Root may write a read-only file and create one in a read-only directory, so
+-- the permission case cannot provoke PermissionDenied there.
+private func running_as_root() -> Result[Bool, String]:
+    identity ?= path_of(IDENTITY_TOOL)
+
+    outcome = first:
+        timeout(milliseconds(CASE_TIMEOUT_MS))
+        output(command(identity, ["-u"]))
+
+    match outcome:
+        Finished(Ok(user)): Ok(user == "0\n")
+        Finished(Err(error)): Err("${IDENTITY_TOOL} -u: ${error}")
+        Timeout: Err("${IDENTITY_TOOL} -u: timed out after ${CASE_TIMEOUT_MS} ms")
+
+
+-- The listing and the line reader build the List[String] layout, so their
+-- probes get that layout as a program that calls them does.
+private pure func string_list_layout() -> String:
+    key = list_element_key(StringType)
+
+    (
+        LIST_SHARED_RUNTIME
+        + list_runtime(
+            key,
+            "struct blorp_string*",
+            "blorp_string_retain(element);",
+            "blorp_string_release(element);",
+            None
+        )
+    )
+
+
+-- The List[UInt8] layout and the byte natives, as a program calling them all emits them.
+private pure func bytes_layout() -> String:
+    (
+        LIST_SHARED_RUNTIME
+        + list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None)
+    )
+
+
+private pure func bytes_operations() -> String:
+    byte_list_type = list_c_type(list_element_key(IntegerType(UInt8Format)))
+
+    (
+        CLOCK_HELPERS_RUNTIME
+        + WAIT_OUTCOMES_RUNTIME
+        + READINESS_RUNTIME
+        + FS_STREAM_RUNTIME
+        + FS_READ_RUNTIME
+        + FS_WRITE_RUNTIME
+        + string_to_bytes_runtime(byte_list_type)
+        + bytes_to_text_runtime(byte_list_type)
+        + fs_read_bytes_runtime(byte_list_type)
+        + fs_write_bytes_runtime(byte_list_type)
+    )
+
+
+-- The readers' shared fragments come first, as in a program that reads lines.
+private pure func line_operations() -> String:
+    (
+        PROCESS_HELPERS_RUNTIME
+        + CLOCK_HELPERS_RUNTIME
+        + WAIT_OUTCOMES_RUNTIME
+        + READINESS_RUNTIME
+        + FS_STREAM_RUNTIME
+        + FS_READER_END_RUNTIME
+        + FS_READ_RUNTIME
+        + FS_READ_TEXT_RUNTIME
+        + FS_OPEN_READ_RUNTIME
+        + fs_next_lines_runtime(list_c_type(list_element_key(StringType)))
+        + FS_CLOSE_RUNTIME
+    )
+
+
+private pure func directory_operations() -> String:
+    listing = fs_list_directory_runtime(list_c_type(list_element_key(StringType)))
+
+    (
+        listing
+        + FS_CREATE_DIRECTORY_RUNTIME
+        + FS_CREATE_DIRECTORIES_RUNTIME
+        + FS_REMOVE_FILE_RUNTIME
+        + FS_REMOVE_DIRECTORY_RUNTIME
+        + FS_RENAME_RUNTIME
+    )
+
+
+private func build_read(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "fs",
+        "",
+        (
+            CLOCK_HELPERS_RUNTIME
+            + WAIT_OUTCOMES_RUNTIME
+            + READINESS_RUNTIME
+            + FS_STREAM_RUNTIME
+            + FS_READ_RUNTIME
+            + FS_READ_TEXT_RUNTIME
+            + FS_ENTRY_KIND_RUNTIME
+        ),
+        None
+    )
+
+
+private func build_write(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "fs_write",
+        bytes_layout(),
+        (
+            FS_WRITE_RUNTIME
+            + FS_WRITE_TEXT_RUNTIME
+            + FS_WRITER_RUNTIME
+            + fs_writer_write_all_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
+        ),
+        None
+    )
+
+
+private func build_directory(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(c_compiler, directory, "fs_directory", string_list_layout(), directory_operations(), None)
+
+
+private func build_tree(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "fs_tree",
+        "",
+        FS_REMOVE_DIRECTORY_TREE_RUNTIME + FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME,
+        None
+    )
+
+
+private func build_lines(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "fs_lines",
+        (
+            string_list_layout()
+            + list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None)
+        ),
+        (
+            line_operations()
+            + fs_read_chunk_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
+            + fs_read_bytes_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
+        ),
+        Some(
+            (
+                THREAD_RUNTIME
+                + THREAD_START_RUNTIME
+                + KERNEL_LOCK_RUNTIME
+                + FIBER_RUNTIME
+                + BLOCKING_RUNTIME
+                + job_body_runtime(
+                    [FileReadTextBody, FileReadBytesBody, FileNextLinesBody, FileReadChunkBody],
+                    {
+                        strings = list_c_type(list_element_key(StringType)),
+                        bytes = list_c_type(list_element_key(IntegerType(UInt8Format)))
+                    }
+                )
+            )
+        )
+    )
+
+
+private func build_bytes(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(c_compiler, directory, "fs_bytes", bytes_layout(), bytes_operations(), None)
+
+
+private func build_current_directory(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[String, String]:
+    ready(c_compiler, directory, "fs_current_directory", "", SYSTEM_CURRENT_DIRECTORY_RUNTIME, None)
+
+
+private func build_environment_variable(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "fs_environment_variable",
+        "",
+        SYSTEM_ENVIRONMENT_VARIABLE_RUNTIME,
+        None
+    )
+
+
+private func check_native_case(executable: String, name: String) -> Result[Void, TestFailure]:
+    context ?= runtime_context()
+
+    allow Clock, Console, Process:
+        from_harness_error(native_case(executable, context.work_directory, name))
+
+
+private func check_read(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_read", build_read)
+    check_native_case(executable, name)
+
+
+private func check_write(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_write", build_write)
+    check_native_case(executable, name)
+
+
+private func check_directory(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_directory", build_directory)
+    check_native_case(executable, name)
+
+
+private func check_tree(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_tree", build_tree)
+    check_native_case(executable, name)
+
+
+private func check_lines(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_lines", build_lines)
+    check_native_case(executable, name)
+
+
+private func check_bytes(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_bytes", build_bytes)
+    check_native_case(executable, name)
+
+
+private func check_current_directory(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_current_directory", build_current_directory)
+    check_native_case(executable, name)
+
+
+private func check_environment_variable(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("fs_environment_variable", build_environment_variable)
+    check_native_case(executable, name)
+
+
+-- A case that root cannot provoke is skipped there: root may write a read-only
+-- file and create one in a read-only directory. Who runs the tests is asked of
+-- `id`, and a failed question fails the test.
+private func unless_root(reason: String) -> Result[Void, TestStop]:
+    root = allow Clock, Console, FileRead, Process:
+        running_as_root()
+
+    match root:
+        Err(message): Err(Failed({ message = message, detail = None, location = None }))
+        Ok(True): testing.skip(reason)
+        Ok(False): Ok(void)
+
+
+test "each errno maps to its literal code, and an operation sends a kind its union lacks as the negated errno":
+    assert check_read("codes")
+
+
+test "the read buffer's growth stops at the largest String without overflow":
+    assert check_read("growth")
+
+
+test "a NUL in the path is refused before any open":
+    assert check_read("nul")
+
+
+test "every file size around the buffer boundaries reads whole and closes once":
+    assert check_read("sizes")
+
+
+test "a missing path, a directory and invalid UTF-8 each report their code and close at most once":
+    assert check_read("failures")
+
+
+test "a failed read reports its errno and frees its buffer":
+    assert check_read("read_error")
+
+
+test "entry kinds never follow a link, and absent paths are not failures":
+    assert check_read("entry_kinds")
+
+
+test "a read's wait on a FIFO interrupted by a signal is retried, and the writer's text arrives":
+    assert check_read("interrupted_wait")
+
+
+test "interrupted reads are retried while a writer appends to a FIFO":
+    assert check_read("appending_writer")
+
+
+test "writer scopes keep symlinks and modes, resolve once, retry short and interrupted writes and publish only at finish":
+    assert check_write("writer_success")
+
+
+test "a partial or zero-progress write poisons later empty writes and finish even when close fails":
+    assert check_write("writer_sticky")
+
+
+test "writer begin failures release all paths and descriptors without publishing a handle":
+    assert check_write("writer_begin_failures")
+
+
+test "writer finish orders flush, close and rename failures and reports directory flush after publication":
+    assert check_write("writer_finish_failures")
+
+
+test "writer discard always releases state and keeps write, close, unlink error precedence":
+    assert check_write("writer_discard")
+
+
+test "replacing a file copies its owner, then its mode, then writes, flushes, closes, renames and flushes the directory":
+    assert check_write("order_replace")
+
+
+test "a new file skips the owner and mode and takes 0666 narrowed by the umask":
+    assert check_write("order_new")
+
+
+test "empty text replaces a file with an empty one":
+    assert check_write("empty_text")
+
+
+test "a short write is continued until every byte is written":
+    assert check_write("short_write")
+
+
+test "EINTR from the write, the flush and the rename is each retried once":
+    assert check_write("interrupted")
+
+
+test "a failed flush is called once, removes the new file and leaves the target unchanged":
+    assert check_write("flush_failure")
+
+
+test "a file system without the barrier (ENOTSUP, ENOTTY or EINVAL) gets exactly one fsync":
+    assert check_write("barrier_unsupported")
+
+
+test "a failed close of the new file fails the write and removes the file":
+    assert check_write("close_failure")
+
+
+test "a failed rename removes the new file and leaves the target unchanged":
+    assert check_write("rename_failure")
+
+
+test "the directory flush accepts EINVAL and ENOTSUP and reports EIO after the rename":
+    assert check_write("directory_flush")
+
+
+test "taken temporary names give OtherOs(EEXIST) after the named number of attempts":
+    assert check_write("temporary_names_exhausted")
+
+
+test "EPERM from fchown copies the group alone, EPERM from that is ignored, and any other failure fails the write":
+    assert check_write("owner")
+
+
+test "a write past the file-size limit is FileTooLarge and leaves the target unchanged":
+    assert check_write("file_too_large")
+
+
+test "an empty path and a NUL are refused before any system call":
+    assert check_write("path_kinds")
+
+
+test "a path ending in a slash is answered by one stat and its mode, and writes nothing":
+    assert check_write("slashed_paths")
+
+
+test "a directory, a FIFO, a device, a file used as a directory and a missing parent are refused without an open":
+    assert check_write("entry_kinds")
+
+
+test "a link is written through in its target's directory and stays a link; dangling links and loops fail":
+    assert check_write("symlinks")
+
+
+test "a failed fstat of the opened target closes it once and creates nothing":
+    assert check_write("probe_failure")
+
+
+test "a read-only file, a file in a read-only directory and a path through a directory it may not search are PermissionDenied":
+    assert unless_root("fs write permission case not run: root can write a read-only file")
+    assert check_write("permission_kinds")
+
+
+test "an empty directory lists nothing through one descriptor that closedir closes once":
+    assert check_directory("list_empty")
+
+
+test "errno left set by a readdir that returned an entry does not end the listing as a failure":
+    assert check_directory("list_errno_left_set")
+
+
+test "more entries than the initial capacity all list, in order":
+    assert check_directory("list_many")
+
+
+test "names sort by their bytes, a prefix before what extends it":
+    assert check_directory("list_order")
+
+
+test "files, directories and FIFOs list as their kinds, and every link as Symlink":
+    assert check_directory("list_kinds")
+
+
+test "a link to a directory and a path ending in a slash list the directory":
+    assert check_directory("list_paths")
+
+
+test "a missing path, a file, a file with a slash, a loop, an empty path and a NUL fail with their codes":
+    assert check_directory("list_failures")
+
+
+test "an unknown d_type is examined with fstatat on the open directory without following links":
+    assert check_directory("list_unknown_types")
+
+
+test "an entry gone before fstatat is left out, and another fstatat failure fails the listing":
+    assert check_directory("list_vanished")
+
+
+test "a readdir failure part way fails the listing and frees the names":
+    assert check_directory("list_read_failure")
+
+
+test "one name that is not UTF-8 fails the whole listing":
+    assert check_directory("list_invalid_utf8")
+
+
+test "a failed fdopendir closes the descriptor once and never calls closedir":
+    assert check_directory("list_fdopendir_failure")
+
+
+test "EINTR from open, readdir, fstatat, mkdir, rename, rmdir and unlink is each retried once":
+    assert check_directory("interrupted")
+
+
+test "create_directory makes one directory, and an existing path of any kind is AlreadyExists":
+    assert check_directory("create_kinds")
+
+
+test "create_directories makes each missing component and passes existing directories and links to them":
+    assert check_directory("create_all")
+
+
+test "create_directories: a file within is NotADirectory, a file or dangling link last is AlreadyExists":
+    assert check_directory("create_all_conflicts")
+
+
+test "create_directories succeeds when another process makes a component first":
+    assert check_directory("create_all_race")
+
+
+test "remove_file removes files and links, and a directory refused with EPERM or EISDIR is IsADirectory":
+    assert check_directory("remove_file_kinds")
+
+
+test "remove_directory removes an empty directory, and EEXIST or ENOTEMPTY is DirectoryNotEmpty":
+    assert check_directory("remove_directory_kinds")
+
+
+test "rename replaces a file or an empty directory and returns each kind it can":
+    assert check_directory("rename_kinds")
+
+
+test "each operation refused by permissions is PermissionDenied, and a real directory given to remove_file is IsADirectory":
+    assert unless_root(
+        "fs directory permission case not run: root may list, create and remove anywhere"
+    )
+
+    assert check_directory("permission_kinds")
+
+
+test "remove_directory_tree: a missing path, the empty path and a NUL fail with their codes":
+    assert check_tree("tree_missing")
+
+
+test "remove_directory_tree: a file and a link to anything are NotADirectory and nothing is removed":
+    assert check_tree("tree_not_directories")
+
+
+test "remove_directory_tree: trailing slashes are stripped, so link/ is the link and a/./ names .":
+    assert check_tree("tree_trailing_slashes")
+
+
+test "remove_directory_tree: a final . or .. is refused before any system call":
+    assert check_tree("tree_dot_refusals")
+
+
+test "remove_directory_tree: / and // are CrossesDevices and nothing is read or removed":
+    assert check_tree("tree_slash_root")
+
+
+test "remove_directory_tree: a root whose .. is on another device is CrossesDevices and nothing is removed":
+    assert check_tree("tree_root_mount_point")
+
+
+test "remove_directory_tree removes an empty directory and a tree of files, links, FIFOs and directories":
+    assert check_tree("tree_removed")
+
+
+test "remove_directory_tree removes an empty child that can be read but not searched without entering it":
+    assert check_tree("tree_unsearchable_child")
+
+
+test "remove_directory_tree removes a link out of the tree and keeps its target's contents":
+    assert check_tree("tree_link_out")
+
+
+test "remove_directory_tree removes a chain deeper than 300 levels and longer than PATH_MAX under 32 descriptors, holding at most 3":
+    assert check_tree("tree_deep_chain")
+
+
+test "remove_directory_tree reads each directory's names before removing any of them":
+    assert check_tree("tree_read_order")
+
+
+test "remove_directory_tree enters a directory that unlinkat refuses with EPERM, as on macOS":
+    assert check_tree("tree_directory_eperm")
+
+
+test "remove_directory_tree: EBUSY leads to the device check, which stops at a mount point":
+    assert check_tree("tree_mount_point_ebusy")
+
+
+test "remove_directory_tree: EPERM for a file keeps its own failure, PermissionDenied":
+    assert check_tree("tree_file_eperm")
+
+
+test "remove_directory_tree: an entry removed by another process first is no failure":
+    assert check_tree("tree_vanished_entry")
+
+
+test "remove_directory_tree: a child on another device is CrossesDevices and nothing under it is removed":
+    assert check_tree("tree_child_device")
+
+
+test "remove_directory_tree: a directory moved during the walk is ChangedDuringRemoval and the walk stops":
+    assert check_tree("tree_moved_directory")
+
+
+test "remove_directory_tree: an entry the walk never saw makes the rmdir DirectoryNotEmpty":
+    assert check_tree("tree_hidden_entry")
+
+
+test "remove_directory_tree: failed readdir, fdopendir, fcntl and fstat report their codes and release everything":
+    assert check_tree("tree_read_failures")
+
+
+test "remove_directory_tree retries EINTR from open, openat, unlinkat, fstat, readdir and fcntl":
+    assert check_tree("tree_interrupted")
+
+
+test "remove_directory_tree removes a name that is not UTF-8 by its bytes":
+    assert check_tree("tree_invalid_utf8_name")
+
+
+test "create_temporary_directory makes distinct 0700 directories directly in the parent, relative or absolute":
+    assert check_tree("temporary_created")
+
+
+test "create_temporary_directory adds no second slash after a parent ending in one":
+    assert check_tree("temporary_trailing_slash")
+
+
+test "create_temporary_directory retries mkdtemp after EINTR":
+    assert check_tree("temporary_interrupted")
+
+
+test "create_temporary_directory refuses a prefix holding a slash before any system call":
+    assert check_tree("temporary_prefix_slash")
+
+
+test "create_temporary_directory: a missing, file or empty parent, a NUL and EEXIST fail with their codes":
+    assert check_tree("temporary_failures")
+
+
+test "remove_directory_tree in a parent without write permission is PermissionDenied, with each platform's shape":
+    assert unless_root("fs tree permission cases not run: root may remove and create anywhere")
+    assert check_tree("tree_permission")
+
+
+test "remove_directory_tree removes an empty child that cannot be opened, and one that is not empty is PermissionDenied":
+    assert unless_root("fs tree permission cases not run: root may remove and create anywhere")
+    assert check_tree("tree_unopenable_child")
+
+
+test "create_temporary_directory in a parent without write permission is PermissionDenied":
+    assert unless_root("fs tree permission cases not run: root may remove and create anywhere")
+    assert check_tree("temporary_permission")
+
+
+test "read_chunk handles empty, one-byte, exact-boundary and boundary-plus-one files without decoding bytes":
+    assert check_lines("chunk_sizes")
+
+
+test "read_chunk returns short binary data immediately, retries EINTR, bounds requests and frees EOF buffers":
+    assert check_lines("chunks")
+
+
+test "read_chunk frees failed buffers, preserves the descriptor and rejects out-of-range handles without read":
+    assert check_lines("chunk_failures")
+
+
+test "next_lines returns [], [final] or lines then the unfinished line, and removes one CR before each LF, carried or read":
+    assert check_lines("batches")
+
+
+test "an invalid byte after the last LF fails the batch without a completion read":
+    assert check_lines("invalid_tail")
+
+
+test "a file of short lines larger than three blocks takes one block-sized read per call and delivers every byte":
+    assert check_lines("blocks")
+
+
+test "an LF as a block's last or the next block's first byte, and a CR as a block's last byte, split lines correctly":
+    assert check_lines("block_edges")
+
+
+test "one 3 MiB line comes back whole within the block count plus two reads":
+    assert check_lines("long_line")
+
+
+test "a character split by a read is finished by reads of exactly its missing bytes, and end of file or a non-continuation byte first is InvalidUtf8":
+    assert check_lines("split_characters")
+
+
+test "an invalid line among valid ones and a final line ending in a lead byte are InvalidUtf8 and leave the descriptor open":
+    assert check_lines("invalid_lines")
+
+
+test "EINTR from open, fstat and read is each retried once":
+    assert check_lines("interrupted")
+
+
+test "EINTR from close is returned and never retried":
+    assert check_lines("close_interrupted")
+
+
+test "EIO partway through a line publishes nothing, frees the buffer and leaves the descriptor open":
+    assert check_lines("read_error")
+
+
+test "open_read refuses a directory and closes it once; a missing path, a file used as a directory and a NUL fail with their codes":
+    assert check_lines("open_failures")
+
+
+test "a descriptor that is negative or outside int's range is EBADF with no system call":
+    assert check_lines("descriptor_range")
+
+
+test "a FIFO that delivers part of a line returns the whole line once the LF arrives, with no read after it":
+    assert check_lines("fifo")
+
+
+test "opening a FIFO with no writer returns at once as a FIFO; a file is a file and /dev/null a stream":
+    assert check_lines("fifo_open_returns")
+
+
+test "read_text of a FIFO whose writer comes later waits for its text":
+    assert check_lines("fifo_waits_for_writer")
+
+
+test "read_text of a FIFO whose writer opens and closes without writing is empty":
+    assert check_lines("fifo_empty_writer")
+
+
+test "a writer that writes and closes between a read's open and its reading still gives its text":
+    assert check_lines("fifo_writer_gone_before_read")
+
+
+test "a cancel ends each reading phase as the end does, keeps what was read and never makes the end final":
+    assert check_lines("stream_cancel")
+
+
+test "EAGAIN after a ready wait waits again, and after an unknown wait is reported":
+    assert check_lines("eagain_after_ready")
+
+
+test "a regular file's four reads never wait, and a FIFO's read waits once":
+    assert check_lines("regular_files_never_wait")
+
+
+test "a FIFO reader's end is final: later reads end at once and a second writer finds no reader":
+    assert check_lines("fifo_end_is_final")
+
+
+test "after a FIFO's end the reader's descriptor is close-on-exec, and no child inherits it":
+    assert check_lines("swap_is_close_on_exec")
+
+
+test "a read of a descriptor above FD_SETSIZE waits for its writer's byte, then for its cancel":
+    assert check_lines("high_read_descriptor")
+
+
+test "bytes appended to a regular file after a reader's end are read, by both readers":
+    assert check_lines("file_appended_after_end")
+
+
+test "readers on four threads that end their FIFOs together share one ended pipe, made once":
+    assert check_lines("ended_pipe_once")
+
+
+test "a failure to make the ended pipe fails that FIFO's end alone, and the next end is final":
+    assert check_lines("ended_pipe_retries")
+
+
+test "a cancelled read_text ends at the cut: an incomplete character there is dropped, not InvalidUtf8":
+    assert check_lines("cut_text")
+
+
+test "a cut just after a whole character keeps it, and drops only an incomplete one":
+    assert check_lines("cut_keeps_whole_characters")
+
+
+test "a real end of file mid-character, and a byte that starts no sequence, stay InvalidUtf8":
+    assert check_lines("end_keeps_errors")
+
+
+test "a cancelled next_lines whose block read ends mid-character returns the lines so far, final last":
+    assert check_lines("cut_lines_in_block_read")
+
+
+test "a cancelled next_lines completing a character returns the lines so far without it":
+    assert check_lines("cut_lines_completing_a_character")
+
+
+test "a regular file's read body keeps its place under the cap, never waits and never leaves it":
+    assert check_lines("job_file_stays_bounded")
+
+
+test "a FIFO's read body leaves the cap before its wait, and a cancel in the wait ends it with what was read":
+    assert check_lines("job_stream_leaves_the_cap")
+
+
+test "a whole-path read body of a FIFO returns what the writer wrote and closes its one descriptor":
+    assert check_lines("job_whole_path_of_a_fifo")
+
+
+test "a read body of a device, which is a stream, leaves the cap":
+    assert check_lines("job_device_leaves_the_cap")
+
+
+test "an ended reader's body neither leaves the cap nor waits, and returns the end":
+    assert check_lines("job_ended_reader_never_uncaps")
+
+
+test "open_read of a file this process may not read is PermissionDenied":
+    assert unless_root("fs lines permission case not run: root may read any file")
+    assert check_lines("permission")
+
+
+test "a byte file round trip keeps NUL and 0xFF":
+    assert check_bytes("round_trip")
+
+
+test "reading a missing byte file is NotFound and publishes nothing":
+    assert check_bytes("missing")
+
+
+test "to_bytes copies every UTF-8 byte and an embedded NUL":
+    assert check_bytes("to_bytes")
+
+
+test "to_text refuses an overlong encoding":
+    assert check_bytes("refuses_overlong")
+
+
+test "to_text refuses a UTF-16 surrogate":
+    assert check_bytes("refuses_surrogate")
+
+
+test "to_text refuses a code point above U+10FFFF":
+    assert check_bytes("refuses_above_unicode")
+
+
+test "to_text refuses a lone continuation byte":
+    assert check_bytes("refuses_lone_continuation")
+
+
+test "to_text refuses a sequence cut off at the end":
+    assert check_bytes("refuses_truncated")
+
+
+test "to_text accepts a four-byte character":
+    assert check_bytes("accepts_four_bytes")
+
+
+test "current_directory: ENOENT is NotFound":
+    assert check_current_directory("not_found")
+
+
+test "current_directory: EACCES is PermissionDenied":
+    assert check_current_directory("permission_denied")
+
+
+test "current_directory: another errno is sent negated":
+    assert check_current_directory("other_errno")
+
+
+test "current_directory: EINTR is not retried and is sent negated":
+    assert check_current_directory("interrupted_is_not_retried")
+
+
+test "current_directory: a short path succeeds":
+    assert check_current_directory("short_path")
+
+
+test "current_directory: a path that is not ASCII succeeds":
+    assert check_current_directory("non_ascii_path")
+
+
+test "current_directory: ERANGE grows the buffer until the path fits":
+    assert check_current_directory("grows_past_initial")
+
+
+test "current_directory: a relative path is Unreachable":
+    assert check_current_directory("relative")
+
+
+test "current_directory: an empty path is Unreachable":
+    assert check_current_directory("empty")
+
+
+test "current_directory: a path that is not UTF-8 is InvalidUtf8":
+    assert check_current_directory("invalid_utf8")
+
+
+test "current_directory: ERANGE at the capacity limit is OtherOs(EOVERFLOW)":
+    assert check_current_directory("capacity_limit")
+
+
+test "environment_variable: a present ASCII variable succeeds":
+    assert check_environment_variable("present")
+
+
+test "environment_variable: a present non-ASCII UTF-8 variable succeeds":
+    assert check_environment_variable("non_ascii")
+
+
+test "environment_variable: a variable set to the empty string succeeds with empty text":
+    assert check_environment_variable("empty_value")
+
+
+test "environment_variable: an absent variable returns code 1":
+    assert check_environment_variable("absent")
+
+
+test "environment_variable: an empty variable name returns code 2 without calling getenv":
+    assert check_environment_variable("empty_name")
+
+
+test "environment_variable: a variable name containing '=' returns code 2 without calling getenv":
+    assert check_environment_variable("equals_in_name")
+
+
+test "environment_variable: a variable name containing NUL returns code 2 without calling getenv":
+    assert check_environment_variable("nul_in_name")
+
+
+test "environment_variable: a non-UTF-8 variable value returns code 3":
+    assert check_environment_variable("invalid_utf8")
+
+
+test "environment_variable: a value exceeding maximum capacity returns code 4":
+    assert check_environment_variable("too_large")

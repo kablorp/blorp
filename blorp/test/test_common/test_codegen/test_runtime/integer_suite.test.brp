@@ -1,0 +1,107 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/emit/emit:
+        INT32_ARITHMETIC_RUNTIME,
+        INTEGER_ADD_RUNTIME,
+        INTEGER_ARITHMETIC_RUNTIME,
+        INTEGER_BITS_RUNTIME,
+        UINT8_BITS_RUNTIME
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting
+    ./probe_cache: cached_probe
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/integer_test.c, which includes the fragments as
+-- integer_runtime.c and calls their C functions directly, under ASan and UBSan
+-- with no recovery: an undefined shift or overflow aborts the case. The coverage
+-- hook runs at each basic block, which one case compares.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(
+            directory + "/integer_runtime.c",
+            [
+                "#include <stdint.h>\n",
+                INTEGER_ADD_RUNTIME,
+                INTEGER_ARITHMETIC_RUNTIME,
+                INTEGER_BITS_RUNTIME,
+                INT32_ARITHMETIC_RUNTIME,
+                UINT8_BITS_RUNTIME
+            ].join("")
+        )
+
+        executable = directory + "/integer_test"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fsanitize-coverage=trace-pc",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/integer_test.c",
+            "-o",
+            executable
+        ])
+
+        built ?= run_expecting("integer native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("integer native build: " + built.stderr)
+
+
+-- A case passes with exit 0 and nothing on either stream.
+private func native_case(executable: String, name: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name])
+    ran ?= run_expecting(name, case, CASE_TIMEOUT_MS, 0)
+
+    if (ran.stdout == "").and(ran.stderr == ""):
+        Ok(void)
+    else:
+        Err(name + ": wrote output: " + ran.stdout + ran.stderr)
+
+
+private func check_case(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("integer_runtime", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(native_case(executable, name))
+
+
+test "Int add, subtract and multiply wrap at both ends":
+    assert check_case("int_add_subtract_multiply")
+
+
+test "no Int or Int32 result chooses the path that computes it":
+    assert check_case("one_path")
+
+
+test "Int32 wrap keeps the low 32 bits at every edge":
+    assert check_case("int32_wrap")
+
+
+test "Int32 add, subtract and multiply wrap at both ends":
+    assert check_case("int32_add_subtract_multiply")
+
+
+test "Int32 division and remainder are defined for zero and INT32_MIN / -1":
+    assert check_case("int32_division")
+
+
+test "UInt8 shifts give zero for a count outside 0 to 7":
+    assert check_case("uint8_shifts")
+
+
+test "UInt8 and, or and xor keep the byte":
+    assert check_case("uint8_bits")

@@ -2550,7 +2550,7 @@ A caller that mixes operations writes its own error union and wraps with a
   ```
 
 The runtime C is tested by
-`test/test_common/test_codegen/test_runtime/fs_suite.brp`, and the examples
+`test/test_common/test_codegen/test_runtime/fs_suite.test.brp`, and the examples
 `test/test_compile/fixtures/files/read.brp`, `lines.brp`, `write.brp` and
 `directories.brp` run the library through ordinary mains. The harness runs `lines.brp` with at
 most 256 open descriptors, so a fold that left its file open would fail its

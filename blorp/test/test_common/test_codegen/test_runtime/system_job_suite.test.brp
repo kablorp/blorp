@@ -1,0 +1,271 @@
+-- The generated jobs (native_jobs.brp): a probe of every native's fragment, as
+-- an emitted program that called every native would have them, with the
+-- scheduler and the job or scheduler call of every native that has one, built
+-- under -Werror. A job that names a body no fragment defines, or drops an
+-- argument, fails the build. Then each case of fixtures/system_job_test.c runs
+-- once in place and once on a fiber, as its jobs, and must print the same
+-- result after the same allocations (FIBERS_PLAN.md, "S2 results"), and the
+-- scheduler calls run on fibers and under simulate.
+import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    path: Path, PathError, to_path
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: report_allocations
+    ./probe_cache: cached_probe
+    ./system_job_probes: system_job_libraries, system_job_runtime
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private RUN_TIMEOUT_MS: Int = 60000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/system_job_test.c"
+
+
+private func build_probe(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(directory + "/system_job_runtime.c", system_job_runtime())
+        executable = directory + "/system_job_test"
+
+        build ?= isolated(
+            c_compiler.path,
+            [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-pthread",
+                c_compiler.stack_probe,
+                "-O0",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-DBLORP_MEMORY_DIAGNOSTICS=1",
+                "-I",
+                directory,
+                PROBE_SOURCE,
+                "-o",
+                executable,
+                "-lm"
+            ].concat(system_job_libraries())
+        )
+
+        built ?= run_expecting("system job probe build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("system job probe build: " + built.stderr)
+
+
+-- What `case` prints in `mode`, in a directory of its own under `parent`, and
+-- the allocations of its strict run.
+private func run_mode(
+    probe: String,
+    case: String,
+    mode: String,
+    parent: Path
+) -> Result[(String, Int), String]:
+    with_temporary_directory(
+        parent,
+        "system-job",
+        func(directory: Path) -> Result[(String, Int), String]: run_in(
+            probe,
+            case,
+            mode,
+            directory
+        ),
+        pure func(error: TemporaryDirectoryError) -> String: "${case} ${mode}: ${error}"
+    )
+
+
+private func run_in(
+    probe: String,
+    case: String,
+    mode: String,
+    directory: Path
+) -> Result[(String, Int), String]:
+    command ?= isolated(probe, ["run", case, mode, directory.to_string()])
+
+    ran ?= run_expecting(
+        "${case} ${mode}",
+        { command | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
+
+    allocations ?= report_allocations(ran.stderr).map_err(
+        pure func(error: String) -> String: "${case} ${mode}: ${error}"
+    )
+
+    Ok((ran.stdout, allocations))
+
+
+-- `case` prints the same, after the same allocations, on a fiber as in place.
+private func same_on_fiber(probe: String, case: String, parent: Path) -> Result[Void, String]:
+    in_place ?= run_mode(probe, case, "inplace", parent)
+    on_fiber ?= run_mode(probe, case, "job", parent)
+
+    if in_place == on_fiber:
+        Ok(void)
+    else:
+        Err(
+            "${case}: in place ${in_place[0]} after ${in_place[1]} allocations; on a fiber ${on_fiber[0]} after ${on_fiber[1]}"
+        )
+
+
+private func run_table(probe: String, directory: String) -> Result[Void, String]:
+    parent ?= directory
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${directory}: ${error}")
+
+    command ?= isolated(probe, ["cases"])
+    listed ?= run_expecting("system job cases", command, RUN_TIMEOUT_MS, 0)
+    var outcome: Result[Void, String] = Ok(void)
+
+    for case in listed.stdout.split("\n"):
+        match outcome:
+            Ok(_):
+                if case != "":
+                    outcome = same_on_fiber(probe, case, parent)
+            Err(_):
+                void
+
+    outcome
+
+
+-- A mode that checks itself, and the strict leak check: the scheduler calls,
+-- the network jobs whose helpers cannot start or whose jobs are withdrawn, or
+-- the console reads a cancel stops waiting for admission.
+private func run_checked_mode(probe: String, mode: String) -> Result[Void, String]:
+    command ?= isolated(probe, [mode])
+    _ ?= run_expecting(mode, { command | environment = strict_leak_check() }, RUN_TIMEOUT_MS, 0)
+    Ok(void)
+
+
+-- The probe, built once for the shard.
+private func built_probe() -> Result[String, TestFailure]:
+    cached_probe("system_job", build_probe)
+
+
+-- Every native's job compiles under -Werror with the fragments an emitted
+-- program has: the probe builds.
+private func check_builds() -> Result[Void, TestFailure]:
+    _ ?= built_probe()
+    Ok(void)
+
+
+-- The table's runs, which need the probe built.
+private func check_runs_alike() -> Result[Void, TestFailure]:
+    probe ?= built_probe()
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(run_table(probe, context.work_directory))
+
+
+-- Mode `mode` checks itself, under the strict leak check.
+private func check_probe_mode(probe: String, mode: String) -> Result[Void, TestFailure]:
+    allow Clock, Console, Process:
+        from_harness_error(run_checked_mode(probe, mode))
+
+
+private func check_mode(mode: String) -> Result[Void, TestFailure]:
+    probe ?= built_probe()
+    check_probe_mode(probe, mode)
+
+
+-- Each of `modes` checks itself, in turn; the first failure ends the test.
+private func check_modes(modes: List[String]) -> Result[Void, TestFailure]:
+    probe ?= built_probe()
+    var outcome: Result[Void, TestFailure] = Ok(void)
+
+    for mode in modes:
+        match outcome:
+            Ok(_): outcome = check_probe_mode(probe, mode)
+            Err(_): void
+
+    outcome
+
+
+test "every native's job compiles under -Werror with the fragments an emitted program has":
+    assert check_builds()
+
+
+test "each job that can run harmlessly prints the same on a fiber as in place, after the same allocations":
+    assert check_runs_alike()
+
+
+test "sleep and elapsed ask their task's scheduler: sleeps on fibers start no helper, and simulate's clock is virtual":
+    assert check_mode("scheduler_calls")
+
+
+test "each tcp poller call without a poller and a judging without a helper fails with OutOfResources, and the program goes on":
+    assert check_mode("start_failures")
+
+
+test "a parked connect cancelled by a race fails with Cancelled without starting any helper":
+    assert check_mode("withdrawn_connect")
+
+
+test "a parked receive cancelled by a race reports Cancelled without starting any helper":
+    assert check_mode("withdrawn_receive")
+
+
+test "a cancelled task's receive and connect each end Cancelled on the poller with zero helpers":
+    assert check_mode("cancelled_connect_and_receive")
+
+
+test "a judging of a server that a cancel withdraws before its helper takes it fails with Cancelled":
+    assert check_mode("withdrawn_judging")
+
+
+test "withdrawn read_text, read_bytes and read_chunk jobs succeed with empty results":
+    assert check_modes(["withdrawn_read_text", "withdrawn_read_bytes", "withdrawn_read_chunk"])
+
+
+test "a withdrawn next_lines job returns its non-empty carried line and empty when carried is empty":
+    assert check_modes(["withdrawn_next_lines_carried", "withdrawn_next_lines_empty"])
+
+
+test "withdrawn process.capture_command and process.run jobs return Cancelled without starting a child":
+    assert check_modes(["withdrawn_capture_command", "withdrawn_run"])
+
+
+test "withdrawn read_line and read_exact jobs give no bytes, and a withdrawn read_input job gives NothingYet":
+    assert check_modes(["withdrawn_read_line", "withdrawn_read_exact", "withdrawn_read_input"])
+
+
+test "a termination wait a cancel withdraws before its helper takes it returns":
+    assert check_mode("withdrawn_termination_wait")
+
+
+test "SIGTERM ends a child forked before its exec by the default action, and neither records it nor wakes the parent's wait":
+    assert check_mode("termination_fork_before_exec")
+
+
+test "capture_command and run in an already-cancelled task return Cancelled without starting any blocking helper":
+    assert check_mode("launch_when_cancelled_starts_no_helper")
+
+
+test "a parked send met by a cancel ignores cancellation and completes once the peer drains":
+    assert check_mode("cancelled_send")
+
+
+test "a parked discard_input met by a cancel ignores cancellation, drains trailing bytes, and completes on EOF":
+    assert check_mode("cancelled_discard_input")
+
+
+test "console reads whose wait for admission a cancel ends give no input at once, and once admission is free a cancelled read gets the line they left buffered":
+    assert check_mode("admission_wait_cancelled")
+
+
+test "a read_input whose job finished before cancellation restores its typed bytes and returns NothingYet":
+    assert check_mode("read_input_completed_then_cancelled")
+
+
+test "a cancelled read_input holds console admission until its discarded bytes return ahead of a queued read_line":
+    assert check_mode("read_input_discard_preserves_order_for_waiting_read_line")

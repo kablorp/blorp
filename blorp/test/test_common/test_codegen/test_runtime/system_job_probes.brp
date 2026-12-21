@@ -1,0 +1,150 @@
+---
+The runtime text of the system job probe and the libraries it links, which the
+system job suite and the exit suite share: a test file cannot be imported, so
+they live here.
+---
+import:
+    ../../../../src/common/codegen/links: host_system, library_arguments
+    ../../../../src/common/codegen/runtime/audio: AUDIO_BACKEND_RUNTIME, AUDIO_RING_RUNTIME
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/connection_ceiling: connection_ceiling_runtime
+    ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/native_jobs:
+        CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
+        NativeJob,
+        has_fiber_call,
+        native_call_symbol,
+        native_job,
+        native_jobs_runtime,
+        scheduler_call_runtime
+    ../../../../src/common/codegen/runtime/poller: POLLER_HEADER_RUNTIME, POLLER_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/scheduler: SCHEDULER_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        STRING_PRINT_ERROR_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/system:
+        NativeListTypes,
+        SHARED_FRAGMENTS,
+        shared_fragment_runtime,
+        system_runtime
+    ../../../../src/common/codegen/runtime/termination: termination_ending_runtime
+    ../../../../src/common/codegen/runtime/thread:
+        THREAD_RUNTIME,
+        THREAD_SIMULATION_RUNTIME,
+        THREAD_START_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType, StringType)
+    ../../../../src/common/syntax/syntax:
+        AUDIO_OPERATIONS,
+        AudioOperation,
+        IntegerFormat(UInt8Format),
+        SYSTEM_OPERATIONS,
+        SystemOperation
+
+
+-- Every native a call site can name.
+private pure func every_native() -> List[CalledNative]:
+    SYSTEM_OPERATIONS
+        .map(pure func(operation: SystemOperation) -> CalledNative: SystemCallNative(operation))
+        .concat(
+            AUDIO_OPERATIONS.map(
+                pure func(operation: AudioOperation) -> CalledNative: AudioCallNative(operation)
+            )
+        )
+        .concat([PrintNative, PrintErrorNative])
+
+
+-- The probe's runtime, in an emitted program's order, then the list types the
+-- cases name, and the address of every native's call, which keeps each in use.
+-- The exit suite's probe includes it too.
+pure func system_job_runtime() -> String:
+    lists: NativeListTypes = {
+        strings = list_c_type(list_element_key(StringType)),
+        bytes = list_c_type(list_element_key(IntegerType(UInt8Format)))
+    }
+
+    var jobs: List[NativeJob] = []
+
+    for native in every_native():
+        match native.native_job():
+            Some(job): jobs = jobs.append(job)
+            None: void
+
+    calls = every_native()
+        .filter(has_fiber_call)
+        .map(
+            pure func(native: CalledNative) -> String: (
+                "(void (*)(void))"
+                + native.native_call_symbol(True)
+            )
+        )
+
+    [
+        PROCESS_POSIX_PRELUDE,
+        MEMORY_RUNTIME,
+        STRING_RUNTIME,
+        "\n",
+        LIST_SHARED_RUNTIME,
+        list_runtime(
+            list_element_key(StringType),
+            "struct blorp_string*",
+            "blorp_string_retain(element);",
+            "blorp_string_release(element);",
+            None
+        ),
+        list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None),
+        THREAD_RUNTIME,
+        THREAD_START_RUNTIME,
+        THREAD_SIMULATION_RUNTIME,
+        AUDIO_RING_RUNTIME,
+        AUDIO_BACKEND_RUNTIME,
+        SHARED_FRAGMENTS
+            .map(shared_fragment_runtime)
+            .join(""),
+        KERNEL_LOCK_RUNTIME,
+        FIBER_RUNTIME,
+        BLOCKING_RUNTIME,
+        POLLER_HEADER_RUNTIME,
+        SCHEDULER_RUNTIME,
+        POLLER_RUNTIME,
+        -- tcp.connection_ceiling's, with the share of the capped helpers that
+        -- every native brings.
+        connection_ceiling_runtime({
+            lookups = True,
+            certificate_checks = True,
+            pure_pool = False,
+            fibers = True
+        }),
+        STRING_PRINT_RUNTIME,
+        STRING_PRINT_ERROR_RUNTIME,
+        -- Through the terminal's ending, since every shared fragment is here.
+        termination_ending_runtime(True),
+        SYSTEM_OPERATIONS
+            .map(
+                pure func(operation: SystemOperation) -> String: system_runtime(operation, lists).fragment
+            )
+            .join(""),
+        native_jobs_runtime(jobs, lists),
+        SYSTEM_OPERATIONS
+            .map(
+                pure func(operation: SystemOperation) -> String: scheduler_call_runtime(
+                    operation,
+                    lists
+                )
+            )
+            .join(""),
+        "typedef ${lists.bytes} probe_bytes;\ntypedef ${lists.strings} probe_strings;\n",
+        "void (*const blorp_probe_calls[])(void)={${calls.join(",")}};\n"
+    ].join("")
+
+
+-- What `system_job_runtime` needs linked on this host, since it holds every native.
+func system_job_libraries() -> List[String]:
+    library_arguments(host_system(), { audio = True, tls = True })

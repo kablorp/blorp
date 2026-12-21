@@ -1,0 +1,459 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/console:
+        CONSOLE_HELPERS_RUNTIME,
+        CONSOLE_INPUT_RUNTIME,
+        console_read_exact_runtime,
+        console_read_line_runtime,
+        terminal_read_input_runtime
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process:
+        PROCESS_EXIT_INTERRUPTED_RUNTIME,
+        PROCESS_FAULT_RUNTIME,
+        PROCESS_HELPERS_RUNTIME,
+        PROCESS_LAUNCH_RUNTIME,
+        PROCESS_POSIX_PRELUDE,
+        process_run_runtime
+    ../../../../src/common/codegen/runtime/readiness: READINESS_RUNTIME, WAIT_OUTCOMES_RUNTIME
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_PRINT_RUNTIME, STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/terminal:
+        TERMINAL_ENTER_ALTERNATE_SCREEN_RUNTIME,
+        TERMINAL_ENTER_RAW_MODE_RUNTIME,
+        TERMINAL_ENTER_SCREEN_MODES_RUNTIME,
+        TERMINAL_ENTRY_RUNTIME,
+        TERMINAL_LEAVE_RUNTIME,
+        TERMINAL_SIZE_RUNTIME,
+        TERMINAL_STATE_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType, StringType)
+    ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ./probe_cache: cached_probe_pair
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- As the console suite's probes: the sanitized one runs under ASan and UBSan,
+-- and the optimized one is built as a program is. Both keep the memory
+-- diagnostics, for every case's strict allocation report.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private func build_probe(
+    c_compiler: String,
+    directory: String,
+    name: String,
+    flags: List[String]
+) -> Result[String, String]:
+    executable = directory + "/" + name
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1"
+        ]
+            .concat(flags)
+            .concat([
+                "-I",
+                directory,
+                "blorp/test/test_common/test_codegen/test_runtime/fixtures/terminal_test.c",
+                "-o",
+                executable,
+                "-lm"
+            ])
+    )
+
+    built ?= run_expecting("terminal native build", build, COMPILE_TIMEOUT_MS, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("terminal native build: " + built.stderr)
+
+
+-- Builds fixtures/terminal_test.c, which includes the fragments as
+-- terminal_runtime.c in the order a program calling the six terminal natives,
+-- both line reads, process.run, process.fault and process.exit_interrupted
+-- emits them, and
+-- calls their C functions directly on pseudo-terminals and pipes. The probe
+-- renames system calls around the runtime to count them, inject failures and
+-- make one interleaving deterministic, as the direct C exception allows.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        bytes = list_element_key(IntegerType(UInt8Format))
+        strings = list_element_key(StringType)
+
+        fragments = (
+            PROCESS_POSIX_PRELUDE
+            + MEMORY_RUNTIME
+            + STRING_RUNTIME
+            + "\n"
+            + LIST_SHARED_RUNTIME
+            + list_runtime(bytes, "uint8_t", "", "", None)
+            + list_runtime(
+                strings,
+                "struct blorp_string*",
+                "blorp_string_retain(element);",
+                "blorp_string_release(element);",
+                None
+            )
+            + FS_HELPERS_RUNTIME
+            + SIGPIPE_GUARD_RUNTIME
+            + STDOUT_EXIT_RUNTIME
+            + PROCESS_HELPERS_RUNTIME
+            + PROCESS_LAUNCH_RUNTIME
+            + CLOCK_HELPERS_RUNTIME
+            + WAIT_OUTCOMES_RUNTIME
+            + READINESS_RUNTIME
+            + CONSOLE_HELPERS_RUNTIME
+            + CONSOLE_INPUT_RUNTIME
+            + TERMINAL_STATE_RUNTIME
+            + TERMINAL_ENTRY_RUNTIME
+            + STRING_PRINT_RUNTIME
+            + process_run_runtime(list_c_type(strings))
+            + PROCESS_FAULT_RUNTIME
+            + PROCESS_EXIT_INTERRUPTED_RUNTIME
+            + console_read_line_runtime(list_c_type(bytes))
+            + console_read_exact_runtime(list_c_type(bytes))
+            + TERMINAL_ENTER_RAW_MODE_RUNTIME
+            + TERMINAL_ENTER_ALTERNATE_SCREEN_RUNTIME
+            + TERMINAL_ENTER_SCREEN_MODES_RUNTIME
+            + TERMINAL_LEAVE_RUNTIME
+            + terminal_read_input_runtime(list_c_type(bytes))
+            + TERMINAL_SIZE_RUNTIME
+        )
+
+        _ ?= write_file(directory + "/terminal_runtime.c", fragments)
+        sanitized ?= build_probe(c_compiler.path, directory, "terminal_test", SANITIZED)
+        optimized ?= build_probe(c_compiler.path, directory, "terminal_test_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr; most cases allocate nothing, so it may count zero.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory])
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, CASE_TIMEOUT_MS, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+-- `name` passes on both probes; each reports its own failure.
+private func check_passes(name: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("terminal_runtime", ready)
+    (sanitized, optimized) = probes
+    context ?= runtime_context()
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(native_case(sanitized, context.work_directory, name))
+        from_harness_error(native_case(optimized, context.work_directory, name))
+
+
+test "raw mode clears exactly ICANON, ECHO, IEXTEN, IXON and ICRNL, and leaving restores exactly":
+    assert check_passes("raw_flags_and_exact_restore")
+
+
+test "Ctrl-S, Ctrl-O, Ctrl-V, Ctrl-Y and Enter arrive as 13 0f 16 19 0d":
+    assert check_passes("control_keys_arrive_as_bytes")
+
+
+test "output a Ctrl-S stopped before entry flows after it":
+    assert check_passes("ctrl_s_before_entry_output_flows")
+
+
+test "output a Ctrl-S stopped before the alternate screen's entry flows after it":
+    assert check_passes("ctrl_s_before_the_screen")
+
+
+test "a scope inside a scope is InUse, from the phase the claim returned":
+    assert check_passes("in_use_from_the_claimed_phase")
+
+
+test "the alternate screen and raw mode are InUse inside either, writing nothing":
+    assert check_passes("the_screen_in_use_for_each_nesting")
+
+
+test "a pipe on standard input is InputNotATerminal":
+    assert check_passes("input_not_a_terminal")
+
+
+test "a pipe on standard output is OutputNotATerminal for the alternate screen only, and InputNotATerminal comes first":
+    assert check_passes("output_not_a_terminal")
+
+
+test "off the controlling terminal, a continue takes it and leaving restores it":
+    assert check_passes("not_the_controlling_terminal")
+
+
+test "what read_exact leaves is read_input's next":
+    assert check_passes("read_exact_then_read_input")
+
+
+test "NothingYet comes no sooner than the timeout":
+    assert check_passes("nothing_yet_no_sooner_than_the_timeout")
+
+
+test "a 200-year timeout sleeps at most a day at a time":
+    assert check_passes("a_200_year_timeout")
+
+
+test "an interrupted wait waits for the time that remains":
+    assert check_passes("an_interrupted_wait_waits_for_the_rest")
+
+
+test "a closed controller is EndOfInput":
+    assert check_passes("a_closed_controller_is_the_end_of_input")
+
+
+test "a key flushed between the wait and the read waits for the next key":
+    assert check_passes("a_flushed_key_waits_for_the_next")
+
+
+test "a cancel in the wait is NothingYet at once and consumes nothing":
+    assert check_passes("a_cancel_in_the_wait")
+
+
+test "a cancellable read_input that finds the line lock held stops the program":
+    assert check_passes("a_cancellable_read_refuses_a_held_line_lock")
+
+
+test "exit(1) in a scope restores the terminal and exits 1":
+    assert check_passes("exit_in_a_scope")
+
+
+test "SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT, SIGALRM and abort() restore the terminal and end the program by themselves":
+    assert check_passes("each_fatal_signal")
+
+
+test "a SIGTERM the parent left ignored stays ignored":
+    assert check_passes("a_parent_ignored_sigterm_stays_ignored")
+
+
+test "a restore that EINTR interrupts is retried":
+    assert check_passes("an_interrupted_restore_is_retried")
+
+
+test "exit_interrupted in a scope restores the terminal and ends by SIGINT":
+    assert check_passes("exit_interrupted_in_a_scope")
+
+
+test "two fatal signals on two threads, the first restore slowed, restore and end by the first":
+    assert check_passes("two_fatal_signals_on_two_threads")
+
+
+test "a forked child's SIGTERM leaves the parent's terminal raw":
+    assert check_passes("a_forked_childs_sigterm")
+
+
+test "run in a scope is TerminalHeld and starts nothing":
+    assert check_passes("run_in_a_scope")
+
+
+test "a SIGINT set back to its default between scopes is armed again":
+    assert check_passes("rearmed_after_a_reset")
+
+
+test "on the alternate screen, output before the scope stays on the main screen, and a frame is out before it comes back":
+    assert check_passes("the_screen_around_a_frame")
+
+
+test "exit, each fatal signal, a fault and exit_interrupted leave the alternate screen and show the cursor":
+    assert check_passes("each_ending_on_the_screen")
+
+
+test "Ctrl-Z stops by SIGTSTP with the terminal cooked, and fg makes it raw and reports Resumed":
+    assert check_passes("session_ctrl_z_then_fg")
+
+
+test "bg stops the program again by SIGTTOU with nothing changed, and fg makes it raw":
+    assert check_passes("session_bg")
+
+
+test "bg stops a second member of the program's group too":
+    assert check_passes("session_bg_with_a_second_member")
+
+
+test "an entry in the background stops before any change, and enters at fg":
+    assert check_passes("session_background_entry")
+
+
+test "an entry in the background starts from the settings at fg, which leaving restores":
+    assert check_passes("session_background_entry_settings_changed")
+
+
+test "an entry waiting in the background ends by SIGTERM":
+    assert check_passes("session_background_entry_killed")
+
+
+test "SIGSTOP, then fg, makes the terminal raw again and reports Resumed":
+    assert check_passes("session_sigstop")
+
+
+test "a session leader's discarded stop takes the terminal back and reports Resumed":
+    assert check_passes("session_leader_discarded_stop")
+
+
+test "a session leader's second Ctrl-Z during a slowed post-stop take leaves the terminal held and raw":
+    assert check_passes("session_leader_nested_stop")
+
+
+test "a second Ctrl-Z during the first's give-back stops the program once, cooked, and fg resumes it raw":
+    assert check_passes("session_second_ctrl_z")
+
+
+test "a second Ctrl-Z another thread takes during the first's stop joins it: one stop, and fg resumes it raw":
+    assert check_passes("session_second_ctrl_z_during_the_stop")
+
+
+test "a second Ctrl-Z another thread claims after fg resumed the first's stop joins it: no second stop":
+    assert check_passes("session_second_ctrl_z_after_the_resume")
+
+
+test "after fg, the first stop's post-stop check leaves a later stop's suspension: that stop is cooked":
+    assert check_passes("session_post_stop_leaves_a_later_stop")
+
+
+test "Ctrl-Z after bg with SIGTTOU ignored and fg stops the program, and fg then takes the terminal raw":
+    assert check_passes("session_ctrl_z_after_an_ignored_sigttou")
+
+
+test "a Ctrl-Z another thread takes while a stop's re-install is slowed stops the program cooked":
+    assert check_passes("session_ctrl_z_during_the_reinstall")
+
+
+test "a continue between a stop's give-back and its raise leaves the stop cooked":
+    assert check_passes("session_continue_before_the_raise")
+
+
+test "with two stops in flight, only the last one's post-stop check takes the terminal: both stops are cooked":
+    assert check_passes("session_two_stops_in_flight")
+
+
+test "an entry after a leave during a stop waits for that stop, which stops the program cooked":
+    assert check_passes("session_leave_and_enter_during_a_stop")
+
+
+test "on the alternate screen, Ctrl-Z leaves it and fg enters it again before the redraw":
+    assert check_passes("screen_ctrl_z_then_fg")
+
+
+test "on the alternate screen, bg writes nothing, and fg enters it again before the redraw":
+    assert check_passes("screen_bg")
+
+
+test "on the alternate screen, SIGSTOP then fg enters it once: the redraw lands on the screen never left":
+    assert check_passes("screen_sigstop")
+
+
+test "on the alternate screen, Ctrl-C leaves it and ends the program by SIGINT":
+    assert check_passes("screen_ctrl_c")
+
+
+test "on the alternate screen, an entry in the background writes nothing until fg":
+    assert check_passes("screen_background_entry")
+
+
+test "a continue ends another thread's wait with Resumed":
+    assert check_passes("resumed_ends_another_threads_wait")
+
+
+test "a continue an earlier scope never read reports nothing in the next":
+    assert check_passes("a_stale_wake_reports_nothing")
+
+
+test "the size is the window's columns and rows":
+    assert check_passes("the_size_is_the_windows")
+
+
+test "the size off a terminal fails":
+    assert check_passes("the_size_off_a_terminal")
+
+
+test "screen modes write the exact enter and leave escapes for each combination":
+    assert check_passes("screen_modes_enter_and_leave_each_combination")
+
+
+test "exit, fatal signals, fault and exit_interrupted disable every entered mode":
+    assert check_passes("screen_modes_each_ending")
+
+
+test "screen modes leave all modes on Ctrl-Z and re-enter them on fg":
+    assert check_passes("screen_modes_ctrl_z_then_fg")
+
+
+test "SIGSTOP then fg enters screen modes once":
+    assert check_passes("screen_modes_sigstop")
+
+
+test "screen modes on a pipe stdout is OutputNotATerminal and writes nothing":
+    assert check_passes("screen_modes_output_not_a_terminal")
+
+
+test "two resizes report one Resized":
+    assert check_passes("two_resizes_report_one_resized")
+
+
+test "SIGWINCH wakes another thread's read_input with Resized":
+    assert check_passes("resize_wakes_another_threads_wait")
+
+
+test "a resize during a stop reports Resumed once and no Resized":
+    assert check_passes("resize_during_stop_reports_only_resumed")
+
+
+test "a resize an earlier scope never read reports nothing in the next":
+    assert check_passes("stale_resize_reports_nothing")
+
+
+test "a wake bell with no flag set keeps read_input waiting":
+    assert check_passes("bell_with_no_flag_keeps_waiting")
+
+
+test "normal exit with mouse reporting on drains in-flight reports before restoring":
+    assert check_passes("mouse_exit_drains_in_flight_report")
+
+
+test "print before the alternate screen still lets exit(1) flush the frame before leaving":
+    assert check_passes("print_before_screen_exit")
+
+
+test "all three terminal scopes refuse with ChildRunning while a run child is active and admit afterwards":
+    assert check_passes("child_running_refuses_all_three_scopes")
+
+
+test "two entries waiting on one stop in flight resolve to one entry and one InUse without hanging":
+    assert check_passes("two_entries_wait_for_one_stop")

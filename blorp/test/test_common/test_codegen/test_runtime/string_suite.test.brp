@@ -1,0 +1,497 @@
+import:
+    process: Exit(Signaled)
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        DEBUG_QUOTE_STRING_RUNTIME,
+        STRING_EQUALS_RUNTIME,
+        STRING_PARSE_INT_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_RUNTIME,
+        STRING_SLICE_RUNTIME
+    ../../../../src/common/codegen/runtime/string_concat:
+        STRING_APPEND_INT_RUNTIME,
+        STRING_CONCAT_RUNTIME
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, capture_within, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ./probe_cache: cached_probe
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 30000
+-- abort() raises SIGABRT, which is 6 on macOS and Linux.
+private ABORT_SIGNAL: Int = 6
+
+
+private WRONG_COUNT_FAULT: String = "error: target String code point count disagrees with its bytes\n"
+
+
+-- Builds blorp/test/test_common/test_codegen/test_runtime/fixtures/<name>_test.c, which includes
+-- `fragments` as <name>_runtime.c.
+private func ready(
+    c_compiler: CCompiler,
+    directory: String,
+    name: String,
+    fragments: String
+) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(directory + "/" + name + "_runtime.c", MEMORY_RUNTIME + fragments)
+        executable = directory + "/" + name + "_test"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-pthread",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/" + name + "_test.c",
+            "-o",
+            executable
+        ])
+
+        built ?= run_expecting(name + " native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err(name + " native build: " + built.stderr)
+
+
+-- A case passes with exit 0, exactly `stdout`, and a balanced report from the
+-- strict check, under which every String freed is recounted.
+private func native_case(executable: String, name: String, stdout: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name])
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, CASE_TIMEOUT_MS, 0)
+
+    if ran.stdout != stdout:
+        Err(name + ": expected stdout [" + stdout + "] got [" + ran.stdout + "]")
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+-- The recount must stop a String whose count disagrees with its bytes at its
+-- release, with the named fault and nothing else.
+private func wrong_count_faults(executable: String) -> Result[Void, String]:
+    case ?= isolated(executable, ["wrong_count_faults"])
+
+    ran ?= capture_within(
+        "wrong_count_faults",
+        { case | environment = strict_leak_check() },
+        CASE_TIMEOUT_MS
+    )
+
+    if (
+        (ran.exit == Signaled(ABORT_SIGNAL))
+            .and(ran.stdout == "")
+            .and(ran.stderr == WRONG_COUNT_FAULT)
+    ):
+        Ok(void)
+    else:
+        Err("wrong_count_faults: expected the code point fault; got " + ran.stderr)
+
+
+-- The three probes: the String runtime's own, concatenation, and the code
+-- point helpers, each built from its fragments.
+private func build_string(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "string",
+        (
+            STRING_RUNTIME
+            + STRING_SLICE_RUNTIME
+            + SIGPIPE_GUARD_RUNTIME
+            + STDOUT_EXIT_RUNTIME
+            + STRING_PRINT_RUNTIME
+            + DEBUG_QUOTE_STRING_RUNTIME
+            + STRING_PARSE_INT_RUNTIME
+            + STRING_EQUALS_RUNTIME
+        )
+    )
+
+
+private func build_string_concat(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[String, String]:
+    ready(
+        c_compiler,
+        directory,
+        "string_concat",
+        STRING_RUNTIME + STRING_CONCAT_RUNTIME + STRING_APPEND_INT_RUNTIME
+    )
+
+
+private func build_string_codepoints(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[String, String]:
+    ready(c_compiler, directory, "string_codepoints", STRING_RUNTIME + STRING_SLICE_RUNTIME)
+
+
+private func check_native(
+    executable: String,
+    name: String,
+    stdout: String
+) -> Result[Void, TestFailure]:
+    allow Clock, Console, Process:
+        from_harness_error(native_case(executable, name, stdout))
+
+
+-- A case of the String probe that prints `stdout`.
+private func check_string(name: String, stdout: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("string_runtime", build_string)
+    check_native(executable, name, stdout)
+
+
+private func check_string_concat(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("string_concat", build_string_concat)
+    check_native(executable, name, "")
+
+
+private func check_string_codepoints(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("string_codepoints", build_string_codepoints)
+    check_native(executable, name, "")
+
+
+private func check_wrong_count_faults() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("string_codepoints", build_string_codepoints)
+
+    allow Clock, Console, Process:
+        from_harness_error(wrong_count_faults(executable))
+
+
+test "string slice_values":
+    assert check_string("slice_values", "")
+
+
+test "string slice_bounds":
+    assert check_string("slice_bounds", "")
+
+
+test "string slice_ownership":
+    assert check_string("slice_ownership", "")
+
+
+test "string byte_at_uint8_bounds":
+    assert check_string("byte_at_uint8_bounds", "")
+
+
+test "string byte_at_uint8_values":
+    assert check_string("byte_at_uint8_values", "")
+
+
+test "string from_codepoint_boundaries":
+    assert check_string("from_codepoint_boundaries", "")
+
+
+test "string from_codepoint_invalid":
+    assert check_string("from_codepoint_invalid", "")
+
+
+test "string equals_empty":
+    assert check_string("equals_empty", "")
+
+
+test "string equals_same":
+    assert check_string("equals_same", "")
+
+
+test "string equals_lengths":
+    assert check_string("equals_lengths", "")
+
+
+test "string equals_nul":
+    assert check_string("equals_nul", "")
+
+
+test "string equals_bytes":
+    assert check_string("equals_bytes", "")
+
+
+test "string parse_bounds":
+    assert check_string("parse_bounds", "")
+
+
+test "string parse_overflow":
+    assert check_string("parse_overflow", "")
+
+
+test "string parse_signs":
+    assert check_string("parse_signs", "")
+
+
+test "string parse_counted_bytes":
+    assert check_string("parse_counted_bytes", "")
+
+
+test "string parse_whitespace":
+    assert check_string("parse_whitespace", "")
+
+
+test "string zero":
+    assert check_string("zero", "")
+
+
+test "string negative":
+    assert check_string("negative", "")
+
+
+test "string minimum":
+    assert check_string("minimum", "")
+
+
+test "string maximum":
+    assert check_string("maximum", "")
+
+
+test "string decimal_boundaries":
+    assert check_string("decimal_boundaries", "")
+
+
+test "string initial_reference":
+    assert check_string("initial_reference", "")
+
+
+test "string retain":
+    assert check_string("retain", "")
+
+
+test "string nonfinal_release":
+    assert check_string("nonfinal_release", "")
+
+
+test "string final_release":
+    assert check_string("final_release", "")
+
+
+test "string independent_objects":
+    assert check_string("independent_objects", "")
+
+
+test "string edge_duplicate_outputs":
+    assert check_string("edge_duplicate_outputs", "")
+
+
+test "string edge_swap_outputs":
+    assert check_string("edge_swap_outputs", "")
+
+
+test "string edge_old_alias":
+    assert check_string("edge_old_alias", "")
+
+
+test "string bytes_empty":
+    assert check_string("bytes_empty", "")
+
+
+test "string bytes_ascii":
+    assert check_string("bytes_ascii", "")
+
+
+test "string bytes_embedded_nul":
+    assert check_string("bytes_embedded_nul", "")
+
+
+test "string bytes_escapes":
+    assert check_string("bytes_escapes", "")
+
+
+test "string bytes_utf8_accent":
+    assert check_string("bytes_utf8_accent", "")
+
+
+test "string bytes_utf8_emoji":
+    assert check_string("bytes_utf8_emoji", "")
+
+
+test "string bytes_utf8_mixed_nul":
+    assert check_string("bytes_utf8_mixed_nul", "")
+
+
+test "string bytes_independent_roots":
+    assert check_string("bytes_independent_roots", "")
+
+
+test "string bytes_copy_input":
+    assert check_string("bytes_copy_input", "")
+
+
+test "string bytes_initial_reference":
+    assert check_string("bytes_initial_reference", "")
+
+
+test "string bytes_nonfinal_release":
+    assert check_string("bytes_nonfinal_release", "")
+
+
+test "string bytes_final_release":
+    assert check_string("bytes_final_release", "")
+
+
+test "string bytes_balanced_lifetimes":
+    assert check_string("bytes_balanced_lifetimes", "")
+
+
+test "string debug_quote_values":
+    assert check_string("debug_quote_values", "")
+
+
+test "string debug_quote_controls_and_utf8":
+    assert check_string("debug_quote_controls_and_utf8", "")
+
+
+test "string debug_quote_borrows_input":
+    assert check_string("debug_quote_borrows_input", "")
+
+
+test "string print_borrow":
+    assert check_string("print_borrow", "kept\nkept\n")
+
+
+test "string print_bytes":
+    assert check_string("print_bytes", "é😀\0123\n")
+
+
+test "string print_empty":
+    assert check_string("print_empty", "\n")
+
+
+test "string_concat concat_empty":
+    assert check_string_concat("concat_empty")
+
+
+test "string_concat concat_left_empty":
+    assert check_string_concat("concat_left_empty")
+
+
+test "string_concat concat_right_empty":
+    assert check_string_concat("concat_right_empty")
+
+
+test "string_concat concat_ascii":
+    assert check_string_concat("concat_ascii")
+
+
+test "string_concat concat_utf8":
+    assert check_string_concat("concat_utf8")
+
+
+test "string_concat concat_nul":
+    assert check_string_concat("concat_nul")
+
+
+test "string_concat concat_normalization":
+    assert check_string_concat("concat_normalization")
+
+
+test "string_concat concat_alias":
+    assert check_string_concat("concat_alias")
+
+
+test "string_concat take_empty":
+    assert check_string_concat("take_empty")
+
+
+test "string_concat take_left_empty":
+    assert check_string_concat("take_left_empty")
+
+
+test "string_concat take_right_empty":
+    assert check_string_concat("take_right_empty")
+
+
+test "string_concat take_utf8_nul":
+    assert check_string_concat("take_utf8_nul")
+
+
+test "string_concat take_grows_past_minimum":
+    assert check_string_concat("take_grows_past_minimum")
+
+
+test "string_concat take_spare_capacity":
+    assert check_string_concat("take_spare_capacity")
+
+
+test "string_concat take_shared":
+    assert check_string_concat("take_shared")
+
+
+test "string_concat take_shared_alias":
+    assert check_string_concat("take_shared_alias")
+
+
+test "string_concat take_geometric_growth":
+    assert check_string_concat("take_geometric_growth")
+
+
+test "string_concat overflow":
+    assert check_string_concat("overflow")
+
+
+test "string_concat append_int_borrowed":
+    assert check_string_concat("append_int_borrowed")
+
+
+test "string_concat append_int_limits":
+    assert check_string_concat("append_int_limits")
+
+
+test "string_concat append_int_utf8_nul":
+    assert check_string_concat("append_int_utf8_nul")
+
+
+test "string_concat append_int_shared":
+    assert check_string_concat("append_int_shared")
+
+
+test "string_concat append_int_spare":
+    assert check_string_concat("append_int_spare")
+
+
+test "string_concat append_int_growth":
+    assert check_string_concat("append_int_growth")
+
+
+test "string_concat append_int_overflow":
+    assert check_string_concat("append_int_overflow")
+
+
+test "string_codepoints lengths":
+    assert check_string_codepoints("lengths")
+
+
+test "string_codepoints codepoint_at":
+    assert check_string_codepoints("codepoint_at")
+
+
+test "string_codepoints codepoint_slice":
+    assert check_string_codepoints("codepoint_slice")
+
+
+test "string_codepoints byte_slice":
+    assert check_string_codepoints("byte_slice")
+
+
+test "string_codepoints word_count":
+    assert check_string_codepoints("word_count")
+
+
+test "string_codepoints utf8_validate_count":
+    assert check_string_codepoints("utf8_validate_count")
+
+
+test "string_codepoints a wrong count faults at release":
+    assert check_wrong_count_faults()

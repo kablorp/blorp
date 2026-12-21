@@ -1,6 +1,7 @@
 import:
     bool: and
     process: Captured
+    testing: TestFailure
     ../../../../src/common/codegen/emit/emit: aggregate_runtime
     ../../../../src/common/codegen/own/own: own
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
@@ -8,11 +9,12 @@ import:
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verify, verified_contents, VerifiedProgram
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../driver/e2e: from_harness_error
     ../../../driver/file_access: write_file
-    ../../../driver/harness: isolated, run_expecting, strict_leak_check
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
     ../../../driver/reports: verify_accounting
-    ../../../driver/suites: TestSuite
     ../../../support/list_update_inputs: lowered
+    ./probe_cache: cached_probe
 
 
 -- Shared with the native probe's EXPECTED_CAPACITY_ABORT status.
@@ -105,48 +107,49 @@ private pure func catalogue(program: VerifiedProgram) -> Bool:
             False
 
 
-private func ready(c_compiler: String, directory: String) -> Result[String, String]:
-    program ?= lowered(SOURCE)
-        .and_then(own)
-        .and_then(verify)
-        .map_err(pure func(error) -> String: error.message + "; " + error.help)
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        program ?= lowered(SOURCE)
+            .and_then(own)
+            .and_then(verify)
+            .map_err(pure func(error) -> String: error.message + "; " + error.help)
 
-    _: Void ?= if catalogue(program):
-        Ok(void)
-    else:
-        Err("list runtime concrete catalogue differs")
+        _: Void ?= if catalogue(program):
+            Ok(void)
+        else:
+            Err("list runtime concrete catalogue differs")
 
-    aggregates ?= aggregate_runtime(program).map_err(
-        pure func(error) -> String: error.message + "; " + error.help
-    )
+        aggregates ?= aggregate_runtime(program).map_err(
+            pure func(error) -> String: error.message + "; " + error.help
+        )
 
-    _ ?= write_file(directory + "/list_memory.c", MEMORY_RUNTIME)
-    _ ?= write_file(directory + "/list_values.c", (STRING_RUNTIME + aggregates) + "\n")
-    executable = directory + "/list_reuse_probe"
+        _ ?= write_file(directory + "/list_memory.c", MEMORY_RUNTIME)
+        _ ?= write_file(directory + "/list_values.c", (STRING_RUNTIME + aggregates) + "\n")
+        executable = directory + "/list_reuse_probe"
 
-    build ?= isolated(c_compiler, [
-        "-std=c11",
-        "-O0",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-pedantic",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-DBLORP_MEMORY_DIAGNOSTICS=1",
-        "-I",
-        directory,
-        "blorp/test/test_common/test_codegen/test_runtime/fixtures/list_reuse_test.c",
-        "-o",
-        executable
-    ])
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/list_reuse_test.c",
+            "-o",
+            executable
+        ])
 
-    built ?= run_expecting("list reuse native build", build, BUILD_TIMEOUT_MS, 0)
+        built ?= run_expecting("list reuse native build", build, BUILD_TIMEOUT_MS, 0)
 
-    if and(built.stdout == "", built.stderr == ""):
-        Ok(executable)
-    else:
-        Err("list reuse native build: " + built.stderr)
+        if and(built.stdout == "", built.stderr == ""):
+            Ok(executable)
+        else:
+            Err("list reuse native build: " + built.stderr)
 
 
 -- Runs the probe in `mode`, strictly when `strict`, requiring `status`.
@@ -167,15 +170,6 @@ private func run_probe(
         )
     else:
         run_expecting("list reuse " + mode, run, PROBE_TIMEOUT_MS, status)
-
-
-private func reported(result: Result[Void, String]) -> Bool:
-    match result:
-        Ok(_):
-            True
-        Err(error):
-            print_error(error)
-            False
 
 
 private func probe(executable: String, name: String) -> Result[Void, String]:
@@ -234,118 +228,125 @@ private func rejected_capacity(executable: String, mode: String) -> Result[Void,
         Err("list reuse " + mode + " printed: " + ran.stdout + ran.stderr)
 
 
-func suite(c_compiler: String, directory: String) -> TestSuite:
-    match ready(c_compiler, directory):
-        Err(error):
-            print_error(error)
+private func check_probe(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
 
-            {
-                description = "List reuse setup",
-                tests = [("native runtime probe builds", func(): False)]
-            }
-        Ok(executable):
-            {
-                description = "List consumed update runtime",
-                tests = [
-                    (
-                        "capacity boundaries 0 1 3 4 5 8 9",
-                        func(): reported(probe(executable, "boundaries"))
-                    ),
-                    (
-                        "unique relocation preserves child obligations",
-                        func(): reported(probe(executable, "strings"))
-                    ),
-                    (
-                        "shared roots preserve aliases and acquire once",
-                        func(): reported(probe(executable, "shared"))
-                    ),
-                    (
-                        "nested root occurrence remains independently owned",
-                        func(): reported(probe(executable, "nested"))
-                    ),
-                    (
-                        "inline record slots move by value",
-                        func(): reported(probe(executable, "inline"))
-                    ),
-                    (
-                        "managed records and owning unions retain exact children",
-                        func(): reported(probe(executable, "managed"))
-                    ),
-                    (
-                        "callable environments and Void slots",
-                        func(): reported(probe(executable, "callable"))
-                    ),
-                    (
-                        "unique set has constant slot work and invalid indices have no hooks",
-                        func(): reported(probe(executable, "set-work"))
-                    ),
-                    (
-                        "same child replacement acquires before its last release",
-                        func(): reported(probe(executable, "set-equal"))
-                    ),
-                    (
-                        "set and concat preserve every aggregate element family",
-                        func(): reported(probe(executable, "update-families"))
-                    ),
-                    (
-                        "unique concat acquires only right slots with at most one relocation",
-                        func(): reported(probe(executable, "concat-work"))
-                    ),
-                    (
-                        "shared set and concat preserve counted aliases",
-                        func(): reported(probe(executable, "updates-shared"))
-                    ),
-                    (
-                        "empty update operands preserve roots and obligations",
-                        func(): reported(probe(executable, "updates-empty"))
-                    ),
-                    (
-                        "the immortal empty root is never written, freed or resized",
-                        func(): reported(probe(executable, "static-empty"))
-                    ),
-                    (
-                        "an extra drop of an empty literal fails the strict check",
-                        func(): reported(
-                            unbalanced_empty(executable, "static-empty-extra-drop", "-1")
-                        )
-                    ),
-                    (
-                        "a missing drop of an empty literal fails the strict check",
-                        func(): reported(
-                            unbalanced_empty(executable, "static-empty-missing-drop", "1")
-                        )
-                    ),
-                    (
-                        "a missing drop of an empty literal fails the quiet check too",
-                        func(): reported(quiet_unbalanced_empty(executable))
-                    ),
-                    (
-                        "copying append and concat start at the first-growth capacity",
-                        func(): reported(probe(executable, "copy-floor"))
-                    ),
-                    (
-                        "concat Int64 bound aborts before storage access",
-                        func(): reported(rejected_capacity(executable, "concat-length-overflow"))
-                    ),
-                    (
-                        "concat byte bound aborts before storage access",
-                        func(): reported(rejected_capacity(executable, "concat-byte-overflow"))
-                    ),
-                    (
-                        "a slice clamps its bounds and owns each kept element once",
-                        func(): reported(probe(executable, "slices"))
-                    ),
-                    (
-                        "capacity clamps to byte and Int64 bounds",
-                        func(): reported(probe(executable, "bounds"))
-                    ),
-                    (
-                        "required capacity beyond byte limit aborts",
-                        func(): reported(rejected_capacity(executable, "required-overflow"))
-                    ),
-                    (
-                        "invalid current capacity aborts before growth",
-                        func(): reported(rejected_capacity(executable, "current-overflow"))
-                    )
-                ]
-            }
+    allow Clock, Console, Process:
+        from_harness_error(probe(executable, name))
+
+
+private func check_unbalanced_empty(name: String, owners: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(unbalanced_empty(executable, name, owners))
+
+
+private func check_quiet_unbalanced_empty() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(quiet_unbalanced_empty(executable))
+
+
+private func check_rejected_capacity(mode: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("list_reuse", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(rejected_capacity(executable, mode))
+
+
+test "capacity boundaries 0 1 3 4 5 8 9":
+    assert check_probe("boundaries")
+
+
+test "unique relocation preserves child obligations":
+    assert check_probe("strings")
+
+
+test "shared roots preserve aliases and acquire once":
+    assert check_probe("shared")
+
+
+test "nested root occurrence remains independently owned":
+    assert check_probe("nested")
+
+
+test "inline record slots move by value":
+    assert check_probe("inline")
+
+
+test "managed records and owning unions retain exact children":
+    assert check_probe("managed")
+
+
+test "callable environments and Void slots":
+    assert check_probe("callable")
+
+
+test "unique set has constant slot work and invalid indices have no hooks":
+    assert check_probe("set-work")
+
+
+test "same child replacement acquires before its last release":
+    assert check_probe("set-equal")
+
+
+test "set and concat preserve every aggregate element family":
+    assert check_probe("update-families")
+
+
+test "unique concat acquires only right slots with at most one relocation":
+    assert check_probe("concat-work")
+
+
+test "shared set and concat preserve counted aliases":
+    assert check_probe("updates-shared")
+
+
+test "empty update operands preserve roots and obligations":
+    assert check_probe("updates-empty")
+
+
+test "the immortal empty root is never written, freed or resized":
+    assert check_probe("static-empty")
+
+
+test "an extra drop of an empty literal fails the strict check":
+    assert check_unbalanced_empty("static-empty-extra-drop", "-1")
+
+
+test "a missing drop of an empty literal fails the strict check":
+    assert check_unbalanced_empty("static-empty-missing-drop", "1")
+
+
+test "a missing drop of an empty literal fails the quiet check too":
+    assert check_quiet_unbalanced_empty()
+
+
+test "copying append and concat start at the first-growth capacity":
+    assert check_probe("copy-floor")
+
+
+test "concat Int64 bound aborts before storage access":
+    assert check_rejected_capacity("concat-length-overflow")
+
+
+test "concat byte bound aborts before storage access":
+    assert check_rejected_capacity("concat-byte-overflow")
+
+
+test "a slice clamps its bounds and owns each kept element once":
+    assert check_probe("slices")
+
+
+test "capacity clamps to byte and Int64 bounds":
+    assert check_probe("bounds")
+
+
+test "required capacity beyond byte limit aborts":
+    assert check_rejected_capacity("required-overflow")
+
+
+test "invalid current capacity aborts before growth":
+    assert check_rejected_capacity("current-overflow")

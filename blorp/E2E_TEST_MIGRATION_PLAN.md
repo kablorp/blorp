@@ -560,6 +560,16 @@ shards. The helpers keep their bodies and parameters; two private bridges,
 harness error into the test's failure. Every CLI test passed in `make -C blorp
 test-e2e-platform`.
 
+#### Landing 7a record
+
+Landed 2026-12-21. Twenty runtime probe suites without a TSan twin became
+`NAME_suite.test.brp`, run file by file: 571 cases before and after. The six
+`fs` cases that need a permission to be refused are always listed now, and skip
+as root. Each probe is built once per shard through `probe_cache.brp`;
+`static_probes.brp` gained `check_static_probe`, and the system-job probe's
+runtime moved to a plain `system_job_probes.brp` that the `exit` probe shares. A
+case that checks several probes or modes now stops at the first that fails.
+
 #### Landing 7b record
 
 Landed 2026-12-21. The eight threaded runtime suites (scheduler, fiber, pool,

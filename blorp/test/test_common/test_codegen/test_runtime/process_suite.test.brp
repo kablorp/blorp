@@ -1,7 +1,7 @@
 import:
     first: First(Finished, Timeout), cancelled
     int64: INT_MIN, INT_MAX
-    path: Path, PathError, to_path
+    path: Path
     process:
         Captured,
         Command,
@@ -33,6 +33,7 @@ import:
         decode_run_exit,
         run,
         terminal_command
+    testing: TestFailure
     time: milliseconds, sleep
     ../../../../src/common/codegen/runtime/console: CONSOLE_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
@@ -55,10 +56,16 @@ import:
     ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
     ../../../../src/common/codegen/runtime/terminal: TERMINAL_STATE_RUNTIME
     ../../../../src/common/codegen/specialize/specialize: TypeRef(StringType)
+    ../../../driver/e2e: from_harness_error, runtime_context
     ../../../driver/file_access: make_directories, path_of, read_file, write_file
-    ../../../driver/harness: capture_within, run_expecting, strict_leak_check, without_diagnostics
+    ../../../driver/harness:
+        CCompiler,
+        capture_within,
+        run_expecting,
+        strict_leak_check,
+        without_diagnostics
     ../../../driver/reports: verify_accounting
-    ../../../driver/suites: TestSuite
+    ./probe_cache: cached_probe
 
 
 private ENVIRONMENT_TOOL: String = "/usr/bin/env"
@@ -66,76 +73,69 @@ private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 10000
 
 
-private func child_ready(c_compiler: String, directory: String) -> Result[Path, String]:
-    key = list_element_key(StringType)
+-- Builds the child fixture the cases run, and gives its path.
+private func build_child(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileRead, FileWrite, Process:
+        key = list_element_key(StringType)
 
-    fragments = (
-        PROCESS_POSIX_PRELUDE
-        + MEMORY_RUNTIME
-        + STRING_RUNTIME
-        + "\n"
-        + LIST_SHARED_RUNTIME
-        + list_runtime(
-            key,
-            "struct blorp_string*",
-            "blorp_string_retain(element);",
-            "blorp_string_release(element);",
-            None
+        fragments = (
+            PROCESS_POSIX_PRELUDE
+            + MEMORY_RUNTIME
+            + STRING_RUNTIME
+            + "\n"
+            + LIST_SHARED_RUNTIME
+            + list_runtime(
+                key,
+                "struct blorp_string*",
+                "blorp_string_retain(element);",
+                "blorp_string_release(element);",
+                None
+            )
+            + FS_HELPERS_RUNTIME
+            + SIGPIPE_GUARD_RUNTIME
+            + STDOUT_EXIT_RUNTIME
+            + PROCESS_HELPERS_RUNTIME
+            + PROCESS_LAUNCH_RUNTIME
+            + CONSOLE_HELPERS_RUNTIME
+            + TERMINAL_STATE_RUNTIME
+            + process_capture_command_runtime(list_c_type(key))
+            + process_run_runtime(list_c_type(key))
+            + PROCESS_FIND_PROGRAM_RUNTIME
+            + PROCESS_FAULT_RUNTIME
+            + PROCESS_EXIT_INTERRUPTED_RUNTIME
         )
-        + FS_HELPERS_RUNTIME
-        + SIGPIPE_GUARD_RUNTIME
-        + STDOUT_EXIT_RUNTIME
-        + PROCESS_HELPERS_RUNTIME
-        + PROCESS_LAUNCH_RUNTIME
-        + CONSOLE_HELPERS_RUNTIME
-        + TERMINAL_STATE_RUNTIME
-        + process_capture_command_runtime(list_c_type(key))
-        + process_run_runtime(list_c_type(key))
-        + PROCESS_FIND_PROGRAM_RUNTIME
-        + PROCESS_FAULT_RUNTIME
-        + PROCESS_EXIT_INTERRUPTED_RUNTIME
-    )
 
-    written: Void ?= write_file(directory + "/process_runtime.c", fragments)
+        written: Void ?= write_file(directory + "/process_runtime.c", fragments)
 
-    source: String ?= read_file(
-        "blorp/test/test_common/test_codegen/test_runtime/fixtures/process_child.c"
-    )
+        source: String ?= read_file(
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/process_child.c"
+        )
 
-    copied: Void ?= write_file(directory + "/process_child.c", source)
-    executable ?= path_of(directory + "/process_child")
-    compiler ?= path_of(c_compiler)
+        copied: Void ?= write_file(directory + "/process_child.c", source)
+        executable ?= path_of(directory + "/process_child")
+        compiler ?= path_of(c_compiler.path)
 
-    build = child_command(compiler, [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-pedantic",
-        "-O0",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-DBLORP_MEMORY_DIAGNOSTICS=1",
-        directory + "/process_child.c",
-        "-o",
-        "${executable}",
-        "-lm",
-        "-lpthread"
-    ])
+        build = child_command(compiler, [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-O0",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            directory + "/process_child.c",
+            "-o",
+            "${executable}",
+            "-lm",
+            "-lpthread"
+        ])
 
-    built ?= run_expecting("process probe build", build, COMPILE_TIMEOUT_MS, 0)
+        built ?= run_expecting("process probe build", build, COMPILE_TIMEOUT_MS, 0)
 
-    _ ?= expect_text(built.stdout + built.stderr, "")
-    Ok(executable)
-
-
-private func reported(result: Result[Void, String]) -> Bool:
-    match result:
-        Ok(_):
-            True
-        Err(error):
-            print_error(error)
-            False
+        _ ?= expect_text(built.stdout + built.stderr, "")
+        Ok("${executable}")
 
 
 -- The probe runs as the program's own path, given `mode`, its own path again,
@@ -720,126 +720,6 @@ private pure func test_succeeded_is_exited_zero() -> Bool:
     )
 
 
-private func capture_tests(child: Path, directory: String) -> List[(String, () -> Bool)]:
-    [
-        (
-            "capture: Exited carries 0, 23 and 127, with stdout and stderr kept apart and arguments literal",
-            func(): reported(exits_case(child))
-        ),
-        (
-            "capture: Signaled carries the signal, drops a cut-off character, and rejects invalid UTF-8",
-            func(): reported(signaled_case(child))
-        ),
-        (
-            "capture: Cancelled kills the child, keeps its output, drops a cut-off character, and starts nothing when already cancelled",
-            func(): reported(cancelled_case(child, directory))
-        ),
-        (
-            "capture: a grandchild holding the pipes open neither hangs the call nor outlives it",
-            func(): reported(grandchild_case(child, directory))
-        ),
-        (
-            "capture: output that is not UTF-8 after Exited is an error carrying the Exit",
-            func(): reported(utf8_case(child))
-        ),
-        (
-            "capture: stdin is written while output is read, then closed; None and empty are end of file",
-            func(): reported(stdin_case(child))
-        ),
-        (
-            "capture: a child that exits without reading its stdin is not an error",
-            func(): reported(unread_stdin_case(child))
-        ),
-        (
-            "capture: the environment sets, removes and inherits variables",
-            func(): reported(environment_case())
-        ),
-        (
-            "capture: an invalid variable name and NUL are rejected before any system call",
-            func(): reported(rejection_case(directory))
-        ),
-        (
-            "capture: directory runs the child there, and DirectoryFailed names it",
-            func(): reported(directory_case(child, directory))
-        ),
-        (
-            "capture: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable",
-            func(): reported(launch_case(child, directory))
-        ),
-        (
-            "output: stdout after Exited(0), and Unsuccessful carrying the capture otherwise",
-            func(): reported(output_case(child, directory))
-        ),
-        (
-            "find_program: finds sh, which runs as found; a missing name, a name with a / or an empty one is NotOnPath, NUL ContainsNul",
-            func(): reported(find_program_case())
-        ),
-        (
-            "a code the library cannot decode, and process.fault, abort with the defect named",
-            func(): reported(defect_case(child))
-        ),
-        (
-            "the system call decoder keeps unnamed codes",
-            test_system_call_decoder_names_three_codes_and_keeps_the_rest
-        ),
-        ("the capture decoder maps every tag", test_capture_decoder_maps_every_tag),
-        (
-            "the capture decoder refuses what the native never sends",
-            test_capture_decoder_refuses_what_the_native_never_sends
-        ),
-        ("the find_program decoder maps two tags", test_find_program_decoder_maps_two_tags),
-        ("to_string words every cause", test_to_string_words_every_cause),
-        ("to_string words every find_program error", test_to_string_words_every_find_program_error),
-        ("to_string words every capture error", test_to_string_words_every_capture_error),
-        ("to_string words every output error", test_to_string_words_every_output_error),
-        ("succeeded is Exited(0) alone", test_succeeded_is_exited_zero),
-        (
-            "capture leaves SIGCHLD and the signal mask as they were and consumes only its own SIGPIPE",
-            func(): reported(native_probe(child, directory, "capture-signals"))
-        ),
-        (
-            "capture with SIGCHLD ignored is LaunchFailed(OtherOs(ECHILD)) before forking",
-            func(): reported(native_probe(child, directory, "capture-sigchld"))
-        ),
-        (
-            "capture reports a failed fork as the named kind SystemCallError has, and any other errno as its own number",
-            func(): reported(native_probe(child, directory, "capture-fork-failure"))
-        ),
-        (
-            "capture reaps its child after a cancel, an exit and a signal; an already-cancelled call never forks",
-            func(): reported(native_probe(child, directory, "capture-reap"))
-        ),
-        (
-            "capture cancels a child stalled before exec, and reaps it",
-            func(): reported(native_probe(child, directory, "capture-startup"))
-        ),
-        (
-            "capture moves its descriptors above closed stdin, stdout and stderr",
-            func(): reported(native_probe(child, directory, "capture-closed-stdio"))
-        ),
-        (
-            "capture: a lost group race still leaves the child leading its group",
-            func(): reported(native_probe(child, directory, "capture-group-race"))
-        ),
-        (
-            "capture returns once its child has exited although a stray process holds the exec report open",
-            func(): reported(native_probe(child, directory, "capture-stray-report"))
-        ),
-        (
-            "capture on another thread never forks between a pipe and its FD_CLOEXEC, so no child keeps another capture's stdin open",
-            func(): reported(native_probe(child, directory, "capture-fork-window"))
-        ),
-        (
-            "capture while a run waits on another thread starts its child with SIGINT and SIGQUIT as the caller has them",
-            func(): reported(native_probe(child, directory, "capture-during-run"))
-        ),
-        (
-            "find_program skips empty and relative PATH entries, files it cannot execute and directories",
-            func(): reported(native_probe(child, directory, "find-program"))
-        )
-    ]
-
-
 -- run shares each Exited and Signaled with capture's Exit, so the variants of
 -- RunExit and RunError are written with their type.
 private pure func run_exit_text(ended: RunExit) -> String:
@@ -1034,128 +914,285 @@ private pure func test_to_string_words_every_run_error() -> Bool:
     )
 
 
-private func run_tests(child: Path, directory: String) -> List[(String, () -> Bool)]:
-    [
-        (
-            "run: Exited carries 0, 23 and 127, Signaled the signal, and arguments are literal",
-            func(): reported(run_exits_case(child))
-        ),
-        (
-            "run: the environment sets, removes and inherits variables",
-            func(): reported(run_environment_case(child))
-        ),
-        (
-            "run: an invalid variable name and NUL are rejected before any system call",
-            func(): reported(run_rejection_case(directory))
-        ),
-        (
-            "run: directory runs the child there, and DirectoryFailed names it",
-            func(): reported(run_directory_case(child, directory))
-        ),
-        (
-            "run: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable",
-            func(): reported(run_launch_case(child, directory))
-        ),
-        ("the run exit decoder maps three kinds", test_run_exit_decoder_maps_three_kinds),
-        (
-            "the run error decoder maps every tag and refuses what the native never sends",
-            test_run_error_decoder_maps_every_tag_and_refuses_the_rest
-        ),
-        ("to_string words every run error", test_to_string_words_every_run_error),
-        (
-            "run restores SIGINT and SIGQUIT after Exited and Signaled, and the child sees them as the caller had them",
-            func(): reported(native_probe(child, directory, "run-signals"))
-        ),
-        (
-            "run: a SIGINT sent to the caller's group ends the child, and the caller survives it and reports Signaled",
-            func(): reported(native_probe(child, directory, "run-interrupt-group"))
-        ),
-        (
-            "run: what the caller printed on a pipe comes before the child's line",
-            func(): reported(
-                native_probe_printing(
-                    child,
-                    directory,
-                    "run-flush",
-                    "caller line\nchild line\n",
-                    True
-                )
-            )
-        ),
-        (
-            "run with SIGCHLD ignored is LaunchFailed(OtherOs(ECHILD)) before forking",
-            func(): reported(native_probe(child, directory, "run-sigchld"))
-        ),
-        (
-            "run reports a failed fork as LaunchFailed and leaves SIGINT and SIGQUIT as they were",
-            func(): reported(native_probe(child, directory, "run-fork-failure"))
-        ),
-        (
-            "overlapping runs on two threads: each child finds SIGINT and SIGQUIT as the caller had them, and the last run out restores them",
-            func(): reported(native_probe(child, directory, "run-overlapping-interrupts"))
-        ),
-        (
-            "a run whose exec fails leaves no run holding SIGINT and SIGQUIT",
-            func(): reported(native_probe(child, directory, "run-exec-failure"))
-        ),
-        (
-            "exit_interrupted ends the process by SIGINT while a run on another thread waits or starts",
-            func(): reported(
-                native_probe_printing(child, directory, "exit-interrupted-during-run", "", False)
-            )
-        ),
-        (
-            "run on a pseudo-terminal: live output, a typed line, the foreground group, Ctrl-C and Ctrl-\\",
-            func(): reported(native_probe_printing(child, directory, "run-terminal", "", False))
-        ),
-        (
-            "exit_interrupted ends the child by SIGINT with its buffered output first",
-            func(): reported(
-                native_probe_printing(
-                    child,
-                    directory,
-                    "run-exit-interrupted",
-                    "caller line\nchild buffered\n",
-                    True
-                )
-            )
-        ),
-        (
-            "exit_interrupted returns when SIGINT is blocked",
-            func(): reported(native_probe(child, directory, "run-interrupt-blocked"))
-        ),
-        (
-            "run with stdout's reader gone and output buffered starts the child, and the caller exits with its status",
-            func(): reported(
-                native_probe_printing(child, directory, "run-closed-stdout", "", False)
-            )
-        ),
-        (
-            "exit_interrupted with stdout's reader gone and output buffered still ends by SIGINT",
-            func(): reported(
-                native_probe_printing(
-                    child,
-                    directory,
-                    "exit-interrupted-closed-stdout",
-                    "",
-                    False
-                )
-            )
+private func child_path() -> Result[Path, TestFailure]:
+    executable ?= cached_probe("process_child", build_child)
+    from_harness_error(path_of(executable))
+
+
+-- The case functions above take what they need of the child and the work
+-- directory; these run one under the permissions the cases use.
+private func with_child(run_case: (Path) -> Result[Void, String]) -> Result[Void, TestFailure]:
+    child ?= child_path()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(run_case(child))
+
+
+private func with_child_and_directory(
+    run_case: (Path, String) -> Result[Void, String]
+) -> Result[Void, TestFailure]:
+    child ?= child_path()
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(run_case(child, context.work_directory))
+
+
+private func with_directory(
+    run_case: (String) -> Result[Void, String]
+) -> Result[Void, TestFailure]:
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(run_case(context.work_directory))
+
+
+private func with_nothing(run_case: () -> Result[Void, String]) -> Result[Void, TestFailure]:
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(run_case())
+
+
+private func check_native_probe(mode: String) -> Result[Void, TestFailure]:
+    child ?= child_path()
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(native_probe(child, context.work_directory, mode))
+
+
+private func check_native_probe_printing(
+    mode: String,
+    printed: String,
+    allocates: Bool
+) -> Result[Void, TestFailure]:
+    child ?= child_path()
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(
+            native_probe_printing(child, context.work_directory, mode, printed, allocates)
         )
-    ]
 
 
-func suite(c_compiler: String, directory: String) -> TestSuite:
-    match child_ready(c_compiler, directory):
-        Err(error):
-            print_error(error)
+test "capture: Exited carries 0, 23 and 127, with stdout and stderr kept apart and arguments literal":
+    assert with_child(exits_case)
 
-            {
-                description = "Process runtime setup",
-                tests = [("native probe build", func(): False)]
-            }
-        Ok(child):
-            {
-                description = "Process runtime",
-                tests = capture_tests(child, directory).concat(run_tests(child, directory))
-            }
+
+test "capture: Signaled carries the signal, drops a cut-off character, and rejects invalid UTF-8":
+    assert with_child(signaled_case)
+
+
+test "capture: Cancelled kills the child, keeps its output, drops a cut-off character, and starts nothing when already cancelled":
+    assert with_child_and_directory(cancelled_case)
+
+
+test "capture: a grandchild holding the pipes open neither hangs the call nor outlives it":
+    assert with_child_and_directory(grandchild_case)
+
+
+test "capture: output that is not UTF-8 after Exited is an error carrying the Exit":
+    assert with_child(utf8_case)
+
+
+test "capture: stdin is written while output is read, then closed; None and empty are end of file":
+    assert with_child(stdin_case)
+
+
+test "capture: a child that exits without reading its stdin is not an error":
+    assert with_child(unread_stdin_case)
+
+
+test "capture: the environment sets, removes and inherits variables":
+    assert with_nothing(environment_case)
+
+
+test "capture: an invalid variable name and NUL are rejected before any system call":
+    assert with_directory(rejection_case)
+
+
+test "capture: directory runs the child there, and DirectoryFailed names it":
+    assert with_child_and_directory(directory_case)
+
+
+test "capture: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable":
+    assert with_child_and_directory(launch_case)
+
+
+test "output: stdout after Exited(0), and Unsuccessful carrying the capture otherwise":
+    assert with_child_and_directory(output_case)
+
+
+test "find_program: finds sh, which runs as found; a missing name, a name with a / or an empty one is NotOnPath, NUL ContainsNul":
+    assert with_nothing(find_program_case)
+
+
+test "a code the library cannot decode, and process.fault, abort with the defect named":
+    assert with_child(defect_case)
+
+
+test "the system call decoder keeps unnamed codes":
+    assert test_system_call_decoder_names_three_codes_and_keeps_the_rest()
+
+
+test "the capture decoder maps every tag":
+    assert test_capture_decoder_maps_every_tag()
+
+
+test "the capture decoder refuses what the native never sends":
+    assert test_capture_decoder_refuses_what_the_native_never_sends()
+
+
+test "the find_program decoder maps two tags":
+    assert test_find_program_decoder_maps_two_tags()
+
+
+test "to_string words every cause":
+    assert test_to_string_words_every_cause()
+
+
+test "to_string words every find_program error":
+    assert test_to_string_words_every_find_program_error()
+
+
+test "to_string words every capture error":
+    assert test_to_string_words_every_capture_error()
+
+
+test "to_string words every output error":
+    assert test_to_string_words_every_output_error()
+
+
+test "succeeded is Exited(0) alone":
+    assert test_succeeded_is_exited_zero()
+
+
+test "capture leaves SIGCHLD and the signal mask as they were and consumes only its own SIGPIPE":
+    assert check_native_probe("capture-signals")
+
+
+test "capture with SIGCHLD ignored is LaunchFailed(OtherOs(ECHILD)) before forking":
+    assert check_native_probe("capture-sigchld")
+
+
+test "capture reports a failed fork as the named kind SystemCallError has, and any other errno as its own number":
+    assert check_native_probe("capture-fork-failure")
+
+
+test "capture reaps its child after a cancel, an exit and a signal; an already-cancelled call never forks":
+    assert check_native_probe("capture-reap")
+
+
+test "capture cancels a child stalled before exec, and reaps it":
+    assert check_native_probe("capture-startup")
+
+
+test "capture moves its descriptors above closed stdin, stdout and stderr":
+    assert check_native_probe("capture-closed-stdio")
+
+
+test "capture: a lost group race still leaves the child leading its group":
+    assert check_native_probe("capture-group-race")
+
+
+test "capture returns once its child has exited although a stray process holds the exec report open":
+    assert check_native_probe("capture-stray-report")
+
+
+test "capture on another thread never forks between a pipe and its FD_CLOEXEC, so no child keeps another capture's stdin open":
+    assert check_native_probe("capture-fork-window")
+
+
+test "capture while a run waits on another thread starts its child with SIGINT and SIGQUIT as the caller has them":
+    assert check_native_probe("capture-during-run")
+
+
+test "find_program skips empty and relative PATH entries, files it cannot execute and directories":
+    assert check_native_probe("find-program")
+
+
+test "run: Exited carries 0, 23 and 127, Signaled the signal, and arguments are literal":
+    assert with_child(run_exits_case)
+
+
+test "run: the environment sets, removes and inherits variables":
+    assert with_child(run_environment_case)
+
+
+test "run: an invalid variable name and NUL are rejected before any system call":
+    assert with_directory(run_rejection_case)
+
+
+test "run: directory runs the child there, and DirectoryFailed names it":
+    assert with_child_and_directory(run_directory_case)
+
+
+test "run: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable":
+    assert with_child_and_directory(run_launch_case)
+
+
+test "the run exit decoder maps three kinds":
+    assert test_run_exit_decoder_maps_three_kinds()
+
+
+test "the run error decoder maps every tag and refuses what the native never sends":
+    assert test_run_error_decoder_maps_every_tag_and_refuses_the_rest()
+
+
+test "to_string words every run error":
+    assert test_to_string_words_every_run_error()
+
+
+test "run restores SIGINT and SIGQUIT after Exited and Signaled, and the child sees them as the caller had them":
+    assert check_native_probe("run-signals")
+
+
+test "run: a SIGINT sent to the caller's group ends the child, and the caller survives it and reports Signaled":
+    assert check_native_probe("run-interrupt-group")
+
+
+test "run: what the caller printed on a pipe comes before the child's line":
+    assert check_native_probe_printing("run-flush", "caller line\nchild line\n", True)
+
+
+test "run with SIGCHLD ignored is LaunchFailed(OtherOs(ECHILD)) before forking":
+    assert check_native_probe("run-sigchld")
+
+
+test "run reports a failed fork as LaunchFailed and leaves SIGINT and SIGQUIT as they were":
+    assert check_native_probe("run-fork-failure")
+
+
+test "overlapping runs on two threads: each child finds SIGINT and SIGQUIT as the caller had them, and the last run out restores them":
+    assert check_native_probe("run-overlapping-interrupts")
+
+
+test "a run whose exec fails leaves no run holding SIGINT and SIGQUIT":
+    assert check_native_probe("run-exec-failure")
+
+
+test "exit_interrupted ends the process by SIGINT while a run on another thread waits or starts":
+    assert check_native_probe_printing("exit-interrupted-during-run", "", False)
+
+
+test "run on a pseudo-terminal: live output, a typed line, the foreground group, Ctrl-C and Ctrl-\\":
+    assert check_native_probe_printing("run-terminal", "", False)
+
+
+test "exit_interrupted ends the child by SIGINT with its buffered output first":
+    assert check_native_probe_printing(
+        "run-exit-interrupted",
+        "caller line\nchild buffered\n",
+        True
+    )
+
+
+test "exit_interrupted returns when SIGINT is blocked":
+    assert check_native_probe("run-interrupt-blocked")
+
+
+test "run with stdout's reader gone and output buffered starts the child, and the caller exits with its status":
+    assert check_native_probe_printing("run-closed-stdout", "", False)
+
+
+test "exit_interrupted with stdout's reader gone and output buffered still ends by SIGINT":
+    assert check_native_probe_printing("exit-interrupted-closed-stdout", "", False)

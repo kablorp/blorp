@@ -8,11 +8,13 @@ import:
     files/create_directory: create_directories
     files/write: write_text
     path: Path, join, parent, to_path
+    testing: TestFailure
     ../../../../src/common/codegen/runtime/audio:
         AUDIO_BACKEND_RUNTIME,
         AUDIO_LINK_HEADER,
         AUDIO_RING_RUNTIME
     ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../driver/e2e: e2e_context, from_harness_error
     ../../../driver/file_access: read_file, write_file
     ../../../driver/harness:
         CCompiler,
@@ -22,8 +24,8 @@ import:
         run_expecting,
         strict_leak_check
     ../../../driver/reports: verify_accounting
-    ../../../driver/suites: TestSuite
     ../../../support/text_search: has_text
+    ./probe_cache: cached_probe
 
 
 private COMPILE_TIMEOUT_MS: Int = 600000
@@ -43,29 +45,34 @@ private C11_SANITIZER_FLAGS: List[String] = [
 
 
 private func build_ring_probe(c_compiler: CCompiler, directory: String) -> Result[String, String]:
-    _ ?= write_file(directory + "/audio_ring_runtime.c", PROCESS_POSIX_PRELUDE + AUDIO_RING_RUNTIME)
-    executable = directory + "/audio_ring_test"
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(
+            directory + "/audio_ring_runtime.c",
+            PROCESS_POSIX_PRELUDE + AUDIO_RING_RUNTIME
+        )
 
-    build ?= isolated(
-        c_compiler.path,
-        C11_SANITIZER_FLAGS
-            .append(c_compiler.stack_probe)
-            .concat([
-                "-I",
-                directory,
-                "blorp/test/test_common/test_codegen/test_runtime/fixtures/audio_test.c",
-                "-o",
-                executable,
-                "-lpthread"
-            ])
-    )
+        executable = directory + "/audio_ring_test"
 
-    built ?= run_expecting("audio ring build", build, COMPILE_TIMEOUT_MS, 0)
+        build ?= isolated(
+            c_compiler.path,
+            C11_SANITIZER_FLAGS
+                .append(c_compiler.stack_probe)
+                .concat([
+                    "-I",
+                    directory,
+                    "blorp/test/test_common/test_codegen/test_runtime/fixtures/audio_test.c",
+                    "-o",
+                    executable,
+                    "-lpthread"
+                ])
+        )
 
-    if built.stderr == "":
-        Ok(executable)
-    else:
-        Err("audio ring build: " + built.stderr)
+        built ?= run_expecting("audio ring build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("audio ring build: " + built.stderr)
 
 
 private func run_ring_case(executable: String, name: String) -> Result[Void, String]:
@@ -233,70 +240,68 @@ private func check_open_output_e2e_and_blorp_run(
     ensure(ran_cmd.stdout == "", "blorp run audio wrote stdout: " + ran_cmd.stdout)
 
 
-private func reported(result: Result[Void, String]) -> Bool:
-    match result:
-        Ok(_):
-            True
-        Err(error):
-            print_error(error)
-            False
+private func check_ring_case(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("audio_ring", build_ring_probe)
+
+    allow Clock, Console, Process:
+        from_harness_error(run_ring_case(executable, name))
 
 
-private func ring_tests(executable: String) -> List[(String, () -> Bool)]:
-    [
-        (
-            "config bounds and power-of-two buffer rounding",
-            func(): reported(run_ring_case(executable, "config_bounds_and_power_of_two"))
-        ),
-        (
-            "push, fill, wrap-around, and stream queries",
-            func(): reported(run_ring_case(executable, "push_fill_wrap_around_and_queries"))
-        ),
-        (
-            "frame_offset streaming and partial trailing frames",
-            func(): reported(run_ring_case(executable, "frame_offset_and_partial_trailing_frames"))
-        ),
-        (
-            "clear_target is race-free and skips cleared frames",
-            func(): reported(
-                run_ring_case(executable, "clear_target_is_race_free_and_skips_cleared_frames")
+private func check_backend() -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+
+    allow Clock, Console, FileWrite, Process:
+        from_harness_error(check_backend_probe(context.c_compiler, context.work_directory))
+
+
+private func check_open_output() -> Result[Void, TestFailure]:
+    context ?= e2e_context()
+
+    allow Clock, Console, Environment, FileRead, FileWrite, Process:
+        from_harness_error(
+            check_open_output_e2e_and_blorp_run(
+                context.compiler,
+                context.c_compiler,
+                context.work_directory
             )
-        ),
-        (
-            "pause, resume, clear-while-paused, and underrun zero-fill",
-            func(): reported(run_ring_case(executable, "pause_resume_and_underrun_zero_fill"))
-        ),
-        (
-            "disconnect and wait_output semantics",
-            func(): reported(run_ring_case(executable, "disconnect_and_wait_output"))
-        ),
-        (
-            "generation-tagged stale handles and full handle table DeviceBusy",
-            func(): reported(
-                run_ring_case(executable, "generation_tagged_stale_handles_and_device_busy")
-            )
-        ),
-        (
-            "2-thread SPSC ring stress test under ASan/UBSan",
-            func(): reported(run_ring_case(executable, "spsc_two_thread_stress"))
         )
-    ]
 
 
-func suite(compiler: String, c_compiler: CCompiler, directory: String) -> TestSuite:
-    ring: List[(String, () -> Bool)] = match build_ring_probe(c_compiler, directory):
-        Err(error): [("the audio ring probe builds", func(): reported(Err(error)))]
-        Ok(executable): ring_tests(executable)
+test "config bounds and power-of-two buffer rounding":
+    assert check_ring_case("config_bounds_and_power_of_two")
 
-    extra: List[(String, () -> Bool)] = [
-        (
-            "AUDIO_BACKEND_RUNTIME compiles under strict C11+ASan/UBSan and rejects invalid configs silently",
-            func(): reported(check_backend_probe(c_compiler, directory))
-        ),
-        (
-            "open_output-only program compiles without blorp_l_0_f32 and links via blorp run",
-            func(): reported(check_open_output_e2e_and_blorp_run(compiler, c_compiler, directory))
-        )
-    ]
 
-    { description = "audio runtime", tests = ring.concat(extra) }
+test "push, fill, wrap-around, and stream queries":
+    assert check_ring_case("push_fill_wrap_around_and_queries")
+
+
+test "frame_offset streaming and partial trailing frames":
+    assert check_ring_case("frame_offset_and_partial_trailing_frames")
+
+
+test "clear_target is race-free and skips cleared frames":
+    assert check_ring_case("clear_target_is_race_free_and_skips_cleared_frames")
+
+
+test "pause, resume, clear-while-paused, and underrun zero-fill":
+    assert check_ring_case("pause_resume_and_underrun_zero_fill")
+
+
+test "disconnect and wait_output semantics":
+    assert check_ring_case("disconnect_and_wait_output")
+
+
+test "generation-tagged stale handles and full handle table DeviceBusy":
+    assert check_ring_case("generation_tagged_stale_handles_and_device_busy")
+
+
+test "2-thread SPSC ring stress test under ASan/UBSan":
+    assert check_ring_case("spsc_two_thread_stress")
+
+
+test "AUDIO_BACKEND_RUNTIME compiles under strict C11+ASan/UBSan and rejects invalid configs silently":
+    assert check_backend()
+
+
+test "open_output-only program compiles without blorp_l_0_f32 and links via blorp run":
+    assert check_open_output()

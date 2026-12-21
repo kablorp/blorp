@@ -1,9 +1,11 @@
 import:
     process: Captured
+    testing: TestFailure
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../driver/e2e: from_harness_error, runtime_context
     ../../../driver/file_access: read_file, write_file
-    ../../../driver/harness: isolated, run_expecting, strict_leak_check
-    ../../../driver/suites: TestSuite
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ./probe_cache: cached_probe
 
 
 private SYMBOLIZER: String = "blorp/scripts/allocation-sites"
@@ -38,35 +40,36 @@ private BAD_PATH_MESSAGE: String =
 
 
 -- Builds the probe with frame pointers and debug info so the symbolizer can name frames.
-private func ready(c_compiler: String, directory: String) -> Result[String, String]:
-    _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
-    executable = directory + "/allocation_sites_probe"
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
+        executable = directory + "/allocation_sites_probe"
 
-    build ?= isolated(c_compiler, [
-        "-std=c11",
-        "-O0",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-pedantic",
-        "-fno-omit-frame-pointer",
-        "-g",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-DBLORP_MEMORY_DIAGNOSTICS=1",
-        "-I",
-        directory,
-        "blorp/test/test_common/test_codegen/test_runtime/fixtures/allocation_sites_test.c",
-        "-o",
-        executable
-    ])
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fno-omit-frame-pointer",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/allocation_sites_test.c",
+            "-o",
+            executable
+        ])
 
-    built ?= run_expecting("allocation sites native build", build, COMPILE_TIMEOUT_MS, 0)
+        built ?= run_expecting("allocation sites native build", build, COMPILE_TIMEOUT_MS, 0)
 
-    if built.stderr == "":
-        Ok(executable)
-    else:
-        Err("allocation sites native build: " + built.stderr)
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("allocation sites native build: " + built.stderr)
 
 
 -- Runs the probe with strict accounting and, when `report` is given, the site
@@ -105,15 +108,6 @@ private func expect(label: String, actual: String, expected: String) -> Result[V
         Ok(void)
     else:
         Err(label + ": expected [" + expected + "] got [" + actual + "]")
-
-
-private func reported(result: Result[Void, String]) -> Bool:
-    match result:
-        Ok(_):
-            True
-        Err(error):
-            print_error(error)
-            False
 
 
 -- With the variable set, every allocation lands in the report: the script's
@@ -281,52 +275,88 @@ private func symbolizer_tool_failure_fails(directory: String) -> Result[Void, St
         Err("symbolizer failure stderr: got [" + err + "]")
 
 
-func suite(c_compiler: String, directory: String) -> TestSuite:
-    match ready(c_compiler, directory):
-        Err(error):
-            print_error(error)
+private func check_counts_match_strict_total() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+    context ?= runtime_context()
 
-            {
-                description = "Allocation site report setup",
-                tests = [("native probe builds", func(): False)]
-            }
-        Ok(executable):
-            {
-                description = "Allocation site report",
-                tests = [
-                    (
-                        "report counts sum to the strict allocation total",
-                        func(): reported(counts_match_strict_total(executable, directory))
-                    ),
-                    (
-                        "sites are charged to the compiled callers, skipping helpers",
-                        func(): reported(attribution(executable, directory, True))
-                    ),
-                    (
-                        "without the generated C sites keep their blorp_f_N names",
-                        func(): reported(attribution(executable, directory, False))
-                    ),
-                    (
-                        "unset or empty variable leaves the run unchanged",
-                        func(): reported(unset_or_empty_changes_nothing(executable))
-                    ),
-                    (
-                        "a run that allocates nothing writes an empty report",
-                        func(): reported(
-                            nothing_allocated_writes_empty_report(executable, directory)
-                        )
-                    ),
-                    (
-                        "unwritable path exits non-zero with a clear message",
-                        func(): reported(bad_path_fails(executable))
-                    ),
-                    (
-                        "a malformed report line names the file and line",
-                        func(): reported(malformed_report_line_fails(executable, directory))
-                    ),
-                    (
-                        "a failing symbolizer is named in one error line",
-                        func(): reported(symbolizer_tool_failure_fails(directory))
-                    )
-                ]
-            }
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(counts_match_strict_total(executable, context.work_directory))
+
+
+private func check_attribution(with_names: Bool) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(attribution(executable, context.work_directory, with_names))
+
+
+private func check_unset_or_empty_changes_nothing() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(unset_or_empty_changes_nothing(executable))
+
+
+private func check_nothing_allocated_writes_empty_report() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(
+            nothing_allocated_writes_empty_report(executable, context.work_directory)
+        )
+
+
+private func check_bad_path_fails() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(bad_path_fails(executable))
+
+
+private func check_malformed_report_line_fails() -> Result[Void, TestFailure]:
+    executable ?= cached_probe("allocation_sites", ready)
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(malformed_report_line_fails(executable, context.work_directory))
+
+
+private func check_symbolizer_tool_failure_fails() -> Result[Void, TestFailure]:
+    context ?= runtime_context()
+
+    allow Clock, Console, FileRead, FileWrite, Process:
+        from_harness_error(symbolizer_tool_failure_fails(context.work_directory))
+
+
+test "report counts sum to the strict allocation total":
+    assert check_counts_match_strict_total()
+
+
+test "sites are charged to the compiled callers, skipping helpers":
+    assert check_attribution(True)
+
+
+test "without the generated C sites keep their blorp_f_N names":
+    assert check_attribution(False)
+
+
+test "unset or empty variable leaves the run unchanged":
+    assert check_unset_or_empty_changes_nothing()
+
+
+test "a run that allocates nothing writes an empty report":
+    assert check_nothing_allocated_writes_empty_report()
+
+
+test "unwritable path exits non-zero with a clear message":
+    assert check_bad_path_fails()
+
+
+test "a malformed report line names the file and line":
+    assert check_malformed_report_line_fails()
+
+
+test "a failing symbolizer is named in one error line":
+    assert check_symbolizer_tool_failure_fails()

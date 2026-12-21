@@ -1,0 +1,400 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/console:
+        CONSOLE_FLUSH_RUNTIME,
+        CONSOLE_HELPERS_RUNTIME,
+        CONSOLE_INPUT_RUNTIME,
+        console_read_exact_runtime,
+        console_read_line_runtime,
+        console_write_error_runtime,
+        console_write_runtime,
+        terminal_read_input_runtime
+    ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME, PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/readiness: READINESS_RUNTIME, WAIT_OUTCOMES_RUNTIME
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        STRING_PRINT_ERROR_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/terminal: TERMINAL_STATE_RUNTIME
+    ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME, THREAD_START_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType)
+    ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ./probe_cache: cached_probe_pair
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- As the blocking suite's probes: the sanitized one runs under ASan and UBSan,
+-- and the optimized one is built as a program is. Both keep the memory
+-- diagnostics, for every case's strict allocation report.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private func build_probe(
+    c_compiler: CCompiler,
+    directory: String,
+    name: String,
+    flags: List[String]
+) -> Result[String, String]:
+    executable = directory + "/" + name
+
+    build ?= isolated(
+        c_compiler.path,
+        [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            c_compiler.stack_probe,
+            "-DBLORP_MEMORY_DIAGNOSTICS=1"
+        ]
+            .concat(flags)
+            .concat([
+                "-I",
+                directory,
+                "blorp/test/test_common/test_codegen/test_runtime/fixtures/console_test.c",
+                "-o",
+                executable,
+                "-lm"
+            ])
+    )
+
+    built ?= run_expecting("console native build", build, COMPILE_TIMEOUT_MS, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("console native build: " + built.stderr)
+
+
+-- Builds fixtures/console_test.c, which includes the fragments as
+-- console_runtime.c in the order a program calling all five operations, print
+-- and print_error emits them, then the pool's fragments and the console's
+-- jobs, and calls their C functions directly.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        byte_list_type = list_c_type(list_element_key(IntegerType(UInt8Format)))
+
+        fragments = (
+            PROCESS_POSIX_PRELUDE
+            + MEMORY_RUNTIME
+            + STRING_RUNTIME
+            + "\n"
+            + LIST_SHARED_RUNTIME
+            + list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None)
+            + FS_HELPERS_RUNTIME
+            + SIGPIPE_GUARD_RUNTIME
+            + STDOUT_EXIT_RUNTIME
+            + PROCESS_HELPERS_RUNTIME
+            + CLOCK_HELPERS_RUNTIME
+            + WAIT_OUTCOMES_RUNTIME
+            + READINESS_RUNTIME
+            + CONSOLE_HELPERS_RUNTIME
+            + CONSOLE_INPUT_RUNTIME
+            + TERMINAL_STATE_RUNTIME
+            + STRING_PRINT_RUNTIME
+            + STRING_PRINT_ERROR_RUNTIME
+            + console_write_runtime(byte_list_type)
+            + console_write_error_runtime(byte_list_type)
+            + CONSOLE_FLUSH_RUNTIME
+            + console_read_line_runtime(byte_list_type)
+            + console_read_exact_runtime(byte_list_type)
+            + terminal_read_input_runtime(byte_list_type)
+            + THREAD_RUNTIME
+            + THREAD_START_RUNTIME
+            + KERNEL_LOCK_RUNTIME
+            + FIBER_RUNTIME
+            + BLOCKING_RUNTIME
+        )
+
+        _ ?= write_file(directory + "/console_runtime.c", fragments)
+        sanitized ?= build_probe(c_compiler, directory, "console_test", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, "console_test_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory])
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, CASE_TIMEOUT_MS, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, True).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+-- `name` passes on both probes; each reports its own failure.
+private func check_passes(name: String) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("console_runtime", ready)
+    (sanitized, optimized) = probes
+    context ?= runtime_context()
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(native_case(sanitized, context.work_directory, name))
+        from_harness_error(native_case(optimized, context.work_directory, name))
+
+
+test "read_line returns a line with its LF, one line at a time, and empty at the end":
+    assert check_passes("line_lf")
+
+
+test "read_line keeps the CR of a CRLF line":
+    assert check_passes("line_crlf")
+
+
+test "read_line returns an empty line as a lone LF, distinct from the end":
+    assert check_passes("line_empty")
+
+
+test "read_line returns a last line without an LF as it is":
+    assert check_passes("line_last_without_lf")
+
+
+test "read_line at end of input is empty, however often it is asked":
+    assert check_passes("line_end_of_input")
+
+
+test "read_line keeps a lone CR":
+    assert check_passes("line_lone_cr")
+
+
+test "read_line returns bytes that are not UTF-8, a NUL and a long line unchanged":
+    assert check_passes("line_raw_bytes")
+
+
+test "both reads of standard input that is a directory fail with the IsADirectory code":
+    assert check_passes("read_directory")
+
+
+test "read_exact returns the count asked for, then what remains, then empty":
+    assert check_passes("exact_counts")
+
+
+test "read_exact returns fewer bytes at end of input":
+    assert check_passes("exact_short")
+
+
+test "read_exact of zero or less reads nothing":
+    assert check_passes("exact_non_positive")
+
+
+test "read_exact of zero preserves buffered output and the EOF indicator":
+    assert check_passes("exact_zero_preserves_streams")
+
+
+test "read_exact of minus one preserves buffered output and the EOF indicator":
+    assert check_passes("exact_negative_preserves_streams")
+
+
+test "read_exact of INT64_MIN preserves buffered output and the EOF indicator":
+    assert check_passes("exact_minimum_preserves_streams")
+
+
+test "read_exact of a count far beyond the input holds only what arrived":
+    assert check_passes("exact_huge_count")
+
+
+test "read_exact crosses its growth steps without losing a byte":
+    assert check_passes("exact_growth")
+
+
+test "read_exact returns bytes that are not UTF-8 unchanged":
+    assert check_passes("exact_raw_bytes")
+
+
+test "read_line and read_exact share one buffer, header lines then the exact body":
+    assert check_passes("shared_buffer")
+
+
+test "input that arrives after an end of input is read":
+    assert check_passes("input_after_end")
+
+
+test "a read interrupted by a signal is retried and returns the line":
+    assert check_passes("interrupted_read")
+
+
+test "print-style output and console writes keep their order":
+    assert check_passes("output_order")
+
+
+test "print, print_error and the console's write keep every line whole on four threads":
+    assert check_passes("whole_lines")
+
+
+test "a read flushes standard output before it waits":
+    assert check_passes("flush_before_read")
+
+
+test "a write larger than the buffer to a closed reader is EPIPE and the process lives":
+    assert check_passes("closed_write")
+
+
+test "flush to a closed reader is EPIPE and the process lives":
+    assert check_passes("closed_flush")
+
+
+test "write_error to a closed reader is EPIPE and the process lives":
+    assert check_passes("closed_write_error")
+
+
+test "print larger than the buffer to a closed reader drops output and the process lives":
+    assert check_passes("closed_print")
+
+
+test "print_error to a closed reader drops output and the process lives":
+    assert check_passes("closed_print_error")
+
+
+test "a program that only printed, with its reader gone, exits 0 without SIGPIPE":
+    assert check_passes("closed_print_exit")
+
+
+test "a program that only called print_error, with its reader gone, exits 0 without SIGPIPE":
+    assert check_passes("closed_print_error_exit")
+
+
+test "a program with a second thread that printed, with its reader gone, exits 0":
+    assert check_passes("closed_print_exit_beside_thread")
+
+
+test "a program with a second thread that called print_error, with its reader gone, exits 0":
+    assert check_passes("closed_print_error_exit_beside_thread")
+
+
+test "an inherited ignored SIGPIPE stays ignored after a guarded write":
+    assert check_passes("sigpipe_ignored_stays_ignored")
+
+
+test "a program launched after a guarded write starts with the default SIGPIPE":
+    assert check_passes("sigpipe_default_after_exec")
+
+
+test "a program that wrote, with its reader gone, exits 0 without SIGPIPE":
+    assert check_passes("closed_exit")
+
+
+test "a program that printed and only flushed, with its reader gone, exits 0 without SIGPIPE":
+    assert check_passes("closed_flush_exit")
+
+
+test "a program that printed and only read, with its reader gone, exits 0 without SIGPIPE":
+    assert check_passes("closed_read_exit")
+
+
+test "a program that printed and read_exact of zero exits 0 with its reader gone":
+    assert check_passes("closed_exact_zero_exit")
+
+
+test "a program that printed and read_exact of minus one exits 0 with its reader gone":
+    assert check_passes("closed_exact_negative_exit")
+
+
+test "a program that printed and read_exact of INT64_MIN exits 0 with its reader gone":
+    assert check_passes("closed_exact_minimum_exit")
+
+
+test "a program that printed and read_exact of one exits 0 with its reader gone":
+    assert check_passes("closed_exact_positive_exit")
+
+
+test "one chunk of input gives each read its line and keeps the rest for the next":
+    assert check_passes("pending_rest")
+
+
+test "a read of an empty pipe that the parent made non-blocking waits for its line":
+    assert check_passes("nonblocking_input")
+
+
+test "a cancel ends both reads waiting on an open pipe with the end of input":
+    assert check_passes("cancel_while_waiting")
+
+
+test "a cancelled read keeps what it took for the next read, line and exact":
+    assert check_passes("cancel_keeps_partial")
+
+
+test "a line already buffered is returned before a cancel ends the read":
+    assert check_passes("pending_line_beats_cancel")
+
+
+test "a cancelled partial larger than the buffer is kept whole":
+    assert check_passes("cancel_partial_grows")
+
+
+test "a cancel reaches a read waiting on a terminal's partial line, which is then read whole":
+    assert check_passes("terminal_cancel")
+
+
+test "two threads reading lines in place each get whole lines, every line once":
+    assert check_passes("whole_reads")
+
+
+test "a cancellable read that finds the line lock held stops the program":
+    assert check_passes("line_lock_refusal")
+
+
+test "a read of a FIFO on standard input sees the end once its writer has gone, line and exact":
+    assert check_passes("fifo_stdin_end")
+
+
+test "a cancel ends both reads of a FIFO whose writer holds it open, and the writer's next line is read":
+    assert check_passes("fifo_stdin_cancel")
+
+
+test "a FIFO's end is final: later reads end at once, and a second writer's line is not read":
+    assert check_passes("fifo_end_is_final")
+
+
+test "a cancel beats input that is ready with it, and the input is kept for the next read":
+    assert check_passes("cancel_beats_ready_input")
+
+
+test "a cancel reaches a read of /dev/tty opened blocking, which then reads a line":
+    assert check_passes("devtty_cancel")
+
+
+test "a cancel descriptor above FD_SETSIZE ends a waiting read":
+    assert check_passes("high_cancel_descriptor")
+
+
+test "a cancel reaches a read_line job waiting on a pipe, which ends with the end of input and keeps its partial":
+    assert check_passes("job_cancel_reaches_read")
+
+
+test "read_input discard returns Typed bytes in FIFO order before later pending bytes, and restores Resumed and Resized without leaks":
+    assert check_passes("read_input_discard_returns_typed_and_events")

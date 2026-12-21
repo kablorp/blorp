@@ -1,0 +1,116 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/float:
+        FLOAT_BITS_RUNTIME,
+        FLOAT_RUNTIME,
+        FLOAT32_BITS_RUNTIME,
+        FLOAT32_COPY_SIGN_RUNTIME,
+        FLOAT32_RUNTIME,
+        FLOAT32_TO_INT_RUNTIME
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting
+    ./probe_cache: cached_probe
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/float32_test.c, which includes the fragments as
+-- float32_runtime.c and calls their C functions directly, under ASan and UBSan
+-- with no recovery: an undefined conversion aborts the case. The fragments
+-- follow each other as emit orders them.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_file(
+            directory + "/float32_runtime.c",
+            (
+                FLOAT_RUNTIME
+                + FLOAT32_RUNTIME
+                + FLOAT_BITS_RUNTIME
+                + FLOAT32_BITS_RUNTIME
+                + FLOAT32_COPY_SIGN_RUNTIME
+                + FLOAT32_TO_INT_RUNTIME
+            )
+        )
+
+        executable = directory + "/float32_test"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined,float-cast-overflow",
+            "-fno-sanitize-recover=all",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/float32_test.c",
+            "-o",
+            executable,
+            "-lm"
+        ])
+
+        built ?= run_expecting("float32 native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("float32 native build: " + built.stderr)
+
+
+-- A case passes with exit 0 and nothing on either stream.
+private func native_case(executable: String, name: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name])
+    ran ?= run_expecting(name, case, CASE_TIMEOUT_MS, 0)
+
+    if (ran.stdout == "").and(ran.stderr == ""):
+        Ok(void)
+    else:
+        Err(name + ": wrote output: " + ran.stdout + ran.stderr)
+
+
+private func check_case(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("float32_runtime", ready)
+
+    allow Clock, Console, Process:
+        from_harness_error(native_case(executable, name))
+
+
+test "Float to Float32 takes NaN and both ends itself, and rounds within range":
+    assert check_case("narrowing")
+
+
+test "Float32 to Float is exact":
+    assert check_case("widening")
+
+
+test "Int to Float32 rounds once at every end":
+    assert check_case("int_conversion")
+
+
+test "Float32 division and remainder give positive zero for a zero divisor":
+    assert check_case("zero_divisors")
+
+
+test "Float32 arithmetic rounds to binary32":
+    assert check_case("arithmetic")
+
+
+test "a Float's bits round-trip exactly, a NaN's sign and payload included":
+    assert check_case("float_bits")
+
+
+test "a Float32's bits sign-extend, and come back from an Int's low 32 bits":
+    assert check_case("float32_bits")
+
+
+test "Float32 copy_sign handles zero signs and treats positive or negative NaN sign as positive":
+    assert check_case("copy_sign")
+
+
+test "Float32 to_int truncates, saturates at 2^63 and -2^63, and maps NaN to 0":
+    assert check_case("to_int")

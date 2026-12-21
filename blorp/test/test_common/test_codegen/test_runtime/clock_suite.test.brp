@@ -1,0 +1,135 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/runtime/clock:
+        CLOCK_ELAPSED_RUNTIME,
+        CLOCK_HELPERS_RUNTIME,
+        CLOCK_SLEEP_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../driver/e2e: from_harness_error, runtime_context
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ./probe_cache: cached_probe
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/clock_test.c, which includes the fragments as
+-- clock_runtime.c in the order a program calling both natives
+-- emits them, and calls their C functions directly.
+private func ready(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    allow Clock, Console, FileWrite, Process:
+        fragments = (
+            PROCESS_POSIX_PRELUDE
+            + MEMORY_RUNTIME
+            + STRING_RUNTIME
+            + FS_HELPERS_RUNTIME
+            + CLOCK_HELPERS_RUNTIME
+            + CLOCK_ELAPSED_RUNTIME
+            + CLOCK_SLEEP_RUNTIME
+        )
+
+        _ ?= write_file(directory + "/clock_runtime.c", fragments)
+        executable = directory + "/clock_test"
+
+        build ?= isolated(c_compiler.path, [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/clock_test.c",
+            "-o",
+            executable,
+            "-lm",
+            "-lpthread"
+        ])
+
+        built ?= run_expecting("clock native build", build, COMPILE_TIMEOUT_MS, 0)
+
+        if built.stderr == "":
+            Ok(executable)
+        else:
+            Err("clock native build: " + built.stderr)
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr. These natives allocate nothing, so the report
+-- may count zero.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory])
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, CASE_TIMEOUT_MS, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+private func check_case(name: String) -> Result[Void, TestFailure]:
+    executable ?= cached_probe("clock_runtime", ready)
+    context ?= runtime_context()
+
+    allow Clock, Console, Process:
+        from_harness_error(native_case(executable, context.work_directory, name))
+
+
+test "elapsed starts near zero at the start and never goes back":
+    assert check_case("elapsed_starts_near_zero")
+
+
+test "elapsed counts from the start, not from the first reading":
+    assert check_case("elapsed_counts_from_the_start")
+
+
+test "a reading past INT64_MAX nanoseconds saturates":
+    assert check_case("elapsed_saturates_at_int64_max")
+
+
+test "a reading just below the saturation point is exact":
+    assert check_case("elapsed_is_exact_below_the_saturation_point")
+
+
+test "a sleep lasts at least its duration":
+    assert check_case("sleep_lasts_its_duration")
+
+
+test "a sleep of more than a second, and the largest, split into seconds and nanoseconds":
+    assert check_case("sleep_of_a_second_and_more")
+
+
+test "a sleep of zero or less returns without sleeping":
+    assert check_case("sleep_of_zero_or_less_returns_at_once")
+
+
+test "a sleep a signal interrupts resumes for the time that remains":
+    assert check_case("sleep_resumes_after_a_signal")
+
+
+test "a clock failure at the start is the errno negated at every reading":
+    assert check_case("clock_failure_is_the_errno_negated")
+
+
+test "a clock failure after the origin is the errno negated":
+    assert check_case("clock_failure_after_the_origin_is_the_errno_negated")
+
+
+test "a sleep failure other than EINTR is the errno negated":
+    assert check_case("sleep_failure_is_the_errno_negated")
