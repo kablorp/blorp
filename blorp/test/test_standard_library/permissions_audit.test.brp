@@ -1,15 +1,25 @@
 ---
 Whole-library permission audit: loads every standard library module, runs
 `analyze_whole_library`, and asserts the exact computed `direct` and
-`internal_allows` permission sets for every public function in the library via
-`Analysis.function_permissions`.
+`internal_allows` permission sets, gateway bit assignments, and thin-wrapper
+inheritance for every public function in the library via
+`Analysis.function_permissions` and `Analysis.coarse_function_permissions`.
 ---
 import:
     testing: TestFailure
     ../../src/common/analysis/assemble: parsed_contents
-    ../../src/common/analysis/check/check: analyze_whole_library, coarse_function_permissions
+    ../../src/common/analysis/check/check:
+        analyze_whole_library,
+        check,
+        coarse_function_permissions,
+        function_permissions
     ../../src/common/analysis/check/render: render_failure
     ../../src/common/analysis/ids: inventory_functions
+    ../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
     ../../src/common/cli/report: render_diagnostics
     ../../src/common/syntax/names: name_spelling
     ../../src/common/syntax/permissions:
@@ -27,10 +37,12 @@ import:
         ),
         PermissionSet,
         add_permission,
+        permission_bit,
         permission_set_names,
         single_permission
     ../../src/common/syntax/source: is_standard_library, module_number
-    ../../src/common/syntax/syntax: Visibility(Public)
+    ../../src/common/syntax/syntax: Visibility(Public), singleton_diagnostic
+    ../support/text_search: find_text
     ../support/whole_library: load_whole_library
 
 
@@ -57,6 +69,10 @@ private pure func expected_public_permissions(
             single_permission(FileWrite)
         ("network/_clock.brp", "now"):
             single_permission(Clock)
+        ("network/_dns.brp", "lookup_unchecked"):
+            single_permission(Network)
+        ("network/_tcp.brp", "connect_unchecked"):
+            single_permission(Network)
         ("network/dns.brp", "lookup"):
             single_permission(Network)
         ("network/http_client.brp", "get" | "send" | "send_following"):
@@ -87,6 +103,54 @@ private pure func expected_public_permissions(
             EMPTY_PERMISSIONS
 
 
+private union ExpectedGatewayKind:
+    NoGateway
+    DeclaredGateway(Int)
+    ThinWrapperOf(String)
+
+
+-- Expected gateway/wrapper classification for every public stdlib function.
+-- The Int payload on `DeclaredGateway` is the expected non-gateway residual bitmask
+-- (0 for every gateway except `network/http_client.send`, which also requires `Clock`).
+private pure func expected_gateway_kind(
+    relative_path: String,
+    function_name: String
+) -> ExpectedGatewayKind:
+    match (relative_path, function_name):
+        ("files/entry.brp", "entry_kind") | ("files/list.brp", "list_directory"):
+            DeclaredGateway(0)
+        ("files/read.brp", "read_text" | "read_bytes" | "with_reader"):
+            DeclaredGateway(0)
+        ("files/read.brp", "fold_lines"):
+            ThinWrapperOf("files/read.brp:with_reader")
+        ("files/create_directory.brp", "create_directory" | "create_directories"):
+            DeclaredGateway(0)
+        ("files/remove_directory.brp", "remove_directory") | ("files/remove_file.brp", "remove_file") | ("files/remove_tree.brp", "remove_directory_tree") | ("files/rename.brp", "rename") | ("files/temporary_directory.brp", "with_temporary_directory"):
+            DeclaredGateway(0)
+        ("files/write.brp", "write_text" | "write_bytes" | "with_atomic_writer"):
+            DeclaredGateway(0)
+        ("network/dns.brp", "lookup"):
+            DeclaredGateway(0)
+        ("network/tcp.brp", "with_listener" | "with_listener_on_any_port" | "with_connection"):
+            DeclaredGateway(0)
+        ("network/tcp.brp", "serve_at"):
+            ThinWrapperOf("network/tcp.brp:with_listener")
+        ("network/http_client.brp", "send"):
+            DeclaredGateway(permission_bit(Clock))
+        ("network/http_client.brp", "get" | "send_following"):
+            ThinWrapperOf("network/http_client.brp:send")
+        ("process.brp", "capture" | "find_program") | ("terminal.brp", "run"):
+            DeclaredGateway(0)
+        ("process.brp", "output"):
+            ThinWrapperOf("process.brp:capture")
+        _:
+            NoGateway
+
+
+private pure func is_single_bit(mask: Int) -> Bool:
+    (mask != 0).and(mask.bit_and(mask - 1) == 0)
+
+
 private pure func relative_library_path(full_path: String) -> String:
     marker = "standard_library/"
     var matched: Option[String] = None
@@ -113,6 +177,20 @@ private pure func permission_names(permissions: PermissionSet) -> String:
         .join(", ")
 
 
+private record GatewayMaskEntry {
+    key: String,
+    gateways: Int,
+    residual: Int
+}
+
+
+private pure func lookup_gateway_mask(
+    entries: List[GatewayMaskEntry],
+    key: String
+) -> Option[GatewayMaskEntry]:
+    entries.find(pure func(entry: GatewayMaskEntry) -> Bool: entry.key == key)
+
+
 test func whole_library_permissions_match_contract() -> Result[Void, TestFailure]:
     allow Console, FileRead, Environment:
         loaded ?= load_whole_library()
@@ -123,6 +201,11 @@ test func whole_library_permissions_match_contract() -> Result[Void, TestFailure
 
         parsed = loaded.program.parsed_contents()
         var non_empty_public_count = 0
+        var gateway_count = 0
+        var wrapper_count = 0
+        var seen_gateway_bits = 0
+        var declared_entries: List[GatewayMaskEntry] = []
+        var wrapper_checks: List[(String, String, Int, Int)] = []
 
         for row in parsed.declarations.inventory_functions():
             mod_num = row.declaration.module.module_number()
@@ -166,19 +249,249 @@ test func whole_library_permissions_match_contract() -> Result[Void, TestFailure
                                 == expected
                             ), "${rel}:${fn_name}: expected [${permission_names(expected)}], got [${permission_names(summary.direct)}]"
 
+                            match analysis.function_permissions(row.id):
+                                None:
+                                    assert False, "${rel}:${fn_name}: missing capability summary"
+                                Some(caps):
+                                    key = "${rel}:${fn_name}"
+
+                                    match expected_gateway_kind(rel, fn_name):
+                                        DeclaredGateway(expected_residual):
+                                            gateway_count = gateway_count + 1
+
+                                            assert is_single_bit(
+                                                caps.direct.gateways
+                                            ), "${key}: expected single gateway bit, got ${caps.direct.gateways}"
+
+                                            assert (
+                                                seen_gateway_bits.bit_and(caps.direct.gateways)
+                                                == 0
+                                            ), "${key}: gateway bit collided with another gateway"
+
+                                            assert (
+                                                caps.direct.residual
+                                                == expected_residual
+                                            ), "${key}: expected residual ${expected_residual}, got ${caps.direct.residual}"
+
+                                            seen_gateway_bits = seen_gateway_bits.bit_or(
+                                                caps.direct.gateways
+                                            )
+
+                                            declared_entries = declared_entries.append({
+                                                key = key,
+                                                gateways = caps.direct.gateways,
+                                                residual = caps.direct.residual
+                                            })
+                                        ThinWrapperOf(target_key):
+                                            wrapper_count = wrapper_count + 1
+
+                                            wrapper_checks = wrapper_checks.append(
+                                                (
+                                                    key,
+                                                    target_key,
+                                                    caps.direct.gateways,
+                                                    caps.direct.residual
+                                                )
+                                            )
+                                        NoGateway:
+                                            assert (
+                                                caps.direct.gateways
+                                                == 0
+                                            ), "${key}: unexpected gateway bits ${caps.direct.gateways}"
+
+        for item in wrapper_checks:
+            (wrapper_key, target_key, wrapper_gateways, wrapper_residual) = item
+
+            match lookup_gateway_mask(declared_entries, target_key):
+                None:
+                    assert False, "${wrapper_key}: target gateway ${target_key} was not found"
+                Some(target):
+                    assert (
+                        wrapper_gateways
+                        == target.gateways
+                    ), "${wrapper_key}: expected wrapper gateway mask ${target.gateways}, got ${wrapper_gateways}"
+
+                    assert (
+                        wrapper_residual
+                        == target.residual
+                    ), "${wrapper_key}: expected wrapper residual ${target.residual}, got ${wrapper_residual}"
+
         -- Exact count of public stdlib functions with non-empty direct permissions:
         -- 7 console/output + 2 console/read_* + 2 environment + 2 create_directory
         -- + 2 entry/list + 4 files/read + 5 files/remove/rename/temp + 3 files/write
-        -- + 1 network/_clock + 1 network/dns + 3 network/http_client + 2 network/_reading
-        -- + 3 network/_tls + 5 network/tcp + 3 process + 4 random + 6 terminal
-        -- + 1 termination + 1 _test_runner + 3 time = 60.
+        -- + 1 network/_clock + 1 network/_dns + 1 network/_tcp + 1 network/dns
+        -- + 3 network/http_client + 2 network/_reading + 3 network/_tls + 5 network/tcp
+        -- + 3 process + 4 random + 6 terminal + 1 termination + 1 _test_runner + 3 time = 62.
         assert (
             non_empty_public_count
-            == 60
-        ), "expected 60 permission-bearing public stdlib functions"
+            == 62
+        ), "expected 62 permission-bearing public stdlib functions, got ${non_empty_public_count}"
+
+        assert gateway_count == 23, "expected 23 declared stdlib gateways, got ${gateway_count}"
+        assert wrapper_count == 5, "expected 5 thin stdlib gateway wrappers, got ${wrapper_count}"
 
         Ok(void)
 
 
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private PROBE_ROOT: String = "blorp/build/stdlib_gateway_audit/main.brp"
+
+
+private func check_stdlib_program(source: String) -> Result[Void, String]:
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            PROBE_ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = PROBE_ROOT, contents = source }],
+            None
+        ):
+            Err(LoadingFailed(failure)):
+                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+            Err(_):
+                Err("source load rejected")
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): Ok(void)
+                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func accepts_stdlib_program(source: String) -> Bool:
+    match check_stdlib_program(source):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected stdlib gateway probe:\n${rendered}")
+
+            False
+
+
+private func rejects_stdlib_program(source: String, expected: List[String]) -> Bool:
+    match check_stdlib_program(source):
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted stdlib gateway probe")
+
+            False
+        Err(rendered):
+            var ok = True
+
+            for needle in expected:
+                if find_text(rendered, needle, 0).is_none():
+                    allow Console:
+                        print_error("missing [${needle}] in:\n${rendered}")
+
+                    ok = False
+
+            ok
+
+
 test "every standard library module matches its exact expected permissions":
     assert whole_library_permissions_match_contract()
+
+
+test "standard library gateways isolate operations and thin wrappers inherit cleanly":
+    -- FileRead: `read_text` allowed without granting `read_bytes` or `list_directory`;
+    -- `fold_lines` inherits `with_reader` and rejects being listed directly.
+    assert accepts_stdlib_program(
+        "import:\n    files/read: read_text, fold_lines, with_reader, ReadError\n    path: to_path\nfunc main() -> Void:\n    match \"/tmp/a\".to_path():\n        Ok(p):\n            allow FileRead(read_text, with_reader):\n                ignored1 = read_text(p)\n                ignored2 = fold_lines(p, 0, pure func(acc: Int, _: String) -> Result[Int, ReadError]: Ok(acc), pure func(e: ReadError) -> ReadError: e)\n                void\n        Err(_):\n            void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    files/read: read_text, read_bytes\n    path: to_path\nfunc main() -> Void:\n    match \"/tmp/a\".to_path():\n        Ok(p):\n            allow FileRead(read_text):\n                ignored = read_bytes(p)\n                void\n        Err(_):\n            void\n",
+        ["`read_bytes` requires permission `FileRead(files/read.read_bytes)`"]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    files/read: fold_lines\nfunc main() -> Void:\n    allow FileRead(fold_lines):\n        void\n",
+        [
+            "`fold_lines` is not a permission gateway; it calls `files/read.with_reader`",
+            "help: list `files/read.with_reader` in `allow FileRead(...)` instead"
+        ]
+    )
+
+    -- FileWrite: `write_text` + `rename` allowed without granting `remove_file`.
+    assert accepts_stdlib_program(
+        "import:\n    files/write: write_text\n    files/rename: rename\n    path: to_path\nfunc main() -> Void:\n    match (\"/tmp/a\".to_path(), \"/tmp/b\".to_path()):\n        (Ok(a), Ok(b)):\n            allow FileWrite(write_text, rename):\n                ignored1 = write_text(a, \"hi\")\n                ignored2 = rename(a, b)\n                void\n        _:\n            void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    files/write: write_text\n    files/remove_file: remove_file\n    path: to_path\nfunc main() -> Void:\n    match \"/tmp/a\".to_path():\n        Ok(p):\n            allow FileWrite(write_text):\n                ignored = remove_file(p)\n                void\n        Err(_):\n            void\n",
+        ["`remove_file` requires permission `FileWrite(files/remove_file.remove_file)`"]
+    )
+
+    -- Network: `http.send` is independent of `dns.lookup` and `tcp.with_connection`;
+    -- `http.get` and `http.send_following` inherit `http.send`; `tcp.serve_at` inherits
+    -- `tcp.with_listener`; `tcp.connection_ceiling` stays residual `Network`.
+    assert accepts_stdlib_program(
+        "import:\n    network/http_client as http: get, send, send_following, http_request\n    network/http: GET\n    url: to_url\nfunc main() -> Void:\n    match to_url(\"https://example.com/\"):\n        Ok(u):\n            allow Clock, Network(http.send):\n                ignored1 = send(http_request(GET, u))\n                ignored2 = get(u)\n                ignored3 = send_following(http_request(GET, u), 2)\n                void\n        Err(_):\n            void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    network/http_client as http\n    network/dns as dns\n    time: seconds\nfunc main() -> Void:\n    allow Clock, Network(http.send):\n        ignored = dns.lookup(\"example.com\", seconds(1))\n        void\n",
+        ["`lookup` requires permission `Network(network/dns.lookup)`"]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    network/http_client as http\n    network/tcp as tcp\n    network/ip_address: LOOPBACK_IPV4\n    time: seconds\nfunc main() -> Void:\n    allow Clock, Network(http.send):\n        ignored = tcp.with_connection(LOOPBACK_IPV4, 80, seconds(1), func(_: tcp.Connection) -> Result[Int, tcp.ConnectError]: Ok(0), pure func(e: tcp.ConnectError) -> tcp.ConnectError: e)\n        void\n",
+        ["`with_connection` requires permission `Network(network/tcp.with_connection)`"]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    network/http_client as http\nfunc main() -> Void:\n    allow Clock, Network(http.get):\n        void\n",
+        [
+            "`get` is not a permission gateway; it calls `network/http_client.send`",
+            "help: list `network/http_client.send` in `allow Network(...)` instead"
+        ]
+    )
+
+    assert accepts_stdlib_program(
+        "import:\n    network/tcp as tcp\n    network/ip_address: LOOPBACK_IPV4\nfunc main() -> Void:\n    allow Network(tcp.with_listener):\n        ignored = tcp.serve_at(LOOPBACK_IPV4, 8080, 1, func(_: tcp.Connection) -> Void: void)\n        void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    network/tcp as tcp\nfunc main() -> Void:\n    allow Network(tcp.serve_at):\n        void\n",
+        [
+            "`serve_at` is not a permission gateway; it calls `network/tcp.with_listener`",
+            "help: list `network/tcp.with_listener` in `allow Network(...)` instead"
+        ]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    network/tcp as tcp\nfunc main() -> Void:\n    allow Network(tcp.with_connection):\n        ignored = tcp.connection_ceiling()\n        void\n",
+        ["`connection_ceiling` requires permission `Network`"]
+    )
+
+    -- Process: `process.capture` allows `process.output` without granting `find_program`,
+    -- `terminal.run`, or residual `wait_for_termination`; `terminal.run` is independent.
+    assert accepts_stdlib_program(
+        "import:\n    process: command, capture, output\n    path: to_path\nfunc main() -> Void:\n    match \"/bin/true\".to_path():\n        Ok(p):\n            allow Process(capture):\n                ignored1 = capture(command(p, []))\n                ignored2 = output(command(p, []))\n                void\n        Err(_):\n            void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    process: capture, find_program\nfunc main() -> Void:\n    allow Process(capture):\n        ignored = find_program(\"sh\")\n        void\n",
+        ["`find_program` requires permission `Process(process.find_program)`"]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    process: capture\n    terminal: terminal_command, run\n    path: to_path\nfunc main() -> Void:\n    match \"/bin/true\".to_path():\n        Ok(p):\n            allow Process(capture):\n                ignored = run(terminal_command(p, []))\n                void\n        Err(_):\n            void\n",
+        ["`run` requires permission `Process(terminal.run)`"]
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    process: output\nfunc main() -> Void:\n    allow Process(output):\n        void\n",
+        [
+            "`output` is not a permission gateway; it calls `process.capture`",
+            "help: list `process.capture` in `allow Process(...)` instead"
+        ]
+    )
+
+    assert accepts_stdlib_program(
+        "import:\n    terminal: terminal_command, run\n    path: to_path\nfunc main() -> Void:\n    match \"/bin/true\".to_path():\n        Ok(p):\n            allow Process(run):\n                ignored = run(terminal_command(p, []))\n                void\n        Err(_):\n            void\n"
+    )
+
+    assert rejects_stdlib_program(
+        "import:\n    terminal: run\n    termination: wait_for_termination\nfunc main() -> Void:\n    allow Process(run):\n        wait_for_termination()\n",
+        ["`wait_for_termination` requires permission `Process`"]
+    )

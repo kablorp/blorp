@@ -1,0 +1,107 @@
+---
+Internal unchecked TCP connection primitives for `network/http_client` and
+`network/_tls` so `network/http_client.send` and `network/tcp.with_connection`
+remain independent flat `Network` gateways.
+---
+import:
+    _base: Int, UInt8, String, Void, List, Option(Some, None), Result(Err)
+    _native_errors: fault
+    bytes: Bytes, to_list
+    network/ip_address: IpAddress
+    network/tcp:
+        ConnectError,
+        ConnectionError,
+        Received,
+        decode_connect_error,
+        decode_connection_error,
+        decode_received
+    time: Duration, to_nanoseconds
+
+
+---
+An internal connected socket descriptor lent to `connect_unchecked`'s body and
+closed before returning.
+---
+resource union RawConnection:
+    private Underlying(Int)
+
+
+private LOWEST_PORT: Int = 1
+private HIGHEST_PORT: Int = 65535
+
+
+private func native_connect(address: String, port: Int, nanoseconds: Int) -> Result[Int, Int]:
+    builtin("tcp.connect", Network)
+
+
+private func native_close(descriptor: Int) -> Result[Void, Int]:
+    builtin("tcp.close", resource)
+
+
+private func native_receive(descriptor: Int, nanoseconds: Int) -> Result[List[UInt8], Int]:
+    builtin("tcp.receive", resource)
+
+
+private func native_send(descriptor: Int, data: List[UInt8], nanoseconds: Int) -> Result[Void, Int]:
+    builtin("tcp.send", resource)
+
+
+private func open_and_run(
+    address: IpAddress,
+    port: Int,
+    timeout: Duration,
+    body: scoped (RawConnection) -> Result[t, e],
+    on_error: pure (ConnectError) -> e
+) -> Result[t, e]:
+    opened ?= native_connect(address.to_string(), port, timeout.to_nanoseconds())
+        .map_err(decode_connect_error)
+        .map_err(on_error)
+
+    outcome = body(RawConnection.Underlying(opened))
+    closed = native_close(opened)
+    outcome
+
+
+---
+Connects to `port` of `address` without declaring a `Network` permission gateway;
+sealed behind `network/http_client.send`.
+---
+func connect_unchecked(
+    address: IpAddress,
+    port: Int,
+    timeout: Duration,
+    body: scoped (RawConnection) -> Result[t, e],
+    on_error: pure (ConnectError) -> e
+) -> Result[t, e]:
+    if (port < LOWEST_PORT).or(port > HIGHEST_PORT):
+        Err(on_error(ConnectError.InvalidPort))
+    else:
+        open_and_run(address, port, timeout, body, on_error)
+
+
+---
+Waits at most `timeout` for bytes on an internal `RawConnection`.
+---
+func receive_raw(connection: RawConnection, timeout: Duration) -> Result[Received, ConnectionError]:
+    descriptor = match connection:
+        RawConnection.Underlying(fd): fd
+
+    match native_receive(descriptor, timeout.to_nanoseconds()).decode_received():
+        Some(received): received
+        None: fault("tcp.receive replied with no bytes, or with a code that no receive reports")
+
+
+---
+Sends every byte of `data` on an internal `RawConnection` within `timeout`.
+---
+func send_raw(
+    connection: RawConnection,
+    data: Bytes,
+    timeout: Duration
+) -> Result[Void, ConnectionError]:
+    descriptor = match connection:
+        RawConnection.Underlying(fd): fd
+
+    native_send(descriptor, data.to_list(), timeout.to_nanoseconds()).map_err(
+        decode_connection_error
+    )

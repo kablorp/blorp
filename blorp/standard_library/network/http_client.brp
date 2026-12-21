@@ -19,11 +19,9 @@ import:
     bytes: Bytes, from_list
     int64: Int methods
     list: List methods
-    network/_reading:
-        Reading(Read, DeadlinePassed, CutOff),
-        read_body,
-        receive_plainly,
-        receive_until_read
+    network/_dns: lookup_unchecked
+    network/_reading: Reading(Read, DeadlinePassed, CutOff), read_body, receive_until_read
+    network/_tcp as raw_tcp: RawConnection, connect_unchecked
     network/_tls as tls:
         EXPIRED_CODE,
         Judge,
@@ -34,7 +32,7 @@ import:
         WRONG_NAME_CODE,
         decode_tls_error
     network/_tls_handshake: Incoming
-    network/dns: LookupError, lookup
+    network/dns: LookupError
     network/http:
         Field,
         GET,
@@ -54,7 +52,7 @@ import:
         read_response_head,
         write_request
     network/ip_address: IpAddress, to_ip_address
-    network/tcp as tcp: Connection, ConnectError, ConnectionError, Received, with_connection
+    network/tcp: ConnectError, ConnectionError, Received
     non_empty_list: NonEmptyList, to_list
     option: Option methods
     order: max, min
@@ -118,7 +116,7 @@ union HttpError:
     Unreachable
     TimedOut
     Cancelled
-    -- A permission check denied the request, lookup, or connection.
+    -- A permission check denied the request.
     PermissionDenied
     -- The connection ended before the response was whole, or what came over TLS was not
     -- what the server sealed.
@@ -409,6 +407,7 @@ host's next address: once connected, the server may have acted on the request, s
 is never sent twice.
 ---
 func send(request: HttpRequest) -> Result[HttpResponse, HttpError]:
+    _ ?= check_permission(Network, request, HttpError.PermissionDenied)
     deadline = elapsed() + request.timeout
 
     written ?= write_request(request.method, request.url, request.fields, request.body).to_result(
@@ -445,7 +444,7 @@ func send(request: HttpRequest) -> Result[HttpResponse, HttpError]:
             name,
             origin.port,
             deadline,
-            func(connection: Connection) -> Result[HttpResponse, HttpError]: exchange_plainly(
+            func(connection: RawConnection) -> Result[HttpResponse, HttpError]: exchange_plainly(
                 connection,
                 outgoing,
                 request.url,
@@ -470,7 +469,7 @@ private func reach_securely(
         host,
         port,
         deadline,
-        func(connection: Connection) -> Result[HttpResponse, HttpError]: exchange_securely(
+        func(connection: RawConnection) -> Result[HttpResponse, HttpError]: exchange_securely(
             connection,
             judge,
             host,
@@ -522,9 +521,9 @@ private func reach(
     name: String,
     port: Int,
     deadline: Duration,
-    exchange: scoped (Connection) -> Result[HttpResponse, HttpError]
+    exchange: scoped (RawConnection) -> Result[HttpResponse, HttpError]
 ) -> Result[HttpResponse, HttpError]:
-    addresses ?= lookup(name, deadline - elapsed()).map_err(lookup_failure)
+    addresses ?= lookup_unchecked(name, deadline - elapsed()).map_err(lookup_failure)
     var untried = addresses.length()
     var outcome: Option[Result[HttpResponse, HttpError]] = None
 
@@ -573,13 +572,13 @@ private func exchange_at(
     address: IpAddress,
     port: Int,
     connect_timeout: Duration,
-    exchange: scoped (Connection) -> Result[HttpResponse, HttpError]
+    exchange: scoped (RawConnection) -> Result[HttpResponse, HttpError]
 ) -> Result[HttpResponse, Attempt]:
-    with_connection(
+    connect_unchecked(
         address,
         port,
         connect_timeout,
-        func(connection: Connection) -> Result[HttpResponse, Attempt]: exchange(connection).map_err(
+        func(connection: RawConnection) -> Result[HttpResponse, Attempt]: exchange(connection).map_err(
             pure func(error: HttpError) -> Attempt: Failed(error)
         ),
         pure func(error: ConnectError) -> Attempt: NotConnected(connect_failure(error))
@@ -633,7 +632,7 @@ private pure func tls_failure(error: TlsError) -> HttpError:
 
 
 private func exchange_plainly(
-    connection: Connection,
+    connection: RawConnection,
     outgoing: Outgoing,
     url: Url,
     deadline: Duration
@@ -642,24 +641,24 @@ private func exchange_plainly(
     -- peer reset still reads what the server said. The reset is told to the receive, since
     -- reporting it consumed the socket's error, and a close that follows would read as a
     -- clean end of content with no length.
-    match tcp.send(connection, outgoing.written, deadline - elapsed()):
+    match raw_tcp.send_raw(connection, outgoing.written, deadline - elapsed()):
         Ok(_): receive_from(connection, outgoing, url, deadline, False)
         Err(ConnectionError.Reset): receive_from(connection, outgoing, url, deadline, True)
         Err(error): Err(connection_failure(error))
 
 
 private func receive_from(
-    connection: Connection,
+    connection: RawConnection,
     outgoing: Outgoing,
     url: Url,
     deadline: Duration,
     request_reset: Bool
 ) -> Result[HttpResponse, HttpError]:
     receive_response(
-        func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: receive_plainly(
+        func(_: Void, left: Duration) -> Result[(Void, Received), ConnectionError]: raw_tcp.receive_raw(
             connection,
             left
-        ),
+        ).map(pure func(received: Received) -> (Void, Received): (void, received)),
         void,
         outgoing,
         url,
@@ -669,7 +668,7 @@ private func receive_from(
 
 
 private func exchange_securely(
-    connection: Connection,
+    connection: RawConnection,
     judge: Judge,
     host: String,
     outgoing: Outgoing,

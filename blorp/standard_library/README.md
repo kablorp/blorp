@@ -46,7 +46,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
+| `network/_clock` | wall-clock time for HTTP dates and certificate validity | internal, mixed | `Clock` |
+| `network/_dns` | internal unchecked DNS lookup for `http_client`, keeping `http_client.send` and `dns.lookup` independent flat gateways | internal, mixed | `Network` |
 | `network/_reading` | the receive loops that `http_server` and `http_client` share | internal, mixed | `Clock` (it reads a lent connection) |
+| `network/_tcp` | internal unchecked TCP connection primitives (`RawConnection`) for `http_client` and `_tls`, keeping `http_client.send` and `tcp.with_connection` independent flat gateways | internal, mixed | `Network` (`connect_unchecked`), none (`receive_raw`, `send_raw`) |
 | `network/_public_keys` | a certificate's public key, and whether a signature in a certificate or a handshake is its | internal, pure | none |
 | `network/_certificates` | an X.509 certificate read from DER, and whether it may serve or issue | internal, pure | none |
 | `network/_certificate_names` | the names that a certificate is for, name constraints, and whether they match a host | internal, pure | none |
@@ -57,9 +60,9 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/_tls_records` | TLS 1.3's key schedule and records, sealed and opened | internal, pure | none |
 | `network/_tls_handshake` | a client's TLS 1.3 session as a value: the server's bytes go in; bytes to send, a claim to judge, or data come out | internal, pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`), and for a client, requests written (`write_request`, `Method`) and a reply's head read (`read_response_head`, `ResponseFault`); an explicit import, not in the prelude | pure | none |
-| `network/http_client` | an HTTP/1.1 client: `get`, `send` and `send_following`, with redirects, one deadline and `https`; an explicit import, not in the prelude | mixed: the fetches; the requests, responses and errors are pure | `Network`, `Clock` |
-| `network/dns` | names to addresses through the system's resolver (`lookup`, `LookupError`), given up at a timeout or a cancel; an explicit import, not in the prelude | mixed: `lookup`; the error is pure | `Network` |
-| `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (the scopes and `serve_at`), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
+| `network/http_client` | an HTTP/1.1 client: `get`, `send` and `send_following`, with redirects, one deadline and `https`; an explicit import, not in the prelude | mixed: the fetches; the requests, responses and errors are pure | `Network` (`send` is a checkable gateway; `get` and `send_following` inherit it), `Clock` |
+| `network/dns` | names to addresses through the system's resolver (`lookup`, `LookupError`), given up at a timeout or a cancel; an explicit import, not in the prelude | mixed: `lookup`; the error is pure | `Network` (`lookup` is a checkable gateway) |
+| `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (`with_connection`, `with_listener`, `with_listener_on_any_port` are checkable gateways; `serve_at` inherits `with_listener`; `connection_ceiling` is residual), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -71,10 +74,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
 | `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`, `skip`) and the `TestFailure` / `TestStop` they return; in scope as `testing` in every test file | pure | none |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
-| `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
+| `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (gateways: `entry_kind`, `list_directory`, `read_text`, `read_bytes`, `with_reader`; `fold_lines` inherits `with_reader`; `read_chunk` uses lent `Reader`), `FileWrite` (gateways: `write_text`, `write_bytes`, `with_atomic_writer`, `create_directory`, `create_directories`, `remove_file`, `remove_directory`, `remove_directory_tree`, `rename`, `with_temporary_directory`; `write_all` uses lent `Writer`) |
 | `environment/` | the process environment: `current_directory` (`get_current_directory`), `variables` (`get_variable`) | mixed: `get_current_directory`, `get_variable` | `Environment` |
-| `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` | `Process` |
-| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` | `Process` (`run`, `exit_interrupted`), `Terminal` (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `terminal_size`), none (`read_input` uses lent `Terminal`) |
+| `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` | `Process` (gateways: `capture`, `find_program`; `output` inherits `capture`) |
+| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` | `Process` (gateway: `run`; residual: `exit_interrupted`), `Terminal` (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `terminal_size`), none (`read_input` uses lent `Terminal`) |
 | `termination` | waiting until this process is asked to stop, by SIGTERM or SIGINT (`wait_for_termination`) | impure | `Process` |
 
 Three things the table does not say:
@@ -2287,9 +2290,10 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   wait: it takes 1 to 10 ms at `-O2`, and up to a quarter of a second under `blorp run`,
   occupying one carrier thread while it runs (stalling other tasks only at
   `BLORP_THREADS=1` or when all carriers are busy).
-- **Permissions.** A fetch needs `Network` and `Clock`; a permission denial
-  from `send`, `lookup`, or `with_connection` surfaces as
-  `HttpError.PermissionDenied`. A program's tests need
+- **Permissions.** A fetch needs `Network(network/http_client.send)` (or coarse
+  `Network`) and `Clock`: `send` is a checkable `Network` gateway that `get` and
+  `send_following` inherit on every request and redirect, and a permission denial
+  returns `HttpError.PermissionDenied`. A program's tests need
   neither: `mock http.send = answered:` replaces the exchange, and `get` and
   `send_following` go through it. A mock sees the URL's host, not the address it
   resolves to, so it cannot stop a name that points at a private address.

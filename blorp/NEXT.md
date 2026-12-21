@@ -759,24 +759,25 @@ done.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
-  - **Status:** revision 8 (2026-12-21, aligned with `main` `e8fad17d6`).
+  - **Status:** revision 9 (2026-12-21, aligned with `main` `5431a3946`).
     **L1** (`blorp.toml` manifests, SHA-256 verification, `DependencyModule`
     trust tier, `blorp compile/run --program`, `blorp test [--target]` with
     `[tests.*]` `paths = [...]`, constant and Pass-2 dependency ceiling checks,
     synthesized `_test_runner` reporter exemption, and mock-/callable-flow-aware
-    `verify_with_policy`) and **L2** (`6808ddd3e`: 16 B `CapabilitySet` + 24 B
+    `verify_with_policy`), **L2** (`6808ddd3e`: 16 B `CapabilitySet` + 24 B
     `ScopeBound`, narrowing nested `allow`, standalone/idempotent coarse-only
     `disallow`, parenthesized headers, flat `check_permission`/`builtin(...,
     deny = ...)` gateways erased in `check`, manifest `"Domain(mod/path.func)"`
     ceilings, generic/trait `ActiveMock` integration, formatter/LSP/docs, and
     `PermissionDenied` variants on `ConnectError`/`FindProgramError`/
-    `LookupError`/`HttpError`) have landed.
-    **L3** rotates `blorp/bootstrap.env` to `blorp-seed-e8fad17d6300` (all three
-    targets emit identical compiler C `e5d1e589...`).
-  - **Next:** **L4** stdlib gateway annotations (splitting internal
-    `network/_dns` and `network/_tcp` helpers, annotating target-bearing
-    `files/*`, `network/*`, and `process` gateways, and updating
-    `permissions_audit.test.brp`), followed by **L5** runtime predicate guards.
+    `LookupError`/`HttpError`), **L3** (`5431a3946`: seed rotation pinning
+    `blorp-seed-e8fad17d6300`), and **L4** (internal `network/_dns` and
+    `network/_tcp` split, all 23 target-bearing stdlib gateways across `files/*`,
+    `network/*`, `process`, and `terminal.run` with 5 inheriting thin wrappers,
+    and updated `permissions_audit.test.brp`) are complete.
+  - **Next:** **L5** runtime `pure (...) -> Bool` predicate guards (`PushGuard`/
+    `PopGuard`, `specialize.brp` direct-builtin guard exemption,
+    `blorp_guard_frame`, and dead-guard elision).
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

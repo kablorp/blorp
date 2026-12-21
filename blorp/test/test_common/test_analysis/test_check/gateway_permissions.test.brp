@@ -310,7 +310,7 @@ test "narrowing nested allow replaces upstream scope and diagnoses escalation an
     narrow_replaces_active = rejects_inline(
         "import:\n    files/read: read_text\n    path: to_path\nfunc main() -> Void:\n    allow Console, FileRead:\n        allow Console:\n            match \"/tmp/x\".to_path():\n                Ok(p):\n                    ignored = read_text(p)\n                    void\n                Err(_):\n                    void\n",
         [
-            "`read_text` requires permission `FileRead`, which is not allowed here",
+            "`read_text` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
             "main.brp:6:9: note: enclosing `allow Console` starts here"
         ]
     )
@@ -481,15 +481,14 @@ test "standalone idempotent disallow enforces all ScopeBound.DisallowedOnly soun
 
 
 -- Shared synthetic package `netgw` declaring Blorp-bodied `_ ?= check_permission(...)`
--- gateways plus private helpers, wrappers, and a cross-domain gateway.
+-- gateways over residual stdlib operations plus private helpers, wrappers, and a
+-- cross-domain gateway.
 private NETGW_SOURCE: String =
     |import:
     |    console/output: print
-    |    files/read: read_text
-    |    network/ip_address: to_ip_address
-    |    network/tcp: with_connection, with_listener
-    |    path: to_path
-    |    time: elapsed, seconds
+    |    environment/variables: get_variable
+    |    network/tcp: connection_ceiling
+    |    time: elapsed
     |
     |trait HelperTrait:
     |    pure func tag(self: Self) -> Int
@@ -499,39 +498,17 @@ private NETGW_SOURCE: String =
     |    Failed
     |
     |private func priv_connect(host: String) -> Int:
-    |    match to_ip_address(host):
-    |        Some(ip):
-    |            ignored = with_connection(
-    |                ip,
-    |                80,
-    |                seconds(1),
-    |                func(_) -> Result[Int, Int]: Ok(0),
-    |                pure func(_) -> Int: 1
-    |            )
-    |            1
-    |        None:
-    |            0
+    |    ignored = connection_ceiling()
+    |    host.length()
     |
     |private func priv_listen(port: Int) -> Int:
-    |    match to_ip_address("127.0.0.1"):
-    |        Some(ip):
-    |            ignored = with_listener(
-    |                ip,
-    |                port,
-    |                func(_) -> Result[Int, Int]: Ok(0),
-    |                pure func(_) -> Int: 1
-    |            )
-    |            1
-    |        None:
-    |            0
+    |    ignored = connection_ceiling()
+    |    port
     |
-    |private func priv_read(path_text: String) -> Int:
-    |    match path_text.to_path():
-    |        Ok(p):
-    |            ignored = read_text(p)
-    |            1
-    |        Err(_):
-    |            0
+    |private func priv_read(key: String) -> Int:
+    |    match get_variable(key):
+    |        Ok(Some(_)): 1
+    |        _: 0
     |
     |func connect(host: String) -> Result[Int, GwError]:
     |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
@@ -541,9 +518,9 @@ private NETGW_SOURCE: String =
     |    _ ?= check_permission(Network, port, GwError.PermissionDenied)
     |    Ok(priv_listen(port))
     |
-    |func read_cfg(path_text: String) -> Result[Int, GwError]:
-    |    _ ?= check_permission(FileRead, path_text, GwError.PermissionDenied)
-    |    Ok(priv_read(path_text))
+    |func read_cfg(key: String) -> Result[Int, GwError]:
+    |    _ ?= check_permission(Environment, key, GwError.PermissionDenied)
+    |    Ok(priv_read(key))
     |
     |func connect_timed(host: String) -> Result[Int, GwError]:
     |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
@@ -567,9 +544,9 @@ private NETGW_SOURCE: String =
     |    _ ?= connect(host)
     |    connect(host)
     |
-    |func connect_and_read(host: String, path_text: String) -> Result[Int, GwError]:
+    |func connect_and_read(host: String, key: String) -> Result[Int, GwError]:
     |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
-    |    ignored = read_cfg(path_text)
+    |    ignored = read_cfg(key)
     |    Ok(priv_connect(host))
     |
     |func plain_print(msg: String) -> Void:
@@ -586,6 +563,8 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         |    _base: Int, Result, String
         |func gw_read_text(path: String) -> Result[String, Int]:
         |    builtin("fs.read_text", FileRead, deny = 99)
+        |func raw_read_text(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead)
         |
 
     lib_builtin_override: List[SourceFile] = [
@@ -599,13 +578,23 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         True
     )
 
-    builtin_gw_blocks_residual = rejects_with_overrides(
-        "import:\n    files/read: read_text\n    path: to_path\n    sub/test_gw as sub_gw\nfunc main() -> Void:\n    allow FileRead(sub_gw.gw_read_text):\n        match \"/tmp/a\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                void\n            Err(_):\n                void\n",
-        lib_builtin_override,
-        [
-            "`read_text` requires permission `FileRead`, which is not allowed here",
-            "note: enclosing `allow FileRead(sub/test_gw.gw_read_text)` starts here"
-        ]
+    builtin_gw_blocks_residual = and(
+        rejects_with_overrides(
+            "import:\n    sub/test_gw as sub_gw\nfunc main() -> Void:\n    allow FileRead(sub_gw.gw_read_text):\n        ignored = sub_gw.raw_read_text(\"/tmp/a\")\n        void\n",
+            lib_builtin_override,
+            [
+                "`raw_read_text` requires permission `FileRead`, which is not allowed here",
+                "note: enclosing `allow FileRead(sub/test_gw.gw_read_text)` starts here"
+            ]
+        ),
+        rejects_with_overrides(
+            "import:\n    files/read: read_text\n    path: to_path\n    sub/test_gw as sub_gw\nfunc main() -> Void:\n    allow FileRead(sub_gw.gw_read_text):\n        match \"/tmp/a\".to_path():\n            Ok(p):\n                ignored = read_text(p)\n                void\n            Err(_):\n                void\n",
+            lib_builtin_override,
+            [
+                "`read_text` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
+                "note: enclosing `allow FileRead(sub/test_gw.gw_read_text)` starts here"
+            ]
+        )
     )
 
     assert with_temp_dir(func(dir: Path) -> Bool:
@@ -615,7 +604,7 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         -- including duplicate alias + unqualified spelling of the same gateway.
         connect_ok_and_erases = accepts_pkg(
             dir,
-            "import:\n    netgw as gw: connect, connect_self_rec, read_cfg\nfunc main() -> Void:\n    allow Network(gw.connect, connect, gw.connect_self_rec), FileRead(gw.read_cfg):\n        a = connect(\"example.com\")\n        b = connect_self_rec(\"example.com\", 1)\n        c = read_cfg(\"/tmp/a\")\n        void\n",
+            "import:\n    netgw as gw: connect, connect_self_rec, read_cfg\nfunc main() -> Void:\n    allow Network(gw.connect, connect, gw.connect_self_rec), Environment(gw.read_cfg):\n        a = connect(\"example.com\")\n        b = connect_self_rec(\"example.com\", 1)\n        c = read_cfg(\"HOME\")\n        void\n",
             True
         )
 
@@ -632,9 +621,9 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         -- `allow Network(gw.connect):` rejects un-gatewayed residual `Network` operation.
         rejects_residual = rejects_pkg(
             dir,
-            "import:\n    netgw as gw\n    network/ip_address: to_ip_address\n    network/tcp: with_connection\n    time: seconds\nfunc main() -> Void:\n    allow Network(gw.connect):\n        match to_ip_address(\"127.0.0.1\"):\n            Some(ip):\n                ignored = with_connection(ip, 80, seconds(1), func(_) -> Result[Int, Int]: Ok(0), pure func(_) -> Int: 1)\n                void\n            None:\n                void\n",
+            "import:\n    netgw as gw\n    network/tcp: connection_ceiling\nfunc main() -> Void:\n    allow Network(gw.connect):\n        ignored = connection_ceiling()\n        void\n",
             [
-                "`with_connection` requires permission `Network`, which is not allowed here",
+                "`connection_ceiling` requires permission `Network`, which is not allowed here",
                 "note: enclosing `allow Network(netgw.connect)` starts here"
             ]
         )
@@ -644,7 +633,7 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         -- escalating `allow Network(gw.connect):` -> `allow Network:` fails.
         whole_and_narrow_ok = accepts_pkg(
             dir,
-            "import:\n    netgw as gw\n    network/ip_address: to_ip_address\n    network/tcp: with_connection\n    time: seconds\nfunc main() -> Void:\n    allow Network:\n        a = gw.listen(8080)\n        match to_ip_address(\"127.0.0.1\"):\n            Some(ip):\n                b = with_connection(ip, 80, seconds(1), func(_) -> Result[Int, Int]: Ok(0), pure func(_) -> Int: 1)\n                void\n            None:\n                void\n        allow Network(gw.connect):\n            c = gw.connect(\"127.0.0.1\")\n            void\n",
+            "import:\n    netgw as gw\n    network/tcp: connection_ceiling\nfunc main() -> Void:\n    allow Network:\n        a = gw.listen(8080)\n        b = connection_ceiling()\n        allow Network(gw.connect):\n            c = gw.connect(\"127.0.0.1\")\n            void\n",
             False
         )
 
@@ -666,7 +655,7 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
             ]
         )
 
-        -- Cross-domain effects preserved (`Clock` on `connect_timed`; `FileRead(netgw.read_cfg)` on `connect_and_read`).
+        -- Cross-domain effects preserved (`Clock` on `connect_timed`; `Environment(netgw.read_cfg)` on `connect_and_read`).
         cross_domain_missing = rejects_pkg(
             dir,
             "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_timed):\n        ignored = gw.connect_timed(\"example.com\")\n        void\n",
@@ -678,7 +667,7 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
 
         cross_domain_ok = accepts_pkg(
             dir,
-            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_timed, gw.connect_and_read), Clock, FileRead(gw.read_cfg):\n        a = gw.connect_timed(\"example.com\")\n        b = gw.connect_and_read(\"example.com\", \"/tmp/a\")\n        void\n",
+            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_timed, gw.connect_and_read), Clock, Environment(gw.read_cfg):\n        a = gw.connect_timed(\"example.com\")\n        b = gw.connect_and_read(\"example.com\", \"HOME\")\n        void\n",
             False
         )
 
@@ -1128,7 +1117,7 @@ test "manifest gateway restrict_to enforces target and dependency ceilings for l
         w_sub_pkg = write_fixture(
             dir,
             "packages/netgw/src/sub.brp",
-            "import:\n    files/read: read_text\n    path: to_path\nfunc read_cfg(raw: String) -> Result[String, Int]:\n    _ ?= check_permission(FileRead, raw, 9)\n    match raw.to_path():\n        Ok(p): read_text(p).map_err(pure func(_) -> Int: 1)\n        Err(_): Err(2)\n"
+            "import:\n    environment/variables: get_variable\nfunc read_cfg(raw: String) -> Result[String, Int]:\n    _ ?= check_permission(Environment, raw, 9)\n    match get_variable(raw):\n        Ok(Some(v)): Ok(v)\n        _: Err(2)\n"
         )
 
         w_dep_ok = write_fixture(
@@ -1146,7 +1135,7 @@ test "manifest gateway restrict_to enforces target and dependency ceilings for l
         w_ok = write_fixture(
             dir,
             "src/ok.brp",
-            "import:\n    good_client: ping\n    netgw as gw\n    netgw/sub as gw_sub\nfunc main() -> Void:\n    allow Network(gw.connect), FileRead(gw_sub.read_cfg):\n        ignored = ping()\n        ignored2 = gw_sub.read_cfg(\"/tmp/a\")\n        void\n"
+            "import:\n    good_client: ping\n    netgw as gw\n    netgw/sub as gw_sub\nfunc main() -> Void:\n    allow Network(gw.connect), Environment(gw_sub.read_cfg):\n        ignored = ping()\n        ignored2 = gw_sub.read_cfg(\"HOME\")\n        void\n"
         )
 
         w_bad_dep = write_fixture(
@@ -1191,7 +1180,7 @@ test "manifest gateway restrict_to enforces target and dependency ceilings for l
             |
             |[programs.ok_app]
             |entry = "src/ok.brp"
-            |restrict_to = ["Network(netgw.connect)", "FileRead(netgw/sub.read_cfg)"]
+            |restrict_to = ["Network(netgw.connect)", "Environment(netgw/sub.read_cfg)"]
             |dependencies = ["good_client"]
             |
             |[programs.bad_dep_app]
