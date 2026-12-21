@@ -1,24 +1,25 @@
 -- Runs the tests of the program that `blorp test` or `blorp compile --test-suite`
 -- builds. Only the entry that the compiler writes for that program calls this module.
 import:
-    _base: Bool(False, True), Int, List, Option(None, Some), Result(Err, Ok), String, Void
+    _base: Bool(False, True), Int, List, Option(None, Some), Result(Err, Ok), String, UInt8, Void
     console/output: flush, print
     int64: Int methods
     list: List methods
     option: Option methods
     result: Result methods
     string: String methods, parse_int
-    testing: TestFailure
+    testing: TestFailure, TestStop
 
 
 -- What a run says, in this order: how many tests it runs, then each test's start and
--- how it ended, then how many passed and failed.
+-- how it ended, then how many passed, skipped and failed.
 union TestEvent:
     Planned(Int)
     Started(String)
     Passed(String)
+    Skipped(String, String)
     Failed(String, TestFailure)
-    Finished(Int, Int)
+    Finished(Int, Int, Int)
 
 
 -- A test program's exit statuses. `test_command.brp` in the compiler reads them.
@@ -28,10 +29,14 @@ private FAILED_STATUS: Int = 1
 
 private UNREPORTED_STATUS: Int = 98
 
+private LINE_FEED: UInt8 = 10
+
+private CARRIAGE_RETURN: UInt8 = 13
+
 
 -- What `blorp test` asks for, which `test_command.brp` writes as this program's
 -- arguments: the file to report to, the seconds that a test may take (0 is no limit),
--- whether to show the tests that pass, and the numbers of the tests to run.
+-- whether to show the tests that pass or are skipped, and the numbers of the tests to run.
 private record RunRequest {
     report: String,
     limit_seconds: Int,
@@ -67,7 +72,7 @@ event could not be recorded.
 ---
 func run_tests(
     arguments: List[String],
-    roots: List[List[(String, String, () -> Result[Void, TestFailure])]],
+    roots: List[List[(String, String, () -> Result[Void, TestStop])]],
     report: (TestEvent) -> Bool
 ) -> Int:
     numbers = match arguments.read_request():
@@ -78,11 +83,11 @@ func run_tests(
         .fold(
             [],
             pure func(
-                all: List[(String, String, () -> Result[Void, TestFailure])],
-                root: List[(String, String, () -> Result[Void, TestFailure])]
+                all: List[(String, String, () -> Result[Void, TestStop])],
+                root: List[(String, String, () -> Result[Void, TestStop])]
             ): all.concat(root)
         )
-        .filter(pure func(test: (String, String, () -> Result[Void, TestFailure])) -> Bool:
+        .filter(pure func(test: (String, String, () -> Result[Void, TestStop])) -> Bool:
             (number, _, _) = test
 
             numbers
@@ -92,6 +97,7 @@ func run_tests(
 
     var recorded: Bool = report(Planned(tests.length()))
     var passed: Int = 0
+    var skipped: Int = 0
     var failed: Int = 0
 
     for (_, name, body) in tests:
@@ -105,12 +111,15 @@ func run_tests(
             Ok(_):
                 passed = passed + 1
                 recorded = report(Passed(name))
-            Err(failure):
+            Err(TestStop.Skipped(reason)):
+                skipped = skipped + 1
+                recorded = report(Skipped(name, reason))
+            Err(TestStop.Failed(failure)):
                 failed = failed + 1
                 recorded = report(Failed(name, failure))
 
     if recorded:
-        recorded = report(Finished(passed, failed))
+        recorded = report(Finished(passed, skipped, failed))
 
     if recorded.not():
         UNREPORTED_STATUS
@@ -118,6 +127,35 @@ func run_tests(
         FAILED_STATUS
     else:
         PASSED_STATUS
+
+
+private pure func skip_lines(name: String, reason: String) -> List[String]:
+    if reason.is_blank():
+        ["[SKIP] ${name}"]
+    else:
+        var end = reason.byte_length()
+
+        while (end > 0).and(reason.byte_at(end - 1) == Some(LINE_FEED)):
+            end = end - 1
+
+            if (end > 0).and(reason.byte_at(end - 1) == Some(CARRIAGE_RETURN)):
+                end = end - 1
+
+        lines = reason
+            .byte_slice(0, end)
+            .get_or("")
+            .lines()
+
+        match lines:
+            [line]:
+                ["[SKIP] ${name} (${line})"]
+            _:
+                var shown = ["[SKIP] ${name}"]
+
+                for line in lines:
+                    shown = shown.append("  ${line}")
+
+                shown
 
 
 private pure func failure_lines(failure: TestFailure) -> List[String]:
@@ -175,6 +213,18 @@ func report_event(arguments: List[String], event: TestEvent) -> Bool:
                 print("[PASS] ${name}")
 
             recorded
+        Skipped(name, reason):
+            recorded = request.record_line("skip", 0)
+
+            verbose = match request:
+                Some(asked): asked.verbose
+                None: True
+
+            if verbose:
+                for line in name.skip_lines(reason):
+                    print(line)
+
+            recorded
         Failed(name, failure):
             recorded = request.record_line("fail", 0)
             print("[FAIL] ${name}")
@@ -183,9 +233,12 @@ func report_event(arguments: List[String], event: TestEvent) -> Bool:
                 print("  ${line}")
 
             recorded
-        Finished(passed, failed):
+        Finished(passed, skipped, failed):
             -- `blorp test` counts from the report, for every directory.
             if request.is_none():
-                print("${passed} passed, ${failed} failed")
+                if skipped > 0:
+                    print("${passed} passed, ${skipped} skipped, ${failed} failed")
+                else:
+                    print("${passed} passed, ${failed} failed")
 
             True

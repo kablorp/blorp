@@ -1,7 +1,7 @@
 ---
 Checks for tests. A `.test.brp` file uses them as `testing.expect_equal(...)`
-without importing this module. Each returns a `Result`, so `assert` ends a test
-with its failure.
+or `testing.skip("...")` without importing this module. Each returns a `Result`,
+so `assert` ends a test with its failure or skip reason.
 ---
 import:
     _base:
@@ -29,6 +29,22 @@ record TestFailure {
     detail: Option[String],
     location: Option[String]
 }
+
+
+---
+Why a test ended without passing: either a failure or a skip reason.
+---
+union TestStop:
+    Failed(TestFailure)
+    Skipped(String)
+
+
+---
+A skip with `reason`, counted separately from passed and failed tests. Use with
+`assert`, as in `assert testing.skip("Linux only")`, to end the current test.
+---
+pure func skip(reason: String) -> Result[Void, TestStop]:
+    Err(Skipped(reason))
 
 
 ---
@@ -101,19 +117,41 @@ private pure func shown(value: t) -> String:
 -- The compiler calls the functions below for `assert`, and for `?=` in a test, and
 -- finds them by name. `locals` are what `named_value` wrote of those that the
 -- condition or value names.
-private pure func passed(result: Result[Void, TestFailure]) -> Bool:
+private pure func passed(result: Result[Void, e]) -> Bool:
     match result:
         Ok(_): True
         Err(_): False
 
 
--- A nested `assert` records its failure and breaks, as every loop around it
--- does after it, and the test ends with the result.
-private pure func none_recorded(failure: Option[TestFailure]) -> Bool:
+private pure func failed_stop(failure: TestFailure) -> TestStop:
+    Failed(failure)
+
+
+private pure func is_failed_result(result: Result[Void, TestStop]) -> Bool:
+    match result:
+        Err(Failed(_)): True
+        _: False
+
+
+private pure func stop_is_failed(stop: TestStop) -> Bool:
+    match stop:
+        Failed(_): True
+        Skipped(_): False
+
+
+private pure func result_error(result: Result[Void, e]) -> Option[e]:
+    match result:
+        Err(error): Some(error)
+        Ok(_): None
+
+
+-- A nested `assert` records its failure or skip and breaks, as every loop around
+-- it does after it, and the test ends with the result.
+private pure func none_recorded(failure: Option[e]) -> Bool:
     failure.is_none()
 
 
-private pure func recorded_result(failure: Option[TestFailure]) -> Result[Void, TestFailure]:
+private pure func recorded_result(failure: Option[e]) -> Result[Void, e]:
     match failure:
         Some(recorded): Err(recorded)
         None: Ok(void)
@@ -172,6 +210,20 @@ private pure func condition_failure(
     }
 
 
+private pure func detailed_failure(
+    failure: TestFailure,
+    condition: String,
+    location: String,
+    locals: List[String],
+    message: Option[String]
+) -> TestFailure:
+    placed = failure.placed_failure(condition, location, locals)
+
+    match message:
+        Some(text): { placed | message = "${text}: ${failure.message}" }
+        None: placed
+
+
 private pure func located_failure(
     result: Result[Void, TestFailure],
     condition: String,
@@ -180,15 +232,34 @@ private pure func located_failure(
     message: Option[String]
 ) -> TestFailure:
     match result:
-        Err(failure):
-            placed = failure.placed_failure(condition, location, locals)
-
-            match message:
-                Some(text): { placed | message = "${text}: ${failure.message}" }
-                None: placed
+        Err(failure): failure.detailed_failure(condition, location, locals, message)
         -- Not reached: the assert asked `passed` first.
-        Ok(_):
-            condition_failure(condition, location, locals, message)
+        Ok(_): condition_failure(condition, location, locals, message)
+
+
+private pure func located_stop(
+    result: Result[Void, TestStop],
+    condition: String,
+    location: String,
+    locals: List[String],
+    message: Option[String]
+) -> Result[Void, TestStop]:
+    match result:
+        Err(Failed(failure)):
+            Err(Failed(failure.detailed_failure(condition, location, locals, message)))
+        _:
+            result
+
+
+private pure func placed_stop(
+    stop: TestStop,
+    source: String,
+    location: String,
+    locals: List[String]
+) -> TestStop:
+    match stop:
+        Failed(failure): Failed(failure.placed_failure(source, location, locals))
+        Skipped(_): stop
 
 
 -- A check's own failure, as the `assert` or `?=` that it passes through shows it.

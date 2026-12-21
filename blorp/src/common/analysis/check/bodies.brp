@@ -172,6 +172,7 @@ import:
         CheckedTest,
         DesignatedTesting,
         ResolutionContext,
+        TestErrorKind(FailureError, StopError),
         accept_method_call,
         accepted_function,
         in_test_code,
@@ -301,6 +302,8 @@ import:
             AssertedResult,
             AssertedOption,
             AssertNeedsBool,
+            SkipAssertMessage,
+            SkipInFailureTestFunc,
             PropagationNeedsResultOrOption,
             PropagationNeedsNamedType,
             PropagationNeedsResultValue,
@@ -5391,14 +5394,45 @@ private pure func named_local(
     )
 
 
--- What an assert checks: a Bool, after the statements that bind what a failure
--- shows, the function of testing.brp that makes a failure of that, and the
--- locals to show with it.
+private pure func test_error_type(test: CheckedTest) -> TypeRef:
+    match test.error_kind:
+        FailureError: test.calls.failure
+        StopError: test.calls.stop
+
+
+private pure func wrap_test_failure(
+    test: CheckedTest,
+    failure: CheckedExpr,
+    span: Span
+) -> CheckedExpr:
+    match test.error_kind:
+        FailureError:
+            failure
+        StopError:
+            checked_call(UserFunction(test.calls.failed_stop, []), [failure], test.calls.stop, span)
+
+
+private pure func is_skip_call(value: CheckedExpr, skip_function: FunctionId) -> Bool:
+    match value.form:
+        InvokeFunction(call):
+            match call.target:
+                UserFunction(id, _): id == skip_function
+                _: False
+        _:
+            False
+
+
+-- What an assert checks: either a boolean condition (with the function of
+-- testing.brp that makes its failure), or a bound `Result[Void, TestStop]`
+-- matched directly so `Skipped` skips evaluating `locals` and `, message`.
+private union AssertedKind:
+    CheckedBoolean(CheckedExpr, List[CheckedExpr], CallTarget)
+    CheckedStop(CheckedExpr)
+
+
 private record AssertedValue {
     block: ResolvedStatements,
-    holds: CheckedExpr,
-    shown: List[CheckedExpr],
-    failure: CallTarget,
+    kind: AssertedKind,
     locals: List[CheckedExpr]
 }
 
@@ -5448,11 +5482,13 @@ private pure func asserted_value(
 
             Ok({
                 block = second.block,
-                holds = { value |
-                    form = InvokeFunction({ call | operands = bound.map(ValueOperand) })
-                },
-                shown = bound,
-                failure = UserFunction(test.calls.comparison_failure, [left.value_type]),
+                kind = CheckedBoolean(
+                    { value |
+                        form = InvokeFunction({ call | operands = bound.map(ValueOperand) })
+                    },
+                    bound,
+                    UserFunction(test.calls.comparison_failure, [left.value_type])
+                ),
                 locals = locals
             })
         None:
@@ -5461,24 +5497,49 @@ private pure func asserted_value(
             if value.value_type == boolean_type:
                 Ok({
                     block = bound.block,
-                    holds = bound.value,
-                    shown = [],
-                    failure = UserFunction(test.calls.condition_failure, []),
+                    kind = CheckedBoolean(
+                        bound.value,
+                        [],
+                        UserFunction(test.calls.condition_failure, [])
+                    ),
                     locals = locals
                 })
             else if value.value_type == result.ok.union_type([VoidType, test.calls.failure]):
                 Ok({
                     block = bound.block,
-                    holds = checked_call(
-                        UserFunction(test.calls.passed, []),
+                    kind = CheckedBoolean(
+                        checked_call(
+                            UserFunction(test.calls.passed, [test.calls.failure]),
+                            [bound.value],
+                            boolean_type,
+                            span
+                        ),
                         [bound.value],
-                        boolean_type,
-                        span
+                        UserFunction(test.calls.located_failure, [])
                     ),
-                    shown = [bound.value],
-                    failure = UserFunction(test.calls.located_failure, []),
                     locals = locals
                 })
+            else if value.value_type == result.ok.union_type([VoidType, test.calls.stop]):
+                match test.error_kind:
+                    FailureError:
+                        Err(statement_error(span, SkipInFailureTestFunc(test.success_type)))
+                    StopError:
+                        match written.message:
+                            Some(message_expr):
+                                if value.is_skip_call(test.calls.skip_function):
+                                    Err(statement_error(message_expr.span, SkipAssertMessage))
+                                else:
+                                    Ok({
+                                        block = bound.block,
+                                        kind = CheckedStop(bound.value),
+                                        locals = locals
+                                    })
+                            None:
+                                Ok({
+                                    block = bound.block,
+                                    kind = CheckedStop(bound.value),
+                                    locals = locals
+                                })
             else:
                 shown = test.written_source(span)
 
@@ -5518,13 +5579,16 @@ private pure func told_message(
                 )
 
 
--- The `TestFailure` of an assert that does not hold: made of what it shows, the
--- condition as written, its place, the locals that the condition names and the
--- written message. The block holds only what evaluates these, which must not run
--- when the assert holds. The message comes last, so that it changes no local
--- before it is shown.
-private pure func assert_failure(
+-- The `TestFailure` or `Result[Void, TestStop]` of an assert that does not
+-- hold: made of what it shows, the condition as written, its place, the locals
+-- that the condition names and the written message. The block holds only what
+-- evaluates these, which must not run when the assert holds or skips. The
+-- message comes last, so that it changes no local before it is shown.
+private pure func assert_failure_call(
     written: ParsedAssert,
+    shown: List[CheckedExpr],
+    failure: CallTarget,
+    return_type: TypeRef,
     asserted: AssertedValue,
     test: CheckedTest,
     context: ResolutionContext
@@ -5540,14 +5604,13 @@ private pure func assert_failure(
     }
 
     locals = failing.bind_value(expression(ConstructList(asserted.locals), ListType(StringType)))
-
     told ?= locals.block.told_message(written, context)
 
     Ok(
         { told |
             value = checked_call(
-                asserted.failure,
-                asserted.shown.concat([
+                failure,
+                shown.concat([
                     expression(
                         LiteralString(test.written_source(written.condition.span)),
                         StringType
@@ -5559,14 +5622,146 @@ private pure func assert_failure(
                     locals.value,
                     told.value
                 ]),
-                test.calls.failure,
+                return_type,
                 written.span
             )
         }
     )
 
 
--- Ends the test with the failure in `checked`, a `Result[Void, TestFailure]`
+private record AssertedOutcome {
+    checked: CheckedExpr,
+    block: ResolvedStatements
+}
+
+
+private pure func assert_boolean_outcome(
+    written: ParsedAssert,
+    asserted: AssertedValue,
+    holds: CheckedExpr,
+    shown: List[CheckedExpr],
+    failure: CallTarget,
+    result_type: TypeRef,
+    test: CheckedTest,
+    context: ResolutionContext
+) -> Result[AssertedOutcome, CheckError]:
+    span = written.span
+    result = context.designated.result
+
+    failed ?= written.assert_failure_call(
+        shown,
+        failure,
+        test.calls.failure,
+        asserted,
+        test,
+        context
+    )
+
+    outcome = pure func(variant: VariantId, value: CheckedExpr) -> CheckedExpr:
+        { form = ConstructVariant(variant, [value]), value_type = result_type, span = span }
+
+    nothing = failed.block.void_block_value(span)
+    carried = asserted.block.carried_bindings(failed.block.reassigned)
+    ended = failed.block.bindings.end_match(carried)
+
+    checked ?= holds.boolean_match(
+        { block = { failed.block | statements = [] }, value = outcome(result.ok, nothing.value) },
+        { failed | value = outcome(result.err, test.wrap_test_failure(failed.value, span)) },
+        ended.carried,
+        result_type,
+        span,
+        context
+    )
+
+    Ok({
+        checked = checked,
+        block = { failed.block |
+            bindings = ended.bindings,
+            statements = asserted.block.statements,
+            reassigned = asserted.block.reassigned.concat(carried),
+            uses = asserted.block.uses.concat(failed.block.uses),
+            scopes = merge_scopes(asserted.block.scopes, failed.block.scopes)
+        }
+    })
+
+
+-- Evaluates `locals` and `, message` only on `Err(Failed(_))`; `Ok(void)` and
+-- `Err(Skipped(_))` pass through untouched.
+private pure func assert_stop_outcome(
+    written: ParsedAssert,
+    asserted: AssertedValue,
+    bound_result: CheckedExpr,
+    result_type: TypeRef,
+    test: CheckedTest,
+    context: ResolutionContext
+) -> Result[AssertedOutcome, CheckError]:
+    span = written.span
+    boolean_type = context.designated.boolean.true_variant.union_type([])
+
+    failed ?= written.assert_failure_call(
+        [bound_result],
+        UserFunction(test.calls.located_stop, []),
+        result_type,
+        asserted,
+        test,
+        context
+    )
+
+    is_failed = checked_call(
+        UserFunction(test.calls.is_failed_result, []),
+        [bound_result],
+        boolean_type,
+        span
+    )
+
+    carried = asserted.block.carried_bindings(failed.block.reassigned)
+    ended = failed.block.bindings.end_match(carried)
+
+    checked ?= is_failed.boolean_match(
+        failed,
+        { block = { failed.block | statements = [] }, value = bound_result },
+        ended.carried,
+        result_type,
+        span,
+        context
+    )
+
+    Ok({
+        checked = checked,
+        block = { failed.block |
+            bindings = ended.bindings,
+            statements = asserted.block.statements,
+            reassigned = asserted.block.reassigned.concat(carried),
+            uses = asserted.block.uses.concat(failed.block.uses),
+            scopes = merge_scopes(asserted.block.scopes, failed.block.scopes)
+        }
+    })
+
+
+private pure func assert_outcome(
+    written: ParsedAssert,
+    asserted: AssertedValue,
+    test: CheckedTest,
+    context: ResolutionContext
+) -> Result[AssertedOutcome, CheckError]:
+    result_type = context.designated.result.ok.union_type([VoidType, test.test_error_type()])
+
+    match asserted.kind:
+        CheckedBoolean(holds, shown, failure):
+            written.assert_boolean_outcome(
+                asserted,
+                holds,
+                shown,
+                failure,
+                result_type,
+                test,
+                context
+            )
+        CheckedStop(bound_result):
+            written.assert_stop_outcome(asserted, bound_result, result_type, test, context)
+
+
+-- Ends the test with the failure or skip in `checked`, a `Result[Void, error]`
 -- evaluated after `block`, or goes on after it, as `_ ?= checked` does.
 private pure func end_on_failure(
     stream: ScopedStreamContext,
@@ -5601,7 +5796,7 @@ private pure func end_on_failure(
     )
 
 
--- What the assert at `span` needs, where its function can return a failure.
+-- What the assert at `span` needs, where its function can return a failure or stop.
 private pure func asserting_test(
     context: ResolutionContext,
     span: Span
@@ -5627,43 +5822,10 @@ private pure func resolve_assert(
     frames: List[ScopeContinuation],
     start: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    context = stream.context
-    span = written.span
-    result = context.designated.result
-    test ?= context.asserting_test(span)
-    result_type = result.ok.union_type([VoidType, test.calls.failure])
-    asserted ?= written.asserted_value(start, test, context)
-    failed ?= written.assert_failure(asserted, test, context)
-
-    outcome = pure func(variant: VariantId, value: CheckedExpr) -> CheckedExpr:
-        { form = ConstructVariant(variant, [value]), value_type = result_type, span = span }
-
-    nothing = failed.block.void_block_value(span)
-    carried = asserted.block.carried_bindings(failed.block.reassigned)
-    ended = failed.block.bindings.end_match(carried)
-
-    checked ?= asserted.holds.boolean_match(
-        { block = { failed.block | statements = [] }, value = outcome(result.ok, nothing.value) },
-        { failed | value = outcome(result.err, failed.value) },
-        ended.carried,
-        result_type,
-        span,
-        context
-    )
-
-    stream.end_on_failure(
-        checked,
-        test.calls.failure,
-        { failed.block |
-            bindings = ended.bindings,
-            statements = asserted.block.statements,
-            reassigned = asserted.block.reassigned.concat(carried),
-            uses = asserted.block.uses.concat(failed.block.uses),
-            scopes = merge_scopes(asserted.block.scopes, failed.block.scopes)
-        },
-        next,
-        frames
-    )
+    test ?= stream.context.asserting_test(written.span)
+    asserted ?= written.asserted_value(start, test, stream.context)
+    outcome ?= written.assert_outcome(asserted, test, stream.context)
+    stream.end_on_failure(outcome.checked, test.test_error_type(), outcome.block, next, frames)
 
 
 -- Goes on after `block` where `holds` is True, and otherwise runs the statements
@@ -5701,31 +5863,43 @@ private pure func leave_unless(
 
 
 -- An assert inside another statement cannot return from the test. It records its
--- failure and breaks, out of the source loop around it or else out of the one
--- pass that `resolve_asserting_statement` makes.
+-- failure or skip and breaks, out of the source loop around it or else out of
+-- the one pass that `resolve_asserting_statement` makes.
 private pure func resolve_nested_assert(
     written: ParsedAssert,
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     span = written.span
-    some = context.designated.option.some
+    boolean_type = context.designated.boolean.true_variant.union_type([])
     test ?= context.asserting_test(span)
     recorded ?= test.recorded.to_result(statement_error(span, AssertCannotEndTest))
     asserted ?= written.asserted_value(block, test, context)
-    failed ?= written.assert_failure(asserted, test, context)
+    outcome ?= written.assert_outcome(asserted, test, context)
+    error_type = test.test_error_type()
+    bound = outcome.block.bind_value(outcome.checked)
 
-    failure: CheckedExpr = {
-        form = ConstructVariant(some, [failed.value]),
-        value_type = some.union_type([test.calls.failure]),
-        span = span
-    }
+    holds = checked_call(
+        UserFunction(test.calls.passed, [error_type]),
+        [bound.value],
+        boolean_type,
+        span
+    )
 
-    asserted.block.leave_unless(
-        asserted.holds,
-        { failed.block |
-            statements = failed.block.statements.append(ReassignBinding(recorded, failure)),
-            reassigned = failed.block.reassigned.append(recorded)
+    recorded_error = checked_call(
+        UserFunction(test.calls.result_error, [error_type]),
+        [bound.value],
+        context.designated.option.some.union_type([error_type]),
+        span
+    )
+
+    bound.block.leave_unless(
+        holds,
+        { bound.block |
+            statements = [ReassignBinding(recorded, recorded_error)],
+            reassigned = [recorded],
+            uses = [],
+            scopes = NO_SCOPES
         },
         span,
         context
@@ -5740,7 +5914,7 @@ private pure func recorded_failure(
 ) -> CheckedExpr:
     {
         form = ReadBinding(recorded),
-        value_type = context.designated.option.some.union_type([test.calls.failure]),
+        value_type = context.designated.option.some.union_type([test.test_error_type()]),
         span = span
     }
 
@@ -5762,7 +5936,7 @@ private pure func leave_failed_loop(
 
                         read.leave_unless(
                             checked_call(
-                                UserFunction(test.calls.none_recorded, []),
+                                UserFunction(test.calls.none_recorded, [test.test_error_type()]),
                                 [test.recorded_failure(recorded, span, context)],
                                 context.designated.boolean.true_variant.union_type([]),
                                 span
@@ -5800,7 +5974,7 @@ private pure func ended_test(
 
 
 -- Runs `statement` inside a loop of one pass, so that an assert anywhere in it
--- can leave it by `break`, and then ends the test if one recorded a failure.
+-- can leave it by `break`, and then ends the test if one recorded a failure or skip.
 private pure func resolve_asserting_statement(
     stream: ScopedStreamContext,
     statement: ParsedStatement,
@@ -5812,7 +5986,7 @@ private pure func resolve_asserting_statement(
     context = stream.context
     boolean = context.designated.boolean
     option = context.designated.option
-    failure = test.calls.failure
+    error_type = test.test_error_type()
 
     span: Span = {
         source = context.module.module_source(),
@@ -5872,12 +6046,12 @@ private pure func resolve_asserting_statement(
 
     stream.end_on_failure(
         checked_call(
-            UserFunction(test.calls.recorded_result, []),
+            UserFunction(test.calls.recorded_result, [error_type]),
             [read],
-            context.designated.result.ok.union_type([VoidType, failure]),
+            context.designated.result.ok.union_type([VoidType, error_type]),
             span
         ),
-        failure,
+        error_type,
         { passed |
             bindings = ended.bindings.note_read(recorded),
             scope = start.scope,
@@ -7263,17 +7437,30 @@ private pure func accepted_union(
                     Ok(taken)
                 (OptionPropagation, TakenResult(_)):
                     Err(statement_error(span, PropagationResultInOption(source_type)))
-                (TestPropagation(_, CheckedAgainst(annotated, site)), _):
-                    expected = match taken:
-                        TakenResult(payloads): annotated.result_of(payloads.error, designated)
-                        TakenOption(_): annotated.option_of(designated)
+                (TestPropagation(test, expectation), _):
+                    stop_rejected = match taken:
+                        TakenResult(payloads):
+                            (payloads.error == test.calls.stop).and(test.error_kind == FailureError)
+                        TakenOption(_):
+                            False
 
-                    if expected == source_type:
-                        Ok(taken)
+                    if stop_rejected:
+                        Err(statement_error(span, SkipInFailureTestFunc(test.success_type)))
                     else:
-                        Err(source.source_mismatch(span, expected, site))
-                (TestPropagation(_, _), _):
-                    Ok(taken)
+                        match expectation:
+                            CheckedAgainst(annotated, site):
+                                expected = match taken:
+                                    TakenResult(payloads):
+                                        annotated.result_of(payloads.error, designated)
+                                    TakenOption(_):
+                                        annotated.option_of(designated)
+
+                                if expected == source_type:
+                                    Ok(taken)
+                                else:
+                                    Err(source.source_mismatch(span, expected, site))
+                            _:
+                                Ok(taken)
 
 
 -- `source`, the value of a `?=` written at `span`, is not of the `expected` type.
@@ -7330,6 +7517,69 @@ private pure func taken_failure(
                 ])
             else:
                 failure(UserFunction(calls.error_failure, [held.value_type]), [held, statement])
+
+
+private pure func propagate_test_stop(
+    test: CheckedTest,
+    written: ParsedPropagation,
+    held: CheckedExpr,
+    locals: List[CheckedExpr],
+    returned_type: TypeRef,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[CheckedForm, CheckError]:
+    span = written.span
+    calls = test.calls
+    result = context.designated.result
+    boolean_type = context.designated.boolean.true_variant.union_type([])
+    is_failed = checked_call(UserFunction(calls.stop_is_failed, []), [held], boolean_type, span)
+
+    placed = checked_call(
+        UserFunction(calls.placed_stop, []),
+        [
+            held,
+            {
+                form = LiteralString(test.written_source(written.value.span)),
+                value_type = StringType,
+                span = span
+            },
+            {
+                form = LiteralString(test.source.written_place(span.start)),
+                value_type = StringType,
+                span = span
+            },
+            { form = ConstructList(locals), value_type = ListType(StringType), span = span }
+        ],
+        calls.stop,
+        span
+    )
+
+    empty = { block | statements = [] }
+
+    matched ?= is_failed.boolean_match(
+        {
+            block = empty,
+            value = {
+                form = ConstructVariant(result.err, [placed]),
+                value_type = returned_type,
+                span = span
+            }
+        },
+        {
+            block = empty,
+            value = {
+                form = ConstructVariant(result.err, [held]),
+                value_type = returned_type,
+                span = span
+            }
+        },
+        NOTHING_CARRIED,
+        returned_type,
+        span,
+        context
+    )
+
+    Ok(matched.form)
 
 
 private pure func finish_propagation(
@@ -7468,22 +7718,11 @@ private pure func finish_propagation(
         TestPropagation(test, _): source.named_locals([source.value], block.scope, test, context)
         ResultPropagation(_) | OptionPropagation: Ok([])
 
-    -- The selected source's variant and the constructed return's share a
-    -- declaration, but their enclosing Result or Option instantiations can differ
-    -- after specialization.
-    returned_form: CheckedForm = match target:
-        ResultPropagation(_) | OptionPropagation:
-            match error:
-                Some(held): ConstructVariant(result.err, [held])
-                None: ConstructVariant(option.none, [])
-        TestPropagation(test, _):
-            ConstructVariant(result.err, [test.taken_failure(written, error, locals)])
-
     captured = match error:
         Some(_): [failure]
         None: []
 
-    ended = match error:
+    after_error = match error:
         None:
             continuation.bindings
         Some(held):
@@ -7494,6 +7733,45 @@ private pure func finish_propagation(
                 value_type = held.value_type,
                 span = source_span
             })
+
+    -- The selected source's variant and the constructed return's share a
+    -- declaration, but their enclosing Result or Option instantiations can differ
+    -- after specialization.
+    returned_form: CheckedForm ?= match target:
+        ResultPropagation(_) | OptionPropagation:
+            form: CheckedForm = match error:
+                Some(held): ConstructVariant(result.err, [held])
+                None: ConstructVariant(option.none, [])
+
+            Ok(form)
+        TestPropagation(test, _):
+            match error:
+                Some(held):
+                    if held.value_type == test.calls.stop:
+                        test.propagate_test_stop(
+                            written,
+                            held,
+                            locals,
+                            returned.value_type,
+                            block,
+                            context
+                        )
+                    else:
+                        wrapped = test.wrap_test_failure(
+                            test.taken_failure(written, error, locals),
+                            written.span
+                        )
+
+                        Ok(ConstructVariant(result.err, [wrapped]))
+                None:
+                    wrapped = test.wrap_test_failure(
+                        test.taken_failure(written, None, locals),
+                        written.span
+                    )
+
+                    Ok(ConstructVariant(result.err, [wrapped]))
+
+    ended = after_error
 
     Ok({
         lambdas = continuation.lambdas,
@@ -7791,32 +8069,36 @@ record TestBodies {
 
 
 -- What an assert in the body of `accepted` needs: a test, or a `test func` whose
--- result can be a failure.
+-- result can be a failure or a stop.
 private pure func checked_test(
     accepted: AcceptedFunction,
     tests: Option[TestBodies],
     result: DesignatedResult[VariantId]
 ) -> Option[CheckedTest]:
     present ?= tests
+    payloads ?= accepted.signature.return_type.value_type.result_payloads(result)
 
-    failing = accepted.declaration
-        .is_for_tests()
-        .and(
-            (
-                accepted.signature.return_type.value_type
-                    .result_payloads(result)
-                    .map(pure func(payloads) -> TypeRef: payloads.error)
-                == Some(present.calls.failure)
-            )
-        )
-
-    source ?= if failing:
-        present.tests.sources.find(pure func(source): source.module == accepted.body_types.module)
+    error_kind: TestErrorKind ?= if (
+        accepted.declaration
+            .is_for_tests()
+            .not()
+    ):
+        None
+    else if payloads.error == present.calls.failure:
+        Some(FailureError)
+    else if payloads.error == present.calls.stop:
+        Some(StopError)
     else:
         None
 
+    source ?= present.tests.sources.find(
+        pure func(source): source.module == accepted.body_types.module
+    )
+
     Some({
         calls = present.calls,
+        error_kind = error_kind,
+        success_type = payloads.value,
         source = source,
         recorded = None,
         assembled_tail = present.tests.functions.contains(accepted.id)

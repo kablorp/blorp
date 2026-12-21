@@ -69,7 +69,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `first` | `First(Finished, Timeout)`, the result of `first:`; `cancelled`; and `simulate` for reproducible concurrent tests | impure: `cancelled`, `simulate` | none (a race's deadline needs `Clock`, and work needs its own permissions; the natives have the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
-| `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`) and the `TestFailure` they return; in scope as `testing` in every test file | pure | none |
+| `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`, `skip`) and the `TestFailure` / `TestStop` they return; in scope as `testing` in every test file | pure | none |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
 | `environment/` | the process environment: `current_directory` (`get_current_directory`), `variables` (`get_variable`) | mixed: `get_current_directory`, `get_variable` | `Environment` |
@@ -2719,7 +2719,8 @@ namespace of names. `ArgumentError` is a `Stringable` union
 ### testing
 
 A file whose name ends in `.test.brp` has `testing` in scope without an import.
-Each check returns a `Result`, so that `assert` ends the test with its failure:
+Each check returns a `Result`, so that `assert` ends the test with its failure
+or skip reason:
 
 ```blorp
 pure test "a third":
@@ -2733,10 +2734,14 @@ pure test "a third":
 - `expect_none(option)` shows the value that was there.
 - `expect_err(result)` gives the error, or fails when there is none.
 - `fail(message)` fails.
+- `skip(reason)` returns a skip (`Result[Void, TestStop]`) for `assert` to end
+  the current test as skipped, reported as `[SKIP]` under `--verbose` and
+  counted separately from passed and failed tests.
 
 A [`test func`](../README.md#test-functions-test-func) that makes checks of its own
-returns `Result[Void, TestFailure]`, and a test asserts its result. It can use `?=`,
-which a test cannot, as in `error ?= testing.expect_err(parsed)`:
+returns `Result[Void, TestFailure]` (or `Result[Void, TestStop]` if it may skip),
+and a test asserts its result. It can use `?=`, which a test cannot, as in
+`error ?= testing.expect_err(parsed)`:
 
 ```blorp
 import:
@@ -2756,6 +2761,8 @@ pure test "an order needs a quantity":
 `TestFailure { message, detail, location }` is what a failed check holds. `detail`
 is the lines below the message. `assert` and `?=` add their `where:` line to
 `detail`, and fill `location` in when the failure first passes through one.
+`TestStop` (`Failed(TestFailure) | Skipped(String)`) is returned by tests and by
+`test func`s that may skip.
 
 ## Process execution
 

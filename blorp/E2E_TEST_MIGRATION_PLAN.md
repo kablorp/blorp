@@ -637,6 +637,12 @@ Each landing follows TDD (failing test first) and includes explicit oracles:
     - fixed input: identical C (`436de069d1fe20e8`), `+0.0000%` allocations (`20,518,465`), `+0.0000%` peak heap (`280,012,395`), `+0.1627%` instructions (`20,785,045,090` -> `20,818,858,194`).
     - own source: `+0.0195%` allocations (`20,518,465` -> `20,522,474`), `+0.0105%` peak heap (`280,012,394` -> `280,041,820`), `-0.1541%` instructions (`20,822,279,836` -> `20,790,188,102`).
   - Pre-commit reviews: code/soundness (`0 blockers, 2 should-fix, 4 nits`) + ergonomics/docs (`0 blockers, 4 should-fix, 3 nits`), all findings fixed and re-verified.
-- [ ] Landing 2: `make -C blorp test`, `self-compile-cost`, and Linux CI pass within ceilings; `blorp test` reports `[SKIP]` and `N passed, M skipped` cleanly.
+- [x] Landing 2 (`6bd933a70` / amended): `testing.skip(reason)` and `TestStop`.
+  - Production lines: `+356` net in `blorp/src/`, `+121` net in `blorp/standard_library/*.brp` (total `+477`, ceiling `<= 500`).
+  - `self-compile-cost d5a201ddb 6bd933a70 --rounds 3` (macOS arm64, Apple clang, raw samples in `blorp/build/self-compile-cost/d5a201ddb-6bd933a70/run-62z6sb6p`):
+    - fixed input: identical C (`02e59ab1a4a8f90f`), `+0.0000%` allocations (`20,522,474`), `+0.0000%` peak heap (`280,041,036`), `-0.0398%` instructions (`20,805,538,317` -> `20,797,262,898`).
+    - own source: `+0.2479%` allocations (`20,522,474` -> `20,573,343`), `+0.1787%` peak heap (`280,041,035` -> `280,541,491`), `+0.2657%` instructions (`20,777,991,254` -> `20,833,200,634`).
+  - Pre-commit reviews: code/soundness (`0 blockers, 3 should-fix, 2 nits`) + ergonomics/docs (`0 blockers, 7 should-fix, 4 nits`), all findings fixed and re-verified.
+  - Note: Linux CI will run across Landings 1–3 together after Landing 3 commits.
 - [ ] Landing 3: `make -C blorp test`, `make -C blorp test-runtime-tsan`, `make -C blorp test-target-e2e TARGET_E2E_SUITES="wav toml"`, `bash blorp/test/test_bootstrap/test_bootstrap.sh`, `self-compile-cost`, and full Linux CI (`before` + `after` jobs) pass; every migrated pilot runs the exact same case count (with `ceiling_linux_files` skipped on macOS and passing on Linux) and no wall-clock regression vs baseline.
 - [ ] Every landing receives two independent pre-commit reviews (code/soundness + ergonomics/docs) and passes `make -C blorp format-check`.

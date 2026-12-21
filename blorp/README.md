@@ -73,7 +73,7 @@ test files of one directory become one
 program, linked as `blorp run` links one but with memory diagnostics, and kept for
 the next run ([Kept programs](#kept-programs)). A directory
 that does not compile is reported, and the others still run. The status is 0 when
-every test passed, and 1 when one failed, crashed or ran too long, when a program
+every test passed or was skipped, and 1 when one failed, crashed or ran too long, when a program
 leaked memory, for a compile error, or when no test was selected. Bad usage is 2, a
 path that cannot be read or written or a C compiler that cannot start is 3, and C
 that fails to compile or link, or a program that ends in a way its tests do not
@@ -1486,7 +1486,8 @@ among a function body's own top-level statements: not in an `if` or `match`
 block, a loop, a lambda or a [test](#tests), and not with `var` or in
 `@tail_recursive` functions; match in place, or move the nested block into its own
 function. In a [`test func`](#test-functions-test-func) that returns a
-`TestFailure`, `?=` takes a value out of any `Result` or `Option`.
+`TestFailure` or `TestStop`, `?=` takes a value out of any `Result` or `Option`
+(except a `TestFailure` `test func` refuses `TestStop`).
 
 ### Lambdas and callable values
 
@@ -3013,7 +3014,8 @@ total: 1 passed, 2 failed
 ```
 
 A run shows each test that fails, beside anything the tests print, then the total.
-When it tests several directories, a line for each comes before the total. `--verbose` shows the tests that pass too, as `[PASS]`
+When it tests several directories, a line for each comes before the total.
+`--verbose` shows the tests that pass or are skipped too, as `[PASS]` and `[SKIP]`
 lines.
 
 A test that crashes, or that runs for more than 60 seconds, ends its program. `blorp`
@@ -3035,8 +3037,8 @@ The limit ends the test program, and not the processes that a test started.
 of one program that holds the tests of all the files, and stops; link it as any
 program. Each file may be listed once, and each must be a test file, or `blorp` says
 that it has no tests. Started by a person, the program runs every file's tests in
-command-line order with no time limit, shows each as a `[PASS]` or `[FAIL]` line as
-`--verbose` does, then how many passed and failed, and exits 0 when none failed,
+command-line order with no time limit, shows each as a `[PASS]`, `[SKIP]` or `[FAIL]` line as
+`--verbose` does, then how many passed, skipped (when any were skipped) and failed, and exits 0 when none failed,
 otherwise 1. People use `blorp test`, which does this for each directory; the test
 driver uses `--test-suite` to build its programs itself.
 
@@ -3076,8 +3078,8 @@ directory where no test matches is not checked or linked.
 `pure test` calls pure functions only, as a `pure func` does. Write `test` for a
 test that needs `allow` or `mock`. Each has a description, a plain string that no
 other test of the file has. Tests run in the order they are written, and one that
-fails does not stop the next. A test passes when its body reaches the end, and
-fails at its first failed `assert`.
+fails does not stop the next. A test passes when its body reaches the end, fails at
+its first failed `assert`, or ends as skipped on `assert testing.skip(...)`.
 
 `assert condition` or `assert condition, message` stands on a line of its own, at
 any depth in a test: in a loop, an `if`, a `match`, or an `allow`, `disallow` or
@@ -3092,8 +3094,10 @@ A condition is one of two things:
   condition has no sides to show, so write one `assert` for each thing you check
   and not `assert (a == 1).and(b == 2)`.
 - A check from `testing`, which every test file has without an import, as every
-  file has `debug`: `assert testing.expect_close(total, 0.3, 0.001)`. The checks
-  are in the [standard library README](standard_library/README.md#testing).
+  file has `debug`: `assert testing.expect_close(total, 0.3, 0.001)`, or
+  `assert testing.skip("Linux only")` to skip a test with a reason (counted
+  separately from passed and failed tests, shown as `[SKIP]` under `--verbose`).
+  The checks are in the [standard library README](standard_library/README.md#testing).
 
 A failure also shows, after `where:`, the locals that the condition names, such as
 `cents` and `rate` above. A long one is cut, and one that is a whole side is not
@@ -3103,6 +3107,9 @@ message.
 
 The message is a `String`, evaluated only when the condition fails, and shown before
 the condition: `prices.test.brp:7:5: ten off twenty: assert discounted(20, 10) == 10`.
+A direct `assert testing.skip(...)` takes no trailing message — put the full reason
+inside `skip(...)` — and a message on a `TestStop` helper is not evaluated when it
+skips.
 
 A test cannot use `?=`, at any depth, since it has no result for `?=` to return.
 Compare the whole value, as in `assert parse_int(text) == Some(3)`, assert its
@@ -3175,16 +3182,20 @@ pure test "a total counts every order":
 It is called as any function is, `expect_order(text)` or `text.expect_order()`. It
 stands in a test file, or in a module of your program, beside what it tests, where
 several test files can import it. A module has no `testing` of its own: import
-`testing: TestFailure` there, and write `TestFailure`.
+`testing: TestFailure` (or `TestStop`, `skip`) there, and write `TestFailure` or
+`TestStop`.
 
-- To use `assert`, it returns a `Result[_, TestFailure]`. Then `assert` may stand
-  wherever it may in a test, and `?=` takes a value out of any `Result`, whatever the
-  error type, and any `Option`. An `Err` or a `None` ends it with a failure that shows
-  the value found. End it with `Ok(value)`, or with `Ok(void)` when it has no value to
+- To use `assert`, it returns a `Result[_, TestFailure]` or `Result[_, TestStop]`.
+  Then `assert` may stand wherever it may in a test, and `?=` takes a value out of
+  any `Result`, whatever the error type, and any `Option`. An `Err` or a `None`
+  ends it with a failure that shows the value found; a `TestStop` return type also
+  allows `assert testing.skip("...")` and propagating skips from other `TestStop`
+  helpers. End it with `Ok(value)`, or with `Ok(void)` when it has no value to
   give. One with any other return type is an ordinary function that only tests use.
-- Return `Result[Void, TestFailure]` from the one that a test asserts. A value is for
-  another `test func` to take with `?=`, as `adds_up` takes an order above. A test can
-  only compare it, as in `assert expect_order("fig 5") == Ok(fig)`.
+- Return `Result[Void, TestFailure]` (or `Result[Void, TestStop]` when it may skip)
+  from the one that a test asserts. A value is for another `test func` to take with
+  `?=`, as `adds_up` takes an order above. A test can only compare it, as in
+  `assert expect_order("fig 5") == Ok(fig)`.
 - A last `if` or `match` gives the function its value, so an `assert` cannot stand in
   it. Write the `assert` before it, or take the value out with `?=` in place of a
   `match`.
@@ -3560,7 +3571,7 @@ native-body marker `builtin`.
 `assert` is offered only where a probe finds that one written at the cursor
 would be accepted. That is at the start of a statement in a test, at any depth
 and in its `allow`, `disallow` and `mock` blocks, and the same in a `test func`
-that returns `Result[_, TestFailure]`. It is not offered in a function value,
+that returns `Result[_, TestFailure]` or `Result[_, TestStop]`. It is not offered in a function value,
 in a block whose value something takes, as in `x = if ready:`, or where no
 statement starts, as after `x =`. The other keywords are offered there as
 before.
