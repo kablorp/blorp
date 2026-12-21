@@ -1,6 +1,6 @@
 # Program Manifests and Finer-Grained Permissions
 
-Status: revision 7 (2026-12-21, aligned with `main` `a3023be4d`: L1 landed, `check/permission/` split into 9 modules including `gateways.brp`, and **L2** implemented, reviewed, verified, and measured on `feat/manifest-permissions-l2-main`). Next: **L3** seed rotation pinning L2, followed by **L4** stdlib gateway annotations and **L5** runtime predicate guards.
+Status: revision 8 (2026-12-21, aligned with `main` `e8fad17d6`: L1 and L2 landed, and **L3** pins seed `blorp-seed-e8fad17d6300` hosting L2's `check_permission`/`deny =` syntax plus `environment/` and `testing.skip`). Next: **L4** stdlib gateway annotations (splitting `network/_dns` and `network/_tcp`), followed by **L5** runtime predicate guards.
 
 ## Problem
 
@@ -132,7 +132,7 @@ Every landing uses TDD, writes `.test.brp` tests (`test "..."` + `assert`), chec
 
 - [x] **L1 (on `52cc2d1a0`):** `blorp.toml` (`[dependencies]`, `[programs.*]` with `entry`, `[tests.*]` with `paths`) rejects unknown keys, symlinks/bad hashes, dep shadowing, and `dep.restrict_to ⊄ target.restrict_to`; rejects a dep adding `FileRead` (direct, closure, constant, trait) with manifest + call-chain notes; `verify_with_policy` rejects forged out-of-ceiling `RuntimeFunction`s and escaped closures while respecting `PushMocks`/`PopMocks` (including generic/trait mocks) and exempting `_test_runner.report_event` on synthesized test entries; `blorp test --target` and plain `blorp test` with `[tests.*]` run with default `restrict_to = []`; `README.md` updated; fixed-input self-compile allocs ≤ +0.2%, insns ≤ +0.5%.
 - [x] **L2 (on `a3023be4d`):** 16 B `CapabilitySet` + 24 B `ScopeBound`, narrowing nested `allow`, standalone/idempotent coarse-only `disallow`, parenthesized `allow (...):`/`disallow (...):`, gateway/predicate syntax, `check_permission`/`builtin(..., deny = ...)` checked and 100% erased in `check`, flat gateway sealing & ban, manifest `"Domain(mod/path.func)"` parsing & ceilings, integrated with `55ec0d9de` generic/trait `ActiveMock`, LSP completion/tokens, `grammar.ebnf` + `README.md`, `PermissionDenied` variants on `ConnectError`/`FindProgramError`/`LookupError`/`HttpError`.
-- [ ] **L3:** Seed rotation pinning L2 (`blorp/bootstrap.env`).
+- [x] **L3 (on `e8fad17d6`):** Seed rotation pinning `blorp-seed-e8fad17d6300` in `blorp/bootstrap.env` (hosting L2 `6808ddd3e` plus `e8fad17d6`; all three platforms emit identical compiler C `e5d1e589e268c6b4...`).
 - [ ] **L4:** Split internal `network/_dns` & `network/_tcp`, annotate target-bearing stdlib gateways (`files/*`, `network/http_client`, `network/dns`, `network/tcp`, `process`), update `permissions_audit.test.brp`.
 - [ ] **L5:** Runtime `Bool` checks, `PushGuard`/`PopGuard` aligned with `PushMocks`/`PopMocks` & `assert`/`?=` splitting, `specialize.brp` direct-builtin exemption for guarded gateways, `blorp_guard_frame` (fiber + fiberless), dead-guard elision (0 overhead when unused), strict leak check + `test-runtime-tsan`, `README.md`, LSP polish.
 
@@ -188,3 +188,15 @@ Every landing uses TDD, writes `.test.brp` tests (`test "..."` + `assert`), chec
   - Own-source allocations: `20,483,207` -> `21,003,994` (+2.5425%); peak heap `279,649,335` -> `331,279,030` B (+18.4623%, crossing a power-of-two capacity boundary on the larger compiler source; fixed-input peak heap is +0.0018% and stage-2 peak heap is +0.0000%); instructions (3 rounds): base `[20,663,584,748, 20,675,782,269, 20,677,718,058]` (median `20,675,782,269`) -> candidate `[21,232,568,328, 21,220,859,733, 21,239,269,046]` (median `21,232,568,328`, +2.6929%).
   - Stage-2 allocations: `20,331,383` -> `20,331,383` (**+0.0000%**); peak heap: `279,649,339` -> `279,649,339` B (**+0.0000%**); instructions (3 rounds): base `[20,465,944,538, 20,458,057,555, 20,451,016,874]` (median `20,458,057,555`) -> candidate `[20,469,247,639, 20,462,035,610, 20,452,395,189]` (median `20,462,035,610`, **+0.0194%**).
   - Output identity: fixed-input C identical (`5a72ee5a8d8de4f6`); stage-2 fixed-input C identical (`5a72ee5a8d8de4f6`).
+
+## L3 Results (2026-12-21)
+
+- **Seed pinned:** `blorp-seed-e8fad17d6300` (`e8fad17d630090ee996e5c82aabcf584752e64cd`, containing L2 `6808ddd3e` plus `environment/` split and `testing.skip` / sharded e2e runner).
+- **Qualification & cross-platform identity:**
+  - Linux (`scripts/land release e8fad17d6300`, run `20261221-154132-e8fad17d6300-release-Y3PB`): `seed-arm64` passed (654 s), `seed-amd64` passed (1,329 s), published to `mac-studio:~/blorp-releases/blorp-seed-e8fad17d6300/`.
+  - macOS (`scripts/blorp-seed-qualify` on clean `git archive e8fad17d6300`, `aarch64-apple-darwin`): passed (15m58s, `390/390` fixtures identical, 0 leaks).
+  - Cross-platform compiler C SHA-256: identical across all three targets (`e5d1e589e268c6b46286af41a28c64a65184704e87ff8883df630fe2e1921bbe`).
+  - Digests installed in `~/blorp-seeds`, `~/.cache/blorp/seed`, and `mac-studio:~/blorp-seeds`:
+    - `aarch64-apple-darwin`: `3cb68cc47932419dc12c879e5ceb37b862878d0757c9e8a987a3a8807083e872`
+    - `x86_64-unknown-linux-gnu`: `ec20229576a788dc1732b4584d81ded03f0ce7bd0dffffdd72dcb80adb62629e`
+    - `aarch64-unknown-linux-gnu`: `0f8bafdae3bb5fd8d0555bcc5f25f6fef59cc6b2b128a3658e006d3680a16b2e`

@@ -755,24 +755,24 @@ done.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
-  - **Status:** revision 7 (2026-12-21, aligned with `main` `a3023be4d`).
+  - **Status:** revision 8 (2026-12-21, aligned with `main` `e8fad17d6`).
     **L1** (`blorp.toml` manifests, SHA-256 verification, `DependencyModule`
     trust tier, `blorp compile/run --program`, `blorp test [--target]` with
     `[tests.*]` `paths = [...]`, constant and Pass-2 dependency ceiling checks,
     synthesized `_test_runner` reporter exemption, and mock-/callable-flow-aware
-    `verify_with_policy`) landed.
-    **L2** (16 B `CapabilitySet` + 24 B `ScopeBound`, narrowing nested `allow`,
-    standalone/idempotent coarse-only `disallow`, parenthesized headers, flat
-    `check_permission`/`builtin(..., deny = ...)` gateways erased in `check`,
-    manifest `"Domain(mod/path.func)"` ceilings, generic/trait `ActiveMock`
-    integration, formatter/LSP/docs, and `PermissionDenied` variants on
-    `ConnectError`/`FindProgramError`/`LookupError`/`HttpError`) implemented,
-    reviewed, verified, and measured on `feat/manifest-permissions-l2-main`
-    (+3,774 net prod lines, +2,117 net test lines; fixed-input +0.0003% allocs
-    / +0.1917% insns, stage-2 +0.0000% allocs / +0.0194% insns, identical C).
-  - **Next:** land **L2**, then **L3** seed rotation pinning L2, followed by
-    **L4** stdlib gateway annotations (with internal `network/_dns` and
-    `network/_tcp` helpers) and **L5** runtime predicate guards.
+    `verify_with_policy`) and **L2** (`6808ddd3e`: 16 B `CapabilitySet` + 24 B
+    `ScopeBound`, narrowing nested `allow`, standalone/idempotent coarse-only
+    `disallow`, parenthesized headers, flat `check_permission`/`builtin(...,
+    deny = ...)` gateways erased in `check`, manifest `"Domain(mod/path.func)"`
+    ceilings, generic/trait `ActiveMock` integration, formatter/LSP/docs, and
+    `PermissionDenied` variants on `ConnectError`/`FindProgramError`/
+    `LookupError`/`HttpError`) have landed.
+    **L3** rotates `blorp/bootstrap.env` to `blorp-seed-e8fad17d6300` (all three
+    targets emit identical compiler C `e5d1e589...`).
+  - **Next:** **L4** stdlib gateway annotations (splitting internal
+    `network/_dns` and `network/_tcp` helpers, annotating target-bearing
+    `files/*`, `network/*`, and `process` gateways, and updating
+    `permissions_audit.test.brp`), followed by **L5** runtime predicate guards.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version
