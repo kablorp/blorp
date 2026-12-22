@@ -159,13 +159,17 @@ struct probe_job {
     atomic_int ran, started, withdrawn, cancelled;
     int cancel;
 };
-/* On a fiber: arms its wait and submits `job`. */
-static void submit(struct blorp_fiber *self, struct probe_job *job, enum blorp_job_kind kind, void (*run)(struct blorp_blocking_job *, int)) {
+/* On a fiber: arms its wait and submits `job`, as a task that is `cancelled` or not does. */
+static void submit_as(struct blorp_fiber *self, struct probe_job *job, enum blorp_job_kind kind, void (*run)(struct blorp_blocking_job *, int), int cancelled) {
     job->job.run = run;
     job->job.kind = kind;
     job->job.waiter = self;
     job->job.generation = blorp_wait_arm(self);
-    blorp_blocking_submit(&job->job, /* cancelled */ 0);
+    blorp_blocking_submit(&job->job, cancelled);
+}
+/* On a fiber: arms its wait and submits `job`. */
+static void submit(struct blorp_fiber *self, struct probe_job *job, enum blorp_job_kind kind, void (*run)(struct blorp_blocking_job *, int)) {
+    submit_as(self, job, kind, run, /* cancelled */ 0);
 }
 /* What a canceller that withdrew a job ends its wait with, as landing 5's cancelled code will: negative, so never the
  * pool's BLORP_BLOCKING_COMPLETED, and naming the wait, so a waiter that read an earlier wait's outcome fails. */
@@ -669,6 +673,41 @@ static int handed_runs(void) {
     return 0;
 }
 
+/* A cancellable job that a cancelled task submits carries the cancel from its submit, and runs with it readable, as a
+ * cancelled task's console read must to deliver a buffered line (FIBERS_PLAN.md, decision 6). A cancel that reaches it
+ * before its helper takes it does not withdraw it: the cancel walk sets a task's flag before it reaches the task's wait,
+ * so the task can see itself cancelled and submit between the two. */
+static struct probe_job carried;
+static atomic_int carried_submitted;
+static void note_cancel_readable(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    atomic_store(&((struct probe_job *)job)->cancelled, readable(cancel));
+}
+static void submit_once_cancelled(struct task *task) {
+    submit_as(task->fiber, &carried, BLORP_JOB_CANCELLABLE, note_cancel_readable, /* cancelled */ 1);
+    atomic_store(&carried_submitted, 1);
+    assert(await(&carried) == BLORP_BLOCKING_COMPLETED && atomic_load(&carried.ran) == 1 && atomic_load(&carried.cancelled));
+}
+static void *cancel_carried(void *argument) {
+    (void)argument;
+    until(&carried_submitted);
+    assert(has(&carried.job, BLORP_JOB_CANCELLABLE, BLORP_JOB_HANDED));
+    assert(blorp_blocking_cancel(&carried.job) == BLORP_CANCEL_NOT_REACHED);
+    atomic_store(&hold_helpers, 0);
+    return NULL;
+}
+static int carried_cancel_runs(void) {
+    blorp_blocking_start();
+    atomic_store(&hold_helpers, 1);
+    use_carriers(1);
+    spawn(0, submit_once_cancelled);
+    pthread_t canceller;
+    pthread_create(&canceller, NULL, cancel_carried, NULL);
+    run_carriers();
+    pthread_join(canceller, NULL);
+    return 0;
+}
+
 /* ---- retirement ------------------------------------------------------------------ */
 
 /* More helpers than any case starts, so a list that loops counts past it. */
@@ -913,6 +952,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "capped") == 0) return capped(count);
     if (strcmp(mode, "cancels") == 0) return cancels();
     if (strcmp(mode, "handed_runs") == 0) return handed_runs();
+    if (strcmp(mode, "carried_cancel_runs") == 0) return carried_cancel_runs();
     if (strcmp(mode, "withdraw_race") == 0) return race(count, 0);
     if (strcmp(mode, "stale_cancel") == 0) return race(count, 1);
     if (strcmp(mode, "file_read_counts") == 0) return file_reads(0);

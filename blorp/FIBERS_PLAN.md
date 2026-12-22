@@ -985,9 +985,9 @@ reads it (choice 1). The leave lock planned for that is not needed (5e1,
   threaded through the scopes, never the C stack.
 
 A task started in a cancelled scope starts cancelled. A job that a
-cancelled task submits is signalled at its submit, and a console read in a
-cancelled task never waits for admission another task holds (decision 6,
-"Natives in a cancelled task").
+cancelled task submits is signalled at its submit, and no later cancel
+withdraws it. A console read in a cancelled task never waits for admission
+another task holds (decision 6, "Natives in a cancelled task").
 - **`simulate` from a fiber.** It opens its root scope as its caller's open
   scope, so a caller already cancelled starts the root cancelled. The
   calling fiber runs the nested loop, so the outer scheduler is suspended
@@ -5551,3 +5551,43 @@ does not hold.
   terminal, which is a resource, so no emitted program has its `_call` on a
   fiber. Only the system job probe compiles that reply until 5k lends a
   resource to a `first:` branch.
+
+## Cancelled-read flakes (2026-12-22)
+
+Three tests failed once each on 2026-12-21 and passed when rerun. Each was
+a race: one in the runtime and two in the tests. The logs are under
+`build/concurrency/cancelled-read-flakes/`. Every rate below is from runs
+12 at a time, and the macOS ones ran beside 8 `yes` loops.
+- **A cancelled task's read lost its line**
+  (`first/console_line_delivered`, `jobs.test.brp`). The cancel walk sets
+  a task's flag before it reaches the task's wait. In between, the task
+  saw `cancelled()` and submitted its read, which carries the cancel from
+  its submit (decision 6's row). The walk then withdrew that read before a
+  helper took it, so the read gave the end of input with a line still
+  buffered. The task's own check after its submit already spared a job
+  submitted cancelled. `blorp_blocking_cancel` now spares it too, so it
+  runs with its cancel readable. The probe `blocking_test
+  carried_cancel_runs` fails without the change. In the amd64 CI image
+  under emulation (strict build, input piped by `cat`): 4 failures in 600
+  runs before, 0 in 6,000 after. In 1,200 runs of a build traced at the
+  withdrawal, each of the 36 failing runs withdrew such a read, and no
+  passing run did.
+- **`next_lines` cut by `first:` lost its carried line**
+  (`first/next_lines_cut_when_cancelled`). The fixture's writer sent
+  `first`, a newline and `carried` with the shell's `printf`. macOS's `sh`
+  sometimes writes that as two writes (43 times in 300), and the cut can
+  fall between them. The writer now copies a file with `cat`, which makes
+  one write of less than `PIPE_BUF`, and a FIFO delivers that whole: 17
+  failures in 3,000 runs before, 0 in 30,000 after.
+- **`cancelled_read_held` saw its read run** (`scheduler_tsan.test.brp`).
+  The probe released the holder before its cancelled read, on the belief
+  that the holder's end is routed in a later pass. The helper that ends a
+  job releases admission at once (`blorp_inbox_push`), so the read could
+  find admission free and rightly run. The probe now releases the holder
+  once the read returns, so a read that queued would hang until the alarm.
+  Under TSan: 10 failures in 1,000 runs before, 0 in 10,000 after, and 0
+  in 2,000 runs of the looping variant, which still releases first.
+
+The runtime change is one condition in `blocking.brp`'s runtime text,
+which no compiler phase runs, so it adds no compile cost. Lines:
+production +3 net, tests +58 net.

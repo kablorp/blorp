@@ -1533,12 +1533,13 @@ static void claim_once_launch_waits(struct racer *self) {
     set_released(1);
 }
 /* Decision 6: a console read in a cancelled task never waits for admission another task holds. It gets the cancelled
- * reply at once, leaving the console's buffer, and never queues. It releases the holder first, whose end is routed only
- * in a later pass, so a read that queued would be admitted and run. */
+ * reply at once, leaving the console's buffer, and never queues. It releases the holder only once the read returns:
+ * the helper that ends the holder's job releases admission at once (blorp_inbox_push), so a read after the release may
+ * find admission free and rightly run. A read that queued would never return, and the alarm would stop the probe. */
 static void read_behind_holder_once_cancelled(struct racer *self) {
-    set_released(1);
     struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
     *(int64_t *)self->argument = blorp_task_run_console_read(&self->task, &job);
+    set_released(1);
 }
 /* A cancelled task that loops on reads, ignoring their end of input, while another task holds admission: each read
  * yields, as a cancelled sleep does, so the holder's end is routed and the holder finishes. */
