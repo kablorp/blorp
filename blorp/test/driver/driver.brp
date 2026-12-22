@@ -1,7 +1,7 @@
 import:
     files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
     path: Path, PathError, to_path
-    ./components as component_tests
+    ./components: run_components
     ./e2e_runner:
         LANGUAGE_CASES_PROGRAM,
         PLATFORM_CASES_PROGRAM,
@@ -9,16 +9,14 @@ import:
         SELECTED_CASES_PROGRAM,
         SELECTED_WHOLE_PROGRAM,
         prepare_e2e_programs,
-        run_migrated_e2e_programs,
-        run_migrated_tsan_programs
+        run_e2e_programs,
+        run_tsan_programs
     ./file_access: list_entries
-    ./harness: CCompiler
     ./selection:
         COMPONENT_ROOTS,
+        E2eSuite,
         EndToEndGroup(PlatformGroup, LanguageGroup, SelectedGroup),
         EndToEndRun,
-        EndToEndSuite(Selectable, GroupOnly),
-        GroupSuite(CaseByCase, WholeSuite),
         Invocation(
             Components,
             PrepareEndToEnd,
@@ -27,25 +25,18 @@ import:
             SelectedEndToEnd,
             ThreadSanitizer
         ),
-        MigratedSuite,
         PrepareEndToEndRun,
-        Shard,
         ShardStrategy(ByCase, ByFile),
         component_selection,
         group_sources,
-        group_suites,
-        migrated_sources,
-        overlapping_selectable_names,
         parse_invocation,
         scan_entries,
-        selectable_names,
-        selected_e2e_suites,
-        selected_migrated_suites,
-        shard_group,
+        selected_suites,
+        shard_groups,
+        suite_sources,
         sources_by_strategy,
         unselected_message,
         unselected_sources
-    ./suites: run_suite
 
 
 -- The component programs `make test` runs; a suite file joins by being listed
@@ -170,7 +161,6 @@ private COMPONENT_SOURCES: List[String] = [
     "blorp/test/test_driver/e2e.test.brp",
     "blorp/test/test_driver/file_access.test.brp",
     "blorp/test/test_driver/selection.test.brp",
-    "blorp/test/test_driver/suites.test.brp",
     "blorp/test/test_common/test_syntax/test_parse/discard_propagation.test.brp",
     "blorp/test/test_common/test_syntax/test_parse/methods_selection.test.brp",
     "blorp/test/test_common/test_syntax/test_parse/union_declarations.test.brp",
@@ -425,9 +415,9 @@ private COMPONENT_SOURCES: List[String] = [
 ]
 
 
--- Migrated `.test.brp` suites for e2e-platform (ByCase compile/cli suites and
--- ByFile runtime/files suites).
-private MIGRATED_PLATFORM_SUITES: List[MigratedSuite] = [
+-- The `.test.brp` suites of e2e-platform (ByCase compile/cli suites and ByFile
+-- runtime/files suites).
+private PLATFORM_SUITES: List[E2eSuite] = [
     {
         name = None,
         source = "blorp/test/test_common/test_codegen/test_runtime/value_record_suite.test.brp",
@@ -632,8 +622,8 @@ private MIGRATED_PLATFORM_SUITES: List[MigratedSuite] = [
 ]
 
 
--- Migrated `.test.brp` suites for e2e-language.
-private MIGRATED_LANGUAGE_SUITES: List[MigratedSuite] = [
+-- The `.test.brp` suites of e2e-language.
+private LANGUAGE_SUITES: List[E2eSuite] = [
     { name = Some("wav"), source = "blorp/test/test_compile/wav.test.brp", strategy = ByCase },
     { name = Some("toml"), source = "blorp/test/test_compile/toml.test.brp", strategy = ByCase },
     {
@@ -684,8 +674,8 @@ private MIGRATED_LANGUAGE_SUITES: List[MigratedSuite] = [
 ]
 
 
--- Migrated `.test.brp` suites for runtime-tsan.
-private MIGRATED_TSAN_SOURCES: List[String] = [
+-- The `.test.brp` suites of runtime-tsan.
+private TSAN_SOURCES: List[String] = [
     "blorp/test/test_common/test_codegen/test_runtime/mock_tsan.test.brp",
     "blorp/test/test_common/test_codegen/test_runtime/tcp_accept_tsan.test.brp",
     "blorp/test/test_common/test_codegen/test_runtime/scheduler_tsan.test.brp",
@@ -703,9 +693,9 @@ private MIGRATED_TSAN_SOURCES: List[String] = [
 -- test files under `COMPONENT_ROOTS` before building anything.
 private pure func all_selected_test_sources() -> List[String]:
     COMPONENT_SOURCES
-        .concat(migrated_sources(MIGRATED_PLATFORM_SUITES))
-        .concat(migrated_sources(MIGRATED_LANGUAGE_SUITES))
-        .concat(MIGRATED_TSAN_SOURCES)
+        .concat(suite_sources(PLATFORM_SUITES))
+        .concat(suite_sources(LANGUAGE_SUITES))
+        .concat(TSAN_SOURCES)
 
 
 private TEMPORARY_PREFIX: String = "blorp-test."
@@ -744,126 +734,40 @@ private func test_sources_under_roots(roots: List[String]) -> Result[List[String
     found
 
 
-private pure func overlapping_suites(compiler: String, c_compiler: CCompiler) -> List[String]:
-    overlapping_selectable_names(
-        MIGRATED_PLATFORM_SUITES.concat(MIGRATED_LANGUAGE_SUITES),
-        platform_suites(compiler, c_compiler, "").concat(language_suites(compiler, c_compiler, ""))
-    )
+-- 0 only when every test source below COMPONENT_ROOTS is listed in the driver.
+private func check_selection() -> Int:
+    match test_sources_under_roots(COMPONENT_ROOTS):
+        Ok(found):
+            unselected = unselected_sources(found, all_selected_test_sources())
 
-
-private pure func overlap_error(overlaps: List[String]) -> String:
-    "selectable e2e suite names appear in both migrated and legacy lists: " + overlaps.join(", ")
-
-
--- 0 only when every test source below COMPONENT_ROOTS is listed in the driver
--- and no selectable suite name appears in both migrated and legacy lists.
-private func check_selection(compiler: String, c_compiler: CCompiler) -> Int:
-    overlaps = overlapping_suites(compiler, c_compiler)
-
-    if (
-        overlaps
-            .is_empty()
-            .not()
-    ):
-        print_error(overlap_error(overlaps))
-        1
-    else:
-        match test_sources_under_roots(COMPONENT_ROOTS):
-            Ok(found):
-                unselected = unselected_sources(found, all_selected_test_sources())
-
-                if (
-                    unselected
-                        .is_empty()
-                        .not()
-                ):
-                    print_error(unselected_message(unselected))
-                    1
-                else:
-                    0
-            Err(error):
-                print_error(error)
+            if (
+                unselected
+                    .is_empty()
+                    .not()
+            ):
+                print_error(unselected_message(unselected))
                 1
-
-
--- 0 only when every suite passed.
-private pure func overall_status(statuses: List[Int]) -> Int:
-    if statuses.all(pure func(status: Int): status == 0):
-        0
-    else:
-        1
-
-
--- 0 only when every case of this shard's share of `group` passed.
-private func run_shard(group: List[GroupSuite], shard: Shard) -> Int:
-    var statuses: List[Int] = []
-
-    for entry in shard_group(group, shard):
-        status = match entry:
-            CaseByCase(suite): run_suite(suite)
-            WholeSuite(build): run_suite(build())
-
-        statuses = statuses.append(status)
-
-    overall_status(statuses)
-
-
--- The runtime suites of e2e-platform. The suites whose probes run the runtime's
--- own threads or fibers, and every e2e program, are built with the C compiler's
--- stack-probing flag; the other runtime suites take only its path.
-private pure func runtime_suites(
-    compiler: String,
-    c_compiler: CCompiler,
-    work_directory: String
-) -> List[GroupSuite]:
-    []
-
-
--- The e2e suites whose results can differ by platform or C compiler: the
--- runtime's C, the natives that call the OS, and the programs that use them.
--- Every lane runs them before landing (blorp/CI_PLAN.md, C3).
-private pure func platform_suites(
-    compiler: String,
-    c_compiler: CCompiler,
-    work_directory: String
-) -> List[EndToEndSuite]:
-    runtime_suites(compiler, c_compiler, work_directory).map(
-        pure func(suite: GroupSuite) -> EndToEndSuite: GroupOnly(suite)
-    )
-
-
--- The language fixtures: the C the compiler emits for the language's
--- features, which is the same on every platform. They run after landing.
-private pure func language_suites(
-    compiler: String,
-    c_compiler: CCompiler,
-    work_directory: String
-) -> List[EndToEndSuite]:
-    []
-
-
--- 0 only when every runtime suite whose probe starts threads or fibers passed
--- under ThreadSanitizer.
-private func run_thread_sanitized_suites(c_compiler: CCompiler, work_directory: String) -> Int:
-    statuses: List[Int] = []
-
-    overall_status(statuses)
+            else:
+                0
+        Err(error):
+            print_error(error)
+            1
 
 
 -- Programs for `prepare-e2e` and `e2e-platform` / `e2e-language` shards.
-private pure func platform_migrated_programs() -> List[(String, List[String], ShardStrategy)]:
+private pure func platform_programs() -> List[(String, List[String], ShardStrategy)]:
     [
-        (PLATFORM_CASES_PROGRAM, sources_by_strategy(MIGRATED_PLATFORM_SUITES, ByCase), ByCase),
-        (PLATFORM_RUNTIME_PROGRAM, sources_by_strategy(MIGRATED_PLATFORM_SUITES, ByFile), ByFile)
+        (PLATFORM_CASES_PROGRAM, sources_by_strategy(PLATFORM_SUITES, ByCase), ByCase),
+        (PLATFORM_RUNTIME_PROGRAM, sources_by_strategy(PLATFORM_SUITES, ByFile), ByFile)
     ]
 
 
-private pure func language_migrated_programs() -> List[(String, List[String], ShardStrategy)]:
-    [(LANGUAGE_CASES_PROGRAM, sources_by_strategy(MIGRATED_LANGUAGE_SUITES, ByCase), ByCase)]
+private pure func language_programs() -> List[(String, List[String], ShardStrategy)]:
+    [(LANGUAGE_CASES_PROGRAM, sources_by_strategy(LANGUAGE_SUITES, ByCase), ByCase)]
 
 
-private pure func selected_migrated_programs(
-    selected: List[MigratedSuite]
+private pure func selected_programs(
+    selected: List[E2eSuite]
 ) -> List[(String, List[String], ShardStrategy)]:
     [
         (SELECTED_CASES_PROGRAM, sources_by_strategy(selected, ByCase), ByCase),
@@ -883,71 +787,37 @@ private pure func build_targets(
 
 
 private func run_prepare_e2e(run: PrepareEndToEndRun) -> Result[Void, String]:
-    overlaps = overlapping_suites(run.tools.compiler, run.tools.c_compiler)
-
-    _: Void ?= if overlaps.is_empty():
-        Ok(void)
-    else:
-        Err(overlap_error(overlaps))
-
     targets: List[(String, List[String])] ?= match run.group:
         PlatformGroup:
-            Ok(build_targets(platform_migrated_programs()))
+            Ok(build_targets(platform_programs()))
         LanguageGroup:
-            Ok(build_targets(language_migrated_programs()))
+            Ok(build_targets(language_programs()))
         SelectedGroup:
-            migrated = MIGRATED_PLATFORM_SUITES.concat(MIGRATED_LANGUAGE_SUITES)
-
-            legacy_entries = platform_suites(run.tools.compiler, run.tools.c_compiler, "").concat(
-                language_suites(run.tools.compiler, run.tools.c_compiler, "")
-            )
-
-            selected_migrated_suites(migrated, selectable_names(legacy_entries), run.requested).map(
-                pure func(selected: List[MigratedSuite]) -> List[(String, List[String])]:
-                    build_targets(selected_migrated_programs(selected))
+            selected_suites(PLATFORM_SUITES.concat(LANGUAGE_SUITES), run.requested).map(
+                pure func(selected: List[E2eSuite]) -> List[(String, List[String])]:
+                    build_targets(selected_programs(selected))
             )
 
     prepare_e2e_programs(run.tools, targets)
 
 
--- `prepare-e2e` prepared the fixture binary cache and pre-built any migrated
--- `.test.brp` binaries before any shard started.
+-- `prepare-e2e` prepared the fixture binary cache and pre-built the `.test.brp`
+-- binaries before any shard started.
 private func run_native(
     run: EndToEndRun,
-    migrated_programs: List[(String, List[String], ShardStrategy)],
-    suites: pure (String, CCompiler, String) -> List[EndToEndSuite]
+    programs: List[(String, List[String], ShardStrategy)]
 ) -> Int:
     in_work_directory(run.temporary_parent, func(work_directory: String) -> Int:
-        migrated_status = run_migrated_e2e_programs(run, work_directory, migrated_programs)
-
-        legacy_status = run_shard(
-            group_suites(suites(run.compiler, run.c_compiler, work_directory)),
-            run.shard
-        )
-
-        overall_status([migrated_status, legacy_status])
+        run_e2e_programs(run, work_directory, programs)
     )
 
 
--- The requested suites of either group, sharded across migrated and legacy entries.
+-- The requested suites of either group.
 private func run_selected(run: EndToEndRun, requested: List[String]) -> Int:
     in_work_directory(run.temporary_parent, func(work_directory: String) -> Int:
-        migrated = MIGRATED_PLATFORM_SUITES.concat(MIGRATED_LANGUAGE_SUITES)
-
-        every_legacy = platform_suites(run.compiler, run.c_compiler, work_directory).concat(
-            language_suites(run.compiler, run.c_compiler, work_directory)
-        )
-
-        match selected_e2e_suites(migrated, every_legacy, requested):
+        match selected_suites(PLATFORM_SUITES.concat(LANGUAGE_SUITES), requested):
             Ok(selected):
-                migrated_status = run_migrated_e2e_programs(
-                    run,
-                    work_directory,
-                    selected_migrated_programs(selected.migrated)
-                )
-
-                legacy_status = run_shard(selected.legacy, run.shard)
-                overall_status([migrated_status, legacy_status])
+                run_e2e_programs(run, work_directory, selected_programs(selected))
             Err(message):
                 -- Every shard rejects the same request, so only the first
                 -- says so.
@@ -958,9 +828,9 @@ private func run_selected(run: EndToEndRun, requested: List[String]) -> Int:
     )
 
 
--- `suites` run in a work directory made inside `temporary_parent`, which is
--- removed when they end, pass or fail; failing to remove it fails the run.
-private func in_work_directory(temporary_parent: String, suites: (String) -> Int) -> Int:
+-- `run` runs in a work directory made inside `temporary_parent`, which is
+-- removed when it ends, pass or fail; failing to remove it fails the run.
+private func in_work_directory(temporary_parent: String, run: (String) -> Int) -> Int:
     match temporary_parent.to_path():
         Err(error):
             print_error("${temporary_parent}: ${error}")
@@ -969,7 +839,7 @@ private func in_work_directory(temporary_parent: String, suites: (String) -> Int
             outcome: Result[Int, String] = with_temporary_directory(
                 parent,
                 TEMPORARY_PREFIX,
-                func(work_directory: Path): Ok(suites("${work_directory}")),
+                func(work_directory: Path): Ok(run("${work_directory}")),
                 pure func(error: TemporaryDirectoryError) -> String: "${error}"
             )
 
@@ -1004,21 +874,14 @@ func main(arguments: List[String]) -> Int:
                                         .is_empty()
                                         .and(run.shard.index == 0)
                                 ):
-                                    check_selection(run.tools.compiler, run.tools.c_compiler)
+                                    check_selection()
                                 else:
                                     0
 
                                 if status.equals(0):
-                                    run_shard(
-                                        [
-                                            CaseByCase(
-                                                component_tests.suite(
-                                                    run.tools,
-                                                    group_sources(selected)
-                                                )
-                                            )
-                                        ],
-                                        run.shard
+                                    run_components(
+                                        run.tools,
+                                        shard_groups(group_sources(selected), run.shard)
                                     )
                                 else:
                                     status
@@ -1035,26 +898,15 @@ func main(arguments: List[String]) -> Int:
                                 1
                 PlatformEndToEnd(run):
                     allow Clock, Console, FileRead, FileWrite, Process, Environment:
-                        run_native(run, platform_migrated_programs(), platform_suites)
+                        run_native(run, platform_programs())
                 LanguageEndToEnd(run):
                     allow Clock, Console, FileRead, FileWrite, Process, Environment:
-                        run_native(run, language_migrated_programs(), language_suites)
+                        run_native(run, language_programs())
                 SelectedEndToEnd(run, requested):
                     allow Clock, Console, FileRead, FileWrite, Process, Environment:
                         run_selected(run, requested)
                 ThreadSanitizer(run):
                     allow Clock, Console, FileRead, FileWrite, Process, Environment:
                         in_work_directory(run.temporary_parent, func(work_directory: String) -> Int:
-                            migrated_status = run_migrated_tsan_programs(
-                                run,
-                                work_directory,
-                                MIGRATED_TSAN_SOURCES
-                            )
-
-                            legacy_status = run_thread_sanitized_suites(
-                                run.tools.c_compiler,
-                                work_directory
-                            )
-
-                            overall_status([migrated_status, legacy_status])
+                            run_tsan_programs(run, work_directory, TSAN_SOURCES)
                         )

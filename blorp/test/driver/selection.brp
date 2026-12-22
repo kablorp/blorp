@@ -8,7 +8,6 @@ import:
     process: Command, command
     ../../src/test/directory_end: read_report
     ./harness: CCompiler, LIBRARY_ROOT, PACKAGES_ROOT, stack_probe_arguments, strict_leak_check
-    ./suites: TestSuite
 
 
 -- Where the component programs are built, and the source roots their
@@ -31,7 +30,6 @@ COMPONENT_ROOTS: List[String] = [
 private BUILD_ROOT: String = "blorp/build/self-hosted-tests"
 E2E_BUILD_ROOT: String = "blorp/build/self-hosted-tests/e2e"
 TSAN_BUILD_ROOT: String = "blorp/build/self-hosted-tests/runtime-tsan"
-private TEST_SOURCE_SUFFIX: String = ".brp"
 private TEST_FILE_SUFFIX: String = ".test.brp"
 -- A directory of programs that cases compile and run, such as the test files that
 -- the end-to-end cases build with `--test-suite`. No component program is made of them.
@@ -331,7 +329,7 @@ pure func unselected_sources(test_sources: List[String], selected: List[String])
 pure func unselected_message(unselected: List[String]) -> String:
     unselected
         .map(
-            pure func(source: String): "${source}: no suite runs this test file\nhelp: list it in COMPONENT_SOURCES, MIGRATED_PLATFORM_SUITES, MIGRATED_LANGUAGE_SUITES or MIGRATED_TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it"
+            pure func(source: String): "${source}: no suite runs this test file\nhelp: list it in COMPONENT_SOURCES, PLATFORM_SUITES, LANGUAGE_SUITES or TSAN_SOURCES in blorp/test/driver/driver.brp, or delete it"
         )
         .join("\n")
 
@@ -363,10 +361,10 @@ pure func without_final_newline(text: String) -> String:
 --       builds and runs one program per directory of SOURCE..., or of the
 --       built-in selection when none are given. On shard 0 of a full run, first
 --       fails on any *.test.brp under COMPONENT_ROOTS that none of the driver's
---       source lists owns, or on any selectable e2e name listed twice.
+--       source lists owns.
 --   prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]
 --       empties the e2e binary cache unless this toolchain filled it, and
---       compiles and links the migrated `.test.brp` programs for GROUP once
+--       compiles and links the e2e `.test.brp` programs for GROUP once
 --       before the group's shards start.
 --   e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the native suites whose results can differ by platform or C
@@ -402,7 +400,7 @@ NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compile
 NOT_A_SHARD: String = "self-hosted driver requires its shard as INDEX/COUNT, with 0 <= INDEX < COUNT"
 
 
--- Which shares of a group one driver runs (shard_group). parse_shard is the
+-- Which shares of a group one driver runs (shard_groups). parse_shard is the
 -- only way to build one, so 0 <= index < count.
 private_create record Shard {
     index: Int,
@@ -427,98 +425,22 @@ pure func parse_shard(text: String) -> Result[Shard, String]:
             Err(NOT_A_SHARD)
 
 
--- One of a group's suites, by where its work happens, which decides how the
--- shards share it (TEST_SPEED_PLAN.md, T4a).
-union GroupSuite:
-    -- Its cases do all the work and building it does none, so every shard
-    -- builds it and runs its own share of the cases. The driver builds these
-    -- suites in pure functions, so the compiler holds them to that.
-    CaseByCase(TestSuite)
-    -- Building it compiles and links its probes, and its cases can depend on
-    -- how that went, so it is one share: only the shard that owns it builds
-    -- it, and that shard runs every case.
-    WholeSuite(() -> TestSuite)
-
-
-private pure func owns(shard: Shard, position: Int) -> Bool:
-    position % shard.count == shard.index
-
-
--- How many shares an entry is: one per case, or one for a whole suite.
-private pure func share_count(entry: GroupSuite) -> Int:
-    match entry:
-        CaseByCase(suite): suite.tests.length()
-        WholeSuite(_): 1
-
-
--- Where each entry's first share is counted.
-private pure func first_shares(group: List[GroupSuite]) -> List[Int]:
-    var firsts: List[Int] = []
-    var position: Int = 0
-
-    for entry in group:
-        firsts = firsts.append(position)
-        position = position + share_count(entry)
-
-    firsts
-
-
--- The shares of `entry` that `shard` owns, the first counted at `first`: the
--- entry trimmed to them, or nothing when it owns none.
-private pure func owned_part(shard: Shard, entry: GroupSuite, first: Int) -> List[GroupSuite]:
-    match entry:
-        CaseByCase(suite):
-            tests = suite.tests
-                .enumerate()
-                .filter(pure func(numbered) -> Bool: owns(shard, first + numbered[0]))
-                .map(pure func(numbered) -> (String, () -> Bool): numbered[1])
-
-            if tests.is_empty():
-                []
-            else:
-                [CaseByCase({ suite | tests = tests })]
-        WholeSuite(_):
-            if owns(shard, first):
-                [entry]
-            else:
-                []
-
-
--- This shard's share of a group, in order. The shares are the cases of the
--- case-by-case suites and the whole suites, counted in order, and share k
--- belongs to the shard k mod count, so neighbouring cases, which tend to cost
--- alike, go to different shards. Every shard counts the same shares, because
--- a case-by-case suite's cases do not depend on any work.
-pure func shard_group(group: List[GroupSuite], shard: Shard) -> List[GroupSuite]:
-    nothing: List[GroupSuite] = []
-
-    group
-        .zip(first_shares(group))
-        .map(pure func(placed) -> List[GroupSuite]: owned_part(shard, placed[0], placed[1]))
-        .fold(nothing, pure func(kept, part) -> List[GroupSuite]: kept.concat(part))
-
-
--- A suite of an e2e group. A suite of test_compile can also be run alone, by its
--- name, the stem of its file; the others run only with their group.
-union EndToEndSuite:
-    Selectable(String, GroupSuite)
-    GroupOnly(GroupSuite)
+-- This shard's share of `groups`, in order: group k belongs to the shard k mod
+-- count, so neighbouring groups, which tend to cost alike, go to different
+-- shards. Every shard counts the same groups, because the groups do not depend on
+-- any work.
+pure func shard_groups(groups: List[ComponentGroup], shard: Shard) -> List[ComponentGroup]:
+    groups
+        .enumerate()
+        .filter(pure func(numbered) -> Bool: numbered[0] % shard.count == shard.index)
+        .map(pure func(numbered) -> ComponentGroup: numbered[1])
 
 
 -- Where the selectable suites' files are.
 private SELECTABLE_ROOT: String = "blorp/test/test_compile/"
 
 
--- What a run of whole groups shards: every entry, in order.
-pure func group_suites(entries: List[EndToEndSuite]) -> List[GroupSuite]:
-    entries.map(pure func(entry: EndToEndSuite) -> GroupSuite:
-        match entry:
-            Selectable(_, suite): suite
-            GroupOnly(suite): suite
-    )
-
-
--- How a migrated `.test.brp` suite is sharded across workers.
+-- How an e2e `.test.brp` suite is sharded across workers.
 fixed union ShardStrategy:
     -- Each `test` in the file is an independent share (`--shard`).
     ByCase
@@ -527,42 +449,27 @@ fixed union ShardStrategy:
     ByFile
 
 
--- A migrated `.test.brp` suite belonging to an e2e group. `name` is Some(stem)
--- for selectable `test_compile/` suites and None for group-only suites.
-record MigratedSuite {
+-- An e2e `.test.brp` suite of a group. `name` is Some(stem) for selectable
+-- `test_compile/` suites and None for group-only suites.
+record E2eSuite {
     name: Option[String],
     source: String,
     strategy: ShardStrategy
 }
 
 
--- The selected suites for `e2e-selected`, partitioned across migrated `.test.brp`
--- suites and unmigrated `TestSuite` entries during coexistence.
-record SelectedSuites {
-    migrated: List[MigratedSuite],
-    legacy: List[GroupSuite]
-}
+pure func suite_sources(suites: List[E2eSuite]) -> List[String]:
+    suites.map(pure func(suite: E2eSuite) -> String: suite.source)
 
 
-pure func migrated_sources(suites: List[MigratedSuite]) -> List[String]:
-    suites.map(pure func(suite: MigratedSuite) -> String: suite.source)
-
-
-pure func sources_by_strategy(suites: List[MigratedSuite], strategy: ShardStrategy) -> List[String]:
+pure func sources_by_strategy(suites: List[E2eSuite], strategy: ShardStrategy) -> List[String]:
     suites
-        .filter(pure func(suite: MigratedSuite) -> Bool: suite.strategy == strategy)
-        .map(pure func(suite: MigratedSuite) -> String: suite.source)
+        .filter(pure func(suite: E2eSuite) -> Bool: suite.strategy == strategy)
+        .map(pure func(suite: E2eSuite) -> String: suite.source)
 
 
--- Whether `request` names the legacy suite `name`: by the name or by its `.brp` file.
-private pure func names_suite(request: String, name: String) -> Bool:
-    request
-        .equals(name)
-        .or(request.equals(SELECTABLE_ROOT + name + TEST_SOURCE_SUFFIX))
-
-
--- Whether `request` names the migrated selectable suite: by its name or by its `.test.brp` file.
-private pure func names_migrated_suite(request: String, suite: MigratedSuite) -> Bool:
+-- Whether `request` names the selectable suite: by its name or by its `.test.brp` file.
+private pure func names_suite(request: String, suite: E2eSuite) -> Bool:
     match suite.name:
         Some(name):
             request
@@ -572,18 +479,7 @@ private pure func names_migrated_suite(request: String, suite: MigratedSuite) ->
             False
 
 
-pure func selectable_names(entries: List[EndToEndSuite]) -> List[String]:
-    var names: List[String] = []
-
-    for entry in entries:
-        match entry:
-            Selectable(name, _): names = names.append(name)
-            GroupOnly(_): void
-
-    names
-
-
-private pure func migrated_selectable_names(suites: List[MigratedSuite]) -> List[String]:
+private pure func selectable_names(suites: List[E2eSuite]) -> List[String]:
     var names: List[String] = []
 
     for suite in suites:
@@ -594,50 +490,33 @@ private pure func migrated_selectable_names(suites: List[MigratedSuite]) -> List
     names
 
 
--- Any selectable suite names that appear in both migrated and legacy lists.
--- Must stay empty so no suite is selected or run twice during coexistence.
-pure func overlapping_selectable_names(
-    migrated: List[MigratedSuite],
-    legacy_entries: List[EndToEndSuite]
-) -> List[String]:
-    legacy_names = selectable_names(legacy_entries)
-
-    migrated_selectable_names(migrated).filter(
-        pure func(name: String) -> Bool: legacy_names.contains(name)
-    )
-
-
 private pure func selection_help(names: List[String]) -> String:
     listed = names
         .sort()
         .join(", ")
 
-    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_FILE_SUFFIX} (or ${TEST_SOURCE_SUFFIX} for unmigrated suites)"
+    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_FILE_SUFFIX}"
 
 
--- Validates `requested` against the union of migrated and legacy selectable names
--- and returns the matching migrated suites in list order.
-pure func selected_migrated_suites(
-    migrated: List[MigratedSuite],
-    legacy_names: List[String],
+-- The suites `requested` names, each once in list order, or the rejection that
+-- names every unknown request and the names that can be chosen.
+pure func selected_suites(
+    suites: List[E2eSuite],
     requested: List[String]
-) -> Result[List[MigratedSuite], String]:
-    all_names = migrated_selectable_names(migrated).concat(legacy_names)
-
-    unknown = requested.filter(pure func(request: String) -> Bool:
-        in_migrated = migrated.any(
-            pure func(suite: MigratedSuite) -> Bool: names_migrated_suite(request, suite)
-        )
-
-        in_legacy = legacy_names.any(pure func(name: String) -> Bool: names_suite(request, name))
-
-        in_migrated
-            .or(in_legacy)
+) -> Result[List[E2eSuite], String]:
+    unknown = requested.filter(
+        pure func(request: String) -> Bool: suites
+            .any(pure func(suite: E2eSuite) -> Bool: names_suite(request, suite))
             .not()
     )
 
     if requested.is_empty():
-        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(all_names))
+        Err(
+            (
+                "no e2e suites selected; name them in TARGET_E2E_SUITES\n"
+                + selection_help(selectable_names(suites))
+            )
+        )
     else if unknown.length() > 0:
         rejections = unknown
             .map(
@@ -645,33 +524,13 @@ pure func selected_migrated_suites(
             )
             .join("\n")
 
-        Err(rejections + "\n" + selection_help(all_names))
+        Err(rejections + "\n" + selection_help(selectable_names(suites)))
     else:
-        kept_migrated = migrated.filter(pure func(suite: MigratedSuite) -> Bool:
-            requested.any(pure func(request: String) -> Bool: names_migrated_suite(request, suite))
+        Ok(
+            suites.filter(pure func(suite: E2eSuite) -> Bool:
+                requested.any(pure func(request: String) -> Bool: names_suite(request, suite))
+            )
         )
-
-        Ok(kept_migrated)
-
-
--- The suites a selected run shards across both migrated `.test.brp` suites and
--- legacy `TestSuite` entries, each once in group order.
-pure func selected_e2e_suites(
-    migrated: List[MigratedSuite],
-    legacy_entries: List[EndToEndSuite],
-    requested: List[String]
-) -> Result[SelectedSuites, String]:
-    kept_migrated ?= selected_migrated_suites(migrated, selectable_names(legacy_entries), requested)
-
-    kept_legacy = legacy_entries.filter(pure func(entry: EndToEndSuite) -> Bool:
-        match entry:
-            Selectable(name, _):
-                requested.any(pure func(request: String): names_suite(request, name))
-            GroupOnly(_):
-                False
-    )
-
-    Ok({ migrated = kept_migrated, legacy = group_suites(kept_legacy) })
 
 
 fixed union EndToEndGroup:

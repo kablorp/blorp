@@ -55,7 +55,7 @@ static void runtime_test_deallocate(void *value) {
     free(value);
 }
 
-/* Both includes must be written by the Blorp TestSuite from the same pure
+/* Both includes must be written by the Blorp test from the same pure
  * production emission functions used by normal compilation. No generated
  * language function or language main is included or called here. */
 #define malloc runtime_test_allocate

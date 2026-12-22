@@ -1,13 +1,23 @@
 ---
-Shared context and assertion helpers for migrated end-to-end and runtime
-`.test.brp` suites. Reads explicit `BLORP_E2E_*` environment variables set by
-the test driver and fails loudly when any required variable is missing or
-invalid.
+Shared context and assertion helpers for end-to-end and runtime `.test.brp`
+suites. Reads explicit `BLORP_E2E_*` environment variables set by the test
+driver and fails loudly when any required variable is missing or invalid. A
+check that needs the compiler or the work directory takes the `E2eContext` and
+runs through `check_in_context`, so that a `test` body is one `assert`.
 ---
 import:
+    environment/current_directory: get_current_directory
     environment/variables: get_variable
     testing: TestFailure
-    ./harness: CCompiler, Program, verify_program
+    ./harness:
+        CCompiler,
+        LIBRARY_ROOT,
+        Program,
+        Rejection,
+        verify_program,
+        verify_rejection,
+        verify_unpublished_against,
+        verify_unpublished_rejection
 
 
 record E2eContext {
@@ -83,13 +93,114 @@ func e2e_context() -> Result[E2eContext, TestFailure]:
     })
 
 
--- Compiles, links, and verifies `program` under normal and strict native modes.
--- Leaves `TestFailure.location` unset so the caller's `assert` records the
--- `.test.brp` line directly.
-func check_program(program: Program) -> Result[Void, TestFailure]:
+-- Runs `check` in the context the driver set up, and reports its error as the
+-- test's failure. Leaves `TestFailure.location` unset so the caller's `assert`
+-- records the `.test.brp` line directly. A check that fails to find the context
+-- fails the test with the driver's help.
+func check_in_context(check: (E2eContext) -> Result[Void, String]) -> Result[Void, TestFailure]:
     context ?= e2e_context()
 
     allow Clock, Console, Environment, FileRead, FileWrite, Process:
-        from_harness_error(
-            verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+        from_harness_error(check(context))
+
+
+-- Compiles, links, and verifies `program` under normal and strict native modes.
+func check_program(program: Program) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_program(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            program
         )
+    )
+
+
+-- `check_program` for a program whose runs are given paths in the work
+-- directory, which `program_in` builds from it.
+func check_program_in(program_in: pure (String) -> Program) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_program(
+            context.compiler,
+            context.c_compiler,
+            context.work_directory,
+            program_in(context.work_directory)
+        )
+    )
+
+
+-- The compiler's message for `rejection` is exactly its diagnostic.
+func check_rejection(rejection: Rejection) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_rejection(
+            context.compiler,
+            context.work_directory,
+            rejection
+        )
+    )
+
+
+-- The compiler's message for `rejection` against `library_root` is exactly its
+-- diagnostic, and the rejected program published no C.
+func check_unpublished_against(
+    library_root: String,
+    rejection: Rejection
+) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_unpublished_against(
+            context.compiler,
+            library_root,
+            context.work_directory,
+            rejection
+        )
+    )
+
+
+-- `check_unpublished_against` the standard library.
+func check_unpublished(rejection: Rejection) -> Result[Void, TestFailure]:
+    check_unpublished_against(LIBRARY_ROOT, rejection)
+
+
+-- The current directory, as the text a diagnostic's notes name it by.
+func current_directory_text() -> Result[String, String]:
+    match get_current_directory():
+        Ok(current): Ok("${current}")
+        Err(error): Err("${error}")
+
+
+-- `check_unpublished_against` for a rejection whose notes name absolute paths
+-- under the current directory, which `rejection_at` builds it from.
+func check_unpublished_in_current_directory(
+    library_root: String,
+    rejection_at: pure (String) -> Rejection
+) -> Result[Void, TestFailure]:
+    check_in_context(func(context: E2eContext) -> Result[Void, String]:
+        match current_directory_text():
+            Ok(current):
+                verify_unpublished_against(
+                    context.compiler,
+                    library_root,
+                    context.work_directory,
+                    rejection_at(current)
+                )
+            Err(error):
+                Err(error)
+    )
+
+
+-- Writes `text` as module `name` in the work directory, and checks that its
+-- rejection is exactly `diagnostic` and published no C.
+func check_unpublished_text(
+    name: String,
+    text: String,
+    diagnostic: String
+) -> Result[Void, TestFailure]:
+    check_in_context(
+        func(context: E2eContext): verify_unpublished_rejection(
+            context.compiler,
+            context.work_directory,
+            name,
+            text,
+            diagnostic
+        )
+    )

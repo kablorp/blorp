@@ -60,8 +60,7 @@ DEFAULT_STACK_KIB := 8192
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
 # The suites of test/test_compile that test-target-e2e runs, each by name or as
-# blorp/test/test_compile/NAME.test.brp (or NAME.brp for unmigrated suites), as
-# in TARGET_E2E_SUITES="wav toml".
+# blorp/test/test_compile/NAME.test.brp, as in TARGET_E2E_SUITES="wav toml".
 TARGET_E2E_SUITES :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs mirror their root under
@@ -172,10 +171,10 @@ format-check:
 	"$$compiler_path" format --check \
 		$(addprefix --exclude ,$(FORMAT_EXCLUDED)) $(FORMAT_ROOTS)
 
-# The driver is an ordinary Blorp main(args) orchestrating migrated `--test-suite`
-# binaries and remaining legacy TestSuites; fixtures retain their own real mains. It receives all configuration explicitly from Make, and
-# is built by the compiler under test, so a compiler defect cannot hide behind
-# a driver built by another one.
+# The driver is an ordinary Blorp main(args) orchestrating the `--test-suite`
+# binaries; fixtures retain their own real mains. It receives all configuration
+# explicitly from Make, and is built by the compiler under test, so a compiler
+# defect cannot hide behind a driver built by another one.
 # It is built without AddressSanitizer, on every platform, for now; a follow-up
 # will try starting children with posix_spawn, which may let ASan return.
 # Observed on macOS: in any long e2e run with an ASan driver, one forked child
@@ -243,7 +242,7 @@ logs="$(TEST_SHARD_LOGS)/$(1)"; rm -rf "$$logs"; mkdir -p "$$logs"; \
 endef
 
 # Runs the e2e group the driver's mode $(1) names, at a user's default stack,
-# after preparing the binary cache and pre-building migrated `.test.brp` binaries
+# after preparing the binary cache and pre-building the `.test.brp` binaries
 # that the group's shards share. Both groups use that one cache, and .NOTPARALLEL
 # keeps them from running at once. $(2) adds to the mode's arguments.
 define RUN_E2E_GROUP

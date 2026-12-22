@@ -167,14 +167,14 @@ running.
 through its test files, and runs the self-hosted native
 e2e selection. `test-target-components` runs that selection
 with the already-built test compiler, which `make -C blorp compiler` or
-`test-compiler` links; `TARGET_COMPONENT_SOURCES=<paths>` makes
-it run exactly those suites instead. Every `*.test.brp` file
-under `blorp/standard_library/`, `blorp/src/`, `blorp/packages/`,
-`blorp/scripts/` and `blorp/test/`, outside `fixtures` folders and hidden
-directories, is selected: a full run fails before it builds anything, naming each
-file that none of the driver's source lists (`COMPONENT_SOURCES`,
-`MIGRATED_PLATFORM_SUITES`, `MIGRATED_LANGUAGE_SUITES`, `MIGRATED_TSAN_SOURCES`)
-names. Add a new suite to its list, or delete it.
+`test-compiler` links; `TARGET_COMPONENT_SOURCES=<paths>` makes it run
+exactly those suites instead. Every `*.test.brp` file under
+`blorp/standard_library/`, `blorp/src/`, `blorp/packages/`, `blorp/scripts/`
+and `blorp/test/`, outside `fixtures` folders and hidden directories, is
+selected: a full run fails before it builds anything, naming each file that
+none of the driver's source lists (`COMPONENT_SOURCES`, `PLATFORM_SUITES`,
+`LANGUAGE_SUITES`, `TSAN_SOURCES`) names. Add a new suite to its list, or
+delete it.
 Rejections check exact message, help and span. Embedded programs use aligned
 multiline strings with exact contents; keep quoted escapes where they make
 the bytes clearer, such as CRLF or malformed indentation. Using multiline
@@ -189,30 +189,28 @@ runner API the cases share (`Program`, `verify_program` and the rest) is
 groups, each an explicit list in the driver: `test-e2e-platform`, the suites whose
 results can differ by platform or C compiler (the runtime's C, the natives that call
 the OS and the programs that use them), and `test-e2e-language`, the language
-fixtures. Migrated suites are ordinary `.test.brp` files (using `test`, `assert`,
+fixtures. Each suite is an ordinary `.test.brp` file (using `test`, `assert`,
 `testing.skip`, [test/driver/e2e.brp](test/driver/e2e.brp), and
 [probe_cache.brp](test/test_common/test_codegen/test_runtime/probe_cache.brp))
-listed in `MIGRATED_PLATFORM_SUITES`, `MIGRATED_LANGUAGE_SUITES`, or
-`MIGRATED_TSAN_SOURCES`, with shard strategy `ByCase` (`--shard`) or `ByFile`
-(`--shard-files`). Unmigrated legacy suites remain `TestSuite`s in
-`platform_suites` / `language_suites` (`CaseByCase` or `WholeSuite`, `Selectable`
-when in `test/test_compile/`).
+listed in `PLATFORM_SUITES`, `LANGUAGE_SUITES`, or `TSAN_SOURCES`, with shard
+strategy `ByCase` (`--shard`) or `ByFile` (`--shard-files`). A check that needs
+the compiler, the C compiler or the work directory runs through
+`check_in_context` in `test/driver/e2e.brp`, whose `check_program`,
+`check_rejection` and `check_unpublished*` are built on it.
 `make -C blorp test-target-e2e TARGET_E2E_SUITES="wav toml"` runs only those
-suites, each given by name or as `blorp/test/test_compile/NAME.test.brp` (or
-`NAME.brp` for unmigrated suites); like `test-target-components`, it uses the
-already-built test compiler. Make runs `prepare-e2e` once per group before
-starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
-validate the fixture binary cache and pre-build the group's migrated
+suites, each given by name or as `blorp/test/test_compile/NAME.test.brp`; like
+`test-target-components`, it uses the already-built test compiler. Make runs
+`prepare-e2e` once per group before starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
+validate the fixture binary cache and pre-build the group's
 `--test-suite` binaries once ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a;
 [E2E_TEST_MIGRATION_PLAN.md](E2E_TEST_MIGRATION_PLAN.md)). Each shard then
 runs its slice of the pre-built `--test-suite` binaries with explicit
-`BLORP_E2E_*` environment variables and its slice of any remaining legacy suites.
+`BLORP_E2E_*` environment variables.
 The shards share the binary cache, so a program's name must be unique in its run,
 which `build_program` checks.
 The driver's approved orchestration entry is an ordinary `main(args)` that
-runs migrated `--test-suite` binaries and the remaining legacy `TestSuite`s of
-[test/driver/suites.brp](test/driver/suites.brp). Make builds it once per
-invocation with the compiler under test and passes a mode (`components`,
+runs the `--test-suite` binaries and the component programs. Make builds it once
+per invocation with the compiler under test and passes a mode (`components`,
 `prepare-e2e`, `e2e-platform`, `e2e-language`, `e2e-selected` or
 `runtime-tsan`), the shard or group, the exact compiler and C compiler paths, the C
 compiler's stack-probing flag (`STACK_PROBE_FLAG`), link libraries where needed,
@@ -220,14 +218,15 @@ and for `e2e-selected` the suite names as argv; the driver makes its own e2e wor
 directory with `files/temporary_directory`'s `with_temporary_directory`. This
 narrow entry exception does not authorize alternate fixture mains or assertion
 frameworks.
-Port bounded suites incrementally through ordinary target TestSuites and real
-fixture mains. Existing fixture parity checks compare compiler outputs only;
+Port bounded suites incrementally through ordinary test files and real fixture
+mains. Existing fixture parity checks compare compiler outputs only;
 they do not establish native execution. Keep artifacts under ignored `build/`.
 
 **The direct C exception.** Unit tests of target runtime helpers under
 `test/test_common/test_codegen/test_runtime/` may be C, compiled and run by a
-migrated `.test.brp` suite or legacy Blorp `TestSuite`. This includes String and generated concrete aggregate helpers for supported records, unions
-and collections, as explicitly approved on 2026-10-13. Tests use the same pure
+`.test.brp` suite. This includes String and generated concrete aggregate
+helpers for supported records, unions and collections, as explicitly approved
+on 2026-10-13. Tests use the same pure
 production runtime/emission fragments as normal compilation and test-local
 allocator wrappers that delegate to actual allocation/free. Observe allocation
 occurrences independently; never dereference freed objects. Tests may also

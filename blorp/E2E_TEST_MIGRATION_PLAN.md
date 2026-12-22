@@ -1,7 +1,7 @@
 # Migrating E2E, CLI, and Runtime Suites to First-Class Tests
 
-Status: revision 2 (all soundness & ergonomics review findings resolved; decisions D1–D4 settled by Keith, 2026-12-20).
-Landings 1–3 are done. Landings 4–7 are in progress; their records follow the follow-on table.
+Status: complete. Revision 2 (all soundness & ergonomics review findings resolved; decisions D1–D4 settled by Keith, 2026-12-20).
+Landings 1–7 are done; their records follow the follow-on table.
 Written against `origin/main` `e83aabbea`.
 
 ## Problem
@@ -604,6 +604,41 @@ cases and skips the other host's, which adds "a system that judges no server
 says so" on macOS as a skip, and `exit` gained a test that its static case list
 matches the probe's own listing. `make -C blorp test-e2e-platform` and
 `test-runtime-tsan` passed, TSan with 170 tests.
+
+#### Landing 7c record
+
+Landed 2026-12-21. Nothing ran through the `TestSuite` runner any more, so it is
+gone: `suites.brp` and its test, `runtime_suites`, `platform_suites`,
+`language_suites`, `run_thread_sanitized_suites`, `thread_sanitized`,
+`SUITES_SOURCE` and the `GroupSuite`, `EndToEndSuite`, `WholeSuite`,
+`CaseByCase`, `Selectable` and `GroupOnly` paths. The driver's lists lost their
+prefix (`PLATFORM_SUITES`, `LANGUAGE_SUITES`, `TSAN_SOURCES`) and `MigratedSuite`
+became `E2eSuite`. The component group reports through `run_components`, which
+prints the lines the `TestSuite` printed, and its groups are sharded by
+`shard_groups`. The three helper modules of `test_compile/` and the bridges of
+`cli.test.brp` and `audio_suite.test.brp` became one primitive,
+`check_in_context(check: (E2eContext) -> Result[Void, String])` in
+`test/driver/e2e.brp`, with `check_program`, `check_program_in`,
+`check_rejection` and `check_unpublished*` built on it; the verifiers took
+`E2eContext` instead of the compiler, C compiler and work directory they were
+given one by one. The four copies of `check_passes` became `check_probe_pair` in
+`probe_cache.brp`.
+
+| Group | Before (PASS + SKIP) | After |
+| --- | ---: | ---: |
+| `test-target-components` | 4170 | 4169 |
+| `test-e2e-platform` | 1063 + 5 | 1063 + 5 |
+| `test-e2e-language` | 313 | 313 |
+| `test-runtime-tsan` | 170 + 3 | 170 + 3 |
+
+The components lost the one test of `suites.test.brp`. In `selection.test.brp`,
+five tests that named the legacy types now name groups and suites, and the
+partition test lost its overlap half, as no second list is left to overlap.
+`run_components` has no test of its own: it is the component group's own report,
+so every component run exercises its passing path, and its failing path differs
+only in the summary line and the exit status. `mock_suite` and `dns_suite` share
+`check_probe_pair` with the four suites that had copies of `check_passes`. A TSan case, `cancelled_read_held`, failed once on a machine at a load
+of 28 and passed when rerun alone.
 
 ## Scope and Non-Goals
 
