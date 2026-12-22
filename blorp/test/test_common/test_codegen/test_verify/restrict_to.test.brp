@@ -515,3 +515,104 @@ test "verify propagates callables through InvokeCallable/simulate past PopMocks 
             assert False, "failed to build untainted_int program: ${msg}"
         Ok((owned, reporter)):
             assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+
+
+-- Each level's record holds the next level twice, so a walk that asked of every
+-- path whether a record may hold a callable would visit the last level 2^40 times.
+private SHARED_RECORD_DEPTH: Int = 40
+
+
+-- A program whose `Holder` keeps a callable beside a record reached through
+-- 2^depth paths of records that hold none.
+private pure func shared_records_source(depth: Int) -> String:
+    var lines: List[String] = ["record Level${depth} { value: Int }"]
+
+    for level in 0..depth:
+        lines = lines.append(
+            "record Level${level} { left: Level${level + 1}, right: Level${level + 1} }"
+        )
+
+    lines = lines
+        .append("record Holder { deep: Level0, action: () -> Int }")
+        .append("func answer() -> Int:")
+        .append("    42")
+        .append("func run(holder: Holder) -> Int:")
+        .append("    action = holder.action")
+        .append("    action()")
+        .append("func main() -> Int:")
+        .append("    level${depth}: Level${depth} = { value = 1 }")
+
+    for step in 0..depth:
+        level = depth - 1 - step
+
+        lines = lines.append(
+            (
+                "    level${level}: Level${level} = "
+                + "{ left = level${level + 1}, right = level${level + 1} }"
+            )
+        )
+
+    whole = lines
+        .append("    holder: Holder = { deep = level0, action = answer }")
+        .append("    run(holder)")
+
+    whole.join("\n") + "\n"
+
+
+test "verify answers once per type whether it holds a callable, through 2^40 shared paths":
+    source = shared_records_source(SHARED_RECORD_DEPTH)
+
+    match owned_program(
+        "blorp/build/verify_restrict/shared_records.brp",
+        source,
+        own.InferredLabels
+    ):
+        None: assert False, "failed to build owned program"
+        Some(program): assert verify_with_policy(program, Some(EMPTY_PERMISSIONS), None).is_ok()
+
+
+test "verify follows a callable kept in a record, in a record, in a recursive union":
+    source =
+        |import:
+        |    console/output: print
+        |
+        |record Inner { action: () -> Void }
+        |record Outer { inner: Inner }
+        |union Steps:
+        |    Done
+        |    Step(Outer, Steps)
+        |
+        |func shout() -> Void:
+        |    allow Console:
+        |        print("hi")
+        |
+        |func run(steps: Steps) -> Void:
+        |    match steps:
+        |        Done:
+        |            void
+        |        Step(outer, rest):
+        |            action = outer.inner.action
+        |            action()
+        |            run(rest)
+        |
+        |func main() -> Int:
+        |    inner: Inner = { action = shout }
+        |    outer: Outer = { inner = inner }
+        |    steps: Steps = Step(outer, Done)
+        |    run(steps)
+        |    0
+        |
+
+    match owned_program(
+        "blorp/build/verify_restrict/nested_callable.brp",
+        source,
+        own.InferredLabels
+    ):
+        None:
+            assert False, "failed to build owned program"
+        Some(program):
+            match verify_with_policy(program, Some(EMPTY_PERMISSIONS), None):
+                Ok(_): assert False, "expected the kept callable's Console to be rejected"
+                Err(diag): assert diag.message.contains("[Console]")
+
+            assert verify_with_policy(program, Some(single_permission(Console)), None).is_ok()

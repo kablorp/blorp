@@ -6013,10 +6013,17 @@ private record LoopExitCallables {
 }
 
 
+-- Whether a value of each record and of each union may hold a callable, by
+-- record and union number.
+private record CallableHolders {
+    records: List[Bool],
+    unions: List[Bool]
+}
+
+
 private record PolicyWalk {
     has_mocks: Bool,
-    records: List[ConcreteRecord],
-    unions: List[ConcreteUnion],
+    callable_holders: CallableHolders,
     test_harness_reporter: Option[FunctionInstanceId],
     constant_callables: List[List[FunctionInstanceId]],
     visited_unmocked: List[Bool],
@@ -6188,59 +6195,62 @@ private pure func enqueue_callables(
     state
 
 
-private pure func type_may_hold_callable(
-    walk: PolicyWalk,
-    value_type: TypeRef,
-    seen_records: List[Int],
-    seen_unions: List[Int]
-) -> Bool:
+-- Whether a value of `value_type` may hold a callable, by the answers of
+-- `holders` for its records and unions.
+private pure func type_may_hold_callable(holders: CallableHolders, value_type: TypeRef) -> Bool:
     match value_type:
-        VoidType | IntegerType(_) | FloatType(_) | StringType:
-            False
-        CallableType(_, _):
-            True
-        ListType(element):
-            walk.type_may_hold_callable(element, seen_records, seen_unions)
-        RecordType(id):
-            num = id.record_number()
+        VoidType | IntegerType(_) | FloatType(_) | StringType: False
+        CallableType(_, _): True
+        ListType(element): holders.type_may_hold_callable(element)
+        RecordType(id): holders.records.get_or(id.record_number(), False)
+        UnionType(id): holders.unions.get_or(id.union_number(), False)
 
-            if seen_records.contains(num):
-                False
-            else:
-                next_records = seen_records.append(num)
 
-                match walk.records.get(num):
-                    Some(layout):
-                        layout
-                            .record_fields()
-                            .any(pure func(field_type: TypeRef) -> Bool:
-                                walk.type_may_hold_callable(field_type, next_records, seen_unions)
-                            )
-                    None:
-                        False
-        UnionType(id):
-            num = id.union_number()
+private pure func fields_may_hold_callable(holders: CallableHolders, fields: List[TypeRef]) -> Bool:
+    fields.any(pure func(field_type: TypeRef) -> Bool: holders.type_may_hold_callable(field_type))
 
-            if seen_unions.contains(num):
-                False
-            else:
-                next_unions = seen_unions.append(num)
 
-                match walk.unions.get(num):
-                    Some(layout):
-                        layout
-                            .union_variants()
-                            .any(pure func(fields: List[TypeRef]) -> Bool:
-                                fields.any(pure func(field_type: TypeRef) -> Bool:
-                                    walk.type_may_hold_callable(
-                                        field_type,
-                                        seen_records,
-                                        next_unions
-                                    )
-                                )
-                            )
-                    None:
-                        False
+-- Which records and unions may hold a callable, answered once for the whole
+-- walk. Asking afresh of each type at each definition retraced every path
+-- through the records and unions it holds, and a record held twice at each of
+-- n levels has 2^n paths. Types may hold one another in a cycle, so every
+-- answer starts False and only turns True, round by round, until a round
+-- changes none.
+private pure func callable_holders(
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion]
+) -> CallableHolders:
+    var holders: CallableHolders = {
+        records = repeat(False, records.length()),
+        unions = repeat(False, unions.length())
+    }
+
+    var changed = True
+
+    while changed:
+        known = holders
+
+        next: CallableHolders = {
+            records = records.map(
+                pure func(layout: ConcreteRecord) -> Bool: known.fields_may_hold_callable(
+                    layout.record_fields()
+                )
+            ),
+            unions = unions.map(
+                pure func(layout: ConcreteUnion) -> Bool: layout
+                    .union_variants()
+                    .any(
+                        pure func(fields: List[TypeRef]) -> Bool: known.fields_may_hold_callable(
+                            fields
+                        )
+                    )
+            )
+        }
+
+        changed = next != known
+        holders = next
+
+    holders
 
 
 private pure func merge_arg_callables(
@@ -6304,7 +6314,7 @@ private pure func apply_selection_edge_ops(
                     targets
                         .is_empty()
                         .not()
-                        .and(walk.type_may_hold_callable(def.value_type, [], []))
+                        .and(walk.callable_holders.type_may_hold_callable(def.value_type))
                 ):
                     current = current.local_bind(def.id, targets)
             _:
@@ -6542,7 +6552,7 @@ private pure func walk_policy_operations(
                     def_targets
                         .is_empty()
                         .not()
-                        .and(state.type_may_hold_callable(definition.value_type, [], []))
+                        .and(state.callable_holders.type_may_hold_callable(definition.value_type))
                 ):
                     current_locals = current_locals.local_bind(definition.id, def_targets)
             ExecuteJoin(join):
@@ -6858,8 +6868,7 @@ private pure func verify_restrict_to_policy(
 
     var walk: PolicyWalk = {
         has_mocks = has_mocks,
-        records = program.records,
-        unions = program.unions,
+        callable_holders = callable_holders(program.records, program.unions),
         test_harness_reporter = test_harness_reporter,
         constant_callables = repeat(empty_fns, program.constants.length()),
         visited_unmocked = repeat(False, program.functions.length()),

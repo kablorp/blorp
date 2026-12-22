@@ -186,9 +186,21 @@ For landings 2 to 4:
   linked programs reused from `.blorp-cache`, the same six files took 16.3 s
   before and 13.9 s after, since they no longer read the disk. Landing 3's
   15 files took 1m04s of wall time before and 1m12s after.
-- **`blorp test --target` is about five times slower** than a plain run of
+- **`blorp test --target` was about five times slower** than a plain run of
   the same files: two files took 5.1 s to 6.2 s plainly and 24 s to 30 s
   through a target, with `restrict_to = []`, with every permission, or with
-  none. Landing 5 runs every unit test through a target, so this needs a
-  fix first.
+  none, and 21.7 s against 1.7 s with linked programs cached. A native sample
+  of the warm run put all of it in the verifier's `restrict_to` walk, which
+  runs whenever a manifest target is built: `type_may_hold_callable` asked
+  afresh at each definition whether its type may hold a callable, retracing
+  every path through the records and unions inside it. The walk now answers
+  that once per record and union, as a fixed point over the program's types.
+  After the fix the same two files take 5.8 s to 7.3 s through a target
+  uncached and 1.7 s to 2.1 s warm, as plain runs do. The cache always
+  worked; the walk runs before the cache is asked.
+  The whole `test_verify` folder through a target took 32.9 s before and
+  13.3 s after, against 14.6 s plainly. Self-compile cost, `91356b31d`
+  against the fix, median of 11 on this Mac: allocations -0.0045%,
+  instructions +0.0012% on its own source, and the fixed input's C is
+  identical. Production code grew 9 lines and the tests 101.
 
