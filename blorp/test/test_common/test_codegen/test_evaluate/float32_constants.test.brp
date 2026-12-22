@@ -12,8 +12,7 @@ import:
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
-        PackagesSource(NoPackages),
-        load_program_with_sources
+        PackagesSource(NoPackages)
     ../../../../src/common/codegen/evaluate/evaluate:
         ConstantValue(Float32Constant, FloatConstant, Int64Constant, StringConstant),
         LANGUAGE_LIMITS,
@@ -25,6 +24,7 @@ import:
     ../../../../src/common/codegen/specialize/specialize: specialize
     ../../../../src/common/codegen/verify/verify: verify
     ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem)
+    ../../../support/mock_fs: empty_fs, add_standard_library_at, load_program_with_sources_in_fs
     ../../../support/text_search: find_text
 
 
@@ -102,20 +102,20 @@ private pure func unhosted_bit_cases() -> List[UnhostedCase]:
     ]
 
 
-private func loaded_program(source: String) -> Result[ParsedProgram, String]:
-    allow FileRead, Environment:
-        match load_program_with_sources(
-            ROOT,
-            LibraryDirectory(LIBRARY_ROOT),
-            NoPackages,
-            [{ path = ROOT, contents = source }],
-            None
-        ):
-            Err(_): Err("the program does not load")
-            Ok(loaded): Ok(loaded.program)
+private test func loaded_program(source: String) -> Result[ParsedProgram, String]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_): Err("the program does not load")
+        Ok(loaded): Ok(loaded.program)
 
 
-private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
+private test func evaluation_failure(source: String) -> Result[Diagnostic, String]:
     program ?= loaded_program(source)
 
     match check(program):
@@ -147,7 +147,7 @@ private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
                                     )
 
 
-private func computed_values(source: String) -> Result[List[ConstantValue], String]:
+private test func computed_values(source: String) -> Result[List[ConstantValue], String]:
     program ?= loaded_program(source)
 
     match check(program):
@@ -168,26 +168,38 @@ private func computed_values(source: String) -> Result[List[ConstantValue], Stri
                         Err(_): Err("evaluation failed")
 
 
-private func is_unhosted(found: UnhostedCase) -> Bool:
+-- Why `found` is not reported as unhosted, or nothing when it is.
+private test func unhosted_problem(found: UnhostedCase) -> Option[String]:
     match evaluation_failure(found.source):
         Err(reason):
-            allow Console:
-                print_error("${found.name}: no expected failure: ${reason}")
-
-            False
+            Some("${found.name}: no expected failure: ${reason}")
         Ok(failure):
             matched = (failure.message == "`${found.label}` is not yet available while compiling a constant")
                 .and(failure.help == UNHOSTED_HELP)
                 .and(Some(failure.span.start) == found.source.find_text(found.at, 20))
                 .and(failure.kind == ProgramProblem)
 
-            if matched.not():
-                allow Console:
-                    print_error(
-                        "${found.name}: got ${failure.span.start} ${failure.message} / ${failure.help}"
-                    )
+            if matched:
+                None
+            else:
+                Some(
+                    "${found.name}: got ${failure.span.start} ${failure.message} / ${failure.help}"
+                )
 
-            matched
+
+-- Passes when every case is unhosted; otherwise fails with every case's problem.
+private test func all_unhosted(cases: List[UnhostedCase]) -> Result[Void, TestFailure]:
+    var problems: List[String] = []
+
+    for found in cases:
+        match unhosted_problem(found):
+            Some(problem): problems = problems.append(problem)
+            None: void
+
+    if problems.is_empty():
+        Ok(void)
+    else:
+        testing.fail(problems.join("\n"))
 
 
 test func a_float32_literal_and_a_read_of_it_are_hosted() -> Result[Void, TestFailure]:
@@ -284,13 +296,7 @@ test func float32_copy_sign_is_hosted_and_treats_nan_sign_as_positive() -> Resul
 
 
 test "float bit operations remain unhosted in constants":
-    var all_unhosted: Bool = True
-
-    for found in unhosted_bit_cases():
-        if is_unhosted(found).not():
-            all_unhosted = False
-
-    assert all_unhosted
+    assert all_unhosted(unhosted_bit_cases())
 
 
 test "a Float32 literal and a read of it are hosted":
@@ -368,10 +374,4 @@ test "the libm functions and a Float32 power report exact labels":
         )
     ]
 
-    var all_unhosted: Bool = True
-
-    for found in cases:
-        if is_unhosted(found).not():
-            all_unhosted = False
-
-    assert all_unhosted
+    assert all_unhosted(cases)

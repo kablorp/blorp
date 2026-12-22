@@ -2,16 +2,18 @@
 A trait-method call whose selected body is `builtin(...)` is a call of the
 operation, not of a wrapper instance (EVALUATOR_SPEED_PLAN.md, E1), while the
 method used as a value keeps its wrapper. Each program is a root over the
-library on disk, run through every phase; its constants run in the evaluator.
+standard library through the mock file system, which serves the copy compiled
+into the test binary, run through every phase; its constants run in the
+evaluator.
 ---
 import:
     bool: not
+    testing: TestFailure
     ../../../../src/common/analysis/check/check: check
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
-        PackagesSource(NoPackages),
-        load_program_with_sources
+        PackagesSource(NoPackages)
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/codegen/emit/emit: emit
     ../../../../src/common/codegen/evaluate/evaluate:
@@ -24,6 +26,7 @@ import:
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verified_contents, verify
     ../../../../src/common/syntax/source: label_text
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
     ../../../support/text_search: has_text
 
 
@@ -41,8 +44,9 @@ private record Compiled {
 }
 
 
-private func compiled(source: String) -> Result[Compiled, String]:
-    loaded ?= load_program_with_sources(
+private test func compiled(source: String) -> Result[Compiled, String]:
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
@@ -71,14 +75,19 @@ private func compiled(source: String) -> Result[Compiled, String]:
     Ok({ program = verified.verified_contents(), code = code, values = table.constant_values() })
 
 
--- Whether `source` compiles and `holds` of the result, saying why not.
-private func holds(source: String, check_compiled: pure (Compiled) -> Bool) -> Bool:
+-- Passes when `source` compiles and `holds` of the result; fails saying why not.
+private test func holds(
+    source: String,
+    check_compiled: pure (Compiled) -> Bool
+) -> Result[Void, TestFailure]:
     match compiled(source):
         Err(reason):
-            print_error(reason)
-            False
+            testing.fail(reason)
         Ok(result):
-            check_compiled(result)
+            if check_compiled(result):
+                Ok(void)
+            else:
+                testing.fail("the compiled program does not hold")
 
 
 -- Emit labels each C definition with its function's module and name, so the
@@ -96,111 +105,107 @@ private pure func holds_value(values: List[ConstantValue], expected: Int) -> Boo
 
 
 test "Int addition calls its operation and emits no wrapper":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func total(left: Int, right: Int) -> Int:
-            |    left + right
-            |func main() -> Int:
-            |    total(20, 22)
-            |
+    source: String =
+        |pure func total(left: Int, right: Int) -> Int:
+        |    left + right
+        |func main() -> Int:
+        |    total(20, 22)
+        |
 
-        assert holds(
-            source,
-            pure func(result) -> Bool: result.code
-                .has_text("=blorp_int_add(blorp_vl_0,blorp_vl_1);")
-                .and(result.code.emits_no_wrapper("int.add"))
-        )
+    assert holds(
+        source,
+        pure func(result) -> Bool: result.code
+            .has_text("=blorp_int_add(blorp_vl_0,blorp_vl_1);")
+            .and(result.code.emits_no_wrapper("int.add"))
+    )
 
 
 -- No Bool is written here, and no wrapper's `-> Bool` is instantiated, so the
 -- condition's own type is what prepares the designated Bool.
 test "an unannotated comparison compiles and runs":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func pick(left: Int, right: Int) -> Int:
-            |    if left == right:
-            |        41
-            |    else:
-            |        2
-            |PICKED: Int = pick(4, 4)
-            |func main() -> Int:
-            |    pick(1, 2) + PICKED
-            |
+    source: String =
+        |pure func pick(left: Int, right: Int) -> Int:
+        |    if left == right:
+        |        41
+        |    else:
+        |        2
+        |PICKED: Int = pick(4, 4)
+        |func main() -> Int:
+        |    pick(1, 2) + PICKED
+        |
 
-        assert holds(
-            source,
-            pure func(result) -> Bool: result.values
-                .holds_value(41)
-                .and(result.code.emits_no_wrapper("int.equals"))
-        )
+    assert holds(
+        source,
+        pure func(result) -> Bool: result.values
+            .holds_value(41)
+            .and(result.code.emits_no_wrapper("int.equals"))
+    )
 
 
 -- The runtime call consumes a left operand's last owner, as `text`'s, an owned
 -- parameter's, and `louder`'s; `loud` is read again, so its call takes a copy.
 test "String addition moves its last-use left operand":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func shout(text: String) -> String:
-            |    loud = text + "?"
-            |    louder = loud + "!"
-            |    louder + loud
-            |func main() -> Int:
-            |    allow Console:
-            |        print(shout("hey"))
-            |    0
-            |
+    source: String =
+        |pure func shout(text: String) -> String:
+        |    loud = text + "?"
+        |    louder = loud + "!"
+        |    louder + loud
+        |func main() -> Int:
+        |    allow Console:
+        |        print(shout("hey"))
+        |    0
+        |
 
-        assert holds(source, pure func(result) -> Bool:
-            var acquired: List[Int] = []
-            var moved: List[Bool] = []
+    assert holds(source, pure func(result) -> Bool:
+        var acquired: List[Int] = []
+        var moved: List[Bool] = []
 
-            for function in result.program.functions:
-                if function.label.label_text() == "main.shout":
-                    for operation in function.operations:
-                        match operation:
-                            own.AcquireOwner(owner, _, _):
-                                acquired = acquired.append(own.owner_number(owner))
-                            own.DefineValue(defined):
-                                match defined.operation:
-                                    own.CallDefinition(specialized.RuntimeFunction(builtins.StringConcat), arguments):
-                                        taken: Bool = match arguments:
-                                            [own.ConsumedArgument(_, owner), ..._]:
-                                                acquired
-                                                    .contains(own.owner_number(owner))
-                                                    .not()
-                                            _:
-                                                False
+        for function in result.program.functions:
+            if function.label.label_text() == "main.shout":
+                for operation in function.operations:
+                    match operation:
+                        own.AcquireOwner(owner, _, _):
+                            acquired = acquired.append(own.owner_number(owner))
+                        own.DefineValue(defined):
+                            match defined.operation:
+                                own.CallDefinition(specialized.RuntimeFunction(builtins.StringConcat), arguments):
+                                    taken: Bool = match arguments:
+                                        [own.ConsumedArgument(_, owner), ..._]:
+                                            acquired
+                                                .contains(own.owner_number(owner))
+                                                .not()
+                                        _:
+                                            False
 
-                                        moved = moved.append(taken)
-                                    _:
-                                        void
-                            _:
-                                void
+                                    moved = moved.append(taken)
+                                _:
+                                    void
+                        _:
+                            void
 
-            expected: List[Bool] = [True, False, True]
-            moved == expected
-        )
+        expected: List[Bool] = [True, False, True]
+        moved == expected
+    )
 
 
 -- A program may implement a trait with a generic builtin: the operation's
 -- element is the implementation's parameter, which the selected body's
 -- arguments name, not the caller's.
 test "a generic builtin method is its operation under its own arguments":
-    allow Console, FileRead, Environment:
-        source: String =
-            |trait Sized:
-            |    pure func size(value: Self) -> Int
-            |implements Sized for List[t]:
-            |    pure func size(value: Self) -> Int:
-            |        builtin("list.length")
-            |SIZE: Int = [1, 2, 3].size()
-            |func main() -> Int:
-            |    SIZE + ["a"].size()
-            |
+    source: String =
+        |trait Sized:
+        |    pure func size(value: Self) -> Int
+        |implements Sized for List[t]:
+        |    pure func size(value: Self) -> Int:
+        |        builtin("list.length")
+        |SIZE: Int = [1, 2, 3].size()
+        |func main() -> Int:
+        |    SIZE + ["a"].size()
+        |
 
-        assert holds(
-            source,
-            pure func(result) -> Bool: result.values
-                .holds_value(3)
-                .and(result.code.emits_no_wrapper("main.size"))
-        )
+    assert holds(
+        source,
+        pure func(result) -> Bool: result.values
+            .holds_value(3)
+            .and(result.code.emits_no_wrapper("main.size"))
+    )

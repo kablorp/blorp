@@ -4,7 +4,8 @@ each limit's message, help and span, run with small limits so each runs in
 milliseconds, and the language's depth limit itself, which the explicit frame
 stack holds at -O0; a value that holds a capturing closure; an operation the
 seed predates; and a library constant's failure, rendered as the library's
-fault. Each program is a root over the library on disk.
+fault. Each program is a root over the standard library through the mock file
+system, which serves the copy compiled into the test binary.
 ---
 import:
     bool: and
@@ -14,8 +15,7 @@ import:
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
-        PackagesSource(NoPackages),
-        load_program_with_sources
+        PackagesSource(NoPackages)
     ../../../../src/common/codegen/evaluate/evaluate:
         ConstantValue(Int64Constant),
         EvaluationLimits,
@@ -28,7 +28,11 @@ import:
     ../../../../src/common/codegen/specialize/specialize: specialize
     ../../../../src/common/codegen/verify/verify: verify
     ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem, CompilerFault)
-    ../../../support/mock_fs: load_failure_explanation
+    ../../../support/mock_fs:
+        add_standard_library_at,
+        empty_fs,
+        load_failure_explanation,
+        load_program_with_sources_in_fs
     ../../../support/text_search: find_text
 
 
@@ -44,11 +48,12 @@ private SMALL: EvaluationLimits = { operations = 1000, elements = 10, depth = 50
 
 -- `source`'s first evaluation failure under `limits`, rendered as the
 -- pipeline renders it, or why there is none.
-private func evaluation_failure(
+private test func evaluation_failure(
     source: String,
     limits: EvaluationLimits
 ) -> Result[Diagnostic, String]:
-    match load_program_with_sources(
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
@@ -92,36 +97,36 @@ private pure func failure_under(
                                     )
 
 
--- Whether `source` fails under `limits` with exactly this message and help,
+-- Passes when `source` fails under `limits` with exactly this message and help,
 -- at the occurrence of `at`, and of this kind.
-private func rejects(
+private test func rejects(
     source: String,
     limits: EvaluationLimits,
     at: String,
     message: String,
     help: String,
     kind: DiagnosticKind
-) -> Bool:
+) -> Result[Void, TestFailure]:
     match evaluation_failure(source, limits):
         Err(reason):
-            print_error("no expected failure: ${reason}")
-            False
+            testing.fail("no expected failure: ${reason}")
         Ok(failure):
             matched = (failure.message == message)
                 .and(failure.help == help)
                 .and(Some(failure.span.start) == source.find_text(at, 0))
                 .and(failure.kind == kind)
 
-            if matched.not():
-                print_error("got: ${failure.span.start} ${failure.message} / ${failure.help}")
-
-            matched
+            if matched:
+                Ok(void)
+            else:
+                testing.fail("got: ${failure.span.start} ${failure.message} / ${failure.help}")
 
 
 -- Whether `source` computes, under the language's limits, a constant whose
 -- value is `expected`.
-private func computes(source: String, expected: Int) -> Bool:
-    match load_program_with_sources(
+private test func computes(source: String, expected: Int) -> Bool:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
@@ -186,74 +191,72 @@ private FOREVER: String =
 -- evaluation, which refuses a SimulateBody call as a compiler fault, never
 -- meets one.
 test func a_constant_that_calls_simulate_is_refused_before_evaluation() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        source: String =
-            |import:
-            |    first: simulate
-            |WAITED: Int = simulate(7, pure func() -> Int: 3)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |import:
+        |    first: simulate
+        |WAITED: Int = simulate(7, pure func() -> Int: 3)
+        |func main() -> Int:
+        |    0
+        |
 
-        reason ?= testing.expect_err(evaluation_failure(source, LANGUAGE_LIMITS))
-        assert reason == "check: a constant cannot call `simulate`, which is impure"
-        Ok(void)
+    reason ?= testing.expect_err(evaluation_failure(source, LANGUAGE_LIMITS))
+    assert reason == "check: a constant cannot call `simulate`, which is impure"
+    Ok(void)
 
 
 test func a_constant_that_calls_concurrently_map_is_refused_before_evaluation() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        source: String =
-            |MAPPED: List[Int] = [1, 2].concurrently(2).map(pure func(n: Int) -> Int: n + 1)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |MAPPED: List[Int] = [1, 2].concurrently(2).map(pure func(n: Int) -> Int: n + 1)
+        |func main() -> Int:
+        |    0
+        |
 
-        reason ?= testing.expect_err(evaluation_failure(source, LANGUAGE_LIMITS))
-        assert reason == "check: a constant cannot call `map`, which is impure"
-        Ok(void)
+    reason ?= testing.expect_err(evaluation_failure(source, LANGUAGE_LIMITS))
+    assert reason == "check: a constant cannot call `map`, which is impure"
+    Ok(void)
 
 
 -- A library module's constant that never finishes: the user cannot fix it,
 -- so its failure is the library's fault, naming the constant. Supplied
 -- contents for a path in the library root are that library module's.
 test func a_library_constant_failure_is_the_library_fault() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        library: String =
-            |import:
-            |    _base: Int
-            |pure func forever(n: Int) -> Int:
-            |    forever(n)
-            |BROKEN: Int = forever(0)
-            |
+    library: String =
+        |import:
+        |    _base: Int
+        |pure func forever(n: Int) -> Int:
+        |    forever(n)
+        |BROKEN: Int = forever(0)
+        |
 
-        loaded ?= load_program_with_sources(
-            ROOT,
-            LibraryDirectory(LIBRARY_ROOT),
-            NoPackages,
-            [
-                {
-                    path = ROOT,
-                    contents = "import:\n    broken: BROKEN\nfunc main() -> Int:\n    BROKEN\n"
-                },
-                { path = "${LIBRARY_ROOT}/broken.brp", contents = library }
-            ],
-            None
-        ).map_err(load_failure_explanation)
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [
+            {
+                path = ROOT,
+                contents = "import:\n    broken: BROKEN\nfunc main() -> Int:\n    BROKEN\n"
+            },
+            { path = "${LIBRARY_ROOT}/broken.brp", contents = library }
+        ],
+        None
+    ).map_err(load_failure_explanation)
 
-        failure ?= loaded.program.failure_under(SMALL)
+    failure ?= loaded.program.failure_under(SMALL)
 
-        assert (
-            failure.message
-            == "the standard library's constant `BROKEN` cannot be computed: it nested more than 50 calls: `forever` calls itself here without stopping"
-        )
+    assert (
+        failure.message
+        == "the standard library's constant `BROKEN` cannot be computed: it nested more than 50 calls: `forever` calls itself here without stopping"
+    )
 
-        assert (
-            failure.help
-            == "this is a fault in the standard library, not in your program; report it with the program that reads `BROKEN`"
-        )
+    assert (
+        failure.help
+        == "this is a fault in the standard library, not in your program; report it with the program that reads `BROKEN`"
+    )
 
-        assert failure.kind == CompilerFault
-        Ok(void)
+    assert failure.kind == CompilerFault
+    Ok(void)
 
 
 -- An initializer whose highest-numbered values are defined in an arm, before
@@ -277,262 +280,248 @@ private NESTED_VALUES: String =
 
 
 test "a loop that runs too long reports its runs":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func spin(count: Int) -> Int:
-            |    var total = 0
-            |    for index in 0..count:
-            |        total = total + index
-            |    total
-            |SPIN: Int = spin(1000000)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func spin(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        total = total + index
+        |    total
+        |SPIN: Int = spin(1000000)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            SMALL,
-            "for index",
-            "computing `SPIN` took too long: this loop ran 124 times before the limit of 1,000 operations",
-            TOO_LONG_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        SMALL,
+        "for index",
+        "computing `SPIN` took too long: this loop ran 124 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
 
 
 -- String's hash loops over the bytes in library code, adding and multiplying;
 -- the failure points at the user's call of it.
 test "a library loop that runs too long points at the user's call":
-    allow Console, FileRead, Environment:
-        source: String =
-            |HASHED: Int = "a String long enough that hashing it runs past a thousand operations".hash()
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |HASHED: Int = "a String long enough that hashing it runs past a thousand operations".hash()
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            { operations = 1000, elements = 1000, depth = 50 },
-            "hash()",
-            "computing `HASHED` took too long: this loop ran 58 times before the limit of 1,000 operations",
-            TOO_LONG_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        { operations = 1000, elements = 1000, depth = 50 },
+        "hash()",
+        "computing `HASHED` took too long: this loop ran 58 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
 
 
 -- The loop running in a caller, below the call that runs too long, is the
 -- loop the failure names.
 test "a callee that runs too long names the caller's loop":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func fibs(count: Int) -> Int:
-            |    var total = 0
-            |    for index in 0..count:
-            |        total = total + fib(index)
-            |    total
-            |FIBS: Int = fibs(30)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func fibs(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        total = total + fib(index)
+        |    total
+        |FIBS: Int = fibs(30)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            FIB + source,
-            SMALL,
-            "for index",
-            "computing `FIBS` took too long: this loop ran 7 times before the limit of 1,000 operations",
-            TOO_LONG_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        FIB + source,
+        SMALL,
+        "for index",
+        "computing `FIBS` took too long: this loop ran 7 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
 
 
 -- The caller's loop is the library's `map`: the failure names it and points
 -- at the user's innermost call.
 test "a callee of a library loop points at the user's call":
-    allow Console, FileRead, Environment:
-        assert rejects(
-            FIB + "FIBS: List[Int] = [2, 3, 20].map(fib)\nfunc main() -> Int:\n    0\n",
-            SMALL,
-            "fib(n - 2)",
-            "computing `FIBS` took too long: this loop ran 2 times before the limit of 1,000 operations",
-            TOO_LONG_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        FIB + "FIBS: List[Int] = [2, 3, 20].map(fib)\nfunc main() -> Int:\n    0\n",
+        SMALL,
+        "fib(n - 2)",
+        "computing `FIBS` took too long: this loop ran 2 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
 
 
 test "a call that runs too long reports the call":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func fib(n: Int) -> Int:
-            |    if n < 2:
-            |        n
-            |    else:
-            |        fib(n - 1) + fib(n - 2)
-            |FIB: Int = fib(30)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func fib(n: Int) -> Int:
+        |    if n < 2:
+        |        n
+        |    else:
+        |        fib(n - 1) + fib(n - 2)
+        |FIB: Int = fib(30)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            SMALL,
-            "fib(30)",
-            "computing `FIB` took too long: this call ran past the limit of 1,000 operations",
-            "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, compute the value in `main` and pass it where it is needed",
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        SMALL,
+        "fib(30)",
+        "computing `FIB` took too long: this call ran past the limit of 1,000 operations",
+        "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, compute the value in `main` and pass it where it is needed",
+        ProgramProblem
+    )
 
 
 test "a value too large is reported where it is built":
-    allow Console, FileRead, Environment:
-        source: String =
-            |import:
-            |    list: repeat
-            |TABLE: List[Int] = repeat(0, 1000000000000)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |import:
+        |    list: repeat
+        |TABLE: List[Int] = repeat(0, 1000000000000)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            SMALL,
-            "repeat(0",
-            "`TABLE` holds more than 10 list elements and string bytes",
-            TOO_LARGE_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        SMALL,
+        "repeat(0",
+        "`TABLE` holds more than 10 list elements and string bytes",
+        TOO_LARGE_HELP,
+        ProgramProblem
+    )
 
 
 test "a constant too large in all is reported at its initializer":
-    allow Console, FileRead, Environment:
-        source: String =
-            |ROWS: List[List[Int]] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |ROWS: List[List[Int]] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            SMALL,
-            "[[1",
-            "`ROWS` holds more than 10 list elements and string bytes",
-            TOO_LARGE_HELP,
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        SMALL,
+        "[[1",
+        "`ROWS` holds more than 10 list elements and string bytes",
+        TOO_LARGE_HELP,
+        ProgramProblem
+    )
 
 
 test "calls nested too deep name the recursion":
-    allow Console, FileRead, Environment:
-        assert rejects(
-            FOREVER,
-            SMALL,
-            "forever(n + 1)",
-            "computing `FOREVER` nested more than 50 calls: `forever` calls itself here without stopping",
-            "check that `forever` reaches a case that returns; every constant has the same limit of 50 nested calls",
-            ProgramProblem
-        )
+    assert rejects(
+        FOREVER,
+        SMALL,
+        "forever(n + 1)",
+        "computing `FOREVER` nested more than 50 calls: `forever` calls itself here without stopping",
+        "check that `forever` reaches a case that returns; every constant has the same limit of 50 nested calls",
+        ProgramProblem
+    )
 
 
 -- The language's own limit: 10,000 frames on the explicit stack, which the
 -- -O0 diagnostics build of the test compiler holds without a host overflow.
 test "the language depth limit holds at -O0":
-    allow Console, FileRead, Environment:
-        assert rejects(
-            FOREVER,
-            LANGUAGE_LIMITS,
-            "forever(n + 1)",
-            "computing `FOREVER` nested more than 10,000 calls: `forever` calls itself here without stopping",
-            "check that `forever` reaches a case that returns; every constant has the same limit of 10,000 nested calls",
-            ProgramProblem
-        )
+    assert rejects(
+        FOREVER,
+        LANGUAGE_LIMITS,
+        "forever(n + 1)",
+        "computing `FOREVER` nested more than 10,000 calls: `forever` calls itself here without stopping",
+        "check that `forever` reaches a case that returns; every constant has the same limit of 10,000 nested calls",
+        ProgramProblem
+    )
 
 
 test "a capturing closure is rejected at its capture":
-    allow Console, FileRead, Environment:
-        source: String =
-            |pure func adders() -> List[pure (Int) -> Int]:
-            |    n = 1
-            |    [pure func(x: Int) -> Int: x + n]
-            |ADDERS: List[pure (Int) -> Int] = adders()
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func adders() -> List[pure (Int) -> Int]:
+        |    n = 1
+        |    [pure func(x: Int) -> Int: x + n]
+        |ADDERS: List[pure (Int) -> Int] = adders()
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            LANGUAGE_LIMITS,
-            "n]",
-            "`ADDERS` would hold a function that captures `n`",
-            "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time",
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "n]",
+        "`ADDERS` would hold a function that captures `n`",
+        "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time",
+        ProgramProblem
+    )
 
 
 test "a call from a nested block keeps the block's values":
-    allow FileRead, Environment:
-        assert NESTED_VALUES.computes(9)
+    assert NESTED_VALUES.computes(9)
 
 
 -- Each run of the outer loop starts the inner loop afresh.
 test "a nested loop computes its constant":
-    allow FileRead, Environment:
-        source: String =
-            |pure func grid_sum(size: Int) -> Int:
-            |    var total = 0
-            |    for row in 0..size:
-            |        for column in 0..size:
-            |            total = total + row * size + column
-            |    total
-            |GRID_SUM: Int = grid_sum(12)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func grid_sum(size: Int) -> Int:
+        |    var total = 0
+        |    for row in 0..size:
+        |        for column in 0..size:
+        |            total = total + row * size + column
+        |    total
+        |GRID_SUM: Int = grid_sum(12)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert source.computes(10296)
+    assert source.computes(10296)
 
 
 -- Calls from an `if` arm and from a `match` arm within it, inside a loop
 -- whose body goes on once the arm yields.
 test "a call in a join arm inside a loop computes its constant":
-    allow FileRead, Environment:
-        source: String =
-            |pure func doubled(n: Int) -> Int:
-            |    n * 2
-            |pure func mixed(count: Int) -> Int:
-            |    var total = 0
-            |    for index in 0..count:
-            |        step = if index % 2 == 0:
-            |            doubled(index)
-            |        else:
-            |            match index % 3:
-            |                0: doubled(doubled(index))
-            |                _: 1
-            |        total = total + step
-            |    total
-            |MIXED: Int = mixed(12)
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |pure func doubled(n: Int) -> Int:
+        |    n * 2
+        |pure func mixed(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        step = if index % 2 == 0:
+        |            doubled(index)
+        |        else:
+        |            match index % 3:
+        |                0: doubled(doubled(index))
+        |                _: 1
+        |        total = total + step
+        |    total
+        |MIXED: Int = mixed(12)
+        |func main() -> Int:
+        |    0
+        |
 
-        assert source.computes(112)
+    assert source.computes(112)
 
 
 -- Int's `^` is Blorp code, which a constant runs; Float's is C's pow, which
 -- the compiler's evaluator does not host.
 test "a Float power is not yet available in a constant":
-    allow Console, FileRead, Environment:
-        source: String =
-            |POWERED: Float = 2.0 ^ 3.0
-            |func main() -> Int:
-            |    0
-            |
+    source: String =
+        |POWERED: Float = 2.0 ^ 3.0
+        |func main() -> Int:
+        |    0
+        |
 
-        assert rejects(
-            source,
-            LANGUAGE_LIMITS,
-            "^ 3.0",
-            "`float.pow` is not yet available while compiling a constant",
-            "compute this value in `main` and pass it where it is needed",
-            ProgramProblem
-        )
+    assert rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "^ 3.0",
+        "`float.pow` is not yet available while compiling a constant",
+        "compute this value in `main` and pass it where it is needed",
+        ProgramProblem
+    )
 
 
 test "a constant that calls simulate is refused before evaluation":
