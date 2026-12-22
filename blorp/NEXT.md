@@ -253,6 +253,9 @@ done.
     probe and TSan) to test files, and deleting the legacy runner:
     [`E2E_TEST_MIGRATION_PLAN.md`](E2E_TEST_MIGRATION_PLAN.md). Landings 1 to 7c
     are done.
+  - **In progress:** unit tests that do no IO, loading through the mock file
+    system: [`IO_FREE_TESTS_PLAN.md`](IO_FREE_TESTS_PLAN.md). Keith chose the
+    route on 2026-12-22; the `blorp.toml` target shape is still open.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses
