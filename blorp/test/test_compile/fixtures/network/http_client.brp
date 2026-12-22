@@ -8,7 +8,7 @@
 import:
     bytes: Bytes, from_list, to_bytes
     console/output: print
-    first: First(Finished, Timeout), cancelled
+    first: First(Finished, Timeout)
     list: List methods, repeat
     network/http:
         DEFAULT_LIMITS,
@@ -25,7 +25,7 @@ import:
         read_request_head,
         to_fields
     network/http_client as http: HttpError, HttpRequest, HttpResponse, http_request
-    network/ip_address: IpAddress, LOOPBACK_IPV4, LOOPBACK_IPV6
+    network/ip_address: LOOPBACK_IPV4, LOOPBACK_IPV6
     network/tcp:
         Connection,
         ListenError,
@@ -462,7 +462,7 @@ private pure func listen_text(error: ListenError) -> String:
     "${error}"
 
 
-private func run_cases(port: Int, only_v4_port: Int) -> String:
+private func run_cases(port: Int, only_v4_port: Int) -> Void:
     other_names = "http://localhost:${only_v4_port}"
     base = "http://127.0.0.1:${port}"
     names = "http://localhost:${port}"
@@ -512,7 +512,6 @@ private func run_cases(port: Int, only_v4_port: Int) -> String:
     report("other origin keeps no secrets", following("${names}/elsewhere", SECRETS, 10))
     fetch_report("redirect to user info", base, "/user-info")
     report("one deadline for every hop", with_timeout_following("${base}/hop/a"))
-    "done"
 
 
 private func head_text(url: Url) -> String:
@@ -560,68 +559,95 @@ private func with_content(text: String, count: Int) -> String:
     )
 
 
--- Serves on `address` until the serve is cancelled. None when another program has the
--- port, which ends the `first:` block at once, for a run on other ports. A machine
--- without that address has nothing to serve, and waits for the cancel, so that the
--- other branches run on.
-private func serve_on(
-    address: IpAddress,
-    port: Int,
-    handler: (Connection) -> Void
-) -> Option[String]:
-    served = with_listener(
-        address,
-        port,
-        func(listener: Listener) -> Result[String, ListenError]: Ok(
-            serve_listener(listener, handler)
-        ),
-        pure func(error: ListenError) -> ListenError: error
-    )
-
-    match served:
-        Ok(text):
-            Some(text)
-        Err(ListenError.AddressInUse):
-            None
-        Err(_):
-            sleep(seconds(60))
-            Some("no such address")
-
-
-private func serve_listener(listener: Listener, handler: (Connection) -> Void) -> String:
-    listener.serve(HANDLERS, handler)
-    "serve ended"
-
-
--- A serve that could not listen has ended the block before this branch starts.
-private func run_unless_taken(port: Int, only_v4_port: Int) -> Option[String]:
-    if cancelled():
-        None
-    else:
-        Some(run_cases(port, only_v4_port))
-
-
 -- `port` is served on 127.0.0.1 and ::1, so `localhost` has two addresses to try;
 -- `only_v4_port` on 127.0.0.1 alone, so that `localhost` falls through from ::1 when
--- the system lists it first. The servers start before the cases do: branches start in
--- order, and a serve binds before it first waits.
+-- the system lists it first. Every listener is open before any case runs: `first:`
+-- starts its branches in no set order, and may run them at once on several threads,
+-- so a case that started first would find nothing listening. None when another
+-- program has a port, before any case has printed, for a run on other ports.
 private func run_all(port: Int, only_v4_port: Int) -> Option[String]:
+    listened = with_listener(
+        LOOPBACK_IPV4,
+        port,
+        func(ipv4: Listener) -> Result[String, ListenError]: with_only_v4(ipv4, port, only_v4_port),
+        same_error
+    )
+
+    match listened:
+        Ok(text): Some(text)
+        Err(ListenError.AddressInUse): None
+        Err(error): Some("could not listen: ${error}")
+
+
+private func with_only_v4(
+    ipv4: Listener,
+    port: Int,
+    only_v4_port: Int
+) -> Result[String, ListenError]:
+    with_listener(
+        LOOPBACK_IPV4,
+        only_v4_port,
+        func(only_v4: Listener) -> Result[String, ListenError]: with_ipv6(
+            ipv4,
+            only_v4,
+            port,
+            only_v4_port
+        ),
+        same_error
+    )
+
+
+-- A machine without ::1 serves `port` on 127.0.0.1 alone, through that listener twice,
+-- which `serve` allows; `localhost` then falls through to it.
+private func with_ipv6(
+    ipv4: Listener,
+    only_v4: Listener,
+    port: Int,
+    only_v4_port: Int
+) -> Result[String, ListenError]:
+    on_ipv6 = with_listener(
+        LOOPBACK_IPV6,
+        port,
+        func(ipv6: Listener) -> Result[String, ListenError]: Ok(
+            race(ipv4, ipv6, only_v4, port, only_v4_port)
+        ),
+        same_error
+    )
+
+    match on_ipv6:
+        Err(ListenError.AddressInUse): on_ipv6
+        Err(_): Ok(race(ipv4, ipv4, only_v4, port, only_v4_port))
+        Ok(_): on_ipv6
+
+
+-- Runs the cases while the listeners serve; the serves end when the cases do.
+private func race(
+    ipv4: Listener,
+    ipv6: Listener,
+    only_v4: Listener,
+    port: Int,
+    only_v4_port: Int
+) -> String:
     handler = func(connection: Connection) -> Void: serve_connection(connection, port)
     other_handler = func(connection: Connection) -> Void: serve_connection(connection, only_v4_port)
 
-    outcome = first:
-        serve_on(LOOPBACK_IPV4, port, handler)
-        serve_on(LOOPBACK_IPV6, port, handler)
-        serve_on(LOOPBACK_IPV4, only_v4_port, other_handler)
-        run_unless_taken(port, only_v4_port)
+    outcome: First[Void] = first:
+        ipv4.serve(HANDLERS, handler)
+        ipv6.serve(HANDLERS, handler)
+        only_v4.serve(HANDLERS, other_handler)
+        run_cases(port, only_v4_port)
 
     match outcome:
-        Finished(text): text
-        Timeout: Some("cancelled")
+        Finished(_): "done"
+        Timeout: "cancelled"
+
+
+private pure func same_error(error: ListenError) -> ListenError:
+    error
 
 
 -- How many pairs of ports to try before giving up: a port that the system chose can
--- be taken by another program before the serve binds it.
+-- be taken by another program before a listener binds it again.
 private PORT_TRIES: Int = 20
 
 
