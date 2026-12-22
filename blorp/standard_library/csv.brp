@@ -1,0 +1,534 @@
+---
+CSV and TSV as RFC 4180 defines them: `parse` reads text into rows of fields,
+`parse_with_header` reads rows keyed by the first row's names, and `render`
+writes rows back.
+
+Reading is strict: every row has the first row's field count, and a quote
+appears only around a whole field. Nothing is trimmed, so spaces are data.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    dict: Dict, empty
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    set: Set, from_list, insert
+    string: String methods
+    uint8: UInt8 methods
+
+
+---
+The character between fields. The set is closed, so a delimiter is never a
+quote, a line break or a multi-byte character.
+---
+fixed union Delimiter:
+    Comma
+    Tab
+    Semicolon
+    Pipe
+
+
+---
+Why CSV parsing stopped. Its `to_string` owns the wording; callers match on the kind.
+---
+fixed union ParseErrorKind:
+    -- A `"` inside a field that did not open with one, as in `ab"c`.
+    QuoteInUnquotedField
+    -- After a closing quote, something other than a delimiter, a line break or the end.
+    DataAfterClosingQuote
+    -- The text ends inside a quoted field.
+    UnclosedQuote
+    -- A carriage return outside quotes with no line feed after it.
+    BareCarriageReturn
+    -- A row whose field count differs from the first row's: expected, then found.
+    FieldCount(Int, Int)
+    -- From `parse_with_header` only: a header name that appears twice.
+    DuplicateHeader
+
+
+---
+A CSV parse failure with its zero-based code point `offset` and `kind`.
+---
+fixed record ParseError {
+    offset: Int,
+    kind: ParseErrorKind
+}
+
+
+-- One field's decoded text, and the byte where it began in the source, which
+-- `DuplicateHeader` points at.
+private record Field {
+    value: String,
+    start: Int
+}
+
+
+-- A scanned row and the byte where the next one begins.
+private record Row {
+    fields: List[Field],
+    next: Int
+}
+
+
+-- One field's decoded text and the byte just after it.
+private record Parsed {
+    value: String,
+    next: Int
+}
+
+
+-- The ASCII bytes CSV syntax is made of (RFC 4180). A read past the end of the
+-- text is `None`, so no byte value stands for end of input.
+-- A name in a pattern is a capture, so these constants cannot be `match` arms;
+-- byte comparisons are `if` chains instead.
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private CARRIAGE_RETURN: UInt8 = 13
+private QUOTE: UInt8 = 34
+private COMMA: UInt8 = 44
+private SEMICOLON: UInt8 = 59
+private PIPE: UInt8 = 124
+-- UTF-8 continuation bytes, 10xxxxxx, start no code point.
+private CONTINUATION_FIRST: UInt8 = 128
+private CONTINUATION_LAST: UInt8 = 191
+-- U+FEFF in UTF-8, which Excel writes at the start of a file.
+private BYTE_ORDER_MARK: String = "\u{FEFF}"
+private BYTE_ORDER_MARK_LENGTH: Int = 3
+-- RFC 4180 ends every row with CRLF.
+private ROW_END: String = "\r\n"
+
+
+implements Stringable for ParseErrorKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            QuoteInUnquotedField:
+                "quote inside an unquoted field; quote the whole field and double the quote"
+            DataAfterClosingQuote:
+                "expected a delimiter or line break after closing quote"
+            UnclosedQuote:
+                "quoted field has no closing quote"
+            BareCarriageReturn:
+                "carriage return without a line feed outside quotes"
+            FieldCount(expected, found):
+                "expected ${expected} fields, found ${found}"
+            DuplicateHeader:
+                "duplicate header name"
+
+
+-- The fixed wording for an error, without its offset.
+implements Stringable for ParseError:
+    pure func to_string(value: Self) -> String:
+        value.kind.to_string()
+
+
+private pure func delimiter_byte(delimiter: Delimiter) -> UInt8:
+    match delimiter:
+        Comma: COMMA
+        Tab: TAB
+        Semicolon: SEMICOLON
+        Pipe: PIPE
+
+
+private pure func delimiter_text(delimiter: Delimiter) -> String:
+    match delimiter:
+        Comma: ","
+        Tab: "\t"
+        Semicolon: ";"
+        Pipe: "|"
+
+
+-- Whether the byte at `offset` is `expected`; past the end it is not.
+private pure func byte_is(text: String, offset: Int, expected: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte == expected
+        None: False
+
+
+private pure func field_value(field: Field) -> String:
+    field.value
+
+
+-- Every caller cuts at a delimiter, quote, line break or the String's
+-- endpoints, hence at scalar boundaries. The None arm is unreachable for these
+-- private ranges.
+private pure func segment(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- The scanner counts bytes. A public offset counts code points, so that
+-- `text.slice(offset, ...)` finds the error; it is converted once, on failure.
+private pure func in_code_points(
+    scanned: Result[t, ParseError],
+    text: String
+) -> Result[t, ParseError]:
+    match scanned:
+        Ok(value):
+            Ok(value)
+        Err(error):
+            var code_points = 0
+
+            for position in 0..error.offset:
+                continues = match text.byte_at(position):
+                    Some(byte): (byte >= CONTINUATION_FIRST).and(byte <= CONTINUATION_LAST)
+                    None: False
+
+                if continues.not():
+                    code_points = code_points + 1
+
+            Err({ error | offset = code_points })
+
+
+-- The byte where rows begin: after a leading byte order mark, when there is one.
+private pure func rows_start(text: String) -> Int:
+    if text.starts_with(BYTE_ORDER_MARK):
+        BYTE_ORDER_MARK_LENGTH
+    else:
+        0
+
+
+-- The first byte at or after `start` that is not a blank line's break.
+private pure func skip_blank_lines(text: String, start: Int) -> Int:
+    var position = start
+
+    while True:
+        if text.byte_is(position, LINE_FEED):
+            position = position + 1
+        else if (
+            text
+                .byte_is(position, CARRIAGE_RETURN)
+                .and(text.byte_is(position + 1, LINE_FEED))
+        ):
+            position = position + 2
+        else:
+            break
+
+    position
+
+
+-- `start` is the opening quote. The field ends after the closing quote; a
+-- doubled quote is one quote of data.
+private pure func scan_quoted(text: String, start: Int) -> Result[Parsed, ParseError]:
+    var position = start + 1
+    var literal_start = position
+    var decoded = ""
+    var closed = False
+
+    while closed.not():
+        match text.byte_at(position):
+            None:
+                break
+            Some(current):
+                if current != QUOTE:
+                    position = position + 1
+                else if text.byte_is(position + 1, QUOTE):
+                    decoded = decoded + segment(text, literal_start, position + 1)
+                    position = position + 2
+                    literal_start = position
+                else:
+                    decoded = decoded + segment(text, literal_start, position)
+                    position = position + 1
+                    closed = True
+
+    if closed:
+        Ok({ value = decoded, next = position })
+    else:
+        Err({ offset = start, kind = UnclosedQuote })
+
+
+-- The field ends at a delimiter, a line break, a quote (which the caller
+-- rejects) or the end of the text.
+private pure func scan_unquoted(text: String, start: Int, delimiter: UInt8) -> Parsed:
+    var position = start
+
+    while True:
+        match text.byte_at(position):
+            None:
+                break
+            Some(current):
+                stops = (current == delimiter)
+                    .or(current == LINE_FEED)
+                    .or(current == CARRIAGE_RETURN)
+                    .or(current == QUOTE)
+
+                if stops:
+                    break
+
+                position = position + 1
+
+    { value = segment(text, start, position), next = position }
+
+
+-- Reads one row from `start`, which must not be a line break or the end.
+private pure func scan_row(text: String, start: Int, delimiter: UInt8) -> Result[Row, ParseError]:
+    var position = start
+    var fields: List[Field] = []
+    var failure: Option[ParseError] = None
+    var more = True
+
+    while more:
+        quoted = text.byte_is(position, QUOTE)
+
+        scanned: Result[Parsed, ParseError] = if quoted:
+            scan_quoted(text, position)
+        else:
+            Ok(scan_unquoted(text, position, delimiter))
+
+        match scanned:
+            Err(error):
+                failure = Some(error)
+                more = False
+            Ok(parsed):
+                fields = fields.append({ value = parsed.value, start = position })
+                end = parsed.next
+                -- Only a delimiter continues the row; a line break or the end finishes it.
+                more = text.byte_is(end, delimiter)
+
+                match text.byte_at(end):
+                    None:
+                        position = end
+                    Some(byte):
+                        if (byte == delimiter).or(byte == LINE_FEED):
+                            position = end + 1
+                        else if byte == CARRIAGE_RETURN:
+                            if text.byte_is(end + 1, LINE_FEED):
+                                position = end + 2
+                            else:
+                                failure = Some({ offset = end, kind = BareCarriageReturn })
+                        else if quoted:
+                            failure = Some({ offset = end, kind = DataAfterClosingQuote })
+                        else:
+                            failure = Some({ offset = end, kind = QuoteInUnquotedField })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ fields = fields, next = position })
+
+
+-- Reads every row from `start` on, each with `width` fields, after the rows
+-- already `collected`.
+private pure func rows_from(
+    text: String,
+    delimiter: UInt8,
+    start: Int,
+    width: Int,
+    collected: List[List[String]]
+) -> Result[List[List[String]], ParseError]:
+    var position = text.skip_blank_lines(start)
+    var rows = collected
+    var failure: Option[ParseError] = None
+
+    while (
+        failure
+            .is_none()
+            .and(position < text.byte_length())
+    ):
+        match scan_row(text, position, delimiter):
+            Err(error):
+                failure = Some(error)
+            Ok(row):
+                found = row.fields.length()
+
+                if found == width:
+                    rows = rows.append(row.fields.map(field_value))
+                    position = text.skip_blank_lines(row.next)
+                else:
+                    failure = Some({ offset = position, kind = FieldCount(width, found) })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(rows)
+
+
+-- The first row, or `None` when only a byte order mark and blank lines remain.
+private pure func first_row(text: String, delimiter: UInt8) -> Result[Option[Row], ParseError]:
+    start = text.skip_blank_lines(text.rows_start())
+
+    if start >= text.byte_length():
+        Ok(None)
+    else:
+        match scan_row(text, start, delimiter):
+            Err(error): Err(error)
+            Ok(row): Ok(Some(row))
+
+
+private pure func parse_rows(
+    text: String,
+    delimiter: UInt8
+) -> Result[List[List[String]], ParseError]:
+    match first_row(text, delimiter):
+        Err(error):
+            Err(error)
+        Ok(None):
+            Ok([])
+        Ok(Some(first)):
+            values = first.fields.map(field_value)
+            rows_from(text, delimiter, first.next, values.length(), [values])
+
+
+---
+Parses CSV or TSV `text` into rows of fields, split at `delimiter`.
+
+A field is plain text up to the next delimiter or line break, or text in
+quotes, where a doubled `"` is one quote and delimiters and line breaks are
+data. Rows end at CRLF or LF, and the last needs no line break. Blank lines
+make no row, a leading byte order mark (U+FEFF) is skipped, and spaces are kept.
+
+Reading is strict: a quote inside an unquoted field, data after a closing
+quote, an unclosed quote, a carriage return without a line feed outside
+quotes and a row with a different field count from the first all fail.
+Error offsets count code points, with end of input at `text.length()`, and
+include a skipped byte order mark.
+---
+pure func parse(text: String, delimiter: Delimiter) -> Result[List[List[String]], ParseError]:
+    text
+        .parse_rows(delimiter_byte(delimiter))
+        .in_code_points(text)
+
+
+-- The names of a header row, in order, or the first one that repeats an
+-- earlier name.
+private pure func header_names(fields: List[Field]) -> Result[List[String], ParseError]:
+    var seen: Set[String] = from_list([])
+    var names: List[String] = []
+    var failure: Option[ParseError] = None
+
+    for field in fields:
+        if seen.contains(field.value):
+            failure = Some({ offset = field.start, kind = DuplicateHeader })
+            break
+
+        seen = seen.insert(field.value)
+        names = names.append(field.value)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(names)
+
+
+private pure func keyed(names: List[String], values: List[String]) -> Dict[String, String]:
+    var named: Dict[String, String] = empty()
+
+    for (name, value) in names.zip(values):
+        named = named.set(name, value)
+
+    named
+
+
+-- The rows after `header`, each keyed by its names.
+private pure func records_after(
+    text: String,
+    delimiter: UInt8,
+    header: Row
+) -> Result[List[Dict[String, String]], ParseError]:
+    names ?= header_names(header.fields)
+    rows ?= rows_from(text, delimiter, header.next, names.length(), [])
+    Ok(rows.map(pure func(row: List[String]): keyed(names, row)))
+
+
+private pure func parse_records(
+    text: String,
+    delimiter: UInt8
+) -> Result[List[Dict[String, String]], ParseError]:
+    match first_row(text, delimiter):
+        Err(error): Err(error)
+        Ok(None): Ok([])
+        Ok(Some(header)): records_after(text, delimiter, header)
+
+
+---
+Parses CSV or TSV `text` like `parse`, reading the first row as names and
+returning one `Dict` per later row, with its keys in header order.
+
+A name that appears twice fails with `DuplicateHeader` at the second one;
+names compare after unquoting, so `a` and `"a"` clash. A text with only a
+header, or no rows at all, gives `[]`.
+---
+pure func parse_with_header(
+    text: String,
+    delimiter: Delimiter
+) -> Result[List[Dict[String, String]], ParseError]:
+    text
+        .parse_records(delimiter_byte(delimiter))
+        .in_code_points(text)
+
+
+-- Whether a field must be written in quotes to read back unchanged. An empty
+-- field alone in its row would otherwise be a blank line, which `parse` skips.
+private pure func needs_quotes(field: String, delimiter: UInt8, only_field: Bool) -> Bool:
+    if field.is_empty():
+        only_field
+    else if field.starts_with(BYTE_ORDER_MARK):
+        True
+    else:
+        var found = False
+
+        for position in 0..field.byte_length():
+            if (
+                field
+                    .byte_is(position, delimiter)
+                    .or(field.byte_is(position, QUOTE))
+                    .or(field.byte_is(position, LINE_FEED))
+                    .or(field.byte_is(position, CARRIAGE_RETURN))
+            ):
+                found = True
+                break
+
+        found
+
+
+-- Writes `field` in quotes, doubling each quote inside.
+private pure func append_quoted(output: String, field: String) -> String:
+    var rendered = output + "\""
+    var literal_start = 0
+
+    for position in 0..field.byte_length():
+        if field.byte_is(position, QUOTE):
+            rendered = rendered + segment(field, literal_start, position + 1) + "\""
+            literal_start = position + 1
+
+    rendered + segment(field, literal_start, field.byte_length()) + "\""
+
+
+---
+Writes `rows` as CSV or TSV text: fields joined by `delimiter`, and CRLF after
+every row.
+
+A field is quoted when it holds the delimiter, `"`, CR or LF, begins with a
+byte order mark (U+FEFF), or is the only field of its row and is empty. Inside
+quotes every `"` is doubled. Fields are otherwise written as given, and
+`render` does not check that rows have equal lengths.
+
+For non-empty rows of equal length, `parse(render(rows, d), d)` is `Ok(rows)`.
+A row with no fields is a bare CRLF, which `parse` skips: it is the one shape
+that does not round-trip.
+---
+pure func render(rows: List[List[String]], delimiter: Delimiter) -> String:
+    separator = delimiter_text(delimiter)
+    byte = delimiter_byte(delimiter)
+    var output = ""
+
+    for row in rows:
+        only_field = row.length() == 1
+
+        for (index, field) in row.enumerate():
+            if index > 0:
+                output = output + separator
+
+            if needs_quotes(field, byte, only_field):
+                output = append_quoted(output, field)
+            else:
+                output = output + field
+
+        output = output + ROW_END
+
+    output

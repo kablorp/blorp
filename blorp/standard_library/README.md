@@ -41,6 +41,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `display_width` | terminal columns of text: `display_width`, `truncate_to_width`, `pad_to_width`, `codepoint_width` | pure | none |
 | `json` | RFC 8259 JSON | pure | none |
 | `toml` | TOML v1.0.0; its date/time values are `time`'s civil types | pure | none |
+| `csv` | RFC 4180 CSV, and TSV and other delimiters from a closed set | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
@@ -1132,6 +1133,79 @@ group). Finite whole floats emit with `.0` so they round-trip as `Floating`, and
 `0x7F` escapes as `\u007f`. Like `json.render`, rendering uses one native stack
 frame per nesting level without bounding depth; every tree returned by `parse`
 stays within `MAX_NESTING_DEPTH`.
+
+### CSV
+
+Explicitly import `csv` for pure CSV and TSV reading and writing:
+
+```blorp
+import:
+    csv: Delimiter(Comma), render
+
+REPORT: String = render([["name", "note"], ["Ada", "says \"hi\", twice"]], Comma)
+```
+
+`REPORT` is `name,note\r\nAda,"says ""hi"", twice"\r\n`. The format is
+[RFC 4180](https://www.rfc-editor.org/rfc/rfc4180). Every function takes a
+`Delimiter`, a closed union of `Comma`, `Tab`, `Semicolon` and `Pipe`, so a
+delimiter is never a quote, a line break or a multi-byte character, and the
+dialect is visible at each call.
+
+`parse(text, delimiter) -> Result[List[List[String]], ParseError]` reads rows
+of fields. Rows end at CRLF or LF, and the last needs no line break. A quoted
+field may hold the delimiter and line breaks, which are kept as written (CRLF
+stays CRLF), and a doubled `""` is one quote. Nothing is trimmed: spaces are
+data, so ` "a"` is an unquoted field holding a quote, which fails. A blank
+line makes no row; a row holding only `""` is one empty field. A UTF-8 byte
+order mark (U+FEFF) at the very start is skipped, since Excel writes one; one
+anywhere else is data.
+
+`parse` is strict, as Go's `encoding/csv` and Rust's `csv` are, because a lenient
+reader turns a broken file into wrong data without a word. A quote inside an
+unquoted field, data after a closing quote, an unclosed quote, a carriage
+return outside quotes with no line feed after it, and a row whose field count
+differs from the first row's are all errors. A quote error in a row is
+reported before its field count.
+
+`parse_with_header(text, delimiter) -> Result[List[Dict[String, String]], ParseError]`
+reads the first row as names and returns one `Dict` per later row, with keys in
+header order. Names compare after unquoting, so `a` and `"a"` clash with
+`DuplicateHeader`. A text with only a header, or an empty text, gives `[]`.
+
+`render(rows, delimiter) -> String` writes each row's fields joined by the
+delimiter, then CRLF. It quotes a field that holds the delimiter, `"`, CR or
+LF, that begins with U+FEFF, or that is the only field of its row and empty,
+and doubles each `"` inside quotes. It cannot fail, and it does not check that
+rows have equal lengths. For non-empty rows of equal length,
+`parse(render(rows, d), d)` is `Ok(rows)` for every delimiter. A row with no
+fields renders as a bare CRLF, which `parse` skips: it is the one shape that
+does not round-trip.
+
+`render` writes fields as given. A field beginning with `=`, `+`, `-` or `@`
+may run as a formula when a spreadsheet opens the file, so prefix or reject
+such fields when the text comes from an untrusted source.
+
+`ParseError` has `offset: Int`, a zero-based code point offset (so
+`source.slice(offset, ...)` finds the error, and end of input is
+`source.length()`; a skipped byte order mark counts), and `kind:
+ParseErrorKind`. Match on the kind; `error.to_string()` and `"${error}"` give
+its fixed wording, such as `quoted field has no closing quote`, without the
+offset. The kinds and where each points:
+
+| Kind | Offset |
+|---|---|
+| `QuoteInUnquotedField` | the quote |
+| `DataAfterClosingQuote` | the character after the closing quote |
+| `UnclosedQuote` | the opening quote, since it swallows the rest of the text |
+| `BareCarriageReturn` | the carriage return |
+| `FieldCount(expected, found)` | the start of the offending row |
+| `DuplicateHeader` | the start of the second name |
+
+To name the line in a message, count the line feeds before the offset:
+`source.slice(0, error.offset).count("\n") + 1` is the error's line as an
+editor numbers it, so a line break inside a quoted field counts too.
+
+Parsing uses constant native stack and time linear in the text.
 
 ### base64 and hex
 

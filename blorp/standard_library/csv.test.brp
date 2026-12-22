@@ -1,0 +1,336 @@
+import:
+    csv:
+        Delimiter(Comma, Tab, Semicolon, Pipe),
+        ParseError,
+        ParseErrorKind(
+            QuoteInUnquotedField,
+            DataAfterClosingQuote,
+            UnclosedQuote,
+            BareCarriageReturn,
+            FieldCount,
+            DuplicateHeader
+        ),
+        parse,
+        parse_with_header,
+        render,
+        to_string
+    dict: entries
+
+
+-- The result `parse` gives for rows that parsed.
+private pure func rows(fields: List[List[String]]) -> Result[List[List[String]], ParseError]:
+    Ok(fields)
+
+
+-- The result `parse` gives when it stops at `offset`.
+private pure func failure(
+    offset: Int,
+    kind: ParseErrorKind
+) -> Result[List[List[String]], ParseError]:
+    Err({ offset = offset, kind = kind })
+
+
+-- `parse_with_header`'s rows as name-and-value lists, which show key order.
+private pure func header_rows(
+    text: String,
+    delimiter: Delimiter
+) -> Result[List[List[(String, String)]], ParseError]:
+    match parse_with_header(text, delimiter):
+        Ok(dicts): Ok(dicts.map(entries))
+        Err(error): Err(error)
+
+
+private pure func header_failure(
+    offset: Int,
+    kind: ParseErrorKind
+) -> Result[List[List[(String, String)]], ParseError]:
+    Err({ offset = offset, kind = kind })
+
+
+-- Rows that every delimiter must write and read back unchanged.
+private AWKWARD_ROWS: List[List[String]] = [
+    ["", "", ""],
+    ["a,b", "say \"hi\"", "x;y|z\tw"],
+    ["line1\nline2", "carriage\rreturn", "crlf\r\nbreak"],
+    ["\u{FEFF}lead", "mid\u{FEFF}dle", "é"],
+    ["\u{1D11E}", "\u{1F600}", " padded "],
+    ["\"", "\"\"", "\"quoted\""]
+]
+
+
+private SINGLE_COLUMN_ROWS: List[List[String]] = [[""], ["x"], [""], ["\u{FEFF}"]]
+
+
+private ALL_DELIMITERS: List[Delimiter] = [Comma, Tab, Semicolon, Pipe]
+
+
+pure test "rows end at CRLF, LF or mixed breaks":
+    assert parse("a,b\r\nc,d\r\n", Comma) == rows([["a", "b"], ["c", "d"]])
+    assert parse("a,b\nc,d\n", Comma) == rows([["a", "b"], ["c", "d"]])
+    assert parse("a,b\r\nc,d\ne,f\r\n", Comma) == rows([["a", "b"], ["c", "d"], ["e", "f"]])
+
+
+pure test "the last row needs no line break":
+    assert parse("a,b\nc,d", Comma) == rows([["a", "b"], ["c", "d"]])
+    assert parse("a", Comma) == rows([["a"]])
+
+
+pure test "empty fields are kept":
+    assert parse("a,,b", Comma) == rows([["a", "", "b"]])
+    assert parse(",", Comma) == rows([["", ""]])
+    assert parse("a,", Comma) == rows([["a", ""]])
+    assert parse(",a\n,", Comma) == rows([["", "a"], ["", ""]])
+
+
+pure test "quoted fields keep delimiters, quotes and line breaks":
+    assert parse("\"a,b\",c", Comma) == rows([["a,b", "c"]])
+    assert parse("\"say \"\"hi\"\"\",x", Comma) == rows([["say \"hi\"", "x"]])
+    assert parse("\"l1\nl2\",x", Comma) == rows([["l1\nl2", "x"]])
+    assert parse("\"l1\r\nl2\",x", Comma) == rows([["l1\r\nl2", "x"]])
+
+
+pure test "a lone carriage return inside quotes is kept as written":
+    assert parse("\"a\rb\",c", Comma) == rows([["a\rb", "c"]])
+
+
+pure test "a quoted empty field is an empty field":
+    assert parse("\"\",x", Comma) == rows([["", "x"]])
+    assert parse("x,\"\"", Comma) == rows([["x", ""]])
+    assert parse("\"\"\"\"", Comma) == rows([["\""]])
+
+
+pure test "a quoted field may end the text":
+    assert parse("x,\"y\"", Comma) == rows([["x", "y"]])
+    assert parse("x\n\"y\"", Comma) == rows([["x"], ["y"]])
+    assert parse("\"a\"\r\n\"b\"\r\n", Comma) == rows([["a"], ["b"]])
+
+
+pure test "blank lines make no row":
+    assert parse("\n\na,b\n\n\nc,d\n\n", Comma) == rows([["a", "b"], ["c", "d"]])
+    assert parse("\r\na,b\r\n\r\n", Comma) == rows([["a", "b"]])
+    assert parse("a\n\nb", Comma) == rows([["a"], ["b"]])
+
+
+pure test "empty text and only line breaks give no rows":
+    assert parse("", Comma) == rows([])
+    assert parse("\n", Comma) == rows([])
+    assert parse("\r\n\n\r\n", Comma) == rows([])
+
+
+pure test "a row holding only an empty quoted field is kept":
+    assert parse("\"\"", Comma) == rows([[""]])
+    assert parse("\"\"\n\"\"\n", Comma) == rows([[""], [""]])
+    assert parse("a\n\"\"\nb", Comma) == rows([["a"], [""], ["b"]])
+
+
+pure test "a leading byte order mark is skipped":
+    assert parse("\u{FEFF}a,b\n", Comma) == rows([["a", "b"]])
+    assert parse("\u{FEFF}\"a\",b", Comma) == rows([["a", "b"]])
+    assert parse("\u{FEFF}", Comma) == rows([])
+
+
+pure test "a byte order mark anywhere else is data":
+    assert parse("a\u{FEFF},b", Comma) == rows([["a\u{FEFF}", "b"]])
+    assert parse("a\n\u{FEFF}b", Comma) == rows([["a"], ["\u{FEFF}b"]])
+    assert parse("\u{FEFF}\u{FEFF}a", Comma) == rows([["\u{FEFF}a"]])
+    assert parse("\n\u{FEFF}a", Comma) == rows([["\u{FEFF}a"]])
+
+
+pure test "an error after a byte order mark counts it":
+    assert parse("\u{FEFF}a\"b", Comma) == failure(2, QuoteInUnquotedField)
+
+
+pure test "spaces are data on both sides of a field":
+    assert parse(" a , b ", Comma) == rows([[" a ", " b "]])
+    assert parse("\" a \" ,b", Comma) == failure(5, DataAfterClosingQuote)
+    assert parse("\" a \",\" b \"", Comma) == rows([[" a ", " b "]])
+
+
+pure test "Tab, Semicolon and Pipe each separate fields":
+    assert parse("a\tb,c\nd\te,f\n", Tab) == rows([["a", "b,c"], ["d", "e,f"]])
+    assert parse("1,5;2\n3;4,5", Semicolon) == rows([["1,5", "2"], ["3", "4,5"]])
+    assert parse("a|b;c\n\"x|y\"|z", Pipe) == rows([["a", "b;c"], ["x|y", "z"]])
+
+
+pure test "a comma is plain data under Tab":
+    assert parse("a,b\tc", Tab) == rows([["a,b", "c"]])
+    assert render([["a,b", "c"]], Tab) == "a,b\tc\r\n"
+
+
+pure test "a delimiter other than the chosen one is not quoted":
+    assert render([["a\tb", "c;d", "e|f"]], Comma) == "a\tb,c;d,e|f\r\n"
+    assert render([["a;b", "c,d"]], Semicolon) == "\"a;b\";c,d\r\n"
+    assert render([["a|b", "c;d"]], Pipe) == "\"a|b\"|c;d\r\n"
+    assert render([["a\tb", "c"]], Tab) == "\"a\tb\"\tc\r\n"
+
+
+pure test "a quote inside an unquoted field fails at the quote":
+    assert parse("ab\"c", Comma) == failure(2, QuoteInUnquotedField)
+    assert parse(" \"a\"", Comma) == failure(1, QuoteInUnquotedField)
+    assert parse("\u{E9},ab\"c", Comma) == failure(4, QuoteInUnquotedField)
+
+
+pure test "data after a closing quote fails at that byte":
+    assert parse("\"ab\"c", Comma) == failure(4, DataAfterClosingQuote)
+    assert parse("\u{1D11E},\"ab\"c", Comma) == failure(6, DataAfterClosingQuote)
+    assert parse("\"a\" ,b", Comma) == failure(3, DataAfterClosingQuote)
+
+
+pure test "an unclosed quote fails at the opening quote":
+    assert parse("\"abc", Comma) == failure(0, UnclosedQuote)
+    assert parse("a,\"b\nc\nd", Comma) == failure(2, UnclosedQuote)
+    assert parse("\u{E9},\"x", Comma) == failure(2, UnclosedQuote)
+    assert parse("\"", Comma) == failure(0, UnclosedQuote)
+    assert parse("\"ab\"\"", Comma) == failure(0, UnclosedQuote)
+    assert parse("a,b\n\"x\",\"", Comma) == failure(8, UnclosedQuote)
+
+
+pure test "a carriage return without a line feed fails at the carriage return":
+    assert parse("a\rb", Comma) == failure(1, BareCarriageReturn)
+    assert parse("a\r", Comma) == failure(1, BareCarriageReturn)
+    assert parse("\"a\"\rb", Comma) == failure(3, BareCarriageReturn)
+    assert parse("\rx", Comma) == failure(0, BareCarriageReturn)
+    assert parse("a\nb,\u{E9}\r\rc", Comma) == failure(5, BareCarriageReturn)
+
+
+pure test "a ragged row fails at its first byte with both counts":
+    assert parse("a,b\nc\n", Comma) == failure(4, FieldCount(2, 1))
+    assert parse("a,b\nc,d,e", Comma) == failure(4, FieldCount(2, 3))
+    assert parse("a,b\n\n\nc", Comma) == failure(6, FieldCount(2, 1))
+    assert parse("\u{E9},\u{E9}\nx", Comma) == failure(4, FieldCount(2, 1))
+    assert parse("a\nb,c", Comma) == failure(2, FieldCount(1, 2))
+
+
+-- The wording of an error of `kind`; the offset never appears in it.
+private pure func wording(kind: ParseErrorKind) -> String:
+    error: ParseError = { offset = 7, kind = kind }
+    error.to_string()
+
+
+pure test "to_string words each error kind":
+    assert (
+        wording(QuoteInUnquotedField)
+        == "quote inside an unquoted field; quote the whole field and double the quote"
+    )
+
+    assert (
+        wording(DataAfterClosingQuote)
+        == "expected a delimiter or line break after closing quote"
+    )
+
+    assert wording(UnclosedQuote) == "quoted field has no closing quote"
+    assert wording(BareCarriageReturn) == "carriage return without a line feed outside quotes"
+    assert wording(FieldCount(2, 3)) == "expected 2 fields, found 3"
+    assert wording(DuplicateHeader) == "duplicate header name"
+
+
+pure test "interpolation and to_string agree on a parse error":
+    error: ParseError = { offset = 3, kind = UnclosedQuote }
+
+    assert "${error}" == "quoted field has no closing quote"
+
+
+pure test "parse_with_header keys each row by the first row in header order":
+    assert (
+        header_rows("name,age\nAda,36\nBob,41\r\n", Comma)
+        == Ok([[("name", "Ada"), ("age", "36")], [("name", "Bob"), ("age", "41")]])
+    )
+
+    assert header_rows("z;a;m\n1;2;3", Semicolon) == Ok([[("z", "1"), ("a", "2"), ("m", "3")]])
+    assert header_rows("\u{FEFF}\"a\",b\n1,2", Comma) == Ok([[("a", "1"), ("b", "2")]])
+
+
+pure test "a header alone, or empty text, gives no rows":
+    assert header_rows("a,b\n", Comma) == Ok([])
+    assert header_rows("a,b", Comma) == Ok([])
+    assert header_rows("", Comma) == Ok([])
+    assert header_rows("\n", Comma) == Ok([])
+
+
+pure test "a repeated header name fails at the second one":
+    assert header_rows("a,b,a\n1,2,3", Comma) == header_failure(4, DuplicateHeader)
+    assert header_rows("a,\"a\"", Comma) == header_failure(2, DuplicateHeader)
+    assert header_rows("\"a\",a", Comma) == header_failure(4, DuplicateHeader)
+    assert header_rows("\u{E9},\"\u{E9}\"", Comma) == header_failure(2, DuplicateHeader)
+    assert header_rows("a,b\n\na,b,a", Comma) == header_failure(5, FieldCount(2, 3))
+
+
+pure test "a data row of the wrong length fails against the header":
+    assert header_rows("a,b\n1\n", Comma) == header_failure(4, FieldCount(2, 1))
+    assert header_rows("a,b\n1,2\n3,4,5", Comma) == header_failure(8, FieldCount(2, 3))
+    assert header_rows("a,\"b\n", Comma) == header_failure(2, UnclosedQuote)
+
+
+pure test "render joins fields with the delimiter and ends each row with CRLF":
+    assert render([["a", "b"], ["c", "d"]], Comma) == "a,b\r\nc,d\r\n"
+    assert render([["a", "b"]], Pipe) == "a|b\r\n"
+    assert render([["a", " b "]], Comma) == "a, b \r\n"
+
+
+pure test "render quotes a field holding the delimiter, a quote, CR or LF":
+    assert render([["a,b"]], Comma) == "\"a,b\"\r\n"
+    assert render([["say \"hi\""]], Comma) == "\"say \"\"hi\"\"\"\r\n"
+    assert render([["a\rb"]], Comma) == "\"a\rb\"\r\n"
+    assert render([["a\nb"]], Comma) == "\"a\nb\"\r\n"
+    assert render([["a\r\nb", "c"]], Comma) == "\"a\r\nb\",c\r\n"
+
+
+pure test "render quotes a field that begins with a byte order mark":
+    assert render([["\u{FEFF}a", "b"]], Comma) == "\"\u{FEFF}a\",b\r\n"
+    assert render([["a\u{FEFF}", "b"]], Comma) == "a\u{FEFF},b\r\n"
+
+
+pure test "render quotes an empty field only when it is alone in its row":
+    assert render([[""]], Comma) == "\"\"\r\n"
+    assert render([["", ""]], Comma) == ",\r\n"
+    assert render([["", "a"]], Comma) == ",a\r\n"
+
+
+pure test "render writes no rows as empty text and an empty row as a bare CRLF":
+    assert render([], Comma) == ""
+    assert render([[]], Comma) == "\r\n"
+    assert render([["a"], []], Comma) == "a\r\n\r\n"
+
+
+pure test "render does not check that rows have the same length":
+    assert render([["a", "b"], ["c"]], Comma) == "a,b\r\nc\r\n"
+
+
+pure test "every delimiter round-trips awkward rows":
+    var correct: Bool = True
+
+    for delimiter in ALL_DELIMITERS:
+        correct = correct.and(
+            parse(render(AWKWARD_ROWS, delimiter), delimiter) == rows(AWKWARD_ROWS)
+        )
+
+    assert correct
+
+
+pure test "every delimiter round-trips a single column with empty values":
+    var correct: Bool = True
+
+    for delimiter in ALL_DELIMITERS:
+        correct = correct.and(
+            parse(render(SINGLE_COLUMN_ROWS, delimiter), delimiter) == rows(SINGLE_COLUMN_ROWS)
+        )
+
+    assert correct
+
+
+pure test "five thousand rows round-trip":
+    var big: List[List[String]] = []
+
+    for index in 0..5000:
+        big = big.append(["row ${index}", "a,b", "say \"${index}\"", "\u{E9}\n"])
+
+    assert parse(render(big, Comma), Comma) == rows(big)
+
+
+-- The example in the standard library README.
+private REPORT: String = render([["name", "note"], ["Ada", "says \"hi\", twice"]], Comma)
+
+
+pure test "the README example renders as documented":
+    assert REPORT == "name,note\r\nAda,\"says \"\"hi\"\", twice\"\r\n"
+    assert parse("Ada,\"says \"\"hi\"\", twice\"", Comma) == rows([["Ada", "says \"hi\", twice"]])

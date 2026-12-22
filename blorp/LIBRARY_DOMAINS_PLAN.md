@@ -668,3 +668,25 @@ Implementer decisions:
   other modules do for unreachable `None`s.
 - **Tuples.** Tests use helper functions for valid civil values, since the
   compiler allows tuples of at most four elements.
+
+### The csv module
+
+A new pure `csv` module (RFC 4180, a closed `Delimiter` union, strict
+reading).
+
+- **Lines:** `csv.brp` 534, `csv.test.brp` 336 with 38 tests.
+- **Line ceiling, a coordinator correction (2026-12-21).** The brief set
+  `csv.brp` at 500 lines, estimated from an uncompiled sketch. The first
+  complete draft measured 546, and the implementer stopped there, as the rules
+  require. The growth audit found about 200 lines of blank lines, comments and
+  the docstrings `blorp doc --check` requires, and about 20 lines of real
+  duplication: the start of the two parse functions, and a private union that
+  restated `Option[ParseError]`. Both were removed. The ceiling became 535.
+  The final file is 534 lines.
+- **Bites:** 12 planted faults, one at a time, each caught by named tests and
+  then reverted (`build/csv/bites.log`): doubled quote kept twice, byte order
+  mark not skipped, byte order mark skipped at later row starts, CR left
+  unquoted by `render`, `UnclosedQuote` at the end of the text, byte offsets
+  instead of code points, ragged rows accepted, blank line read as a row, lone
+  empty field unquoted, duplicate header accepted, leading U+FEFF left
+  unquoted by `render`, `FieldCount` at the end of the row.
