@@ -574,8 +574,53 @@ private pure func forwards_in(arm: own.OwnedJoinArm, owner: Int) -> Bool:
     forwarded.and(drops_in(arm.operations, owner).equals(0))
 
 
+-- How many of these operations, not their nested blocks, acquire from `owner`.
+private pure func acquisitions_from(operations: List[own.OwnershipOperation], owner: Int) -> Int:
+    var count = 0
+
+    for operation in operations:
+        match operation:
+            own.AcquireOwner(_, borrowed, _):
+                match borrowed.source:
+                    own.OwnerBorrow(lender):
+                        if own.owner_number(lender).equals(owner):
+                            count = count + 1
+                    _:
+                        void
+            _:
+                void
+
+    count
+
+
+-- The owners a yielding arm's outputs move, result first; -1 for an
+-- unmanaged output and an empty list for an abrupt arm.
+private pure func yielded_owners(arm: own.OwnedJoinArm) -> List[Int]:
+    match arm.exit:
+        own.Yield(outputs):
+            [outputs.transfer]
+                .concat(outputs.carried)
+                .map(pure func(transfer) -> Int:
+                    match transfer:
+                        own.OwnedReturn(_, owner): own.owner_number(owner)
+                        own.UnmanagedReturn(_): -1
+                )
+        own.TransferLoop(_, _):
+            []
+
+
+-- The arm leaves `owner`'s value unchanged and moves the obligation itself
+-- into its yield: it neither acquires from `owner` nor drops it.
+private pure func moves_through_yield(arm: own.OwnedJoinArm, owner: Int) -> Bool:
+    yielded_owners(arm)
+        .contains(owner)
+        .and(drops_in(arm.operations, owner).equals(0))
+        .and(acquisitions_from(arm.operations, owner).equals(0))
+
+
 -- The accumulator's header owner enters the `if`; the update consumes it in
--- one arm and the other retires it after its yield acquires the value.
+-- one arm, and the other, which leaves the List unchanged, moves it into its
+-- yield.
 pure test func statement_if_takes_the_dying_accumulator() -> Result[Void, TestFailure]:
     body: String =
         |pure func collect() -> List[Int]:
@@ -598,7 +643,7 @@ pure test func statement_if_takes_the_dying_accumulator() -> Result[Void, TestFa
                 ([header], [update, kept]):
                     assert entering(join) == [header]
                     assert consumes_in(update, header)
-                    assert drops_after_reading(kept, header)
+                    assert moves_through_yield(kept, header)
                     assert transfers_soundly(program)
                 (headers, arms):
                     assert False, "expected one header owner and two yielding arms, not ${headers.length()} and ${arms.length()}"
@@ -966,7 +1011,8 @@ pure test func string_accumulator_consumes_in_each_arm() -> Result[Void, TestFai
     Ok(void)
 
 
--- A loop in a join arm takes the owner entering that join at its header.
+-- A loop in a join arm takes the owner entering that join at its header; the
+-- other arm leaves the List unchanged and moves the owner into its yield.
 pure test func loop_in_a_join_arm_takes_the_entering_owner() -> Result[Void, TestFailure]:
     body: String =
         |pure func collect(flag: Bool) -> List[Int]:
@@ -996,7 +1042,7 @@ pure test func loop_in_a_join_arm_takes_the_entering_owner() -> Result[Void, Tes
                             assert entering(join) == [values]
                             assert taken(loop) == [values]
                             assert drops_in(looping.operations, values) == 0
-                            assert drops_after_reading(kept, values)
+                            assert moves_through_yield(kept, values)
                             assert transfers_soundly(program)
                         _:
                             assert False, "expected one loop in the looping arm, not ${arm_loops.length()}"
@@ -1299,8 +1345,9 @@ pure test func a_back_edge_moves_a_body_owner() -> Result[Void, TestFailure]:
     Ok(void)
 
 
--- A yielding arm moves the values it made into the join's carriers; an arm
--- that yields enclosing values still acquires them.
+-- A yielding arm moves the values it made into the join's carriers. The arm
+-- that leaves both Lists unchanged moves their entering owners instead of
+-- acquiring each value and dropping each owner.
 pure test func a_yield_moves_arm_owners_into_carriers() -> Result[Void, TestFailure]:
     body: String =
         |pure func choose(flag: Bool) -> Bool:
@@ -1317,39 +1364,152 @@ pure test func a_yield_moves_arm_owners_into_carriers() -> Result[Void, TestFail
 
     program ?= transfer_facts(body)
     operations = join_operations(program)
-    found_joins = joins(operations)
 
-    match found_joins:
-        [join]:
-            var moving_arms = 0
-            var acquiring_arms = 0
+    match (joins(operations), literal_owners(operations)):
+        ([join], [left, right, ..._]):
+            match yielding_arms(join):
+                [update, kept]:
+                    assert entering(join) == [left, right]
+                    assert drops_in(update.operations, left) == 1
+                    assert drops_in(update.operations, right) == 1
 
-            for arm in yielding_arms(join):
-                match arm.exit:
-                    own.Yield(outputs):
-                        owners = outputs.carried.map(pure func(transfer) -> Int:
-                            match transfer:
-                                own.OwnedReturn(_, owner): own.owner_number(owner)
-                                own.UnmanagedReturn(_): -1
-                        )
+                    assert yielded_owners(update)
+                        .drop(1)
+                        .all(pure func(owner): defined_owners(update.operations).contains(owner))
 
-                        if owners.all(
-                            pure func(owner): defined_owners(arm.operations).contains(owner)
-                        ):
-                            moving_arms = moving_arms + 1
+                    assert moves_through_yield(kept, left)
+                    assert moves_through_yield(kept, right)
+                    assert acquired_owners(kept.operations).is_empty()
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the two initial literals, not ${found_joins.length()} and ${found_literals.length()}"
 
-                        if owners.all(
-                            pure func(owner): acquired_owners(arm.operations).contains(owner)
-                        ):
-                            acquiring_arms = acquiring_arms + 1
-                    own.TransferLoop(_, _):
-                        void
+    Ok(void)
 
-            assert moving_arms == 1
-            assert acquiring_arms == 1
-            assert transfers_soundly(program)
-        _:
-            assert False, "expected one join, not ${found_joins.length()}"
+
+-- The `else` arm leaves the accumulator unchanged around a nested `break`:
+-- it moves the header's owner into its yield, and the `break`, which ends
+-- the iteration instead, moves it into the loop's result. The nested `if`
+-- carries nothing, so nothing enters it.
+pure test func an_unchanged_arm_around_a_break_moves_the_header() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func collect(limit: Int) -> List[Int]:
+        |    var values: List[Int] = []
+        |    while less_than(length(values), 12):
+        |        if less_than(length(values), 6):
+        |            values = append(values, 1)
+        |        else:
+        |            if less_than(limit, length(values)):
+        |                break
+        |    values
+        |func main() -> Int:
+        |    unused = collect(8)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (loops(flatten(operations)), joins(operations)):
+        ([loop], [outer, inner]):
+            match (header_owners(loop), outer.arms, abrupt_arms(inner)):
+                ([header], [growing, kept], [exit]):
+                    assert entering(outer) == [header]
+                    assert entering(inner).is_empty()
+                    assert consumes_in(growing, header)
+                    assert moves_through_yield(kept, header)
+                    assert drops_in(exit.operations, header) == 0
+                    assert breaks_with(exit, header)
+                    assert transfers_soundly(program)
+                (headers, outer_arms, exiting):
+                    assert False, "expected one header owner, two outer arms and one abrupt inner arm, not ${headers.length()}, ${outer_arms.length()} and ${exiting.length()}"
+        (found_loops, found_joins):
+            assert False, "expected one loop and two joins, not ${found_loops.length()} and ${found_joins.length()}"
+
+    Ok(void)
+
+
+-- An arm that reads a List and then leaves it unchanged moves its owner, as
+-- one that never reads it does: the yield is its last read.
+pure test func an_arm_that_reads_an_unchanged_value_moves_its_owner() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func measure(flag: Bool) -> Bool:
+        |    var values: List[Int] = [1]
+        |    var lengths: List[Int] = []
+        |    if flag:
+        |        values = append(values, 2)
+        |    else:
+        |        lengths = append(lengths, length(values))
+        |    less_than(length(lengths), length(values))
+        |func main() -> Int:
+        |    unused = measure(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [values, lengths, ..._]):
+            match yielding_arms(join):
+                [growing, measuring]:
+                    assert entering(join) == [values, lengths]
+                    assert consumes_in(growing, values)
+                    assert moves_through_yield(growing, lengths)
+                    assert consumes_in(measuring, lengths)
+                    assert moves_through_yield(measuring, values)
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the two initial literals, not ${found_joins.length()} and ${found_literals.length()}"
+
+    Ok(void)
+
+
+-- An arm that yields an unchanged List as both the result and a carrier
+-- moves its entering owner into the result and acquires the carrier from it.
+pure test func an_unchanged_value_yielded_twice_moves_once_and_acquires_once() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func choose(flag: Bool) -> Bool:
+        |    var held: List[Int] = [1]
+        |    selected = match flag:
+        |        True:
+        |            held = append(held, 2)
+        |            held
+        |        False:
+        |            held
+        |    less_than(length(selected), length(held))
+        |func main() -> Int:
+        |    unused = choose(True)
+        |    0
+        |
+
+    program ?= transfer_facts(body)
+    operations = join_operations(program)
+
+    match (joins(operations), literal_owners(operations)):
+        ([join], [held, ..._]):
+            match yielding_arms(join):
+                [_, kept]:
+                    assert entering(join) == [held]
+                    assert acquisitions_from(kept.operations, held) == 1
+                    assert drops_in(kept.operations, held) == 0
+
+                    match (yielded_owners(kept), acquired_owners(kept.operations)):
+                        ([result, carrier], [acquired]):
+                            assert result == held
+                            assert carrier == acquired
+                        (owners, acquisitions):
+                            assert False, "expected two yielded owners and one acquisition, not ${owners.length()} and ${acquisitions.length()}"
+
+                    assert transfers_soundly(program)
+                _:
+                    assert False, "expected two yielding arms, not ${yielding_arms(join).length()}"
+        (found_joins, found_literals):
+            assert False, "expected one join and the initial literal, not ${found_joins.length()} and ${found_literals.length()}"
 
     Ok(void)
 
@@ -1803,6 +1963,18 @@ pure test "a yield moves arm owners into carriers":
 
 pure test "a value yielded twice moves once and acquires once":
     assert a_value_yielded_twice_moves_once_and_acquires_once()
+
+
+pure test "an unchanged arm around a break moves the header":
+    assert an_unchanged_arm_around_a_break_moves_the_header()
+
+
+pure test "an arm that reads an unchanged value moves its owner":
+    assert an_arm_that_reads_an_unchanged_value_moves_its_owner()
+
+
+pure test "an unchanged value yielded twice moves once and acquires once":
+    assert an_unchanged_value_yielded_twice_moves_once_and_acquires_once()
 
 
 pure test "an inherited record drops before its field grows":

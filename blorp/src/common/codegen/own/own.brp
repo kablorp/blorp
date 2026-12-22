@@ -1108,8 +1108,9 @@ private record PendingOwnedJoin {
 -- Where a block discharges an obligation it inherits: a yielding arm, one
 -- entering its join; a loop iteration, an enclosing one it reads. Either
 -- discharges it at its last read there, a step or the exit at the block's
--- end, whose acquisitions precede the retirement. Only a yielding arm drops on
--- entry one it never reads; an iteration leaves that to its back edge.
+-- end. A yield that reads it last may move it; otherwise it retires after the
+-- exit's acquisitions. Only a yielding arm drops on entry one it never reads;
+-- an iteration leaves that to its back edge.
 private fixed union EnteringDischarge:
     DropOnEntry(OwnerId, Span)
     LastReadInArm(ScheduledDrop)
@@ -2802,6 +2803,27 @@ private pure func terminal_owners(
         None: Ok(rows)
 
 
+-- The entering obligations whose last read in a yielding arm is its yield at
+-- `position`. Such an obligation has no slot in the arm, so the yield retires
+-- it, at the yield's span, unless an output moves it.
+private pure func read_by_yield(
+    discharges: List[EnteringDischarge],
+    position: Int,
+    span: Span
+) -> List[ScheduledDrop]:
+    var rows: List[ScheduledDrop] = []
+
+    for discharge in discharges:
+        match discharge:
+            LastReadInArm(row):
+                if row.last == position:
+                    rows = rows.append({ row | span = span })
+            DropOnEntry(_, _):
+                void
+
+    rows
+
+
 private pure func leave_join(
     outputs: lower.JoinOutputs,
     step_count: Int,
@@ -2813,7 +2835,12 @@ private pure func leave_join(
     first_value: Int,
     span: Span
 ) -> Result[LeavingJoin, Diagnostic]:
-    ending ?= inserted.sources.terminal_owners(uses, step_count, span)
+    own_ending ?= inserted.sources.terminal_owners(uses, step_count, span)
+    -- The yield retires the entering obligations it reads last as well as the
+    -- arm's own, and may move either: an arm that leaves a variable unchanged
+    -- moves its obligation to the join rather than acquiring the value and
+    -- dropping the obligation.
+    ending = own_ending.concat(discharges.read_by_yield(step_count, span))
     result_source ?= outputs.value.value_source(inserted.sources, enclosing, first_value, span)
     result_transfer = result_source.transfer(ending, [], [], step_count, [])
     var moved = [].after_transfer(result_transfer)
@@ -2864,8 +2891,7 @@ private pure func leave_join(
         None: Ok(void)
 
     -- Only after every acquisition of the yield may the owners it did not move
-    -- retire. An entering obligation the yield reads has no slot in this arm;
-    -- it retires here too.
+    -- retire.
     var completed = entries
 
     for row in ending:
@@ -2875,14 +2901,6 @@ private pure func leave_join(
                 .not()
         ):
             completed = completed.append(Inserted(DropOwner(row.owner, row.span)))
-
-    for discharge in discharges:
-        match discharge:
-            LastReadInArm(row):
-                if row.last == step_count:
-                    completed = completed.append(Inserted(DropOwner(row.owner, span)))
-            DropOnEntry(_, _):
-                void
 
     match failure:
         Some(error):

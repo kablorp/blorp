@@ -610,6 +610,111 @@ pure test func arm_may_store_an_entering_owner() -> Result[Void, TestFailure]:
     Ok(void)
 
 
+-- One raw contract per yield fault. Its accepted form: v0 and v1 own fresh
+-- Lists, owners 0 and 1; owner 0 enters a join on Int v2 whose List result v3
+-- has owner 2. The join's one arm leaves v0 unchanged, so its yield moves
+-- owner 0 itself into the result. The continuation measures v3 and drops
+-- owners 2 and 1. `TwiceAsCarrier` adds a List carrier v4 (owner 3), and the
+-- continuation's value is then v5.
+private union YieldFault:
+    NoYieldFault
+    MovesNonEntering
+    MovesUnownedValue
+    MovesDroppedEntering
+    TwiceAsCarrier
+
+
+private pure func yield_program(ids: TransferIds, fault: YieldFault) -> own.OwnershipProgram:
+    var arm: List[own.OwnershipOperation] = []
+    var yielded: own.ReturnTransfer = own.OwnedReturn(ids.first, own.owner_id(0))
+    var carried: List[own.OwnedJoinParameter] = []
+    var carried_transfers: List[own.ReturnTransfer] = []
+    var measured = ids.fifth
+    var retired = [own.owner_id(2), own.owner_id(1)]
+    var owners = [ids.first, ids.second, ids.fourth]
+
+    match fault:
+        NoYieldFault:
+            void
+        MovesNonEntering:
+            arm = [own.DropOwner(own.owner_id(0), span(45))]
+            yielded = own.OwnedReturn(ids.second, own.owner_id(1))
+        MovesUnownedValue:
+            yielded = own.OwnedReturn(ids.second, own.owner_id(0))
+        MovesDroppedEntering:
+            arm = [own.DropOwner(own.owner_id(0), span(45))]
+        TwiceAsCarrier:
+            carried = [
+                own.ManagedJoinParameter(
+                    { id = ids.fifth, value_type = list_type(), span = span(21) },
+                    own.owner_id(3)
+                )
+            ]
+
+            carried_transfers = [own.OwnedReturn(ids.first, own.owner_id(0))]
+            measured = ids.sixth
+            retired = [own.owner_id(3), own.owner_id(2), own.owner_id(1)]
+            owners = owners.append(ids.fifth)
+
+    join: own.OwnedJoin = {
+        result = own.ManagedJoinParameter(
+            { id = ids.fourth, value_type = list_type(), span = span(20) },
+            own.owner_id(2)
+        ),
+        carried = carried,
+        entering = [own.owner_id(0)],
+        selection = {
+            scrutinee = own.UnmanagedArgument(ids.third),
+            entry = model.decision_node_id(0),
+            nodes = [
+                own.EnterArm({ arm = model.match_arm_id(0), operations = [], transfers = [] })
+            ]
+        },
+        arms = [
+            {
+                id = model.match_arm_id(0),
+                inputs = [],
+                operations = arm,
+                exit = own.Yield({ transfer = yielded, carried = carried_transfers })
+            }
+        ]
+    }
+
+    after: List[own.OwnershipOperation] = [length_of(measured, ids.fourth, 2, 60)].concat(
+        retired.map(pure func(owner) -> own.OwnershipOperation: own.DropOwner(owner, span(61)))
+    )
+
+    program_with(ids, {
+        label = placeholder_label("worker"),
+        parameters = [],
+        return_type = specialized.IntegerType(Int64Format),
+        operations = [
+            empty_list(ids.first, 0, 10),
+            empty_list(ids.second, 1, 11),
+            integer(ids.third, 7, 12),
+            own.ExecuteJoin(join)
+        ].concat(after),
+        result = own.UnmanagedReturn(measured),
+        owners = owners.map(held_list)
+    })
+
+
+private pure func yield_rejects(fault: YieldFault, message: String, at: Int) -> Bool:
+    match transfer_ids():
+        Err(_):
+            False
+        Ok(ids):
+            verify(yield_program(ids, NoYieldFault))
+                .is_ok()
+                .and(rejects(yield_program(ids, fault), message, at))
+
+
+pure test func a_yield_moves_an_entering_owner() -> Result[Void, TestFailure]:
+    ids ?= transfer_ids()
+    _ ?= verify(yield_program(ids, NoYieldFault))
+    Ok(void)
+
+
 -- Rewrites every join's arms in these operations and the blocks nested in them.
 private pure func map_joins(
     operations: List[own.OwnershipOperation],
@@ -1237,6 +1342,30 @@ pure test "a join takes an entering owner its arm discharges":
 
 pure test "a join arm may store an entering owner":
     assert arm_may_store_an_entering_owner()
+
+
+pure test "a yield moves an entering owner it leaves unchanged":
+    assert a_yield_moves_an_entering_owner()
+
+
+pure test "a yield cannot move an enclosing owner that does not enter its join":
+    assert yield_rejects(
+        MovesNonEntering,
+        "yield must transfer an owner made in its arm, not owner 1",
+        20
+    )
+
+
+pure test "a yield cannot move an entering owner that does not own its value":
+    assert yield_rejects(MovesUnownedValue, "yielded owner does not own the yielded value", 20)
+
+
+pure test "a yield cannot move an entering owner its arm dropped":
+    assert yield_rejects(MovesDroppedEntering, "yield refers to discharged owner 0", 20)
+
+
+pure test "a yield cannot move one entering owner twice":
+    assert yield_rejects(TwiceAsCarrier, "yield refers to discharged owner 0", 21)
 
 
 pure test "a join arm cannot store a non-entering owner":

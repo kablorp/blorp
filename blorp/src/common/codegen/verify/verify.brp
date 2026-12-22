@@ -3788,19 +3788,25 @@ private pure func block_end(state: VerificationState) -> BlockEnd:
     }
 
 
+-- The enclosing owners an edge may move besides its own block's: a loop exit
+-- may move a loop-local owner, which the edge would otherwise retire, and a
+-- yield an owner entering its join, which the arm would otherwise drop.
+private union EnclosingMoves:
+    OwnBlockOnly
+    LoopLocal(Int) -- the loop's first owner ordinal
+    EnteringJoin(List[OwnerId])
+
+
 -- A yield moves the joined value into the join's own definition, and a loop
 -- entry or exit moves each value into its header or output. Each may move
--- only an owner made in its own block, once, and a join arm must have
--- discharged its other owners. A loop exit may also move a loop-local owner
--- of an enclosing block, which the edge would otherwise retire: `loop_floor`
--- is the loop's first owner ordinal on a loop exit and None elsewhere. A
--- join's enclosing discharges are checked against its entering owners, so
--- all edges into the join agree.
+-- an owner made in its own block or one `moves` admits, once, and a join arm
+-- must have discharged its other owners. A join's enclosing discharges are
+-- checked against its entering owners, so all edges into the join agree.
 private pure func consume_yield(
     transfer: ReturnTransfer,
     state: VerificationState,
     join_type: TypeRef,
-    loop_floor: Option[Int],
+    moves: EnclosingMoves,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span
@@ -3836,9 +3842,15 @@ private pure func consume_yield(
                         LocalSlot(_):
                             True
                         EnclosingSlot(ordinal):
-                            match loop_floor:
-                                Some(first): ordinal >= first
-                                None: False
+                            match moves:
+                                OwnBlockOnly:
+                                    False
+                                LoopLocal(first):
+                                    ordinal >= first
+                                EnteringJoin(entering):
+                                    entering.any(
+                                        pure func(entered): entered.owner_number() == ordinal
+                                    )
 
                     if movable:
                         match state.facts.known_owner(state.discharged, state.owners, id, span):
@@ -3882,18 +3894,6 @@ private pure func consume_yield(
             Ok({ state | owners = state.owners.set(position, DischargedOwner) })
         Some(EnclosingSlot(ordinal)):
             Ok({ state | discharged = state.discharged.discharge(ordinal) })
-
-
-private pure func verify_yield(
-    transfer: ReturnTransfer,
-    state: VerificationState,
-    join_type: TypeRef,
-    unions: List[ConcreteUnion],
-    records: List[ConcreteRecord],
-    span: Span
-) -> Result[Void, Diagnostic]:
-    consumed ?= transfer.consume_yield(state, join_type, None, unions, records, span)
-    consumed.owners.complete_owners(state.facts.first_owner, None, YieldEdge, span)
 
 
 -- A yielding arm discharges exactly its join's entering owners, so every edge
@@ -3950,6 +3950,9 @@ private pure func verify_entering_discharges(
         None: Ok(void)
 
 
+-- A yield moves each output into its join's parameter, in order. The arm must
+-- then have discharged its own owners and exactly its join's entering owners,
+-- by a drop, a store or the yield itself.
 private pure func verify_join_transfers(
     outputs: OwnedJoinOutputs,
     join: OwnedJoin,
@@ -3965,64 +3968,53 @@ private pure func verify_join_transfers(
     else:
         Err(verification_error(result.span, "join arm carries the wrong number of values"))
 
-    yielded: Void ?= if join.carried.is_empty():
-        outputs.transfer.verify_yield(state, result.value_type, unions, records, result.span)
-    else:
-        match outputs.transfer.consume_yield(
-            state,
-            result.value_type,
-            None,
-            unions,
-            records,
-            result.span
-        ):
-            Err(error):
-                Err(error)
-            Ok(first):
-                var current = first
-                var position = 0
-                var invalid: Option[Diagnostic] = None
+    moves: EnclosingMoves = EnteringJoin(join.entering)
 
-                for output in join.carried:
-                    parameter = output.join_parameter()
+    first ?= outputs.transfer.consume_yield(
+        state,
+        result.value_type,
+        moves,
+        unions,
+        records,
+        result.span
+    )
 
-                    match outputs.carried.get(position):
-                        None:
-                            invalid = Some(
-                                verification_error(
-                                    result.span,
-                                    "join arm carries the wrong number of values"
-                                )
-                            )
-                        Some(transfer):
-                            match transfer.consume_yield(
-                                current,
-                                parameter.value_type,
-                                None,
-                                unions,
-                                records,
-                                parameter.span
-                            ):
-                                Ok(consumed): current = consumed
-                                Err(error): invalid = Some(error)
+    var current = first
+    var position = 0
+    var invalid: Option[Diagnostic] = None
 
-                    if invalid.is_some():
-                        break
+    for output in join.carried:
+        parameter = output.join_parameter()
 
-                    position = position + 1
+        match outputs.carried.get(position):
+            None:
+                invalid = Some(
+                    verification_error(result.span, "join arm carries the wrong number of values")
+                )
+            Some(transfer):
+                match transfer.consume_yield(
+                    current,
+                    parameter.value_type,
+                    moves,
+                    unions,
+                    records,
+                    parameter.span
+                ):
+                    Ok(consumed): current = consumed
+                    Err(error): invalid = Some(error)
 
-                match invalid:
-                    Some(error):
-                        Err(error)
-                    None:
-                        current.owners.complete_owners(
-                            state.facts.first_owner,
-                            None,
-                            YieldEdge,
-                            result.span
-                        )
+        if invalid.is_some():
+            break
 
-    join.entering.verify_entering_discharges(entry, state, result.span)
+        position = position + 1
+
+    _: Void ?= match invalid:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    _ ?= current.owners.complete_owners(state.facts.first_owner, None, YieldEdge, result.span)
+
+    join.entering.verify_entering_discharges(entry, current, result.span)
 
 
 -- Canonical arm identity is independent of the variant route used to enter it.
@@ -4795,7 +4787,7 @@ private pure func verify_selection_edge(
                     match transfer.consume_yield(
                         current,
                         input.join_parameter().value_type,
-                        None,
+                        OwnBlockOnly,
                         unions,
                         records,
                         span
@@ -5258,7 +5250,7 @@ private pure func verify_loop_exit(
                 match transfer.consume_yield(
                     current,
                     parameter.value_type,
-                    Some(first_owner),
+                    LoopLocal(first_owner),
                     unions,
                     records,
                     span
@@ -5331,7 +5323,7 @@ private pure func initialize_loop(
                         match header.initial.consume_yield(
                             current,
                             parameter.value_type,
-                            None,
+                            OwnBlockOnly,
                             unions,
                             records,
                             parameter.span
