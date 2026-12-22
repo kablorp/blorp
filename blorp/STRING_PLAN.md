@@ -751,8 +751,8 @@ otherwise):
   alphabets) drop their dead `get_or`. In `scripts/embed_library.brp` that
   removes the only reason `escaped_byte` returned a `Result`.
 - **S8** converts once, at the failure exit: a private `in_code_points` in
-  `json.brp` and `toml.brp` counts the non-continuation bytes before the
-  scanner's byte offset.
+  `json.brp` and `toml.brp` turns the scanner's byte offset into a code point
+  offset.
 - **Tests that named the deleted operations** (`test_conformance`,
   `test_builtin_functions`, `test_discarded_builtin_parameter`) now name the
   byte operations their embedded programs use. A new test checks that both
@@ -814,10 +814,11 @@ and Int32 ones in `int32.brp`, and the Float32 ones in `float32.brp`. The new
 `string_operations/code_points` program's ceiling is its measured 70,921
 plus 15%.
 
-**Follow-up.** The counting loop in json's and toml's `in_code_points` is the
-same, and so are their continuation constants. One public helper in
-`string.brp` that turns a byte offset into a code point index would serve
-both, but it is new API, so it is left for a consumer that needs it.
+**Follow-up (closed).** The counting loops in json's and toml's
+`in_code_points`, and their continuation constants, were the same. No new
+helper was needed: `text.byte_slice(0, offset).get_or("").length()` counts the
+code points before a byte offset that sits on a scalar boundary, as every
+scanner offset does, and `csv.brp` uses it too.
 
 ## Landings
 
