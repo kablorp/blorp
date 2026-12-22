@@ -532,9 +532,15 @@ reset_driver_logs
 if ! run_test_target test-runtime-tsan; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan must run the driver'; fi
 printf 'driver:runtime-tsan:strict:%s\n' "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-runtime-tsan did not run exactly the runtime-tsan mode strictly from the repository root'
-printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute compilers, the stack probe, the physical temporary parent and libraries'
-pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute compilers, the stack probe, the symlink-resolved temporary parent and libraries'
+printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute compilers, the stack probe, the physical temporary parent, libraries and an empty source list'
+pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute compilers, the stack probe, the symlink-resolved temporary parent, libraries and an empty source list'
+
+reset_driver_logs
+if ! run_test_target test-runtime-tsan TARGET_TSAN_SOURCES='pool_tsan.test.brp mock_tsan.test.brp'; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan with TARGET_TSAN_SOURCES must run the driver'; fi
+printf 'runtime-tsan|%s|%s|%s|%s|-lm|-lpthread|--|pool_tsan.test.brp|mock_tsan.test.brp\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-runtime-tsan did not pass TARGET_TSAN_SOURCES after the separator'
+pass 'test-runtime-tsan passes TARGET_TSAN_SOURCES after the separator'
 
 printf 'compiler:strict\ncompile blorp/test/driver/driver.brp --library-root blorp/standard_library -o blorp/build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
 cmp -s "$TEST_COMPILER_ARGS" "$scratch/expected" || fail 'the driver was not compiled strictly from the driver entry'
