@@ -1,0 +1,245 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered, UPDATE_DECLARATIONS
+
+
+LOOP_DECLARATIONS: String =
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |record Bag { items: List[Int], extra: List[Int] }
+    |
+
+
+-- How insertion treated function `name`'s list loop elements, and the
+-- record fields read from them.
+private record ElementCounts {
+    -- Element reads that borrow their list.
+    borrowed: Int,
+    -- Acquisitions of an element, at its read or at a later use that keeps it.
+    acquired: Int,
+    -- Acquisitions of a record field read.
+    fields_acquired: Int,
+    -- Acquisitions a loop makes as it enters, to back a header.
+    entered: Int
+}
+
+
+private record Walk {
+    elements: List[Int],
+    fields: List[Int],
+    counts: ElementCounts
+}
+
+
+-- Counts over ownership's own blocks, so the count follows every control
+-- form insertion walks. A loop's entry acquisitions come back as a block of
+-- `AcquireOwner`. The blocks are not in program order, so the reads are
+-- collected before the acquisitions are counted.
+private pure func counted_elements(operations: List[own.OwnershipOperation]) -> ElementCounts:
+    blocks = own.ownership_blocks(operations)
+
+    var walk: Walk = {
+        elements = [],
+        fields = [],
+        counts = { borrowed = 0, acquired = 0, fields_acquired = 0, entered = 0 }
+    }
+
+    for block in blocks:
+        for operation in block.operations:
+            walk = walk.read(operation)
+
+    for block in blocks:
+        for operation in block.operations:
+            walk = walk.acquire(operation)
+
+    walk.counts
+
+
+private pure func read(walk: Walk, operation: own.OwnershipOperation) -> Walk:
+    counts = walk.counts
+
+    match operation:
+        own.DefineValue(definition):
+            match (definition.operation, definition.result):
+                (own.IndexedElementDefinition(_, _), own.BorrowedResult(_)):
+                    { walk |
+                        elements = walk.elements.append(lower.value_number(definition.id)),
+                        counts = { counts | borrowed = counts.borrowed + 1 }
+                    }
+                (own.ReadRecordFieldDefinition(_, _), _):
+                    { walk | fields = walk.fields.append(lower.value_number(definition.id)) }
+                _:
+                    walk
+        _:
+            walk
+
+
+private pure func acquire(walk: Walk, operation: own.OwnershipOperation) -> Walk:
+    counts = walk.counts
+
+    match operation:
+        own.AcquireOwner(_, borrow, _):
+            value = lower.value_number(borrow.value)
+
+            if walk.elements.contains(value):
+                { walk | counts = { counts | acquired = counts.acquired + 1 } }
+            else if walk.fields.contains(value):
+                { walk | counts = { counts | fields_acquired = counts.fields_acquired + 1 } }
+            else:
+                walk
+        own.ExecuteLoop(loop):
+            { walk |
+                counts = { counts | entered = counts.entered + loop.entry_acquisitions.length() }
+            }
+        _:
+            walk
+
+
+-- Function `name` in `body` is owned and verified, and its loops count
+-- `expected`.
+private pure test func expects(
+    body: String,
+    name: String,
+    expected: ElementCounts
+) -> Result[Void, TestFailure]:
+    program ?= lowered(UPDATE_DECLARATIONS + LOOP_DECLARATIONS + body).and_then(own.own)
+    _ ?= verify(program)
+
+    function ?= program.functions.find(
+        pure func(function): label_text(function.label) == "module_0." + name
+    )
+
+    assert counted_elements(function.operations) == expected
+    Ok(void)
+
+
+private pure func counted(borrowed: Int, acquired: Int, entered: Int) -> ElementCounts:
+    { borrowed = borrowed, acquired = acquired, fields_acquired = 0, entered = entered }
+
+
+pure test "an element the body only reads is lent":
+    body: String =
+        |pure func total(rows: List[List[Int]]) -> Int:
+        |    var sum = 0
+        |    for row in rows:
+        |        sum = add(sum, length(row))
+        |    sum
+        |func main() -> Int:
+        |    total([[1], [2, 3]])
+        |
+
+    assert expects(body, "total", counted(1, 0, 0))
+
+
+pure test "a record element lends its fields":
+    body: String =
+        |pure func total(bags: List[Bag]) -> Int:
+        |    var sum = 0
+        |    for bag in bags:
+        |        sum = add(sum, add(length(bag.items), length(bag.extra)))
+        |    sum
+        |func main() -> Int:
+        |    total([{ items = [1], extra = [2] }])
+        |
+
+    assert expects(body, "total", counted(1, 0, 0))
+
+
+-- `append` takes the element borrowed and retains it itself, so the element
+-- is lent to the call. A record stores the element, so it acquires there.
+pure test "an element stored in a record acquires once":
+    body: String =
+        |pure func kept(rows: List[List[Int]]) -> List[Bag]:
+        |    var result: List[Bag] = []
+        |    for row in rows:
+        |        result = append(result, { items = row, extra = [] })
+        |    result
+        |func main() -> Int:
+        |    length(kept([[1], [2, 3]]))
+        |
+
+    assert expects(body, "kept", counted(1, 1, 0))
+
+
+pure test "an element carried out by break acquires once":
+    body: String =
+        |pure func first_full(rows: List[List[Int]]) -> List[Int]:
+        |    var found: List[Int] = []
+        |    for row in rows:
+        |        if less_than(0, length(row)):
+        |            found = row
+        |            break
+        |    found
+        |func main() -> Int:
+        |    length(first_full([[], [2, 3]]))
+        |
+
+    assert expects(body, "first_full", counted(1, 1, 0))
+
+
+pure test "an element skipped by continue is lent":
+    body: String =
+        |pure func total(rows: List[List[Int]]) -> Int:
+        |    var sum = 0
+        |    for row in rows:
+        |        if less_than(length(row), 1):
+        |            continue
+        |        sum = add(sum, length(row))
+        |    sum
+        |func main() -> Int:
+        |    total([[], [2, 3]])
+        |
+
+    assert expects(body, "total", counted(1, 0, 0))
+
+
+pure test "an inner loop over a lent element lends its elements":
+    body: String =
+        |pure func total(tables: List[List[List[Int]]]) -> Int:
+        |    var sum = 0
+        |    for table in tables:
+        |        for row in table:
+        |            sum = add(sum, length(row))
+        |    sum
+        |func main() -> Int:
+        |    total([[[1]], [[2, 3], []]])
+        |
+
+    assert expects(body, "total", counted(2, 0, 0))
+
+
+-- The loop iterates the list `values` names when it starts. The header that
+-- carries `values` takes its own reference as the loop enters, so the
+-- appends copy and the element still borrows the list being iterated.
+pure test "a list whose var the body appends to is held by the header":
+    body: String =
+        |pure func grown(rows: List[List[Int]]) -> Int:
+        |    var values = append(rows, [])
+        |    var sum = 0
+        |    for row in values:
+        |        sum = add(sum, length(row))
+        |        values = append(values, [])
+        |    add(sum, length(values))
+        |func main() -> Int:
+        |    grown([[1], [2, 3]])
+        |
+
+    assert expects(body, "grown", counted(1, 0, 1))
+
+
+pure test "a loop that ignores its elements reads none":
+    body: String =
+        |pure func count(rows: List[List[Int]]) -> Int:
+        |    var sum = 0
+        |    for _ in rows:
+        |        sum = add(sum, 1)
+        |    sum
+        |func main() -> Int:
+        |    count([[1], [2, 3]])
+        |
+
+    assert expects(body, "count", counted(0, 0, 0))

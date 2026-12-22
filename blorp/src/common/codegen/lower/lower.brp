@@ -11,8 +11,7 @@ import:
         decision_node_number
     ../../analysis/namespace/builtins as builtins:
         DesignatedBoolean,
-        DesignatedOption,
-        RuntimeOperation(IntegerLessThan, ListGet)
+        RuntimeOperation(IntegerLessThan)
     ../../syntax/source: FunctionLabel
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
@@ -142,6 +141,8 @@ pure func value_reads(operation: ValueOperation) -> List[ValueId]:
             [value]
         ListElementValue(_, value):
             [value]
+        IndexedElementValue(list, index):
+            [list, index]
         ListSuffixValue(value, _):
             [value]
         ParameterValue(_) | VoidValue | IntegerValue(_, _) | FloatValue(_, _) | StringValue(_) | ReadConstantValue(_):
@@ -173,6 +174,9 @@ union ValueOperation:
     -- Selected member identity is retained for verification and C projection.
     PayloadValue(VariantFieldInstanceId, ValueId)
     ListElementValue(Int, ValueId)
+    -- A `for` loop's element: the list's item at the loop's index, which the
+    -- iteration's TestListIndex proved in bounds. It borrows the list.
+    IndexedElementValue(ValueId, ValueId)
     ListSuffixValue(ValueId, Int)
     -- The only form a constant read takes.
     ReadConstantValue(ConstantInstanceId)
@@ -294,6 +298,8 @@ union LoweredDecisionNode:
     TestVariant(ConcretePatternPlace, VariantInstanceId, DecisionNodeId, DecisionNodeId)
     TestListLength(ConcretePatternPlace, ListLengthTest, DecisionNodeId, DecisionNodeId)
     TestLiteral(ConcretePatternPlace, LiteralPattern, DecisionNodeId, DecisionNodeId)
+    -- Whether the index value lies in the scrutinee list's bounds, 0 included.
+    TestListIndex(ValueId, DecisionNodeId, DecisionNodeId)
     EnterArm(SelectionEdge)
 
 
@@ -478,7 +484,8 @@ private record PendingWhile {
 
 
 private union ForInput:
-    ListInput(ValueId, TypeRef, DesignatedOption[VariantInstanceId], ValueId)
+    -- The list, its element type and the index's initial value.
+    ListInput(ValueId, TypeRef, ValueId)
     RangeInput(ValueId, ValueId, DesignatedBoolean[VariantInstanceId])
 
 
@@ -1555,7 +1562,6 @@ private pure func prepare_list_input(
     bindings: List[Option[ValueId]],
     iterable: ConcreteExpr,
     element: TypeRef,
-    option: DesignatedOption[VariantInstanceId],
     facts: List[ConcreteBinding]
 ) -> Result[PreparedForInput, Diagnostic]:
     list ?= builder.lower_block_value(bindings, iterable, facts, None)
@@ -1569,7 +1575,7 @@ private pure func prepare_list_input(
     Ok({
         builder = zero.builder,
         bindings = list.bindings,
-        iteration = ListInput(list.value, element, option, zero.value)
+        iteration = ListInput(list.value, element, zero.value)
     })
 
 
@@ -1598,8 +1604,8 @@ private pure func prepare_for_input(
     facts: List[ConcreteBinding]
 ) -> Result[PreparedForInput, Diagnostic]:
     match iteration:
-        ListIteration(iterable, element, option):
-            builder.prepare_list_input(bindings, iterable, element, option, facts)
+        ListIteration(iterable, element):
+            builder.prepare_list_input(bindings, iterable, element, facts)
         AscendingIntRange(start, end, boolean):
             builder.prepare_range_input(bindings, start, end, boolean, facts)
 
@@ -2879,7 +2885,7 @@ private pure func complete_while(
 
 private pure func for_initial(iteration: ForInput) -> ValueId:
     match iteration:
-        ListInput(_, _, _, initial): initial
+        ListInput(_, _, initial): initial
         RangeInput(initial, _, _): initial
 
 
@@ -2890,12 +2896,10 @@ private pure func for_condition(
     span: Span
 ) -> BuiltValue:
     match iteration:
-        ListInput(iterable, element, option, _):
-            builder.define_value(
-                CallValue(specialized.RuntimeFunction(ListGet(element, option)), [iterable, index]),
-                specialized.UnionType(option.some.variant_owner()),
-                span
-            )
+        -- A list loop's selection tests its index against the list itself, so
+        -- the list stands as the condition and nothing is computed.
+        ListInput(iterable, _, _):
+            { builder = builder, value = iterable }
         RangeInput(_, end, boolean):
             builder.define_value(
                 CallValue(specialized.RuntimeFunction(IntegerLessThan(Int64Format, boolean)), [
@@ -2907,83 +2911,66 @@ private pure func for_condition(
             )
 
 
-private pure func list_selection(
-    condition: ValueId,
-    element: TypeRef,
-    option: DesignatedOption[VariantInstanceId],
-    item: Option[BindingId],
-    next_value: Int,
-    span: Span,
-    unions: List[ConcreteUnion]
-) -> Result[BuiltSelection, Diagnostic]:
-    root: ConcretePatternPlace = {
-        value_type = specialized.UnionType(option.some.variant_owner()),
-        route = specialized.MatchRoot
+private pure func list_selection(list: ValueId, index: ValueId, next_value: Int) -> BuiltSelection:
+    {
+        next_value = next_value,
+        selection = {
+            scrutinee = list,
+            nodes = [
+                EnterArm({ arm = match_arm_id(0), definitions = [], arguments = [] }),
+                EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
+                TestListIndex(index, decision_node_id(0), decision_node_id(1))
+            ],
+            entry = decision_node_id(2)
+        }
     }
-
-    field ?= option.some.variant_field(0, unions, span)
-
-    arguments: List[specialized.ConcretePatternArgument] = match item:
-        None:
-            []
-        Some(_):
-            [
-                specialized.BorrowPlace({
-                    value_type = element,
-                    route = specialized.UnionField(root, field)
-                })
-            ]
-
-    selection: ConcreteSelection = {
-        nodes = [
-            specialized.EnterArm(match_arm_id(0), arguments),
-            specialized.EnterArm(match_arm_id(1), []),
-            specialized.TestVariant(root, option.some, decision_node_id(0), decision_node_id(1))
-        ],
-        entry = decision_node_id(2)
-    }
-
-    Ok(selection.lower_selection(condition, next_value, span))
 
 
 private pure func for_selection(
     condition: ValueId,
     iteration: ForInput,
-    item: Option[BindingId],
-    next_value: Int,
-    span: Span,
-    unions: List[ConcreteUnion]
-) -> Result[BuiltSelection, Diagnostic]:
+    index: ValueId,
+    next_value: Int
+) -> BuiltSelection:
     match iteration:
-        ListInput(_, element, option, _):
-            condition.list_selection(element, option, item, next_value, span, unions)
+        ListInput(list, _, _):
+            list.list_selection(index, next_value)
         RangeInput(_, _, boolean):
-            Ok({
+            {
                 next_value = next_value,
                 selection = boolean_selection(condition, boolean.true_variant)
-            })
+            }
 
 
-private pure func for_inputs(
-    next_value: Int,
-    bindings: List[Option[ValueId]],
+private record ForItem {
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]]
+}
+
+
+-- A loop binds its variable without an arm input: a range loop to the index,
+-- and a list loop to the element at the index, which its body borrows from
+-- the list before anything else.
+private pure func bind_item(
     pending: PendingFor,
+    bindings: List[Option[ValueId]],
     index: ValueId,
-    facts: List[ConcreteBinding]
-) -> Result[BoundInputs, Diagnostic]:
-    match pending.iteration:
-        ListInput(_, _, _, _):
-            inputs: List[BindingId] = match pending.item:
-                None: []
-                Some(id): [id]
+    next_value: Int
+) -> ForItem:
+    empty: ExpressionBuilder = { next_value = next_value, entries = [] }
 
-            bind_inputs(next_value, bindings, inputs, pending.span, facts)
-        RangeInput(_, _, _):
-            values = match pending.item:
-                None: bindings
-                Some(id): bindings.set(id.binding_number(), Some(index))
+    match (pending.iteration, pending.item):
+        (_, None):
+            { builder = empty, bindings = bindings }
+        (ListInput(list, element, _), Some(id)):
+            read = empty.define_value(IndexedElementValue(list, index), element, pending.span)
 
-            Ok({ next_value = next_value, inputs = [], bindings = values })
+            {
+                builder = read.builder,
+                bindings = bindings.set(id.binding_number(), Some(read.value))
+            }
+        (RangeInput(_, _, _), Some(id)):
+            { builder = empty, bindings = bindings.set(id.binding_number(), Some(index)) }
 
 
 private pure func complete_for(
@@ -3021,18 +3008,15 @@ private pure func complete_for(
         unions
     )
 
-    selected ?= condition.value.for_selection(
+    selected = condition.value.for_selection(
         pending.iteration,
-        pending.item,
-        condition_block.next_value,
-        pending.span,
-        unions
+        index.id,
+        condition_block.next_value
     )
 
-    inputs ?= for_inputs(selected.next_value, headers.bindings, pending, index.id, facts)
+    item = pending.bind_item(headers.bindings, index.id, selected.next_value)
 
-    one = define_value(
-        { next_value = inputs.next_value, entries = [] },
+    one = item.builder.define_value(
         IntegerValue(Int64Format, 1),
         IntegerType(Int64Format),
         pending.span
@@ -3056,7 +3040,7 @@ private pure func complete_for(
 
     body ?= lower_statements(
         next.builder.next_value,
-        inputs.bindings,
+        item.bindings,
         pending.body,
         facts,
         Some(context)
@@ -3071,7 +3055,7 @@ private pure func complete_for(
     )
 
     arms: List[LoopArm] = [
-        { id = match_arm_id(0), inputs = inputs.inputs, body = true_block.body },
+        { id = match_arm_id(0), inputs = [], body = true_block.body },
         {
             id = match_arm_id(1),
             inputs = [],
@@ -3263,12 +3247,26 @@ private pure func loop_tail_reads(tail: LoopTail) -> List[ValueId]:
         ExitLoop(exit):
             exit.loop_exit_reads()
         MatchLoop(selection):
-            var reads = [selection.selection.scrutinee]
+            var reads = selection.selection.selection_reads()
 
             for arm in selection.arms:
                 reads = reads.concat(arm.body.loop_block_reads())
 
             reads
+
+
+-- A selection reads its scrutinee and every index a node tests.
+private pure func selection_reads(selection: LoweredSelection) -> List[ValueId]:
+    var reads = [selection.scrutinee]
+
+    for node in selection.nodes:
+        match node:
+            TestListIndex(index, _, _):
+                reads = reads.append(index)
+            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _) | EnterArm(_):
+                void
+
+    reads
 
 
 private pure func loop_block_reads(block: LoopBlock) -> List[ValueId]:

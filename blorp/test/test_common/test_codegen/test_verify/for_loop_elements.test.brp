@@ -1,0 +1,256 @@
+import:
+    testing: TestFailure, expect_err
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../support/list_update_inputs: owned_source
+
+
+-- Insertion supplies an accepted loop; each test breaks one fact of it by
+-- hand. `total`'s loop has two headers, the index and `sum`, and its first arm
+-- starts by reading the element at the index.
+private SOURCE: String =
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |pure func total(rows: List[List[Int]]) -> Int:
+    |    var sum = 0
+    |    for row in rows:
+    |        sum = add(sum, length(row))
+    |    sum
+    |func main() -> Int:
+    |    total([[1], [2, 3]])
+    |
+
+
+private ROWS: specialized.TypeRef = specialized.ListType(
+    specialized.ListType(specialized.IntegerType(Int64Format))
+)
+
+
+-- What the verifier says once `change` rebuilds `total`'s loop, which it
+-- accepts unchanged.
+private pure test func rejection(
+    change: pure (own.OwnedLoop) -> own.OwnedLoop
+) -> Result[String, TestFailure]:
+    program ?= owned_source(SOURCE)
+    _ ?= verify(program)
+
+    changed: own.OwnershipProgram = { program |
+        functions = program.functions.map(pure func(function): function.changed_function(change))
+    }
+
+    failure ?= expect_err(verify(changed))
+    Ok(failure.message)
+
+
+private pure func changed_function(
+    function: own.OwnedFunction,
+    change: pure (own.OwnedLoop) -> own.OwnedLoop
+) -> own.OwnedFunction:
+    if label_text(function.label) == "module_0.total":
+        { function |
+            operations = function.operations.map(
+                pure func(operation): operation.changed_operation(change)
+            )
+        }
+    else:
+        function
+
+
+private pure func changed_operation(
+    operation: own.OwnershipOperation,
+    change: pure (own.OwnedLoop) -> own.OwnedLoop
+) -> own.OwnershipOperation:
+    match operation:
+        own.ExecuteLoop(loop): own.ExecuteLoop(change(loop))
+        _: operation
+
+
+private pure func with_match(
+    loop: own.OwnedLoop,
+    change: pure (own.OwnedLoopMatch) -> own.OwnedLoopMatch
+) -> own.OwnedLoop:
+    body = loop.body
+
+    match body.tail:
+        own.MatchLoop(matched): { loop | body = { body | tail = own.MatchLoop(change(matched)) } }
+        own.ExitLoop(_): loop
+
+
+private pure func with_nodes(
+    matched: own.OwnedLoopMatch,
+    nodes: List[own.OwnedDecisionNode]
+) -> own.OwnedLoopMatch:
+    selection = matched.selection
+    { matched | selection = { selection | nodes = nodes } }
+
+
+-- `change` given `sum`, the loop's second header; a loop without one stays
+-- as it is, so its rejection test fails.
+private pure func with_sum(
+    loop: own.OwnedLoop,
+    change: pure (own.OwnedLoop, lower.ValueId) -> own.OwnedLoop
+) -> own.OwnedLoop:
+    match loop.headers:
+        [_, sum]: change(loop, own.join_parameter(sum.parameter).id)
+        _: loop
+
+
+private pure func swapped_node(node: own.OwnedDecisionNode) -> own.OwnedDecisionNode:
+    match node:
+        own.TestListIndex(index, yes, no): own.TestListIndex(index, no, yes)
+        _: node
+
+
+private pure func tested_node(
+    node: own.OwnedDecisionNode,
+    index: lower.ValueId
+) -> own.OwnedDecisionNode:
+    match node:
+        own.TestListIndex(_, yes, no): own.TestListIndex(index, yes, no)
+        _: node
+
+
+-- The element now reads at `index` in place of the loop's index.
+private pure func read_at(
+    operation: own.OwnershipOperation,
+    index: lower.ValueId
+) -> own.OwnershipOperation:
+    match operation:
+        own.DefineValue(definition):
+            match definition.operation:
+                own.IndexedElementDefinition(list, _):
+                    own.DefineValue(
+                        { definition | operation = own.IndexedElementDefinition(list, index) }
+                    )
+                _:
+                    operation
+        _:
+            operation
+
+
+private pure func arm_reading_at(arm: own.OwnedLoopArm, index: lower.ValueId) -> own.OwnedLoopArm:
+    body = arm.body
+
+    { arm |
+        body = { body |
+            operations = body.operations.map(pure func(operation): operation.read_at(index))
+        }
+    }
+
+
+private pure func reading_at(loop: own.OwnedLoop, index: lower.ValueId) -> own.OwnedLoop:
+    loop.with_match(
+        pure func(matched) -> own.OwnedLoopMatch: { matched |
+            arms = matched.arms.map(pure func(arm): arm.arm_reading_at(index))
+        }
+    )
+
+
+-- An edge that proves no index also enters the first arm: the index test's
+-- no branch reaches it when the list has an element.
+private pure func second_edge(matched: own.OwnedLoopMatch) -> own.OwnedLoopMatch:
+    match matched.selection.nodes:
+        [enter_first, enter_exit, own.TestListIndex(index, _, _)]:
+            root: specialized.ConcretePatternPlace = {
+                value_type = ROWS,
+                route = specialized.MatchRoot
+            }
+
+            selection = matched.selection
+
+            { matched |
+                selection = { selection |
+                    nodes = [
+                        enter_first,
+                        enter_exit,
+                        enter_first,
+                        own.TestListLength(
+                            root,
+                            model.MinimumLength(1),
+                            model.decision_node_id(2),
+                            model.decision_node_id(1)
+                        ),
+                        own.TestListIndex(
+                            index,
+                            model.decision_node_id(0),
+                            model.decision_node_id(3)
+                        )
+                    ],
+                    entry = model.decision_node_id(4)
+                }
+            }
+        _:
+            matched
+
+
+-- The loop's selection tests `scrutinee`, an Int, in place of the list.
+private pure func scrutinizing(loop: own.OwnedLoop, scrutinee: lower.ValueId) -> own.OwnedLoop:
+    loop.with_match(
+        pure func(matched) -> own.OwnedLoopMatch: { matched |
+            selection = { matched.selection | scrutinee = own.UnmanagedArgument(scrutinee) }
+        }
+    )
+
+
+pure test func the_unchanged_loop_verifies() -> Result[Void, TestFailure]:
+    program ?= owned_source(SOURCE)
+    _ ?= verify(program)
+    Ok(void)
+
+
+pure test "an element read verifies in its loop":
+    assert the_unchanged_loop_verifies()
+
+
+pure test "an element read where its index test failed lacks the guard":
+    assert (
+        rejection(
+            pure func(loop): loop.with_match(
+                pure func(matched): matched.with_nodes(matched.selection.nodes.map(swapped_node))
+            )
+        )
+        == Ok("ownership verification failed: indexed element lacks its index bound guard")
+    )
+
+
+pure test "an element read at an index nothing tested lacks the guard":
+    assert (
+        rejection(pure func(loop): loop.with_sum(reading_at))
+        == Ok("ownership verification failed: indexed element lacks its index bound guard")
+    )
+
+
+pure test "an arm that one edge enters unproved lacks the guard":
+    assert (
+        rejection(pure func(loop): loop.with_match(second_edge))
+        == Ok("ownership verification failed: indexed element lacks its index bound guard")
+    )
+
+
+pure test "an index test reads an Int":
+    assert (
+        rejection(
+            pure func(loop): loop.with_match(
+                pure func(matched): matched.with_nodes(
+                    matched.selection.nodes.map(
+                        pure func(node): node.tested_node(
+                            own.argument_value(matched.selection.scrutinee)
+                        )
+                    )
+                )
+            )
+        )
+        == Ok("ownership verification failed: list index test must read an Int")
+    )
+
+
+pure test "an index test needs a list scrutinee":
+    assert (
+        rejection(pure func(loop): loop.with_sum(scrutinizing))
+        == Ok("ownership verification failed: list pattern operation requires a List place")
+    )

@@ -482,7 +482,7 @@ private pure func discharged_operands(
             slots.discharged_all(window, payloads, payload_source)
         own.CapturedCallableDefinition(_, environment):
             slots.discharged(window, environment.payload_source())
-        own.ReadRecordFieldDefinition(_, argument) | own.ListSuffixDefinition(argument, _):
+        own.ReadRecordFieldDefinition(_, argument) | own.ListSuffixDefinition(argument, _) | own.IndexedElementDefinition(argument, _):
             slots.discharged(window, argument.argument_source())
         own.ParameterDefinition(index):
             slots.set(window.first + index, EmptySlot)
@@ -1570,6 +1570,19 @@ private pure func definition_read(
             )
         own.ListElementDefinition(index, source):
             slots.read_projection(window, definition, SlotSource(source), ElementOf(index))
+        own.IndexedElementDefinition(argument, index):
+            match slots.source_value(window, SlotSource(index), span):
+                Ok(Int64Constant(position)):
+                    slots.read_projection(
+                        window,
+                        definition,
+                        argument.argument_source(),
+                        ElementOf(position)
+                    )
+                Ok(_):
+                    Err(evaluation_error(span, "an indexed element index that is not an Int"))
+                Err(error):
+                    Err(error)
         own.ListSuffixDefinition(argument, skipped):
             match slots.source_value(window, argument.argument_source(), span):
                 Ok(ListConstant(elements)):
@@ -1696,6 +1709,8 @@ private pure func literal_holds(
 private pure func test_holds(
     scrutinee: ConstantValue,
     node: own.OwnedDecisionNode,
+    slots: List[Slot],
+    window: Window,
     span: Span
 ) -> Result[Bool, Diagnostic]:
     match node:
@@ -1721,6 +1736,16 @@ private pure func test_holds(
             match scrutinee.place_value(place, span):
                 Ok(value): value.literal_holds(literal, span)
                 Err(error): Err(error)
+        own.TestListIndex(index, _, _):
+            match (scrutinee, slots.source_value(window, SlotSource(index), span)):
+                (ListConstant(elements), Ok(Int64Constant(position))):
+                    Ok((position >= 0).and(position < elements.length()))
+                (_, Err(error)):
+                    Err(error)
+                (ListConstant(_), Ok(_)):
+                    Err(evaluation_error(span, "an index test of an index that is not an Int"))
+                _:
+                    Err(evaluation_error(span, "an index test of a value that is not a List"))
         own.EnterArm(_):
             Ok(True)
 
@@ -1744,10 +1769,10 @@ private pure func selected_edge(
                 entered = Some(edge)
                 break
             Some(test):
-                match scrutinee.test_holds(test, span):
+                match scrutinee.test_holds(test, slots, window, span):
                     Ok(holds):
                         node = match test:
-                            own.TestVariant(_, _, yes, no) | own.TestListLength(_, _, yes, no) | own.TestLiteral(_, _, yes, no):
+                            own.TestVariant(_, _, yes, no) | own.TestListLength(_, _, yes, no) | own.TestLiteral(_, _, yes, no) | own.TestListIndex(_, yes, no):
                                 if holds:
                                     yes
                                 else:

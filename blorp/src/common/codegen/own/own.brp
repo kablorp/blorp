@@ -46,6 +46,7 @@ import:
             ConstructListValue,
             PayloadValue,
             ListElementValue,
+            IndexedElementValue,
             ListSuffixValue,
             ConstructRecordValue,
             ReadRecordFieldValue,
@@ -181,6 +182,7 @@ union OwnedValueOperation:
     ConstructListDefinition(List[StoredPayload])
     PayloadDefinition(VariantFieldInstanceId, ValueId)
     ListElementDefinition(Int, ValueId)
+    IndexedElementDefinition(OwnedArgument, ValueId)
     ListSuffixDefinition(OwnedArgument, Int)
     ReadConstantDefinition(ConstantInstanceId)
 
@@ -307,6 +309,7 @@ union OwnedDecisionNode:
     TestVariant(ConcretePatternPlace, VariantInstanceId, DecisionNodeId, DecisionNodeId)
     TestListLength(ConcretePatternPlace, ListLengthTest, DecisionNodeId, DecisionNodeId)
     TestLiteral(ConcretePatternPlace, LiteralPattern, DecisionNodeId, DecisionNodeId)
+    TestListIndex(ValueId, DecisionNodeId, DecisionNodeId)
     EnterArm(OwnedSelectionEdge)
 
 
@@ -927,6 +930,10 @@ private pure func build_definition(
             Ok(PayloadDefinition(variant, value))
         ListElementValue(index, value):
             Ok(ListElementDefinition(index, value))
+        IndexedElementValue(list, index):
+            list
+                .borrow_argument(sources, enclosing, first_value, definition.span)
+                .map(pure func(parent): IndexedElementDefinition(parent, index))
         ListSuffixValue(value, skipped):
             value
                 .borrow_argument(sources, enclosing, first_value, definition.span)
@@ -1008,13 +1015,8 @@ private pure func build_definition(
                     Ok(BorrowedResult(PayloadBorrow(source)))
                 ListElementDefinition(_, source):
                     Ok(BorrowedResult(PayloadBorrow(source)))
-                ReadRecordFieldDefinition(_, argument):
-                    parent = match argument:
-                        UnmanagedArgument(value): value
-                        ConsumedArgument(value, _): value
-                        BorrowedArgument(borrow): borrow.value
-
-                    Ok(BorrowedResult(PayloadBorrow(parent)))
+                ReadRecordFieldDefinition(_, argument) | IndexedElementDefinition(argument, _):
+                    Ok(BorrowedResult(PayloadBorrow(argument.argument_value())))
                 ReadConstantDefinition(_):
                     Ok(BorrowedResult(StaticBorrow))
                 StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _, _) | ConstructListDefinition(_) | ListSuffixDefinition(_, _) | ConstructRecordDefinition(_, _, _):
@@ -1029,7 +1031,7 @@ private pure func build_definition(
         _: next
 
     acquisition_plan: AcquisitionPlan = match operation:
-        ReadRecordFieldDefinition(_, _):
+        ReadRecordFieldDefinition(_, _) | IndexedElementDefinition(_, _):
             match result:
                 BorrowedResult(source): Projection({ value = definition.id, source = source })
                 _: StoredAcquisitions(acquisitions, taken)
@@ -1829,7 +1831,7 @@ private pure func borrowed_extents(
         match steps.get(position):
             Some(Define(definition)):
                 match definition.operation:
-                    ReadRecordFieldValue(_, parent):
+                    ReadRecordFieldValue(_, parent) | IndexedElementValue(parent, _):
                         parent_slot = parent.value_number() - first_value
 
                         match extents.get(definition.id.value_number() - first_value):
@@ -2720,6 +2722,8 @@ private pure func insert_selection(
                 nodes = nodes.append(TestListLength(place, test, yes, no))
             lower.TestLiteral(place, literal, yes, no):
                 nodes = nodes.append(TestLiteral(place, literal, yes, no))
+            lower.TestListIndex(index, yes, no):
+                nodes = nodes.append(TestListIndex(index, yes, no))
             lower.EnterArm(edge):
                 match edge.insert_selection_edge(
                     enclosing,
@@ -3769,8 +3773,10 @@ private pure func append_selection_blocks(
 
     for node in selection.nodes:
         match node:
-            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _): void
-            EnterArm(edge): collected = collected.append_block(edge.operations, [], [])
+            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _) | TestListIndex(_, _, _):
+                void
+            EnterArm(edge):
+                collected = collected.append_block(edge.operations, [], [])
 
     collected
 
@@ -4948,7 +4954,7 @@ private pure func call_facts(
                                             void
 
                                     Ok(CarriesParameter(position))
-                                ReadRecordFieldValue(_, parent) | PayloadValue(_, parent) | ListElementValue(_, parent):
+                                ReadRecordFieldValue(_, parent) | PayloadValue(_, parent) | ListElementValue(_, parent) | IndexedElementValue(parent, _):
                                     table.row_at(parent.value_number())
                                 CallValue(RuntimeFunction(operation), arguments):
                                     if operation.reuses_first_operand():

@@ -51,7 +51,7 @@ import:
         OwnedJoinOutputs,
         OwnedJoinExit(Yield, TransferLoop),
         OwnedSelection,
-        OwnedDecisionNode(TestVariant, TestListLength, TestLiteral, EnterArm),
+        OwnedDecisionNode(TestVariant, TestListLength, TestLiteral, TestListIndex, EnterArm),
         OwnedSelectionEdge,
         OwnedJoinParameter(UnmanagedJoinParameter, ManagedJoinParameter),
         OwnedLoopMatch,
@@ -70,6 +70,7 @@ import:
             ConstructListDefinition,
             PayloadDefinition,
             ListElementDefinition,
+            IndexedElementDefinition,
             ListSuffixDefinition,
             ConstructRecordDefinition,
             ReadRecordFieldDefinition,
@@ -281,7 +282,18 @@ private record VerificationFacts {
     parameters: List[ValueId],
     -- The program's constant catalogue, which every block shares.
     constants: List[ConcreteConstant],
-    published_owners: List[Owner]
+    published_owners: List[Owner],
+    -- Each list and index an enclosing selection proved in bounds.
+    bounded: List[BoundIndex]
+}
+
+
+-- An index that a selection proved in its list's bounds. While the
+-- selection is verified the fact is the root place's `LengthBounds.indices`;
+-- an arm's state cannot read place facts, so it carries these pairs instead.
+private fixed record BoundIndex {
+    list: ValueId,
+    index: ValueId
 }
 
 
@@ -2108,6 +2120,16 @@ private pure func operation_value(
                 discharged,
                 owners
             )
+        IndexedElementDefinition(argument, index):
+            argument.indexed_element_value(
+                index,
+                state,
+                unions,
+                records,
+                definition,
+                discharged,
+                owners
+            )
         ListSuffixDefinition(argument, skip):
             match argument.suffix_projection_type(
                 skip,
@@ -2386,7 +2408,7 @@ private pure func verify_definition_result(
                     definition.verify_projection_borrow(parent)
                 ListElementDefinition(_, parent):
                     definition.verify_projection_borrow(parent)
-                ReadRecordFieldDefinition(_, argument):
+                ReadRecordFieldDefinition(_, argument) | IndexedElementDefinition(argument, _):
                     definition.verify_projection_borrow(argument.argument_value())
                 -- A constant's static storage is never freed, so its read borrows it.
                 ReadConstantDefinition(_):
@@ -2729,6 +2751,44 @@ private pure func element_projection_value(
                             route = ListElement(parent.place, index)
                         })
                     )
+
+
+-- A loop's item borrows its list at an index an enclosing selection proved in
+-- bounds, wherever that selection's arm reaches.
+private pure func indexed_element_value(
+    argument: OwnedArgument,
+    index: ValueId,
+    state: VerificationFacts,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    definition: OwnedDefinition,
+    discharged: List[Bool],
+    owners: List[OwnerState]
+) -> Result[KnownValue, Diagnostic]:
+    span = definition.span
+    list = argument.argument_value()
+    known ?= state.known_value(list, span)
+    element ?= known.value_type.list_element_type(span)
+
+    live ?= [argument].verify_arguments(
+        [known.value_type],
+        state,
+        unions,
+        span,
+        records,
+        discharged,
+        owners
+    )
+
+    -- The index test that proved the pair also checked the index is an Int.
+    if state.bounded.contains({ list = list, index = index }):
+        parent: Option[BorrowedValue] = match argument:
+            BorrowedArgument(borrow): Some(borrow)
+            UnmanagedArgument(_) | ConsumedArgument(_, _): None
+
+        definition.definition_value(element, parent, None)
+    else:
+        Err(verification_error(span, "indexed element lacks its index bound guard"))
 
 
 private pure func suffix_projection_type(
@@ -4058,7 +4118,9 @@ private pure func merge_possible(existing: List[Bool], incoming: List[Bool]) -> 
 private record LengthBounds {
     minimum: Int,
     maximum: Option[Int],
-    excluded: List[Int]
+    excluded: List[Int],
+    -- Values an index test proved nonnegative and below the length.
+    indices: List[ValueId]
 }
 
 
@@ -4139,7 +4201,7 @@ private pure func length_bounds(
 ) -> LengthBounds:
     match place.place_constraint(facts):
         Some(ListLengths(bounds)): bounds
-        _: { minimum = 0, maximum = None, excluded = [] }
+        _: { minimum = 0, maximum = None, excluded = [], indices = [] }
 
 
 private pure func singleton_variant(possible: List[Bool], ordinal: Int) -> Bool:
@@ -4308,7 +4370,8 @@ private pure func merge_bounds(left: LengthBounds, right: LengthBounds) -> Lengt
         if right.excluded.contains(length):
             excluded = excluded.append(length)
 
-    { minimum = minimum, maximum = maximum, excluded = excluded }
+    indices = left.indices.filter(pure func(index): right.indices.contains(index))
+    { minimum = minimum, maximum = maximum, excluded = excluded, indices = indices }
 
 
 private pure func merge_guards(left: List[PlaceFact], right: List[PlaceFact]) -> List[PlaceFact]:
@@ -4422,7 +4485,9 @@ private pure func refine_lengths(
                                 maximum = Some(limit)
 
     if viable:
-        match normalize_bounds({ minimum = minimum, maximum = maximum, excluded = excluded }):
+        match normalize_bounds(
+            { bounds | minimum = minimum, maximum = maximum, excluded = excluded }
+        ):
             None: None
             Some(refined): Some(place.put_constraint(ListLengths(refined), facts))
     else:
@@ -4494,6 +4559,8 @@ private pure func decision_branches(
             place.length_branches(test, root_type, facts, unions, span, records)
         TestLiteral(place, literal, _, _):
             place.literal_branches(literal, root_type, facts, unions, span, records)
+        TestListIndex(index, _, _):
+            index.index_branches(root_type, facts, span)
         EnterArm(_):
             Ok({ yes = Some(facts), no = Some(facts) })
 
@@ -4538,6 +4605,26 @@ private pure func length_branches(
         yes = place.refine_lengths(test, True, facts),
         no = place.refine_lengths(test, False, facts)
     })
+
+
+-- An index test proves the index in the root list's bounds on its yes branch.
+private pure func index_branches(
+    index: ValueId,
+    root_type: TypeRef,
+    facts: List[PlaceFact],
+    span: Span
+) -> Result[DecisionBranches, Diagnostic]:
+    root: ConcretePatternPlace = { value_type = root_type, route = MatchRoot }
+    -- Only a list has bounds to test an index against.
+    _ ?= root_type.list_element_type(span)
+    bounds = root.length_bounds(facts)
+
+    yes = root.put_constraint(
+        ListLengths({ bounds | indices = bounds.indices.append(index) }),
+        facts
+    )
+
+    Ok({ yes = Some(yes), no = Some(facts) })
 
 
 private pure func literal_branches(
@@ -4623,7 +4710,7 @@ private pure func selection_possibilities(
                                 match node:
                                     EnterArm(_):
                                         void
-                                    TestVariant(_, _, yes, no) | TestListLength(_, _, yes, no) | TestLiteral(_, _, yes, no):
+                                    TestVariant(_, _, yes, no) | TestListLength(_, _, yes, no) | TestLiteral(_, _, yes, no) | TestListIndex(_, yes, no):
                                         match incoming.propagate_selection(
                                             position,
                                             yes.decision_node_number(),
@@ -4815,6 +4902,14 @@ private pure func verify_selection_edge(
     Ok(current.block_end())
 
 
+-- A verified selection's ordinals, and for each arm the indices every edge
+-- into it proved in the scrutinee list's bounds.
+private record VerifiedSelection {
+    end: BlockEnd,
+    bounded: List[List[BoundIndex]]
+}
+
+
 private pure func verify_selection(
     selection: OwnedSelection,
     targets: List[SelectionTarget],
@@ -4824,7 +4919,7 @@ private pure func verify_selection(
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
-) -> Result[BlockEnd, Diagnostic]:
+) -> Result[VerifiedSelection, Diagnostic]:
     span: Span = COMPILER_SPAN
     scrutinee ?= state.facts.known_value(selection.scrutinee.argument_value(), span)
 
@@ -4868,6 +4963,15 @@ private pure func verify_selection(
     var cursor = end
     var position = 0
     var entered: List[Int] = []
+    root: ConcretePatternPlace = { value_type = scrutinee.value_type, route = MatchRoot }
+    list = selection.scrutinee.argument_value()
+
+    -- Each arm's index pairs, None until an edge enters it. Only an index test
+    -- proves a pair, so a selection without one keeps no rows.
+    var bounded: List[Option[List[BoundIndex]]] = if selection.tests_an_index():
+        targets.map(pure func(_) -> Option[List[BoundIndex]]: None)
+    else:
+        []
 
     for node in selection.nodes:
         if failure.is_some():
@@ -4876,6 +4980,18 @@ private pure func verify_selection(
         match node:
             TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _):
                 void
+            TestListIndex(index, _, _):
+                match state.facts.known_value(index, scrutinee.span):
+                    Err(error):
+                        failure = Some(error)
+                    Ok(known):
+                        if known.value_type != IntegerType(Int64Format):
+                            failure = Some(
+                                verification_error(
+                                    scrutinee.span,
+                                    "list index test must read an Int"
+                                )
+                            )
             EnterArm(edge):
                 match edge.arm.selection_target(targets, scrutinee.span):
                     Err(error):
@@ -4895,6 +5011,26 @@ private pure func verify_selection(
                                 )
                             Some(Some(facts)):
                                 initial = state.enter(cursor.next_value, cursor.next_owner)
+                                arm = edge.arm.match_arm_number()
+
+                                match bounded.get(arm):
+                                    None:
+                                        void
+                                    Some(previous):
+                                        proved: List[BoundIndex] = root
+                                            .length_bounds(facts).indices
+                                            .map(pure func(index): { list = list, index = index })
+
+                                        -- An arm keeps only the pairs every edge into it proved.
+                                        arriving = match previous:
+                                            None:
+                                                proved
+                                            Some(earlier):
+                                                earlier.filter(
+                                                    pure func(bound): proved.contains(bound)
+                                                )
+
+                                        bounded = bounded.set(arm, Some(arriving))
 
                                 projection: ProjectionContext = SelectionProjection(
                                     selection.scrutinee,
@@ -4939,8 +5075,40 @@ private pure func verify_selection(
                         break
 
     match failure:
-        Some(error): Err(error)
-        None: Ok(cursor)
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                end = cursor,
+                bounded = bounded.map(pure func(each) -> List[BoundIndex]: each.get_or([]))
+            })
+
+
+private pure func tests_an_index(selection: OwnedSelection) -> Bool:
+    var found = False
+
+    for node in selection.nodes:
+        match node:
+            TestListIndex(_, _, _):
+                found = True
+                break
+            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _) | EnterArm(_):
+                void
+
+    found
+
+
+-- An arm starts knowing the index pairs its selection proved for it.
+private pure func with_bounds(
+    state: VerificationState,
+    bounded: List[BoundIndex]
+) -> VerificationState:
+    match bounded:
+        []:
+            state
+        _:
+            facts = state.facts
+            { state | facts = { facts | bounded = facts.bounded.concat(bounded) } }
 
 
 -- Verifies every pending join's arms after their block, in the order their
@@ -4982,7 +5150,7 @@ private pure func verify_joins(
 
                 match selected:
                     Err(error): invalid = Some(error)
-                    Ok(completed): after = completed
+                    Ok(completed): after = completed.end
 
                 for arm in join.join.arms:
                     if invalid.is_some():
@@ -5426,11 +5594,13 @@ private pure func verify_loop_match(
         records
     )
 
-    var cursor = selected
+    var cursor = selected.end
     var invalid: Option[Diagnostic] = None
 
     for arm in matched.arms:
-        initial = state.enter(cursor.next_value, cursor.next_owner)
+        initial = state
+            .enter(cursor.next_value, cursor.next_owner)
+            .with_bounds(selected.bounded.get_or(arm.id.match_arm_number(), []))
 
         match arm.inputs.introduce_outputs(initial, unions, records):
             Err(error):
@@ -5843,7 +6013,8 @@ private pure func verify_function(
             first_owner = 0,
             parameters = [],
             constants = program.constants,
-            published_owners = function.owners
+            published_owners = function.owners,
+            bounded = []
         },
         discharged = [],
         owners = []
@@ -6295,7 +6466,7 @@ private pure func apply_selection_edge_ops(
         match op:
             DefineValue(def):
                 targets = match def.operation:
-                    ReadRecordFieldDefinition(_, arg) | ListSuffixDefinition(arg, _):
+                    ReadRecordFieldDefinition(_, arg) | ListSuffixDefinition(arg, _) | IndexedElementDefinition(arg, _):
                         current.local_lookup(arg.argument_value())
                     PayloadDefinition(_, source) | ListElementDefinition(_, source):
                         current.local_lookup(source)
@@ -6344,7 +6515,7 @@ private pure func selection_arm_locals(
                             merged = merged.set(index, merge_fn_ids(prev, transferred))
 
                         index = index + 1
-            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _):
+            TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _) | TestListIndex(_, _, _):
                 void
 
     var arm_locals = outer_locals
@@ -6400,7 +6571,7 @@ private pure func walk_policy_operations(
                                 def_targets,
                                 current_locals.local_lookup(payload.payload_value())
                             )
-                    ReadRecordFieldDefinition(_, arg) | ListSuffixDefinition(arg, _):
+                    ReadRecordFieldDefinition(_, arg) | ListSuffixDefinition(arg, _) | IndexedElementDefinition(arg, _):
                         def_targets = current_locals.local_lookup(arg.argument_value())
                     PayloadDefinition(_, source) | ListElementDefinition(_, source):
                         def_targets = current_locals.local_lookup(source)

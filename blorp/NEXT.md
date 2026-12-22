@@ -918,12 +918,21 @@ None of these is planned yet. Each wants its own short design or brief.
   of allocations and about 0.8% of instructions to a self-compile, two
   thirds of it the extra insertions label solving makes (S1): a candidate
   for making label solving cheaper.
+- **For-loop element follow-ups**
+  ([`FOR_LOOP_ELEMENTS_PLAN.md`](FOR_LOOP_ELEMENTS_PLAN.md), "Scope and
+  non-goals"):
+  - An explicit `.get` match still pays four count operations per read:
+    12.8% of a self-compile's 433 M. That is scope (c) of the unlanded
+    `BORROWED_ARM_INPUTS_PLAN`, which awaits Keith's decisions.
+  - An owned iterable whose loop body ends in a terminal `if` or `match`
+    still acquires its element, because a `MatchLoop` prefix has no
+    extents. The compiler's own source has no such loop.
 - **SIMD, measured 2026-12-01; no plan yet.** Clang vectorizes from `-O2`,
   which every build uses.
-  - **`for x in xs` is not vectorized.** It ends when a checked `get` returns
-    `None`, so clang can't count it. Counting to the length and then reading
-    through `get` vectorizes an Int sum (2 lanes, interleaved 4) with today's
-    operations: a lowering change only.
+  - **`for x in xs` vectorizes** since
+    [`FOR_LOOP_ELEMENTS_PLAN.md`](FOR_LOOP_ELEMENTS_PLAN.md): the loop counts
+    to the length and reads each element in place, and clang vectorizes an
+    Int sum (2 lanes, interleaved 4).
   - **It gained nothing measurable** on this Mac: 1 million Ints, 192–231 µs
     against 226–382 µs; 10,000 in cache, 1.5–2.0 µs either way. 64-bit Int
     loops are bandwidth- or load-bound, and the scalar loop already runs at
