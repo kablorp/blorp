@@ -8,8 +8,8 @@ the standard library. It looked for:
 - redundancy across areas.
 
 This document ranks what the audit found and proposes landings. Keith picked
-L1 to L3 on 2026-12-22, and they landed together, then L4 and part of L5;
-**nothing else here is approved.** Keith's standing rule for audits applies: "focus on
+L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
+L6; **nothing else here is approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -235,15 +235,15 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
   - **The cause is the constant evaluator, not the size of `url.brp`.**
     `percent_encode` reads `COMPONENT_ENCODINGS`, whose builder `encodings`
     calls `String.contains` once for each of 256 bytes. In a constant
-    initializer those 256 calls cost about 3.2 billion instructions, about
-    190,000 for each byte the search compares. Compiling a one-line program
-    that calls `percent_encode` takes 3.06 billion instructions. One that
-    calls only `to_url` takes 0.32 billion, and one without `url` takes
-    0.17 billion.
-  - So every program that uses `percent_encode` or `to_query` pays about a
-    second of compile time. Rewriting `url.brp` to dodge the evaluator would
-    bend the library around a compiler limit, so the fix belongs in the
-    evaluator.
+    initializer those 256 calls cost about 2.8 billion instructions, about
+    166,000 for each byte the search compares. With the `-O2` compiler on an
+    Apple M4, a one-line program that calls `percent_encode` compiles in 2.64
+    billion instructions and 0.16 s. One that calls only `to_url` takes 0.26
+    billion, and one without `url` takes 0.13 billion.
+  - So every program that uses `percent_encode` or `to_query` pays about
+    0.15 s more to compile, and the compiler's self-compile would too.
+    Rewriting `url.brp` to dodge the evaluator would bend the library around a
+    compiler limit, so the fix belongs in the evaluator.
   - The offset and location parts import nothing new.
 - **Measured**, the offset and location parts alone (`3a070f91f`) against
   `c20ea0a8d`, with `--rounds 3`, on a quiet machine:
@@ -285,6 +285,41 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
     keep a 15-line decoder that doesn't validate.
 - **Evidence:** XT-1, likely. The `README` guarantee is verified, but not
   every runtime string producer was read.
+- **Landed**, at −156 production lines and +26 test lines:
+  - **The premise holds.** Every runtime producer of a `String` checks its
+    bytes or builds them from valid pieces:
+    - file reads, directory entries, argv, the environment, process
+      capture, the `PATH` lookup and `Bytes.to_text` validate;
+    - `byte_slice` refuses a cut inside a character, and `from_codepoint`
+      refuses surrogates;
+    - the language server validates each message body, and its JSON decoder
+      refuses unpaired surrogates.
+
+    A source that is not UTF-8 stops when loading reads it, with "contents
+    are not valid UTF-8". A new CLI test covers that boundary in place of
+    the lexer's commented-out tests.
+  - **One width function.** `positions.brp` had its own copy of the lead-byte
+    width, and the parser found a scalar's end a third way. Both now call
+    `utf8_scalar_bytes` in `syntax.brp`, as the lexer does. Comments decode
+    with a short decoder that does not validate.
+  - **Cost:** allocations −0.07% on the compiler's own source and identical
+    on the fixed input, whose C is identical. Retired instructions are within
+    noise:
+
+    | Run | Rounds | Fixed input | Own source | Load average |
+    |---|---|---|---|---|
+    | 1 | 11 | +0.28% | +0.34% | about 250 |
+    | 2 | 21 | +0.04% | +0.20% | about 140 |
+    | 3 | 21 | −0.11% | +0.03% | about 30 |
+
+    Each side's quartiles spread 0.5% to 1.3%. Nothing in the change could
+    add work at that scale: the changed decoding runs only for non-ASCII
+    characters, and the compiled sources hold 10 in 6.8 MB. Measured with
+    `blorp/scripts/self-compile-cost` at `-O2` on an Apple M4, base
+    `913451a28`, candidates `b34b35b5c` (run 1) and `7420142cc` (runs 2 and
+    3), this change before its squash and before and after its review
+    fixes. Raw samples are in `build/cleanup/l6-cost`, `l6-cost2` and
+    `l6-cost3`.
 
 ### L7. Small duplicates in the checker and specialization
 

@@ -100,9 +100,9 @@ import:
             CompletionHoleToken
         ),
         StringForm(QuotedStringForm, PipeStringForm),
-        UTF8_CONTINUATION_END,
         UTF8_CONTINUATION_START,
-        diagnostic
+        diagnostic,
+        utf8_scalar_bytes
 
 
 -- The bytes being lexed and the source identity of every span made from them.
@@ -141,18 +141,6 @@ private LINE_ENDING: ErrorText = {
 private SEPARATING_TAB: ErrorText = {
     message = "tabs are allowed only in the body indentation",
     help = "separate tokens with spaces and indent the body deeper than its header"
-}
-
-
-private COMMENT_INVALID_UTF8: ErrorText = {
-    message = "invalid UTF-8 in comment",
-    help = "save the source file as valid UTF-8; comments accept valid UTF-8 scalars"
-}
-
-
-private DOC_BLOCK_INVALID_UTF8: ErrorText = {
-    message = "invalid UTF-8 in documentation block",
-    help = "save the source file as valid UTF-8; comments accept valid UTF-8 scalars"
 }
 
 
@@ -365,12 +353,6 @@ private MISSING_FRACTION: ErrorText = {
 }
 
 
-private INVALID_UTF8: ErrorText = {
-    message = "invalid UTF-8 in String literal",
-    help = "use valid UTF-8 text or a Unicode escape such as \\u{E9}; surrogate code points are not Unicode scalars"
-}
-
-
 private STRING_LINE_BREAK: ErrorText = {
     message = "String literals must stay on one line",
     help = "close the quote before LF; write \\n for a newline byte"
@@ -513,57 +495,12 @@ private ASCII_LEFT_BRACE: UInt8 = 123
 private ASCII_BAR: UInt8 = 124
 private ASCII_RIGHT_BRACE: UInt8 = 125
 
-private UNICODE_SURROGATE_START: Int = 55296
-
-private UNICODE_SURROGATE_END: Int = 57343
-
-private UNICODE_MAX: Int = 1114111
-
-
--- One UTF-8 encoding width from RFC 3629 section 4. Its lead range excludes
--- the overlong leads C0 and C1 and every lead above F4; `minimum` rejects the
--- remaining overlong (non-shortest) encodings of that width.
-private fixed record Utf8Form {
-    width: Int,
-    first_lead: UInt8,
-    last_lead: UInt8,
-    lead_marker: UInt8,
-    minimum: Int
-}
-
-
--- Leads C2..DF (110xxxxx) encode U+0080 through U+07FF.
-private UTF8_TWO_BYTES: Utf8Form = {
-    width = 2,
-    first_lead = 194,
-    last_lead = 223,
-    lead_marker = 192,
-    minimum = 128
-}
-
-
--- Leads E0..EF (1110xxxx) encode U+0800 through U+FFFF.
-private UTF8_THREE_BYTES: Utf8Form = {
-    width = 3,
-    first_lead = 224,
-    last_lead = 239,
-    lead_marker = 224,
-    minimum = 2048
-}
-
-
--- Leads F0..F4 (11110xxx) encode U+10000 through U+10FFFF.
-private UTF8_FOUR_BYTES: Utf8Form = {
-    width = 4,
-    first_lead = 240,
-    last_lead = 244,
-    lead_marker = 240,
-    minimum = 65536
-}
-
-
 -- Each continuation byte carries six payload bits.
 private UTF8_CONTINUATION_RADIX: Int = 64
+
+-- The low seven bits of a byte. The lead byte of a scalar `width` bytes long
+-- keeps the low `7 - width` of them as payload (RFC 3629 section 3).
+private UTF8_LEAD_PAYLOAD_MASK: UInt8 = 127
 
 
 -- The byte sets that runs of source bytes are scanned over.
@@ -706,113 +643,37 @@ private pure func symbol(text: SourceText, value: Symbol, start: Int, end: Int) 
     token(text, SymbolToken(value), start, end)
 
 
-private pure func utf8_form(lead: UInt8) -> Option[Utf8Form]:
-    two_bytes = UTF8_TWO_BYTES
-
-    if lead.within(two_bytes.first_lead, two_bytes.last_lead):
-        Some(two_bytes)
-    else:
-        three_bytes = UTF8_THREE_BYTES
-
-        if lead.within(three_bytes.first_lead, three_bytes.last_lead):
-            Some(three_bytes)
-        else:
-            four_bytes = UTF8_FOUR_BYTES
-
-            if lead.within(four_bytes.first_lead, four_bytes.last_lead):
-                Some(four_bytes)
-            else:
-                None
-
-
--- Partial UTF-8 decoding: `scalar` holds the payload of the bytes before `cursor`.
-private fixed record Utf8Scalar {
-    start: Int,
-    cursor: Int,
-    end: Int,
-    scalar: Int
-}
-
-
--- A validated UTF-8 scalar and the byte offset immediately after its encoding.
+-- A scalar's value and the byte offset immediately after its encoding.
 private fixed record DecodedScalar {
     scalar: Int,
     end: Int
 }
 
 
--- Accumulates the remaining continuation bytes, at most three.
-private pure func utf8_scalar(
-    text: SourceText,
-    partial: Utf8Scalar,
-    invalid_error: ErrorText
-) -> Result[Int, Diagnostic]:
-    if partial.cursor == partial.end:
-        Ok(partial.scalar)
-    else:
-        match text.bytes.byte_at(partial.cursor):
-            None:
-                Err(error_at(text, partial.start, text.bytes.byte_length(), invalid_error))
-            Some(byte):
-                if byte.within(UTF8_CONTINUATION_START, UTF8_CONTINUATION_END):
-                    payload = (byte - UTF8_CONTINUATION_START).to_int()
-                    shifted = partial.scalar * UTF8_CONTINUATION_RADIX
-                    next = partial.cursor + 1
+-- Decodes the non-ASCII scalar whose lead byte `lead` is at `start`: the
+-- lead's payload, then six bits from each continuation byte. A String holds
+-- valid UTF-8, so `lead` is a lead byte, never a continuation byte, and all of
+-- its continuation bytes are there: the `get_or` default is never taken.
+private pure func decoded_scalar(text: SourceText, start: Int, lead: UInt8) -> DecodedScalar:
+    width = lead.utf8_scalar_bytes()
+    end = start + width
 
-                    text.utf8_scalar(
-                        { partial | cursor = next, scalar = shifted + payload },
-                        invalid_error
-                    )
-                else:
-                    Err(byte_error(text, partial.cursor, invalid_error))
+    var scalar = lead
+        .bit_and(UTF8_LEAD_PAYLOAD_MASK.shift_right(width))
+        .to_int()
+
+    for position in (start + 1)..end:
+        continuation = text.bytes
+            .byte_at(position)
+            .get_or(UTF8_CONTINUATION_START)
+
+        payload = (continuation - UTF8_CONTINUATION_START).to_int()
+        scalar = scalar * UTF8_CONTINUATION_RADIX + payload
+
+    { scalar = scalar, end = end }
 
 
--- Validates the scalar whose lead byte is at `start` and returns both its value
--- and its ending byte offset.
-private pure func utf8_decoded(
-    text: SourceText,
-    start: Int,
-    lead: UInt8,
-    invalid_error: ErrorText
-) -> Result[DecodedScalar, Diagnostic]:
-    match lead.utf8_form():
-        None:
-            Err(byte_error(text, start, invalid_error))
-        Some(form):
-            end = start + form.width
-            payload = (lead - form.lead_marker).to_int()
-
-            match text.utf8_scalar(
-                { start = start, cursor = start + 1, end = end, scalar = payload },
-                invalid_error
-            ):
-                Ok(scalar):
-                    -- `within` takes bytes; this range is on an Int scalar value.
-                    if (
-                        (scalar < form.minimum)
-                            .or(scalar > UNICODE_MAX)
-                            .or(
-                                (scalar >= UNICODE_SURROGATE_START).and(
-                                    scalar <= UNICODE_SURROGATE_END
-                                )
-                            )
-                    ):
-                        Err(error_at(text, start, end, invalid_error))
-                    else:
-                        Ok({ scalar = scalar, end = end })
-                Err(error):
-                    Err(error)
-
-
--- Validates the scalar whose lead byte is at `start` and returns its end.
--- Byte access does not decode or re-encode the source; the token retains it.
-private pure func utf8_end(text: SourceText, start: Int, lead: UInt8) -> Result[Int, Diagnostic]:
-    match text.utf8_decoded(start, lead, INVALID_UTF8):
-        Ok(decoded): Ok(decoded.end)
-        Err(error): Err(error)
-
-
--- Validates one raw String byte or UTF-8 scalar at `position`.
+-- The end of one raw String byte or UTF-8 scalar at `position`.
 private pure func raw_character_end(
     text: SourceText,
     position: Int,
@@ -823,7 +684,7 @@ private pure func raw_character_end(
     else if (byte < ASCII_SPACE).or(byte == ASCII_DEL):
         Err(byte_error(text, position, RAW_CONTROL_BYTE))
     else if byte > ASCII_DEL:
-        text.utf8_end(position, byte)
+        Ok(position + byte.utf8_scalar_bytes())
     else:
         Ok(position + 1)
 
@@ -916,7 +777,7 @@ private pure func char_content_end(
             else if (byte < ASCII_SPACE).or(byte == ASCII_DEL):
                 Err(byte_error(text, cursor, CHAR_CONTROL_BYTE))
             else if byte > ASCII_DEL:
-                text.utf8_end(cursor, byte)
+                Ok(cursor + byte.utf8_scalar_bytes())
             else:
                 Ok(escaped)
 
@@ -1593,11 +1454,6 @@ private pure func comment_line_end(
     var failure: Option[Diagnostic] = None
     length = text.bytes.byte_length()
 
-    invalid_utf8 = if in_doc_block:
-        DOC_BLOCK_INVALID_UTF8
-    else:
-        COMMENT_INVALID_UTF8
-
     while cursor < length:
         match text.bytes.byte_at(cursor):
             None:
@@ -1611,17 +1467,14 @@ private pure func comment_line_end(
                 else if byte <= ASCII_DEL:
                     cursor = cursor + 1
                 else:
-                    match text.utf8_decoded(cursor, byte, invalid_utf8):
-                        Err(error):
-                            failure = Some(error)
+                    decoded = text.decoded_scalar(cursor, byte)
+
+                    match comment_scalar_error(decoded.scalar, in_doc_block):
+                        Some(problem):
+                            failure = Some(error_at(text, cursor, decoded.end, problem))
                             break
-                        Ok(decoded):
-                            match comment_scalar_error(decoded.scalar, in_doc_block):
-                                Some(problem):
-                                    failure = Some(error_at(text, cursor, decoded.end, problem))
-                                    break
-                                None:
-                                    cursor = decoded.end
+                        None:
+                            cursor = decoded.end
 
     match failure:
         Some(error): Err(error)
