@@ -128,6 +128,7 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
   `\u{01}` and DEL, and compares it with the same text built at run time.
 - **Size:** test only. **Risk:** none. **Payoff:** correctness; it guards a
   mirror that nothing else checks. **Evidence:** XT-2, verified.
+- **Landed:** `debug_e2e` prints the text both ways.
 
 ### L4. One spelling of each permission fact
 
