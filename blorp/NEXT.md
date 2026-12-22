@@ -672,6 +672,13 @@ done.
     `GAMES_PLAN.md`'s planned `cbor.as_int`, whose name the getter decision
     now argues against.
 
+- **Template literals, `sql"..."` and `html"..."`:** [`TEMPLATE_LITERALS_PLAN.md`](TEMPLATE_LITERALS_PLAN.md).
+  - **Status:** planned on 2026-12-22, after a soundness and an ergonomics
+    review; Keith decided its six open questions. Not started.
+  - **Next:** parser-specialist and ergonomics-expert input on the literal
+    forms, then a spike of the pieces representation to set cost ceilings.
+    The sql module also waits for a Postgres client.
+
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their
     own fields, each a candidate for the
