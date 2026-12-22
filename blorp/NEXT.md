@@ -799,8 +799,9 @@ done.
     - every claim the plan relies on verified at `99d082d62`;
     - eleven ranked landings, about 1,100 production lines, plus eight
       decisions;
-    - L1 to L4 landed on 2026-12-22.
-  - **Next:** Keith picks among L5 to L11 and the eight decisions.
+    - L1 to L4 landed on 2026-12-22, and L5 without its percent-coding,
+      which waits for a faster constant evaluator.
+  - **Next:** Keith picks among L6 to L11 and the eight decisions.
 
 ## Smaller follow-ups
 

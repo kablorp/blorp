@@ -8,8 +8,8 @@ the standard library. It looked for:
 - redundancy across areas.
 
 This document ranks what the audit found and proposes landings. Keith picked
-L1 to L3 on 2026-12-22, and they landed together, then L4; **nothing else
-here is approved.** Keith's standing rule for audits applies: "focus on
+L1 to L3 on 2026-12-22, and they landed together, then L4 and part of L5;
+**nothing else here is approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -192,8 +192,8 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
 - **Percent encoding.** The language server's percent encoding and decoding
   (`lsp/protocol.brp:318-420`) becomes `url.brp`'s `percent_encode` and
   `percent_decode_bytes`.
-  - The encoded sets are identical except `/`, which the caller already
-    splits on.
+  - The encoded sets are identical except `/`, which `url.brp` encodes and
+    the server keeps, so the server encodes each path segment.
   - Do not switch to `to_url`, which would change which URIs the server
     accepts.
 - **The offset converter.** `codepoint_to_byte_offset`
@@ -203,14 +203,66 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
 - **Line and column.** `render_text_location` (`cli/report.brp:34-54`) counts
   line and column by hand. It becomes `positions.brp`'s `position_of`, as
   `assemble.brp:170` (`written_place`) already does.
-  - They differ only on a lone carriage return, and the lexer rejects every
-    carriage return.
-  - Build the line index once per file.
+  - They differ only on a carriage return. The lexer rejects every one in a
+    module; a manifest may hold one.
+  - Build the line index per located span. Once per file needs a cache in the
+    renderer, which wants approval and a measured need; a report locates few
+    spans, and the old loop rescanned from the file's start for each.
 - **Size:** about −140. **Risk:** low.
   - Measure: the compiler newly imports `url`, which adds one library module
     to every self-compile.
 - **Evidence:** XT-3, XT-4, LOAD-2b, SYN-1 and SYN-7. Three auditors found
   each of these independently.
+- **Ceilings**, set before implementing on 2026-12-22, against `c20ea0a8d`
+  with `blorp/scripts/self-compile-cost --rounds 3`:
+  - The fixed-input row's allocations, peak heap and retired instructions rise
+    by at most 0.1%. None of the replaced code runs in a successful compile,
+    so this row should not move.
+  - The own-source row is reported, not held. It grows by compiling `url.brp`;
+    growth above 1% in allocations or instructions goes to Keith before
+    landing.
+  - Production lines fall by at least 80.
+- **Measured**, the whole of L5 (`33e7f371e`, kept on branch
+  `claude/cleanup-l5-percent`) against `c20ea0a8d`, with `--rounds 3`:
+
+  | Row | Allocations | Peak heap | Instructions |
+  |---|---|---|---|
+  | fixed input | +0.00% | +0.00% | +0.30% |
+  | own source | +5.84% | +0.16% | +10.80% |
+
+  - The fixed-input C is identical. That run shared the machine with a
+    compiler build, so its instruction figure is re-measured below.
+  - **The cause is the constant evaluator, not the size of `url.brp`.**
+    `percent_encode` reads `COMPONENT_ENCODINGS`, whose builder `encodings`
+    calls `String.contains` once for each of 256 bytes. In a constant
+    initializer those 256 calls cost about 3.2 billion instructions, about
+    190,000 for each byte the search compares. Compiling a one-line program
+    that calls `percent_encode` takes 3.06 billion instructions. One that
+    calls only `to_url` takes 0.32 billion, and one without `url` takes
+    0.17 billion.
+  - So every program that uses `percent_encode` or `to_query` pays about a
+    second of compile time. Rewriting `url.brp` to dodge the evaluator would
+    bend the library around a compiler limit, so the fix belongs in the
+    evaluator.
+  - The offset and location parts import nothing new.
+- **Measured**, the offset and location parts alone (`3a070f91f`) against
+  `c20ea0a8d`, with `--rounds 3`, on a quiet machine:
+
+  | Row | Allocations | Peak heap | Instructions |
+  |---|---|---|---|
+  | fixed input | +0.00% | +0.00% | −0.10% |
+  | own source | −0.03% | −0.02% | +0.58% |
+
+  - The fixed-input C is identical.
+  - The own-source instruction figure is within this run's noise. The base
+    compiler compiling its own source in both rows did identical work, and
+    the two medians differ by 0.37%.
+  - These parts remove 43 production lines, under the floor of 80 set for the
+    whole of L5.
+- **Landed** without the percent-coding, as Keith chose on 2026-12-22. The
+  percent-coding waits on branch `claude/cleanup-l5-percent` until the
+  evaluator builds `url.brp`'s tables cheaply; it would remove about 100 more
+  lines.
 
 ### L6. Remove the lexer's unreachable UTF-8 validation
 
