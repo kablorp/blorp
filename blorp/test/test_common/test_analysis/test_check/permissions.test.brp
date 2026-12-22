@@ -20,16 +20,17 @@ Comprehensive permission checking soundness and diagnostic tests (Landing C3):
 ---
 import:
     list as lists
+    testing: TestFailure
     ../../../../src/common/analysis/check/check: check
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        SourceLoadFailure(LoadingFailed),
-        load_program_with_sources
+        SourceLoadFailure(LoadingFailed)
     ../../../../src/common/cli/report: render_diagnostics
     ../../../../src/common/syntax/source: SourceFile
     ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
     ../../../support/text_search: find_text
 
 
@@ -38,63 +39,65 @@ private LIBRARY_ROOT: String = "blorp/standard_library"
 private ROOT: String = "blorp/build/permission_tests/main.brp"
 
 
-private func check_with_overrides(source: String, extra: List[SourceFile]) -> Result[Void, String]:
-    allow FileRead, Environment:
-        overrides = [{ path = ROOT, contents = source }].concat(extra)
+private test func check_with_overrides(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, String]:
+    overrides = [{ path = ROOT, contents = source }].concat(extra)
 
-        match load_program_with_sources(
-            ROOT,
-            LibraryDirectory(LIBRARY_ROOT),
-            NoPackages,
-            overrides,
-            None
-        ):
-            Err(LoadingFailed(failure)):
-                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
-            Err(_):
-                Err("source load rejected")
-            Ok(loaded):
-                match check(loaded.program):
-                    Ok(_): Ok(void)
-                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        overrides,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+        Err(_):
+            Err("source load rejected")
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): Ok(void)
+                Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
 
 
-private func accepts(source: String) -> Bool:
+private test func accepts(source: String) -> Result[Void, TestFailure]:
     match check_with_overrides(source, []):
-        Ok(_):
-            True
-        Err(rendered):
-            allow Console:
-                print_error("unexpectedly rejected:\n${rendered}")
-
-            False
+        Ok(_): Ok(void)
+        Err(rendered): testing.fail("unexpectedly rejected:\n${rendered}")
 
 
-private func rejects_containing(
+private test func rejects_containing(
     source: String,
     extra: List[SourceFile],
     expected_parts: List[String]
-) -> Bool:
+) -> Result[Void, TestFailure]:
     match check_with_overrides(source, extra):
         Ok(_):
-            allow Console:
-                print_error("unexpectedly accepted:\n${source}")
-
-            False
+            testing.fail("unexpectedly accepted:\n${source}")
         Err(rendered):
-            var ok: Bool = True
+            missing = expected_parts.filter(
+                pure func(part: String) -> Bool: find_text(rendered, part, 0).is_none()
+            )
 
-            for part in expected_parts:
-                if find_text(rendered, part, 0).is_none():
-                    allow Console:
-                        print_error("missing [${part}] in:\n${rendered}")
+            if missing.is_empty():
+                Ok(void)
+            else:
+                testing.fail(
+                    missing
+                        .map(
+                            pure func(part: String) -> String: "missing [${part}] in:\n${rendered}"
+                        )
+                        .join("\n")
+                )
 
-                    ok = False
 
-            ok
-
-
-private func rejects(source: String, expected_parts: List[String]) -> Bool:
+private test func rejects(
+    source: String,
+    expected_parts: List[String]
+) -> Result[Void, TestFailure]:
     rejects_containing(source, [], expected_parts)
 
 
@@ -162,34 +165,32 @@ test "stdlib builtin resource/fault/pure mismatches are rejected":
     fault_as_perm = "import:\n    _base: Int, Result, String, Void\nfunc bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", Process)\n"
     pure_with_perm = "import:\n    _base: Int\npure func bad(a: Int, b: Int) -> Int:\n    builtin(\"int.add\", Console)\n"
 
-    assert (rejects_containing(
+    assert rejects_containing(
         "import:\n    test_res: bad\nfunc main() -> Int:\n    0\n",
         [{ path = "${LIBRARY_ROOT}/test_res.brp", contents = res_as_perm }],
         [
             "error: builtin \"fs.read_chunk\" operates on a lent `resource`, but this declaration specifies `FileRead`",
             "help: write `builtin(\"fs.read_chunk\", resource)`"
         ]
-    ))
-        .and(
-            rejects_containing(
-                "import:\n    test_flt: bad\nfunc main() -> Int:\n    0\n",
-                [{ path = "${LIBRARY_ROOT}/test_flt.brp", contents = fault_as_perm }],
-                [
-                    "error: builtin \"process.fault\" is an internal `fault`, but this declaration specifies `Process`",
-                    "help: write `builtin(\"process.fault\", fault)`"
-                ]
-            )
-        )
-        .and(
-            rejects_containing(
-                "import:\n    test_pure: bad\nfunc main() -> Int:\n    0\n",
-                [{ path = "${LIBRARY_ROOT}/test_pure.brp", contents = pure_with_perm }],
-                [
-                    "error: builtin \"int.add\" is pure and does not take a permission authority",
-                    "help: write `builtin(\"int.add\")`"
-                ]
-            )
-        )
+    )
+
+    assert rejects_containing(
+        "import:\n    test_flt: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_flt.brp", contents = fault_as_perm }],
+        [
+            "error: builtin \"process.fault\" is an internal `fault`, but this declaration specifies `Process`",
+            "help: write `builtin(\"process.fault\", fault)`"
+        ]
+    )
+
+    assert rejects_containing(
+        "import:\n    test_pure: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_pure.brp", contents = pure_with_perm }],
+        [
+            "error: builtin \"int.add\" is pure and does not take a permission authority",
+            "help: write `builtin(\"int.add\")`"
+        ]
+    )
 
 
 -- `scheduler` is concurrency.simulate's authority and only its: check refuses
@@ -199,44 +200,32 @@ test "stdlib builtin scheduler mismatches are rejected each way":
     simulate_with_permission = "import:\n    _base: Int\nfunc bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\", Clock)\n"
     simulate_undeclared = "import:\n    _base: Int\nfunc bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\")\n"
 
-    assert (rejects_containing(
+    assert rejects_containing(
         "import:\n    test_scheduler_read: bad\nfunc main() -> Int:\n    0\n",
         [{ path = "${LIBRARY_ROOT}/test_scheduler_read.brp", contents = scheduler_on_read }],
         [
             "4:5: error: builtin \"fs.read_text\" requires `FileRead`, but this declaration specifies `scheduler`",
             "help: write `builtin(\"fs.read_text\", FileRead)`"
         ]
-    ))
-        .and(
-            rejects_containing(
-                "import:\n    test_simulate_clock: bad\nfunc main() -> Int:\n    0\n",
-                [
-                    {
-                        path = "${LIBRARY_ROOT}/test_simulate_clock.brp",
-                        contents = simulate_with_permission
-                    }
-                ],
-                [
-                    "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, but this declaration specifies `Clock`",
-                    "help: write `builtin(\"concurrency.simulate\", scheduler)`"
-                ]
-            )
-        )
-        .and(
-            rejects_containing(
-                "import:\n    test_simulate_bare: bad\nfunc main() -> Int:\n    0\n",
-                [
-                    {
-                        path = "${LIBRARY_ROOT}/test_simulate_bare.brp",
-                        contents = simulate_undeclared
-                    }
-                ],
-                [
-                    "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, which must be declared explicitly",
-                    "help: write `builtin(\"concurrency.simulate\", scheduler)`"
-                ]
-            )
-        )
+    )
+
+    assert rejects_containing(
+        "import:\n    test_simulate_clock: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_simulate_clock.brp", contents = simulate_with_permission }],
+        [
+            "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, but this declaration specifies `Clock`",
+            "help: write `builtin(\"concurrency.simulate\", scheduler)`"
+        ]
+    )
+
+    assert rejects_containing(
+        "import:\n    test_simulate_bare: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_simulate_bare.brp", contents = simulate_undeclared }],
+        [
+            "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, which must be declared explicitly",
+            "help: write `builtin(\"concurrency.simulate\", scheduler)`"
+        ]
+    )
 
 
 test "user module cannot declare impure builtin":
@@ -245,25 +234,22 @@ test "user module cannot declare impure builtin":
     fault_user = "func bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", fault)\nfunc main() -> Int:\n    0\n"
     simulate_user = "func bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\", scheduler)\nfunc main() -> Int:\n    0\n"
 
-    assert (rejects(fs_user, [
+    assert rejects(fs_user, [
         "error: impure builtin \"fs.read_text\" can only be declared in the standard library",
         "help: use the standard library or its owning first-party package instead of declaring an impure builtin directly"
-    ]))
-        .and(
-            rejects(print_user, [
-                "error: impure builtin \"string.print\" can only be declared in the standard library"
-            ])
-        )
-        .and(
-            rejects(fault_user, [
-                "error: impure builtin \"process.fault\" can only be declared in the standard library"
-            ])
-        )
-        .and(
-            rejects(simulate_user, [
-                "2:13: error: impure builtin \"concurrency.simulate\" can only be declared in the standard library"
-            ])
-        )
+    ])
+
+    assert rejects(print_user, [
+        "error: impure builtin \"string.print\" can only be declared in the standard library"
+    ])
+
+    assert rejects(fault_user, [
+        "error: impure builtin \"process.fault\" can only be declared in the standard library"
+    ])
+
+    assert rejects(simulate_user, [
+        "2:13: error: impure builtin \"concurrency.simulate\" can only be declared in the standard library"
+    ])
 
 
 test "default-deny covers each active permission but AudioOutput, whose e2e suite covers it":
@@ -292,67 +278,68 @@ test "default-deny covers each active permission but AudioOutput, whose e2e suit
         + "func main() -> Int:\n    allow Network:\n        ignored = ${net_call}\n    0\n"
     )
 
-    assert (rejects(console_bad, [
+    assert rejects(console_bad, [
         "2:5: error: `print` requires permission `Console`, which is not allowed here",
         "help: wrap this call in `allow Console:`"
-    ]))
-        .and(accepts(console_ok))
-        .and(
-            rejects(term_bad, [
-                "error: `terminal_size` requires permission `Terminal`, which is not allowed here",
-                "help: wrap this call in `allow Terminal:`"
-            ])
-        )
-        .and(accepts(term_ok))
-        .and(
-            rejects(read_bad, [
-                "error: `entry_kind` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
-                "help: wrap this call in `allow FileRead(files/entry.entry_kind):`"
-            ])
-        )
-        .and(accepts(read_ok))
-        .and(
-            rejects(write_bad, [
-                "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is not allowed here",
-                "help: wrap this call in `allow FileWrite(files/remove_file.remove_file):`"
-            ])
-        )
-        .and(accepts(write_ok))
-        .and(
-            rejects(proc_bad, [
-                "error: `find_program` requires permission `Process(process.find_program)`, which is not allowed here",
-                "help: wrap this call in `allow Process(process.find_program):`"
-            ])
-        )
-        .and(accepts(proc_ok))
-        .and(
-            rejects(env_bad, [
-                "error: `get_current_directory` requires permission `Environment`, which is not allowed here",
-                "help: wrap this call in `allow Environment:`"
-            ])
-        )
-        .and(accepts(env_ok))
-        .and(
-            rejects(clock_bad, [
-                "error: `elapsed` requires permission `Clock`, which is not allowed here",
-                "help: wrap this call in `allow Clock:`"
-            ])
-        )
-        .and(accepts(clock_ok))
-        .and(
-            rejects(rand_bad, [
-                "error: `random_seed` requires permission `Random`, which is not allowed here",
-                "help: wrap this call in `allow Random:`"
-            ])
-        )
-        .and(accepts(rand_ok))
-        .and(
-            rejects(net_bad, [
-                "6:15: error: `with_connection` requires permission `Network(network/tcp.with_connection)`, which is not allowed here",
-                "help: wrap this call in `allow Network(network/tcp.with_connection):`"
-            ])
-        )
-        .and(accepts(net_ok))
+    ])
+
+    assert accepts(console_ok)
+
+    assert rejects(term_bad, [
+        "error: `terminal_size` requires permission `Terminal`, which is not allowed here",
+        "help: wrap this call in `allow Terminal:`"
+    ])
+
+    assert accepts(term_ok)
+
+    assert rejects(read_bad, [
+        "error: `entry_kind` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
+        "help: wrap this call in `allow FileRead(files/entry.entry_kind):`"
+    ])
+
+    assert accepts(read_ok)
+
+    assert rejects(write_bad, [
+        "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is not allowed here",
+        "help: wrap this call in `allow FileWrite(files/remove_file.remove_file):`"
+    ])
+
+    assert accepts(write_ok)
+
+    assert rejects(proc_bad, [
+        "error: `find_program` requires permission `Process(process.find_program)`, which is not allowed here",
+        "help: wrap this call in `allow Process(process.find_program):`"
+    ])
+
+    assert accepts(proc_ok)
+
+    assert rejects(env_bad, [
+        "error: `get_current_directory` requires permission `Environment`, which is not allowed here",
+        "help: wrap this call in `allow Environment:`"
+    ])
+
+    assert accepts(env_ok)
+
+    assert rejects(clock_bad, [
+        "error: `elapsed` requires permission `Clock`, which is not allowed here",
+        "help: wrap this call in `allow Clock:`"
+    ])
+
+    assert accepts(clock_ok)
+
+    assert rejects(rand_bad, [
+        "error: `random_seed` requires permission `Random`, which is not allowed here",
+        "help: wrap this call in `allow Random:`"
+    ])
+
+    assert accepts(rand_ok)
+
+    assert rejects(net_bad, [
+        "6:15: error: `with_connection` requires permission `Network(network/tcp.with_connection)`, which is not allowed here",
+        "help: wrap this call in `allow Network(network/tcp.with_connection):`"
+    ])
+
+    assert accepts(net_ok)
 
 
 test "multi-permission error lists all missing permissions":
@@ -435,12 +422,12 @@ test "allow works in all six positions and C4 ?= does not leak":
         |        Err(_): 1
         |
 
-    assert accepts(all_six).and(
-        rejects(leaks_after_c4, [
-            "error: `run_leaky` requires permission `Console`, which is not allowed here",
-            "9:5: note: `run_leaky` calls builtin \"string.print\" (requires `Console`)"
-        ])
-    )
+    assert accepts(all_six)
+
+    assert rejects(leaks_after_c4, [
+        "error: `run_leaky` requires permission `Console`, which is not allowed here",
+        "9:5: note: `run_leaky` calls builtin \"string.print\" (requires `Console`)"
+    ])
 
 
 test "disallow narrowing, nesting, outside, inactive, and nested allow":
@@ -569,69 +556,61 @@ test "disallow narrowing, nesting, outside, inactive, and nested allow":
         |
 
     assert accepts(narrow_ok)
-        .and(
-            rejects(narrow_bad, [
-                "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is disallowed here",
-                "help: remove `FileWrite` from `disallow`, or move this call outside it",
-                "6:9: note: `FileWrite` is disallowed here"
-            ])
-        )
-        .and(accepts(outside))
-        .and(accepts(inactive))
-        .and(accepts(narrow_allow_ok))
-        .and(
-            rejects(narrow_allow_replaces, [
-                "error: `read_text` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
-                "6:9: note: enclosing `allow Console` starts here"
-            ])
-        )
-        .and(
-            rejects(reallow_disallowed, [
-                "error: `allow FileRead` requests permission `FileRead`, which is disallowed here",
-                "help: remove `FileRead` from `allow` or move the block outside `disallow FileRead`",
-                "3:9: note: `FileRead` is disallowed here"
-            ])
-        )
-        .and(
-            rejects(reallow_standalone_disallowed, [
-                "error: `allow Network` requests permission `Network`, which is disallowed here",
-                "help: remove `Network` from `allow` or move the block outside `disallow Network`",
-                "2:5: note: `Network` is disallowed here"
-            ])
-        )
-        .and(
-            rejects(reallow_mixed, [
-                "error: nested `allow` cannot add `FileRead`, `FileWrite` outside the enclosing `allow Console, FileRead`",
-                "help: add `FileRead`, `FileWrite` to the enclosing `allow` or remove them from the nested `allow`",
-                "2:5: note: enclosing `allow Console, FileRead` starts here",
-                "3:9: note: `FileRead` is disallowed here"
-            ])
-        )
-        .and(
-            rejects(scoped_empty_vs_unscoped, [
-                "error: `helper` uses `allow Console`, which is disallowed here",
-                "help: remove `Console` from `disallow`, or move this call outside it",
-                "6:9: note: `Console` is disallowed here",
-                "2:5: note: `helper` uses `allow Console` here"
-            ])
-        )
-        .and(
-            rejects(nested_direct, [
-                "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
-                "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
-                "2:5: note: enclosing `allow Console` starts here"
-            ])
-        )
-        .and(
-            rejects(nested_in_if, [
-                "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
-            ])
-        )
-        .and(
-            rejects(nested_in_loop, [
-                "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
-            ])
-        )
+
+    assert rejects(narrow_bad, [
+        "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is disallowed here",
+        "help: remove `FileWrite` from `disallow`, or move this call outside it",
+        "6:9: note: `FileWrite` is disallowed here"
+    ])
+
+    assert accepts(outside)
+    assert accepts(inactive)
+    assert accepts(narrow_allow_ok)
+
+    assert rejects(narrow_allow_replaces, [
+        "error: `read_text` requires permission `FileRead(files/read.read_text)`, which is not allowed here",
+        "6:9: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(reallow_disallowed, [
+        "error: `allow FileRead` requests permission `FileRead`, which is disallowed here",
+        "help: remove `FileRead` from `allow` or move the block outside `disallow FileRead`",
+        "3:9: note: `FileRead` is disallowed here"
+    ])
+
+    assert rejects(reallow_standalone_disallowed, [
+        "error: `allow Network` requests permission `Network`, which is disallowed here",
+        "help: remove `Network` from `allow` or move the block outside `disallow Network`",
+        "2:5: note: `Network` is disallowed here"
+    ])
+
+    assert rejects(reallow_mixed, [
+        "error: nested `allow` cannot add `FileRead`, `FileWrite` outside the enclosing `allow Console, FileRead`",
+        "help: add `FileRead`, `FileWrite` to the enclosing `allow` or remove them from the nested `allow`",
+        "2:5: note: enclosing `allow Console, FileRead` starts here",
+        "3:9: note: `FileRead` is disallowed here"
+    ])
+
+    assert rejects(scoped_empty_vs_unscoped, [
+        "error: `helper` uses `allow Console`, which is disallowed here",
+        "help: remove `Console` from `disallow`, or move this call outside it",
+        "6:9: note: `Console` is disallowed here",
+        "2:5: note: `helper` uses `allow Console` here"
+    ])
+
+    assert rejects(nested_direct, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
+        "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
+        "2:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(nested_in_if, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
+    ])
+
+    assert rejects(nested_in_loop, [
+        "error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`"
+    ])
 
 
 test "Option 2 non-escalation and located call-chain notes":
@@ -670,23 +649,21 @@ test "Option 2 non-escalation and located call-chain notes":
     )
 
     assert accepts(ok_unscoped)
-        .and(accepts(ok_superset))
-        .and(
-            rejects(bad_disjoint, [
-                "error: `compile_request` uses `allow FileWrite`, which is not allowed inside `allow Console`",
-                "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`",
-                "13:5: note: `compile_request` uses `allow FileWrite` here",
-                "16:5: note: enclosing `allow Console` starts here"
-            ])
-        )
-        .and(
-            rejects(bad_chain, [
-                "error: `save_report` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
-                "help: add `FileWrite(files/write.write_text)` to the enclosing `allow`, or move this call outside it",
-                "16:5: note: enclosing `allow Console` starts here",
-                "8:23: note: `save_report` calls `write_text`"
-            ])
-        )
+    assert accepts(ok_superset)
+
+    assert rejects(bad_disjoint, [
+        "error: `compile_request` uses `allow FileWrite`, which is not allowed inside `allow Console`",
+        "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`",
+        "13:5: note: `compile_request` uses `allow FileWrite` here",
+        "16:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert rejects(bad_chain, [
+        "error: `save_report` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: add `FileWrite(files/write.write_text)` to the enclosing `allow`, or move this call outside it",
+        "16:5: note: enclosing `allow Console` starts here",
+        "8:23: note: `save_report` calls `write_text`"
+    ])
 
 
 test "dataflow tracks pure factories, list.map, currying, and stored HOFs":
@@ -760,17 +737,14 @@ test "dataflow tracks pure factories, list.map, currying, and stored HOFs":
         |
 
     assert accepts(pure_factory_ok)
-        .and(
-            rejects(pure_factory_bad, ["requires permission `Console`, which is not allowed here"])
-        )
-        .and(accepts(list_map_ok))
-        .and(rejects(list_map_bad, ["requires permission `Console`, which is not allowed here"]))
-        .and(rejects(curried_hof_bad, ["requires permission `Console`, which is not allowed here"]))
-        .and(
-            rejects(stored_hof_bad, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
+    assert rejects(pure_factory_bad, ["requires permission `Console`, which is not allowed here"])
+    assert accepts(list_map_ok)
+    assert rejects(list_map_bad, ["requires permission `Console`, which is not allowed here"])
+    assert rejects(curried_hof_bad, ["requires permission `Console`, which is not allowed here"])
+
+    assert rejects(stored_hof_bad, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
 
 
 test "dataflow tracks generic id/var, captures, constants, records, concurrent, and reassigned loops":
@@ -882,28 +856,25 @@ test "dataflow tracks generic id/var, captures, constants, records, concurrent, 
     assert rejects(generic_id_and_var_bad, [
         "requires permission `Console`, which is not allowed here"
     ])
-        .and(
-            rejects(capture_scoped_bad, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(rejects(constant_bad, ["requires permission `Console`, which is not allowed here"]))
-        .and(
-            rejects(match_and_mixed_record_bad, [
-                "requires permission `Environment`, which is not allowed here",
-                "note: permissions of callbacks stored in the same record are combined"
-            ])
-        )
-        .and(
-            rejects(concurrent_closure_bad, [
-                "requires permission `Console`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(reassigned_generic_var_bad, [
-                "requires permission `Console`, which is not allowed here"
-            ])
-        )
+
+    assert rejects(capture_scoped_bad, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(constant_bad, ["requires permission `Console`, which is not allowed here"])
+
+    assert rejects(match_and_mixed_record_bad, [
+        "requires permission `Environment`, which is not allowed here",
+        "note: permissions of callbacks stored in the same record are combined"
+    ])
+
+    assert rejects(concurrent_closure_bad, [
+        "requires permission `Console`, which is not allowed here"
+    ])
+
+    assert rejects(reassigned_generic_var_bad, [
+        "requires permission `Console`, which is not allowed here"
+    ])
 
 
 test "lent resources and RuntimeFault permissions":
@@ -965,8 +936,8 @@ test "lent resources and RuntimeFault permissions":
         |
 
     assert accepts(lent_reader_ok)
-        .and(rejects(lent_in_pure_bad, ["pure"]))
-        .and(accepts(fault_no_process_ok))
+    assert rejects(lent_in_pure_bad, ["pure"])
+    assert accepts(fault_no_process_ok)
 
 
 -- simulate needs no permission of its own, but it runs its body at the call,
@@ -1007,13 +978,12 @@ test "simulate needs its body's permissions at the call and none of its own":
         |
 
     assert accepts(pure_body_ok)
-        .and(accepts(sleeping_body_allowed))
-        .and(
-            rejects(sleeping_body_bad, [
-                "6:5: error: `simulate` requires permission `Clock`, which is not allowed here",
-                "help: wrap this call in `allow Clock:`"
-            ])
-        )
+    assert accepts(sleeping_body_allowed)
+
+    assert rejects(sleeping_body_bad, [
+        "6:5: error: `simulate` requires permission `Clock`, which is not allowed here",
+        "help: wrap this call in `allow Clock:`"
+    ])
 
 
 -- A wrapper must invoke the scheduler body's permissions at its caller, and
@@ -1061,27 +1031,24 @@ test "simulate preserves forwarded and returned callable permissions":
     callback_ok = callback_prefix + "    allow Console:\n        callback()\n    0\n"
 
     assert accepts(named_ok)
-        .and(accepts(result_unused))
-        .and(accepts(result_ok))
-        .and(accepts(callback_ok))
-        .and(
-            rejects(named_bad, [
-                "`forward` requires permission `Console`, which is not allowed here",
-                "help: wrap this call in `allow Console:`"
-            ])
-        )
-        .and(
-            rejects(result_bad, [
-                "requires permission `Console`, which is not allowed here",
-                "help: wrap this call in `allow Console:`"
-            ])
-        )
-        .and(
-            rejects(callback_bad, [
-                "requires permission `Console`, which is not allowed here",
-                "help: wrap this call in `allow Console:`"
-            ])
-        )
+    assert accepts(result_unused)
+    assert accepts(result_ok)
+    assert accepts(callback_ok)
+
+    assert rejects(named_bad, [
+        "`forward` requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
+
+    assert rejects(result_bad, [
+        "requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
+
+    assert rejects(callback_bad, [
+        "requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
 
 
 -- serve runs its handler on each connection before it returns, through
@@ -1115,12 +1082,12 @@ test "serve_at needs its handler's permissions at the call, and Network to liste
         "allow Network:"
     )
 
-    assert accepts(reading_handler_allowed).and(
-        rejects(reading_handler_bad, [
-            "17:15: error: `serve_at` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
-            "help: add `FileRead(files/entry.entry_kind)` to the enclosing `allow`, or move this call outside it"
-        ])
-    )
+    assert accepts(reading_handler_allowed)
+
+    assert rejects(reading_handler_bad, [
+        "17:15: error: `serve_at` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
+        "help: add `FileRead(files/entry.entry_kind)` to the enclosing `allow`, or move this call outside it"
+    ])
 
 
 -- wait_for_termination installs a handler for this process's signals as the
@@ -1137,12 +1104,12 @@ test "wait_for_termination needs Process":
         |        0
         |
 
-    assert accepts(allowed).and(
-        rejects(allowed.replace("allow Process:", "allow Console:"), [
-            "6:9: error: `wait_for_termination` requires permission `Process`, which is not allowed here",
-            "help: add `Process` to the enclosing `allow`, or move this call outside it"
-        ])
-    )
+    assert accepts(allowed)
+
+    assert rejects(allowed.replace("allow Process:", "allow Console:"), [
+        "6:9: error: `wait_for_termination` requires permission `Process`, which is not allowed here",
+        "help: add `Process` to the enclosing `allow`, or move this call outside it"
+    ])
 
 
 test "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and recursion":
@@ -1238,32 +1205,25 @@ test "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and 
         |
 
     assert accepts(trait_ok)
-        .and(
-            rejects(trait_wrong_perm, [
-                "requires permission `Environment`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(trait_method_callable_bad, [
-                "requires permission `Environment`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(trait_returned_lambda_bad, [
-                "requires permission `Environment`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(trait_scoped_bad, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`",
-                "for concrete receiver `EnvSink` calling `Sink.emit`"
-            ])
-        )
-        .and(
-            rejects(mutual_and_tailrec, [
-                "requires permission `Console`, which is not allowed here"
-            ])
-        )
+
+    assert rejects(trait_wrong_perm, [
+        "requires permission `Environment`, which is not allowed here"
+    ])
+
+    assert rejects(trait_method_callable_bad, [
+        "requires permission `Environment`, which is not allowed here"
+    ])
+
+    assert rejects(trait_returned_lambda_bad, [
+        "requires permission `Environment`, which is not allowed here"
+    ])
+
+    assert rejects(trait_scoped_bad, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`",
+        "for concrete receiver `EnvSink` calling `Sink.emit`"
+    ])
+
+    assert rejects(mutual_and_tailrec, ["requires permission `Console`, which is not allowed here"])
 
 
 test "generic trait receiver note spells Float32 accurately":
@@ -1302,38 +1262,34 @@ test "allow/disallow rejected in libraries, pure functions, pure lambdas, and co
     task_allow = "func main() -> Int:\n    concurrent:\n        a = allow Console:\n            1\n        b = 2\n    a + b\n"
     task_disallow = "func main() -> Int:\n    allow Console:\n        concurrent:\n            a = disallow Console:\n                1\n            b = 2\n        a + b\n"
 
-    assert (rejects_containing(
+    assert rejects_containing(
         root_uses_lib,
         [{ path = "${LIBRARY_ROOT}/test_lib_allow.brp", contents = lib_allow }],
         [
             "error: library modules cannot use `allow`",
             "help: remove `allow`; callers choose which permissions to allow"
         ]
-    ))
-        .and(
-            rejects(pure_fn, [
-                "error: `allow` cannot be used in a pure function",
-                "help: remove `pure`, or remove `allow`"
-            ])
-        )
-        .and(
-            rejects(pure_lam, [
-                "error: `allow` cannot be used in a pure lambda",
-                "help: remove `pure`, or remove `allow`"
-            ])
-        )
-        .and(
-            rejects(task_allow, [
-                "error: `allow` cannot be used in a pure `concurrent:` task",
-                "help: move `allow` outside the `concurrent:` block"
-            ])
-        )
-        .and(
-            rejects(task_disallow, [
-                "error: `disallow` cannot be used in a pure `concurrent:` task",
-                "help: move `disallow` outside the `concurrent:` block"
-            ])
-        )
+    )
+
+    assert rejects(pure_fn, [
+        "error: `allow` cannot be used in a pure function",
+        "help: remove `pure`, or remove `allow`"
+    ])
+
+    assert rejects(pure_lam, [
+        "error: `allow` cannot be used in a pure lambda",
+        "help: remove `pure`, or remove `allow`"
+    ])
+
+    assert rejects(task_allow, [
+        "error: `allow` cannot be used in a pure `concurrent:` task",
+        "help: move `allow` outside the `concurrent:` block"
+    ])
+
+    assert rejects(task_disallow, [
+        "error: `disallow` cannot be used in a pure `concurrent:` task",
+        "help: move `disallow` outside the `concurrent:` block"
+    ])
 
 
 -- An impure task's lines are lines of its block, so what the task calls is
@@ -1443,35 +1399,33 @@ test "impure tasks hold to the block's scope, and their allow and disallow nest 
         "3:9: error: `print` requires permission `Console`, which is not allowed here",
         "help: wrap this call in `allow Console:`"
     ])
-        .and(accepts(admitted))
-        .and(accepts(shout + nested_allow))
-        .and(
-            rejects(shout + nested_escalate, [
-                "9:17: error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
-                "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
-                "6:5: note: enclosing `allow Console` starts here"
-            ])
-        )
-        .and(accepts(shout + narrowed))
-        .and(
-            rejects(shout + narrowed_bad, [
-                "10:17: error: `shout` requires permission `Console`, which is disallowed here",
-                "help: remove `Console` from `disallow`, or move this call outside it",
-                "9:17: note: `Console` is disallowed here"
-            ])
-        )
-        .and(
-            rejects(generic_sink, [
-                "20:5: error: `emit_all` requires permission `Console`, which is not allowed here",
-                "help: wrap this call in `allow Console:`"
-            ])
-        )
-        .and(
-            rejects(captured_callable, [
-                "7:13: error: callback requires permission `Console`, which is not allowed here",
-                "help: wrap this call in `allow Console:`"
-            ])
-        )
+
+    assert accepts(admitted)
+    assert accepts(shout + nested_allow)
+
+    assert rejects(shout + nested_escalate, [
+        "9:17: error: nested `allow` cannot add `FileRead` outside the enclosing `allow Console`",
+        "help: add `FileRead` to the enclosing `allow` or remove it from the nested `allow`",
+        "6:5: note: enclosing `allow Console` starts here"
+    ])
+
+    assert accepts(shout + narrowed)
+
+    assert rejects(shout + narrowed_bad, [
+        "10:17: error: `shout` requires permission `Console`, which is disallowed here",
+        "help: remove `Console` from `disallow`, or move this call outside it",
+        "9:17: note: `Console` is disallowed here"
+    ])
+
+    assert rejects(generic_sink, [
+        "20:5: error: `emit_all` requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
+
+    assert rejects(captured_callable, [
+        "7:13: error: callback requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
 
 
 -- A task calls its function's callable parameter through the value its block
@@ -1533,11 +1487,11 @@ test "lazy pure generic lambdas and concurrent tasks activate on demand":
 
     assert rejects(pure_generic_lambda, [
         "requires permission `Console`, which is not allowed here"
-    ]).and(
-        rejects(pure_generic_concurrent, [
-            "requires permission `Console`, which is not allowed here"
-        ])
-    )
+    ])
+
+    assert rejects(pure_generic_concurrent, [
+        "requires permission `Console`, which is not allowed here"
+    ])
 
 
 test "pure generic HOFs, closure-wrapped callbacks, and captured scoped HOFs":
@@ -1635,22 +1589,16 @@ test "pure generic HOFs, closure-wrapped callbacks, and captured scoped HOFs":
         |
 
     assert rejects(feed_via_id, ["requires permission `Console`, which is not allowed here"])
-        .and(
-            rejects(factory_returner, ["requires permission `Console`, which is not allowed here"])
-        )
-        .and(
-            rejects(wrap_factory_hof, ["requires permission `Console`, which is not allowed here"])
-        )
-        .and(
-            rejects(indirect_unwrap_wrapped, [
-                "requires permission `Console`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(captured_scoped_hof, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
+    assert rejects(factory_returner, ["requires permission `Console`, which is not allowed here"])
+    assert rejects(wrap_factory_hof, ["requires permission `Console`, which is not allowed here"])
+
+    assert rejects(indirect_unwrap_wrapped, [
+        "requires permission `Console`, which is not allowed here"
+    ])
+
+    assert rejects(captured_scoped_hof, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
 
 
 test "generic trait callback args, factory returns, and fixpoint scope narrowing":
@@ -1857,31 +1805,24 @@ test "generic trait callback args, factory returns, and fixpoint scope narrowing
         |
 
     assert rejects(trait_direct_arg, ["requires permission `Console`, which is not allowed here"])
-        .and(
-            rejects(trait_scoped_arg, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(compound_trait_scoped_arg, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(trait_factory, [
-                "requires permission `Environment`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(trait_factory_returned, [
-                "requires permission `Environment`, which is not allowed here"
-            ])
-        )
-        .and(
-            rejects(narrowed_trait_scope, [
-                "requires permission `Console`, which is not allowed inside `allow FileRead`"
-            ])
-        )
+
+    assert rejects(trait_scoped_arg, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(compound_trait_scoped_arg, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(trait_factory, ["requires permission `Environment`, which is not allowed here"])
+
+    assert rejects(trait_factory_returned, [
+        "requires permission `Environment`, which is not allowed here"
+    ])
+
+    assert rejects(narrowed_trait_scope, [
+        "requires permission `Console`, which is not allowed inside `allow FileRead`"
+    ])
 
 
 test "scoped verification through choices, indirect args, constants, pure funcs, and record update":
@@ -2088,37 +2029,32 @@ test "scoped verification through choices, indirect args, constants, pure funcs,
     assert rejects(choice_scoped_trait, [
         "requires permission `Environment`, which is not allowed inside `allow Console`"
     ])
-        .and(
-            rejects(returned_trait_scoped, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(indirect_trait_scope, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(const_scoped_smuggle, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(pure_scoped_smuggle, [
-                "requires permission `Environment`, which is not allowed inside `allow Console`"
-            ])
-        )
-        .and(
-            rejects(mixed_noop_record, [
-                "note: permissions of callbacks stored in the same record are combined"
-            ])
-        )
-        .and(accepts(update_record_replaced_ok))
-        .and(
-            rejects(update_record_inherited_bad, [
-                "requires permission `Console`, which is not allowed here"
-            ])
-        )
+
+    assert rejects(returned_trait_scoped, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(indirect_trait_scope, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(const_scoped_smuggle, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(pure_scoped_smuggle, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+
+    assert rejects(mixed_noop_record, [
+        "note: permissions of callbacks stored in the same record are combined"
+    ])
+
+    assert accepts(update_record_replaced_ok)
+
+    assert rejects(update_record_inherited_bad, [
+        "requires permission `Console`, which is not allowed here"
+    ])
 
 
 test "deep left-nested call chains check and trace without overflowing":
@@ -2136,15 +2072,13 @@ test "deep left-nested call chains check and trace without overflowing":
     pure_task_in_chain = "func main() -> Int:\n    allow Console:\n        ignored = ${chain}\n        concurrent:\n            a = disallow Console:\n                1\n            b = 2\n        a + b\n"
 
     assert accepts(ok_source)
-        .and(
-            rejects(trace_source, [
-                "`noisy_chain` requires permission `Console`, which is not allowed here",
-                "note: `noisy_chain` calls `emit`",
-                "note: `emit` calls builtin \"string.print\" (requires `Console`)"
-            ])
-        )
-        .and(
-            rejects(pure_task_in_chain, [
-                "error: `disallow` cannot be used in a pure `concurrent:` task"
-            ])
-        )
+
+    assert rejects(trace_source, [
+        "`noisy_chain` requires permission `Console`, which is not allowed here",
+        "note: `noisy_chain` calls `emit`",
+        "note: `emit` calls builtin \"string.print\" (requires `Console`)"
+    ])
+
+    assert rejects(pure_task_in_chain, [
+        "error: `disallow` cannot be used in a pure `concurrent:` task"
+    ])

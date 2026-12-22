@@ -144,6 +144,10 @@ e2e suites:
    with `restrict_to = []`, a target for the tests that stay IO, and the
    splits of the partly IO files.
 
+A chain of checks that the old helpers joined with `.and` became separate
+`assert` lines, or `?=` steps in a `test func`. Each failing check still shows
+what it printed before, but a run stops at the first failing check of a test.
+
 ## Acceptance criteria
 
 For landings 2 to 4:
@@ -155,3 +159,36 @@ For landings 2 to 4:
 3. Every suite that owns a touched file passes, with the same test count as
    on its base and no expected string changed.
 4. `make -C blorp format-check` passes. Production lines change by 0.
+
+## Records
+
+- **Landing 1** (`092cfbb3c`): the plan and the `add_` names, 15 files. The
+  19 test files that use the mock passed 391 before and after.
+- **Landings 2 to 4** landed together. Each group passed the same totals
+  before and after, and a scratch `restrict_to = []` target over its files:
+  - 2, `test_check`: 23 test files and 3 helpers; 620 passed over the
+    34 files they reach, 449 under the target. The 32 fixture files of
+    `arithmetic_traits` (8), `prelude_methods` (6), `prelude_print` (5),
+    `resource_scopes` (5) and `stringable` (8) became text constants,
+    byte-identical to the files.
+  - 3, `test_codegen`: 15 test files and 2 helpers; 113 passed.
+    `mock_fs.brp` gained `load_test_program_with_sources_in_fs`, the mocked
+    form of the loader's `load_test_program_with_sources`, which
+    `test_verify` and `name_uses` call.
+  - 4, the rest: 6 test files and 1 helper; 49 passed. `doc_command` reads
+    the compiler's embedded library and package texts instead of walking
+    `blorp/standard_library` and `blorp/packages`; it checks the same 98
+    modules.
+- **Test time**, measured on a loaded 10-core Mac (load 7 to 12), so only
+  roughly. Landing 4's two folders, run alone without the link cache, took
+  1.57 s and 10.36 s of CPU before and 2.35 s and 11.42 s after. The rise is
+  linking the embedded library texts that `doc_command` now reads. With
+  linked programs reused from `.blorp-cache`, the same six files took 16.3 s
+  before and 13.9 s after, since they no longer read the disk. Landing 3's
+  15 files took 1m04s of wall time before and 1m12s after.
+- **`blorp test --target` is about five times slower** than a plain run of
+  the same files: two files took 5.1 s to 6.2 s plainly and 24 s to 30 s
+  through a target, with `restrict_to = []`, with every permission, or with
+  none. Landing 5 runs every unit test through a target, so this needs a
+  fix first.
+

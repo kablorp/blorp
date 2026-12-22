@@ -3,23 +3,162 @@ import:
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
-        PackagesSource(NoPackages),
-        load_program
+        PackagesSource(NoPackages)
     ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../support/mock_fs:
+        VirtualFs,
+        add_files,
+        add_standard_library_at,
+        empty_fs,
+        load_program_in_fs
 
 
 -- The prelude selects the methods of `option`, `result` and `bool`, so a user
 -- module calls them without an import, and a user function those methods'
 -- receivers could fit is the same overlap any prelude method rejects.
+-- A folder of the mock file system: the fixtures are the constants below, with no
+-- file on disk.
 private FIXTURES: String = "blorp/test/test_common/test_analysis/test_check/fixtures/prelude_methods/"
+
+
+private CALLS_METHODS: String =
+    |pure func parse_argument(argument: Option[String]) -> Result[Int, String]:
+    |    argument
+    |        .to_result("missing input")
+    |        .and_then(
+    |            pure func(text: String): text
+    |                .parse_int()
+    |                .to_result("invalid integer")
+    |        )
+    |
+    |
+    |func main(args: List[String]) -> Int:
+    |    argument = args.get(1)
+    |
+    |    length = argument
+    |        .map(pure func(text: String): text.length())
+    |        .get_or(0)
+    |
+    |    parsed: Result[Int, Int] = parse_argument(argument)
+    |        .map(pure func(value: Int): value + length)
+    |        .map_err(pure func(message: String): message.length())
+    |
+    |    match parsed:
+    |        Ok(value):
+    |            value
+    |        Err(code):
+    |            match (
+    |                parsed
+    |                    .is_ok()
+    |                    .or(argument.is_none())
+    |                    .and(
+    |                        argument
+    |                            .is_some()
+    |                            .not()
+    |                    )
+    |            ):
+    |                True: 0
+    |                False: code
+    |
+
+
+private DECLARES_BOOL_METHOD: String =
+    |pure func not(value: Bool) -> Bool:
+    |    match value:
+    |        True: False
+    |        False: True
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private DECLARES_GENERIC_METHOD: String =
+    |pure func is_ok(value: t) -> Bool:
+    |    True
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private DECLARES_OPTION_METHOD: String =
+    |pure func get_or(self: Option[t], fallback: t) -> t:
+    |    match self:
+    |        Some(value): value
+    |        None: fallback
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private DECLARES_OTHER_RECEIVER: String =
+    |record Box {
+    |    content: Int
+    |}
+    |
+    |
+    |pure func is_some(box: Box) -> Bool:
+    |    box.content > 0
+    |
+    |
+    |pure func map(box: Box, callback: pure (Int) -> Int) -> Box:
+    |    { content = callback(box.content) }
+    |
+    |
+    |func main() -> Int:
+    |    box: Box = { content = 2 }
+    |
+    |    match (
+    |        box
+    |            .map(pure func(value: Int): value + 1)
+    |            .is_some()
+    |    ):
+    |        True: 3
+    |        False: 0
+    |
+
+
+private IMPORTS_METHODS: String =
+    |import:
+    |    list: List methods
+    |
+    |
+    |func main(args: List[String]) -> Int:
+    |    args.length()
+    |
+
+
+private FIXTURE_FILES: List[(String, String)] = [
+    (FIXTURES + "calls_methods.brp", CALLS_METHODS),
+    (FIXTURES + "declares_bool_method.brp", DECLARES_BOOL_METHOD),
+    (FIXTURES + "declares_generic_method.brp", DECLARES_GENERIC_METHOD),
+    (FIXTURES + "declares_option_method.brp", DECLARES_OPTION_METHOD),
+    (FIXTURES + "declares_other_receiver.brp", DECLARES_OTHER_RECEIVER),
+    (FIXTURES + "imports_methods.brp", IMPORTS_METHODS)
+]
+
+
+private FIXTURE_FS: VirtualFs = empty_fs()
+    .add_standard_library_at(LIBRARY_ROOT)
+    .add_files(FIXTURE_FILES)
 
 
 private LIBRARY_ROOT: String = "blorp/standard_library"
 
 
 -- Whether the fixture checks without a diagnostic.
-private func accepted(name: String) -> Bool:
-    match load_program(FIXTURES + name + ".brp", LibraryDirectory(LIBRARY_ROOT), NoPackages):
+private test func accepted(name: String) -> Bool:
+    match load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + name + ".brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ):
         Err(_):
             False
         Ok(loaded):
@@ -30,8 +169,19 @@ private func accepted(name: String) -> Bool:
 
 -- The single diagnostic, in the fixture itself, compared exactly, with the
 -- notes that point at the two receivers.
-private func rejects(name: String, start: Int, end: Int, message: String, help: String) -> Bool:
-    match load_program(FIXTURES + name + ".brp", LibraryDirectory(LIBRARY_ROOT), NoPackages):
+private test func rejects(
+    name: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + name + ".brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ):
         Err(_):
             False
         Ok(loaded):
@@ -54,51 +204,45 @@ private func rejects(name: String, start: Int, end: Int, message: String, help: 
 -- Option's and Result's `map`, and Option's `get_or`, sit beside List's and
 -- Dict's; each call is chosen by its receiver.
 test "a user module calls Option, Result and Bool methods without an import":
-    allow FileRead, Environment:
-        assert accepted("calls_methods")
+    assert accepted("calls_methods")
 
 
 -- Selecting what the prelude already supplies enters once.
 test "selecting prelude methods again enters once":
-    allow FileRead, Environment:
-        assert accepted("imports_methods")
+    assert accepted("imports_methods")
 
 
 test "a user get_or on Option overlaps the prelude method":
-    allow FileRead, Environment:
-        assert rejects(
-            "declares_option_method",
-            10,
-            16,
-            "two functions named get_or can accept the same receiver",
-            "rename one of them, or change a first parameter so that no value fits both receivers, Option[t] and Option[t]"
-        )
+    assert rejects(
+        "declares_option_method",
+        10,
+        16,
+        "two functions named get_or can accept the same receiver",
+        "rename one of them, or change a first parameter so that no value fits both receivers, Option[t] and Option[t]"
+    )
 
 
 -- A generic first parameter fits a Result, so it overlaps Result's `is_ok`.
 test "a generic user is_ok overlaps the prelude method":
-    allow FileRead, Environment:
-        assert rejects(
-            "declares_generic_method",
-            10,
-            15,
-            "two functions named is_ok can accept the same receiver",
-            "rename one of them, or change a first parameter so that no value fits both receivers, t and Result[t, e]"
-        )
+    assert rejects(
+        "declares_generic_method",
+        10,
+        15,
+        "two functions named is_ok can accept the same receiver",
+        "rename one of them, or change a first parameter so that no value fits both receivers, t and Result[t, e]"
+    )
 
 
 test "a user not on Bool overlaps the prelude method":
-    allow FileRead, Environment:
-        assert rejects(
-            "declares_bool_method",
-            10,
-            13,
-            "two functions named not can accept the same receiver",
-            "rename one of them, or change a first parameter so that no value fits both receivers, Bool and Bool"
-        )
+    assert rejects(
+        "declares_bool_method",
+        10,
+        13,
+        "two functions named not can accept the same receiver",
+        "rename one of them, or change a first parameter so that no value fits both receivers, Bool and Bool"
+    )
 
 
 -- The names stay free for receivers that none of Option, Result or Bool fits.
 test "same-named methods on a user record are accepted":
-    allow FileRead, Environment:
-        assert accepted("declares_other_receiver")
+    assert accepted("declares_other_receiver")

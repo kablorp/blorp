@@ -11,14 +11,14 @@ import:
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        SourceLoadFailure(LoadingFailed),
-        load_program_with_sources
+        SourceLoadFailure(LoadingFailed)
     ../../../../src/common/syntax/names: NameId, NameTable, name_spelling
     ../../../../src/common/syntax/source: SourceFile
     ../../../../src/common/syntax/syntax: DiagnosticKind(CompilerFault), COMPILER_SPAN
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
 
 
--- Each probe's root is an unsaved file; the library is the one on disk.
+-- Each probe's root is an unsaved file; the library is the standard library from the mock file system.
 private LIBRARY_ROOT: String = "blorp/standard_library"
 
 
@@ -47,7 +47,7 @@ private pure func spelled(names: NameTable, id: NameId) -> String:
 -- What the probe of `marked` found: the visible locals as `locals: a, b`, the
 -- receiver's members one per entry (`length` or `field x`), or
 -- the first diagnostic that stopped it.
-private func probe_with_overrides(marked: String, extra: List[SourceFile]) -> List[String]:
+private test func probe_with_overrides(marked: String, extra: List[SourceFile]) -> List[String]:
     var cursor = 0
 
     while (
@@ -77,7 +77,8 @@ private func probe_with_overrides(marked: String, extra: List[SourceFile]) -> Li
     ):
         start = start - 1
 
-    match load_program_with_sources(
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
@@ -113,7 +114,7 @@ private func probe_with_overrides(marked: String, extra: List[SourceFile]) -> Li
                         .concat(targets.functions.map(pure func(name): names.spelled(name)))
 
 
-private func probe(marked: String) -> List[String]:
+private test func probe(marked: String) -> List[String]:
     probe_with_overrides(marked, [])
 
 
@@ -131,423 +132,399 @@ private SHOUT: String =
 
 
 test func rendering_a_reached_hole_is_a_compiler_fault() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        loaded ?= load_program_with_sources(
-            ROOT,
-            LibraryDirectory(LIBRARY_ROOT),
-            NoPackages,
-            [{ path = ROOT, contents = "func main() -> Void:\n    \n" }],
-            Some({ start = 25, end = 25 })
-        ).map_err(pure func(failure) -> String:
-            match failure:
-                LoadingFailed(load): load.diagnostic.message
-                _: "the path was refused"
-        )
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [{ path = ROOT, contents = "func main() -> Void:\n    \n" }],
+        Some({ start = 25, end = 25 })
+    ).map_err(pure func(failure) -> String:
+        match failure:
+            LoadingFailed(load): load.diagnostic.message
+            _: "the path was refused"
+    )
 
-        rendered = loaded.program.render_check_error(
-            completion_hole_reached(COMPILER_SPAN, MemberFacts({ fields = [], calls = [] }))
-        )
+    rendered = loaded.program.render_check_error(
+        completion_hole_reached(COMPILER_SPAN, MemberFacts({ fields = [], calls = [] }))
+    )
 
-        assert rendered.kind == CompilerFault
-        assert rendered.message == "a completion hole reached rendering"
-        Ok(void)
+    assert rendered.kind == CompilerFault
+    assert rendered.message == "a completion hole reached rendering"
+    Ok(void)
 
 
 test "a dot on a line in the middle of a body offers the receiver's members":
-    allow FileRead, Environment:
-        members = probe(
-            |func main() -> Void:
-            |    name = "abc"
-            |    name.le@
-            |    print(name)
-            |
-        )
+    members = probe(
+        |func main() -> Void:
+        |    name = "abc"
+        |    name.le@
+        |    print(name)
+        |
+    )
 
-        assert members
-            .contains("length")
-            .and(members.contains("to_string"))
+    assert members
+        .contains("length")
+        .and(members.contains("to_string"))
 
 
 test "join is offered on a List[String] and not on a List[Int]":
-    allow FileRead, Environment:
-        words = probe("func main() -> Void:\n    words = [\"a\"]\n    print(words.@)\n")
-        numbers = probe("func main() -> Void:\n    numbers = [1]\n    print(numbers.@)\n")
+    words = probe("func main() -> Void:\n    words = [\"a\"]\n    print(words.@)\n")
+    numbers = probe("func main() -> Void:\n    numbers = [1]\n    print(numbers.@)\n")
 
-        assert words
-            .contains("join")
-            .and(
-                numbers
-                    .contains("join")
-                    .not()
-            )
-            .and(numbers.contains("length"))
+    assert words
+        .contains("join")
+        .and(
+            numbers
+                .contains("join")
+                .not()
+        )
+        .and(numbers.contains("length"))
 
 
 test "a typed result offers members before its type is compared":
-    allow FileRead, Environment:
-        assert probe(
-            "pure func size(name: String) -> Int:\n    name.@\n\nfunc main() -> Void:\n    print(\"x\")\n"
-        ).contains("length")
+    assert probe(
+        "pure func size(name: String) -> Int:\n    name.@\n\nfunc main() -> Void:\n    print(\"x\")\n"
+    ).contains("length")
 
 
 test "an argument, condition, scrutinee and annotated binding offer members":
-    allow FileRead, Environment:
-        argument = probe("func main() -> Void:\n    items = [1]\n    print(items.@)\n")
+    argument = probe("func main() -> Void:\n    items = [1]\n    print(items.@)\n")
 
-        condition = probe(
-            "func main() -> Void:\n    items = [1]\n    if items.@:\n        print(\"x\")\n    print(\"y\")\n"
-        )
+    condition = probe(
+        "func main() -> Void:\n    items = [1]\n    if items.@:\n        print(\"x\")\n    print(\"y\")\n"
+    )
 
-        scrutinee = probe(
-            |func main() -> Void:
-            |    items = [1]
-            |    match items.@:
-            |        True: print("x")
-            |        False: print("y")
-            |
-        )
+    scrutinee = probe(
+        |func main() -> Void:
+        |    items = [1]
+        |    match items.@:
+        |        True: print("x")
+        |        False: print("y")
+        |
+    )
 
-        annotated = probe(
-            "func main() -> Void:\n    items = [1]\n    n: Int = items.@\n    print(\"x\")\n"
-        )
+    annotated = probe(
+        "func main() -> Void:\n    items = [1]\n    n: Int = items.@\n    print(\"x\")\n"
+    )
 
-        assert [argument, condition, scrutinee, annotated].all(
-            pure func(found): found.contains("is_empty")
-        )
+    assert [argument, condition, scrutinee, annotated].all(
+        pure func(found): found.contains("is_empty")
+    )
 
 
 test "a record offers its fields":
-    allow FileRead, Environment:
-        assert probe(
-            |record Point {
-            |    x: Int
-            |}
-            |
-            |
-            |func main() -> Void:
-            |    p: Point = { x = 1 }
-            |    print(p.@)
-            |
-        ).contains("field x")
+    assert probe(
+        |record Point {
+        |    x: Int
+        |}
+        |
+        |
+        |func main() -> Void:
+        |    p: Point = { x = 1 }
+        |    print(p.@)
+        |
+    ).contains("field x")
 
 
 test "a lambda body offers the parameter's members":
-    allow FileRead, Environment:
-        assert probe(
-            |func main() -> Void:
-            |    items = ["a"]
-            |    sizes = items.map(pure func(x): x.@)
-            |    print("x")
-            |
-        ).contains("length")
+    assert probe(
+        |func main() -> Void:
+        |    items = ["a"]
+        |    sizes = items.map(pure func(x): x.@)
+        |    print("x")
+        |
+    ).contains("length")
 
 
 test "a name hole sees parameters and earlier locals only":
-    allow FileRead, Environment:
-        assert (
-            probe(
-                |pure func size(text: String, extra: Int) -> Int:
-                |    first = 1
-                |    second = @
-                |    third = 3
-                |    first
-                |
-                |
-                |func main() -> Void:
-                |    print("x")
-                |
-            )
-            == ["locals: first, text, extra"]
+    assert (
+        probe(
+            |pure func size(text: String, extra: Int) -> Int:
+            |    first = 1
+            |    second = @
+            |    third = 3
+            |    first
+            |
+            |
+            |func main() -> Void:
+            |    print("x")
+            |
         )
+        == ["locals: first, text, extra"]
+    )
 
 
 test "a name hole on a blank line sees the earlier locals":
-    allow FileRead, Environment:
-        assert (
-            probe("func main() -> Void:\n    name = \"abc\"\n    @\n    print(name)\n")
-            == ["locals: name"]
-        )
+    assert (
+        probe("func main() -> Void:\n    name = \"abc\"\n    @\n    print(name)\n")
+        == ["locals: name"]
+    )
 
 
 test "a match capture is visible only inside its arm":
-    allow FileRead, Environment:
-        inside = probe(
-            |func main() -> Void:
-            |    value: Option[String] = None
-            |    match value:
-            |        Some(inner): print(@)
-            |        None: print("none")
-            |
-        )
+    inside = probe(
+        |func main() -> Void:
+        |    value: Option[String] = None
+        |    match value:
+        |        Some(inner): print(@)
+        |        None: print("none")
+        |
+    )
 
-        after = probe(
-            |func main() -> Void:
-            |    value: Option[String] = None
-            |    match value:
-            |        Some(inner): print(inner)
-            |        None: print("none")
-            |    print(@)
-            |
-        )
+    after = probe(
+        |func main() -> Void:
+        |    value: Option[String] = None
+        |    match value:
+        |        Some(inner): print(inner)
+        |        None: print("none")
+        |    print(@)
+        |
+    )
 
-        assert (inside == ["locals: value, inner"]).and(after == ["locals: value"])
+    assert (inside == ["locals: value, inner"]).and(after == ["locals: value"])
 
 
 test "a loop item is visible only inside its loop":
-    allow FileRead, Environment:
-        inside = probe(
-            "func main() -> Void:\n    for item in [\"a\"]:\n        print(@)\n    print(\"x\")\n"
-        )
+    inside = probe(
+        "func main() -> Void:\n    for item in [\"a\"]:\n        print(@)\n    print(\"x\")\n"
+    )
 
-        after = probe(
-            "func main() -> Void:\n    for item in [\"a\"]:\n        print(item)\n    print(@)\n"
-        )
+    after = probe(
+        "func main() -> Void:\n    for item in [\"a\"]:\n        print(item)\n    print(@)\n"
+    )
 
-        assert (inside == ["locals: item"]).and(after == ["locals: "])
+    assert (inside == ["locals: item"]).and(after == ["locals: "])
 
 
 test "a lambda sees its parameters and the enclosing immutable bindings":
-    allow FileRead, Environment:
-        assert (
-            probe(
-                |func main() -> Void:
-                |    var count = 0
-                |    limit = 3
-                |    count = count + limit
-                |    sizes = [1].map(pure func(x: Int) -> Int: x + @)
-                |    print("x")
-                |
-            )
-            == ["locals: limit, x"]
+    assert (
+        probe(
+            |func main() -> Void:
+            |    var count = 0
+            |    limit = 3
+            |    count = count + limit
+            |    sizes = [1].map(pure func(x: Int) -> Int: x + @)
+            |    print("x")
+            |
         )
+        == ["locals: limit, x"]
+    )
 
 
 test "the body with the hole is checked before an earlier broken body":
-    allow FileRead, Environment:
-        assert probe(
-            |func broken() -> Void:
-            |    missing()
-            |
-            |
-            |func main() -> Void:
-            |    name = "a"
-            |    name.@
-            |
-        ).contains("length")
+    assert probe(
+        |func broken() -> Void:
+        |    missing()
+        |
+        |
+        |func main() -> Void:
+        |    name = "a"
+        |    name.@
+        |
+    ).contains("length")
 
 
 test "an error before the hole stops the probe":
-    allow FileRead, Environment:
-        assert (
-            probe("func main() -> Void:\n    x = missing\n    name = \"a\"\n    name.@\n")
-            == ["stopped: unknown value"]
-        )
+    assert (
+        probe("func main() -> Void:\n    x = missing\n    name = \"a\"\n    name.@\n")
+        == ["stopped: unknown value"]
+    )
 
 
 -- More of the places a member is typed: a bound value used later, the last
 -- line of a Void function, a chain after a typed lambda, an interpolation, a
 -- `for` iterable and an untyped lambda's parameter.
 test "more places offer the receiver's members":
-    allow FileRead, Environment:
-        assert [
-            probe("func main() -> Void:\n    items = [1]\n    n = items.@\n    print(n + 1)\n"),
-            probe(
-                "func helper() -> Void:\n    name = \"a\"\n    name.@\n\n\nfunc main() -> Void:\n    helper()\n"
-            ),
-            probe("func main() -> Void:\n    [1].map(pure func(x: Int) -> Int: x + 1).@\n"),
-            probe("func main() -> Void:\n    items = [1]\n    print(\"$" + "{items.@}\")\n"),
-            probe(
-                "func main() -> Void:\n    for x in [1].@:\n        print(\"x\")\n    print(\"y\")\n"
-            ),
-            probe(
-                "func main() -> Void:\n    sizes = [\"a\"].map(pure func(x): x.@)\n    print(\"x\")\n"
-            )
-        ].all(pure func(found): found.contains("length"))
+    assert [
+        probe("func main() -> Void:\n    items = [1]\n    n = items.@\n    print(n + 1)\n"),
+        probe(
+            "func helper() -> Void:\n    name = \"a\"\n    name.@\n\n\nfunc main() -> Void:\n    helper()\n"
+        ),
+        probe("func main() -> Void:\n    [1].map(pure func(x: Int) -> Int: x + 1).@\n"),
+        probe("func main() -> Void:\n    items = [1]\n    print(\"$" + "{items.@}\")\n"),
+        probe(
+            "func main() -> Void:\n    for x in [1].@:\n        print(\"x\")\n    print(\"y\")\n"
+        ),
+        probe(
+            "func main() -> Void:\n    sizes = [\"a\"].map(pure func(x): x.@)\n    print(\"x\")\n"
+        )
+    ].all(pure func(found): found.contains("length"))
 
 
 -- A bounded function's receiver must meet its bound: Int is Orderable and a
 -- record without an implementation is not.
 test "a bounded function is offered only where its bound holds":
-    allow FileRead, Environment:
-        number = probe("func main() -> Void:\n    n = 1\n    print(n.@)\n")
+    number = probe("func main() -> Void:\n    n = 1\n    print(n.@)\n")
 
-        point = probe(
-            "record Point {\n    x: Int\n}\n\n\nfunc main() -> Void:\n    p: Point = { x = 1 }\n    print(p.@)\n"
+    point = probe(
+        "record Point {\n    x: Int\n}\n\n\nfunc main() -> Void:\n    p: Point = { x = 1 }\n    print(p.@)\n"
+    )
+
+    assert number
+        .contains("max")
+        .and(number.contains("min"))
+        .and(
+            point
+                .contains("max")
+                .not()
         )
-
-        assert number
-            .contains("max")
-            .and(number.contains("min"))
-            .and(
-                point
-                    .contains("max")
-                    .not()
-            )
-            .and(point.contains("field x"))
+        .and(point.contains("field x"))
 
 
 -- A lambda with an explicit return type fixes the receiver's type, while an
 -- unannotated lambda in an untyped map call leaves the receiver unsolved.
 test "a lambda in the receiver is checked before its members are read":
-    allow FileRead, Environment:
-        found = probe("func main() -> Void:\n    [1].map(pure func(x) -> Int: x).@\n")
-        unannotated = probe("func main() -> Void:\n    [1].map(pure func(x): x).@\n")
+    found = probe("func main() -> Void:\n    [1].map(pure func(x) -> Int: x).@\n")
+    unannotated = probe("func main() -> Void:\n    [1].map(pure func(x): x).@\n")
 
-        assert found
-            .contains("length")
-            .and(found.contains("equals"))
-            .and(
-                found
-                    .contains("join")
-                    .not()
-            )
-            .and(unannotated.is_empty())
+    assert found
+        .contains("length")
+        .and(found.contains("equals"))
+        .and(
+            found
+                .contains("join")
+                .not()
+        )
+        .and(unannotated.is_empty())
 
 
 -- A receiver whose type is still unsolved offers no call: whether checking
 -- accepts one depends on the part that is not known.
 test "a receiver still unsolved offers no call":
-    allow FileRead, Environment:
-        assert probe(
-            "pure func nothing() -> List[t]:\n    []\n\n\nfunc main() -> Void:\n    nothing().@\n"
-        ).is_empty()
+    assert probe(
+        "pure func nothing() -> List[t]:\n    []\n\n\nfunc main() -> Void:\n    nothing().@\n"
+    ).is_empty()
 
 
 -- A pure body cannot call an impure function or trait method, so it is
 -- offered none; a pure lambda inside an impure body is pure too.
 test "a pure body is offered no impure call":
-    allow FileRead, Environment:
-        pure_body = probe(
-            (
-                SHOUT
-                + "pure func size(name: String) -> Int:\n    name.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
-            )
+    pure_body = probe(
+        (
+            SHOUT
+            + "pure func size(name: String) -> Int:\n    name.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
         )
+    )
 
-        lambda_body = probe(
-            "func main() -> Void:\n    sizes = [\"a\"].map(pure func(x): x.@)\n    print(\"x\")\n"
+    lambda_body = probe(
+        "func main() -> Void:\n    sizes = [\"a\"].map(pure func(x): x.@)\n    print(\"x\")\n"
+    )
+
+    impure_body = probe(
+        (
+            SHOUT
+            + "func yell(name: String) -> Void:\n    name.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
         )
+    )
 
-        impure_body = probe(
-            (
-                SHOUT
-                + "func yell(name: String) -> Void:\n    name.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
-            )
-        )
-
-        assert and(
+    assert and(
+        and(
             and(
+                pure_body.contains("length"),
+                pure_body
+                    .contains("print")
+                    .not()
+            ),
+            and(
+                pure_body
+                    .contains("shout")
+                    .not(),
                 and(
-                    pure_body.contains("length"),
-                    pure_body
+                    lambda_body.contains("length"),
+                    lambda_body
                         .contains("print")
                         .not()
-                ),
-                and(
-                    pure_body
-                        .contains("shout")
-                        .not(),
-                    and(
-                        lambda_body.contains("length"),
-                        lambda_body
-                            .contains("print")
-                            .not()
-                    )
                 )
-            ),
-            and(impure_body.contains("print"), impure_body.contains("shout"))
-        )
+            )
+        ),
+        and(impure_body.contains("print"), impure_body.contains("shout"))
+    )
 
 
 -- The annotation fixes the record literal's type, so the field's value is
 -- checked where it is written.
 test "a literal whose type its annotation fixes offers its field value's members":
-    allow FileRead, Environment:
-        assert probe(
-            |record Point {
-            |    x: Int
-            |}
-            |
-            |
-            |func main() -> Void:
-            |    point: Point = { x = "abc".@ }
-            |    print("x")
-            |
-        ).contains("length")
+    assert probe(
+        |record Point {
+        |    x: Int
+        |}
+        |
+        |
+        |func main() -> Void:
+        |    point: Point = { x = "abc".@ }
+        |    print("x")
+        |
+    ).contains("length")
 
 
 test "a type parameter offers the methods of its bounds":
-    allow FileRead, Environment:
-        assert probe(
-            "pure func show[t: Stringable](value: t) -> String:\n    value.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
-        ).contains("to_string")
+    assert probe(
+        "pure func show[t: Stringable](value: t) -> String:\n    value.@\n\n\nfunc main() -> Void:\n    print(\"x\")\n"
+    ).contains("to_string")
 
 
 -- An implementation's method and a trait's default hold the hole too.
 test "a method and a default with the hole are checked first":
-    allow FileRead, Environment:
-        method = probe(
-            |func broken() -> Void:
-            |    missing()
-            |
-            |
-            |record Box {
-            |    value: Int
-            |}
-            |
-            |
-            |implements Stringable for Box:
-            |    pure func to_string(box: Self) -> String:
-            |        box.@
-            |
-            |
-            |func main() -> Void:
-            |    print("x")
-            |
-        )
+    method = probe(
+        |func broken() -> Void:
+        |    missing()
+        |
+        |
+        |record Box {
+        |    value: Int
+        |}
+        |
+        |
+        |implements Stringable for Box:
+        |    pure func to_string(box: Self) -> String:
+        |        box.@
+        |
+        |
+        |func main() -> Void:
+        |    print("x")
+        |
+    )
 
-        default = probe(
-            |func broken() -> Void:
-            |    missing()
-            |
-            |
-            |trait Named:
-            |    pure func name(value: Self) -> String
-            |    pure func shout(value: Self) -> String:
-            |        value.@
-            |
-            |
-            |func main() -> Void:
-            |    print("x")
-            |
-        )
+    default = probe(
+        |func broken() -> Void:
+        |    missing()
+        |
+        |
+        |trait Named:
+        |    pure func name(value: Self) -> String
+        |    pure func shout(value: Self) -> String:
+        |        value.@
+        |
+        |
+        |func main() -> Void:
+        |    print("x")
+        |
+    )
 
-        assert method
-            .contains("field value")
-            .and(default.contains("name"))
+    assert method
+        .contains("field value")
+        .and(default.contains("name"))
 
 
 -- The hole covers the whole word, so a call already written after it parses.
 test "a word already called is the hole":
-    allow FileRead, Environment:
-        member = probe("func main() -> Void:\n    name = \"a\"\n    name.length@()\n")
-        named = probe("func main() -> Void:\n    name = \"a\"\n    print@(name)\n")
+    member = probe("func main() -> Void:\n    name = \"a\"\n    name.length@()\n")
+    named = probe("func main() -> Void:\n    name = \"a\"\n    print@(name)\n")
 
-        assert member
-            .contains("length")
-            .and(named == ["locals: name"])
+    assert member
+        .contains("length")
+        .and(named == ["locals: name"])
 
 
 test "where checking stops before the hole":
-    allow FileRead, Environment:
-        stopped = probe("func main() -> Void:\n    items = []\n    items.@\n")
-        assert stopped == ["stopped: cannot infer the element type of an empty list literal"]
+    stopped = probe("func main() -> Void:\n    items = []\n    items.@\n")
+    assert stopped == ["stopped: cannot infer the element type of an empty list literal"]
 
 
 -- A constant's initializer is a body, so a hole in it is reached, with no locals.
 test "a hole in a constant is reached":
-    allow FileRead, Environment:
-        assert probe("LIMIT: Int = @\n\n\nfunc main() -> Void:\n    print(\"x\")\n") == ["locals: "]
+    assert probe("LIMIT: Int = @\n\n\nfunc main() -> Void:\n    print(\"x\")\n") == ["locals: "]
 
 
 test "rendering a reached hole is a compiler fault":
@@ -558,156 +535,153 @@ test "rendering a reached hole is a compiler fault":
 -- permission scope (filtered out in main outside allow, inside unrelated allow,
 -- and inside disallow), while impure helpers and trait methods stay offered.
 test "permission scopes filter direct builtins while keeping impure helpers":
-    allow FileRead, Environment:
-        helper =
-            |func custom_echo(value: String) -> Void:
-            |    print(value)
-            |
-            |
+    helper =
+        |func custom_echo(value: String) -> Void:
+        |    print(value)
+        |
+        |
 
-        main_unscoped = probe(
-            SHOUT + helper + "func main() -> Void:\n    name = \"abc\"\n    name.@\n"
+    main_unscoped = probe(SHOUT + helper + "func main() -> Void:\n    name = \"abc\"\n    name.@\n")
+
+    in_console = probe(
+        (
+            SHOUT
+            + helper
+            + "func main() -> Void:\n    name = \"abc\"\n    allow Console:\n        name.@\n"
         )
+    )
 
-        in_console = probe(
-            (
-                SHOUT
-                + helper
-                + "func main() -> Void:\n    name = \"abc\"\n    allow Console:\n        name.@\n"
+    in_file_read = probe(
+        (
+            SHOUT
+            + helper
+            + "func main() -> Void:\n    name = \"abc\"\n    allow FileRead:\n        name.@\n"
+        )
+    )
+
+    in_disallowed = probe(
+        (
+            SHOUT
+            + helper
+            + "func main() -> Void:\n    name = \"abc\"\n    allow Console:\n        disallow Console:\n            name.@\n"
+        )
+    )
+
+    in_lambda = probe(
+        (
+            helper
+            + "func main() -> Void:\n    allow FileRead:\n        f = func() -> Void: \"abc\".@\n"
+        )
+    )
+
+    with_propagation_ok = probe(
+        |func step() -> Result[Int, String]:
+        |    Ok(1)
+        |
+        |func run() -> Result[Int, String]:
+        |    allow Console:
+        |        n ?= step()
+        |        "abc".@
+        |        Ok(n)
+        |
+        |func main() -> Int:
+        |    0
+        |
+    )
+
+    with_propagation_blocked = probe(
+        |func step() -> Result[Int, String]:
+        |    Ok(1)
+        |
+        |func run() -> Result[Int, String]:
+        |    allow FileRead:
+        |        n ?= step()
+        |        "abc".@
+        |        Ok(n)
+        |
+        |func main() -> Int:
+        |    0
+        |
+    )
+
+    after_propagation_scope = probe(
+        |func step() -> Result[Int, String]:
+        |    Ok(1)
+        |
+        |func main() -> Result[Int, String]:
+        |    allow Console:
+        |        n ?= step()
+        |        void
+        |    "abc".@
+        |    Ok(0)
+        |
+    )
+
+    lent_lib: SourceFile = {
+        path = "${LIBRARY_ROOT}/files/read.brp",
+        contents = "import:\n    _base: Int, Result, Void\n\nfunc close_handle(descriptor: Int) -> Result[Void, Int]:\n    builtin(\"fs.close\", resource)\n"
+    }
+
+    lent_unscoped = probe_with_overrides(
+        "import:\n    files/read: close_handle\n\nfunc main() -> Void:\n    fd = 1\n    fd.@\n",
+        [lent_lib]
+    )
+
+    lent_disallowed = probe_with_overrides(
+        "import:\n    files/read: close_handle\n\nfunc main() -> Void:\n    fd = 1\n    allow FileRead:\n        disallow FileRead:\n            fd.@\n",
+        [lent_lib]
+    )
+
+    assert and(
+        and(
+            and(
+                main_unscoped
+                    .contains("print")
+                    .not(),
+                and(
+                    main_unscoped.contains("custom_echo"),
+                    and(main_unscoped.contains("shout"), main_unscoped.contains("length"))
+                )
+            ),
+            and(
+                in_console.contains("print"),
+                and(in_console.contains("custom_echo"), in_console.contains("shout"))
             )
-        )
-
-        in_file_read = probe(
-            (
-                SHOUT
-                + helper
-                + "func main() -> Void:\n    name = \"abc\"\n    allow FileRead:\n        name.@\n"
-            )
-        )
-
-        in_disallowed = probe(
-            (
-                SHOUT
-                + helper
-                + "func main() -> Void:\n    name = \"abc\"\n    allow Console:\n        disallow Console:\n            name.@\n"
-            )
-        )
-
-        in_lambda = probe(
-            (
-                helper
-                + "func main() -> Void:\n    allow FileRead:\n        f = func() -> Void: \"abc\".@\n"
-            )
-        )
-
-        with_propagation_ok = probe(
-            |func step() -> Result[Int, String]:
-            |    Ok(1)
-            |
-            |func run() -> Result[Int, String]:
-            |    allow Console:
-            |        n ?= step()
-            |        "abc".@
-            |        Ok(n)
-            |
-            |func main() -> Int:
-            |    0
-            |
-        )
-
-        with_propagation_blocked = probe(
-            |func step() -> Result[Int, String]:
-            |    Ok(1)
-            |
-            |func run() -> Result[Int, String]:
-            |    allow FileRead:
-            |        n ?= step()
-            |        "abc".@
-            |        Ok(n)
-            |
-            |func main() -> Int:
-            |    0
-            |
-        )
-
-        after_propagation_scope = probe(
-            |func step() -> Result[Int, String]:
-            |    Ok(1)
-            |
-            |func main() -> Result[Int, String]:
-            |    allow Console:
-            |        n ?= step()
-            |        void
-            |    "abc".@
-            |    Ok(0)
-            |
-        )
-
-        lent_lib: SourceFile = {
-            path = "${LIBRARY_ROOT}/files/read.brp",
-            contents = "import:\n    _base: Int, Result, Void\n\nfunc close_handle(descriptor: Int) -> Result[Void, Int]:\n    builtin(\"fs.close\", resource)\n"
-        }
-
-        lent_unscoped = probe_with_overrides(
-            "import:\n    files/read: close_handle\n\nfunc main() -> Void:\n    fd = 1\n    fd.@\n",
-            [lent_lib]
-        )
-
-        lent_disallowed = probe_with_overrides(
-            "import:\n    files/read: close_handle\n\nfunc main() -> Void:\n    fd = 1\n    allow FileRead:\n        disallow FileRead:\n            fd.@\n",
-            [lent_lib]
-        )
-
-        assert and(
+        ),
+        and(
             and(
                 and(
-                    main_unscoped
+                    in_file_read
                         .contains("print")
                         .not(),
-                    and(
-                        main_unscoped.contains("custom_echo"),
-                        and(main_unscoped.contains("shout"), main_unscoped.contains("length"))
-                    )
+                    and(in_file_read.contains("custom_echo"), in_file_read.contains("shout"))
                 ),
                 and(
-                    in_console.contains("print"),
-                    and(in_console.contains("custom_echo"), in_console.contains("shout"))
+                    in_disallowed
+                        .contains("print")
+                        .not(),
+                    and(in_disallowed.contains("custom_echo"), in_disallowed.contains("shout"))
                 )
             ),
             and(
                 and(
+                    in_lambda.contains("print"),
                     and(
-                        in_file_read
+                        with_propagation_ok.contains("print"),
+                        with_propagation_blocked
                             .contains("print")
-                            .not(),
-                        and(in_file_read.contains("custom_echo"), in_file_read.contains("shout"))
-                    ),
-                    and(
-                        in_disallowed
-                            .contains("print")
-                            .not(),
-                        and(in_disallowed.contains("custom_echo"), in_disallowed.contains("shout"))
+                            .not()
                     )
                 ),
                 and(
+                    after_propagation_scope
+                        .contains("print")
+                        .not(),
                     and(
-                        in_lambda.contains("print"),
-                        and(
-                            with_propagation_ok.contains("print"),
-                            with_propagation_blocked
-                                .contains("print")
-                                .not()
-                        )
-                    ),
-                    and(
-                        after_propagation_scope
-                            .contains("print")
-                            .not(),
-                        and(
-                            lent_unscoped.contains("close_handle"),
-                            lent_disallowed.contains("close_handle")
-                        )
+                        lent_unscoped.contains("close_handle"),
+                        lent_disallowed.contains("close_handle")
                     )
                 )
             )
         )
+    )

@@ -5,9 +5,7 @@ import:
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        SourceLoadFailure(LoadingFailed),
-        load_program,
-        load_program_with_sources
+        SourceLoadFailure(LoadingFailed)
     ../../../../src/common/syntax/source:
         SourceInputs,
         module_number,
@@ -24,19 +22,30 @@ import:
         diagnostic
     ../../../support/input: setup_diagnostic
     ../../../support/marked_rejection: rejects_marked_impure
+    ../../../support/mock_fs:
+        VirtualFs,
+        add_files,
+        add_standard_library_at,
+        empty_fs,
+        load_program_in_fs,
+        load_program_with_sources_in_fs
     ../../../support/module_input: parse_modules
 
 
-private LIBRARY_ROOT: String = "build/resource-scopes/root.brp"
+private ROOT_PATH: String = "build/resource-scopes/root.brp"
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
 
 
 -- A program that imports the real library, whose `serve` keeps its handler.
-private func diagnose_against_library(source: String) -> Result[Void, Diagnostics]:
-    match load_program_with_sources(
-        LIBRARY_ROOT,
-        LibraryDirectory("blorp/standard_library"),
+private test func diagnose_against_library(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT_PATH,
+        LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
-        [{ path = LIBRARY_ROOT, contents = source }],
+        [{ path = ROOT_PATH, contents = source }],
         None
     ):
         Err(LoadingFailed(failure)):
@@ -283,46 +292,174 @@ private PURE_MARKED: String =
     |    token.
 
 
+-- A folder of the mock file system: the fixtures are the constants below, with no
+-- file on disk.
 private FIXTURES: String = "blorp/test/test_common/test_analysis/test_check/fixtures/resource_scopes/"
 
 
+private INTERPOLATED_TOKEN: String =
+    raw
+        |resource union Token:
+        |    private Underlying(Int)
+        |
+        |
+        |func show(token: Token) -> String:
+        |    "${token}"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private MATCHED_READER: String =
+    |resource union Reader:
+    |    private Underlying(Int)
+    |
+    |
+    |func open_reader(handle: Int, body: scoped (Reader) -> Int) -> Int:
+    |    body(Reader.Underlying(handle))
+    |
+    |
+    |-- The handle is plain data, so the closure that captures it may be returned.
+    |func adder(reader: Reader) -> (Int) -> Int:
+    |    match reader:
+    |        Reader.Underlying(handle): func(amount: Int) -> Int: handle + amount
+    |
+    |
+    |func add_two(reader: Reader) -> Int:
+    |    add = adder(reader)
+    |    add(2)
+    |
+    |
+    |func main() -> Int:
+    |    open_reader(40, func(reader: Reader) -> Int: add_two(reader))
+    |
+
+
+private STRINGABLE_TOKEN: String =
+    |resource union Token:
+    |    private Underlying(Int)
+    |
+    |
+    |implements Stringable for Token:
+    |    pure func to_string(value: Self) -> String:
+    |        "token"
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private TEMPORARY_DIRECTORY_READER: String =
+    |import:
+    |    files/read: Reader, ReadError, read_chunk
+    |    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    |    path: Path
+    |
+    |
+    |union ScratchError:
+    |    ReadFailed(ReadError)
+    |    ScratchFailed(TemporaryDirectoryError)
+    |
+    |
+    |func chunk_count(reader: Reader) -> Result[Int, ScratchError]:
+    |    match read_chunk(reader):
+    |        Ok(_): Ok(1)
+    |        Err(error): Err(ReadFailed(error))
+    |
+    |
+    |-- The body captures the lent Reader, so only a scoped parameter accepts it.
+    |func count_in_scratch(reader: Reader, parent: Path) -> Result[Int, ScratchError]:
+    |    with_temporary_directory(
+    |        parent,
+    |        "scratch-",
+    |        func(_: Path) -> Result[Int, ScratchError]: chunk_count(reader),
+    |        pure func(error: TemporaryDirectoryError) -> ScratchError: ScratchFailed(error)
+    |    )
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private WRITER_SINK: String =
+    |import:
+    |    bytes: Bytes
+    |    files/write: Writer, WriteError, write_all
+    |
+    |
+    |-- A Writer is Self of an impure trait: it implements one method and
+    |-- inherits a default that calls it.
+    |trait Sink:
+    |    func send(self: Self, data: Bytes) -> Result[Void, WriteError]
+    |    func send_twice(self: Self, data: Bytes) -> Result[Void, WriteError]:
+    |        _ ?= self.send(data)
+    |        self.send(data)
+    |
+    |
+    |implements Sink for Writer:
+    |    func send(self: Self, data: Bytes) -> Result[Void, WriteError]:
+    |        self.write_all(data)
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private FIXTURE_FILES: List[(String, String)] = [
+    (FIXTURES + "interpolated_token.brp", INTERPOLATED_TOKEN),
+    (FIXTURES + "matched_reader.brp", MATCHED_READER),
+    (FIXTURES + "stringable_token.brp", STRINGABLE_TOKEN),
+    (FIXTURES + "temporary_directory_reader.brp", TEMPORARY_DIRECTORY_READER),
+    (FIXTURES + "writer_sink.brp", WRITER_SINK)
+]
+
+
+private FIXTURE_FS: VirtualFs = empty_fs()
+    .add_standard_library_at(LIBRARY_ROOT)
+    .add_files(FIXTURE_FILES)
+
+
 test func temporary_directory_body_may_capture_a_reader() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        fixture = FIXTURES + "temporary_directory_reader.brp"
+    fixture = FIXTURES + "temporary_directory_reader.brp"
 
-        loaded ?= load_program(fixture, LibraryDirectory("blorp/standard_library"), NoPackages).map_err(
-            pure func(failure) -> Diagnostic: failure.diagnostic
-        )
+    loaded ?= load_program_in_fs(FIXTURE_FS, fixture, LibraryDirectory(LIBRARY_ROOT), NoPackages).map_err(
+        pure func(failure) -> Diagnostic: failure.diagnostic
+    )
 
-        _ ?= check(loaded.program).map_err(setup_diagnostic)
-        Ok(void)
+    _ ?= check(loaded.program).map_err(setup_diagnostic)
+    Ok(void)
 
 
 -- The matched handle is plain data, so a closure that captures it may escape,
 -- and the resource itself still reaches only a scoped callback.
 test func matched_handle_keeps_the_unscoped_fact() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        loaded ?= load_program(
-            FIXTURES + "matched_reader.brp",
-            LibraryDirectory("blorp/standard_library"),
-            NoPackages
-        ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
+    loaded ?= load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + "matched_reader.brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
 
-        _ ?= check(loaded.program).map_err(setup_diagnostic)
-        Ok(void)
+    _ ?= check(loaded.program).map_err(setup_diagnostic)
+    Ok(void)
 
 
 -- The library's Writer implements an impure trait, inheriting a default.
 test func writer_implements_an_impure_trait() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        loaded ?= load_program(
-            FIXTURES + "writer_sink.brp",
-            LibraryDirectory("blorp/standard_library"),
-            NoPackages
-        ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
+    loaded ?= load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + "writer_sink.brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
 
-        _ ?= check(loaded.program).map_err(setup_diagnostic)
-        Ok(void)
+    _ ?= check(loaded.program).map_err(setup_diagnostic)
+    Ok(void)
 
 
 -- The text `span` covers in its module, with `before` bytes ahead of it.
@@ -339,145 +476,138 @@ private pure func spanned(sources: SourceInputs, span: Span, before: Int) -> Opt
 -- A library trait cannot drop pure, so the help offers only an impure
 -- function; the note is at Self in the library's Stringable.
 test func resource_cannot_implement_a_library_trait() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        before = "resource union Token:\n    private Underlying(Int)\n\n\nimplements Stringable for "
-        signature = "pure func to_string(value: "
+    before = "resource union Token:\n    private Underlying(Int)\n\n\nimplements Stringable for "
+    signature = "pure func to_string(value: "
 
-        loaded ?= load_program(
-            FIXTURES + "stringable_token.brp",
-            LibraryDirectory("blorp/standard_library"),
-            NoPackages
-        ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
+    loaded ?= load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + "stringable_token.brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
 
-        failure ?= testing.expect_err(check(loaded.program).map(pure func(_) -> Void: void))
-        error = setup_diagnostic(failure)
-        noted ?= error.note
+    failure ?= testing.expect_err(check(loaded.program).map(pure func(_) -> Void: void))
+    error = setup_diagnostic(failure)
+    noted ?= error.note
 
-        assert error.message == "the resource type Token cannot implement Stringable"
-        assert error.help == "write an impure function that takes the Token instead"
-        assert error.span.source == module_source(ROOT_MODULE_ID)
-        assert error.span.start == before.byte_length()
-        assert error.span.end == before.byte_length() + "Token".byte_length()
+    assert error.message == "the resource type Token cannot implement Stringable"
+    assert error.help == "write an impure function that takes the Token instead"
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == before.byte_length()
+    assert error.span.end == before.byte_length() + "Token".byte_length()
 
-        match noted:
-            NoteLines([note]):
-                assert note.text == "in Stringable.to_string: " + PURE_PARAMETER
+    match noted:
+        NoteLines([note]):
+            assert note.text == "in Stringable.to_string: " + PURE_PARAMETER
 
-                assert (
-                    loaded.sources.spanned(note.span, signature.byte_length())
-                    == Some(signature + "Self")
-                )
-            _:
-                assert False, "expected one note line, not ${debug.to_string(noted)}"
+            assert (
+                loaded.sources.spanned(note.span, signature.byte_length())
+                == Some(signature + "Self")
+            )
+        _:
+            assert False, "expected one note line, not ${debug.to_string(noted)}"
 
-        Ok(void)
+    Ok(void)
 
 
 -- Interpolation needs the library's Stringable, so this loads a fixture.
 test func interpolating_a_resource_names_pure_to_string() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        before = (
-            "resource union Token:\n    private Underlying(Int)\n\n\nfunc show(token: Token) -> String:\n    \""
-            + "$"
-            + "{"
-        )
+    before = (
+        "resource union Token:\n    private Underlying(Int)\n\n\nfunc show(token: Token) -> String:\n    \""
+        + "$"
+        + "{"
+    )
 
-        loaded ?= load_program(
-            FIXTURES + "interpolated_token.brp",
-            LibraryDirectory("blorp/standard_library"),
-            NoPackages
-        ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
+    loaded ?= load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + "interpolated_token.brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ).map_err(pure func(failure) -> Diagnostic: failure.diagnostic)
 
-        failure ?= testing.expect_err(check(loaded.program).map(pure func(_) -> Void: void))
-        error = setup_diagnostic(failure)
+    failure ?= testing.expect_err(check(loaded.program).map(pure func(_) -> Void: void))
+    error = setup_diagnostic(failure)
 
-        assert (
-            error.message
-            == "interpolation hole has type Token, which does not implement Stringable"
-        )
+    assert error.message == "interpolation hole has type Token, which does not implement Stringable"
 
-        assert (
-            error.help
-            == "Stringable.to_string is pure, so a Token cannot implement Stringable; interpolate a value read from the Token instead"
-        )
+    assert (
+        error.help
+        == "Stringable.to_string is pure, so a Token cannot implement Stringable; interpolate a value read from the Token instead"
+    )
 
-        assert error.span.source == module_source(ROOT_MODULE_ID)
-        assert error.span.start == before.byte_length()
-        assert error.span.end == before.byte_length() + "token".byte_length()
-        assert testing.expect_none(error.note)
-        Ok(void)
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == before.byte_length()
+    assert error.span.end == before.byte_length() + "token".byte_length()
+    assert testing.expect_none(error.note)
+    Ok(void)
 
 
 -- A library callee keeps an unscoped parameter's argument, so the user cannot fix it by
 -- changing the callee: the message names what the closure holds, and the help says
 -- to open it inside or pass plain values.
 test "a library callee that keeps its handler names the captured resource":
-    allow FileRead, Environment:
-        marked: String =
-            |import:
-            |    network/tcp: Connection, Listener, serve
-            |func relay(listener: Listener, upstream: Connection) -> Void:
-            |    listener.serve(4, [[func(connection: Connection) -> Void: upstream.finish_sending()]])
-            |
+    marked: String =
+        |import:
+        |    network/tcp: Connection, Listener, serve
+        |func relay(listener: Listener, upstream: Connection) -> Void:
+        |    listener.serve(4, [[func(connection: Connection) -> Void: upstream.finish_sending()]])
+        |
 
-        assert rejects_marked_impure(
-            marked,
-            "this handler captures upstream, a resource, but serve may keep the handler past this call or run it on another fiber",
-            "open what the handler needs inside it, or pass it plain values",
-            diagnose_against_library
-        )
+    assert rejects_marked_impure(
+        marked,
+        "this handler captures upstream, a resource, but serve may keep the handler past this call or run it on another fiber",
+        "open what the handler needs inside it, or pass it plain values",
+        diagnose_against_library
+    )
 
 
 test "a library callee that may keep a stored closure names the argument":
-    allow FileRead, Environment:
-        marked: String =
-            |import:
-            |    network/tcp: Connection, Listener, serve
-            |func relay(listener: Listener, upstream: Connection) -> Void:
-            |    handler = func(connection: Connection) -> Void: upstream.finish_sending()
-            |    listener.serve(4, [[handler]])
-            |
+    marked: String =
+        |import:
+        |    network/tcp: Connection, Listener, serve
+        |func relay(listener: Listener, upstream: Connection) -> Void:
+        |    handler = func(connection: Connection) -> Void: upstream.finish_sending()
+        |    listener.serve(4, [[handler]])
+        |
 
-        assert rejects_marked_impure(
-            marked,
-            "the argument is scoped, but serve may keep the handler past this call or run it on another fiber",
-            "pass a handler that captures only plain values",
-            diagnose_against_library
-        )
+    assert rejects_marked_impure(
+        marked,
+        "the argument is scoped, but serve may keep the handler past this call or run it on another fiber",
+        "pass a handler that captures only plain values",
+        diagnose_against_library
+    )
 
 
 test "a library callee that may keep a forwarded scoped parameter names it":
-    allow FileRead, Environment:
-        marked: String =
-            |import:
-            |    network/tcp: Connection, Listener, serve
-            |func relay(listener: Listener, notify: scoped (Connection) -> Void) -> Void:
-            |    listener.serve(4, [[notify]])
-            |
+    marked: String =
+        |import:
+        |    network/tcp: Connection, Listener, serve
+        |func relay(listener: Listener, notify: scoped (Connection) -> Void) -> Void:
+        |    listener.serve(4, [[notify]])
+        |
 
-        assert rejects_marked_impure(
-            marked,
-            "notify is scoped, but serve may keep the handler past this call or run it on another fiber",
-            "pass a handler that captures only plain values",
-            diagnose_against_library
-        )
+    assert rejects_marked_impure(
+        marked,
+        "notify is scoped, but serve may keep the handler past this call or run it on another fiber",
+        "pass a handler that captures only plain values",
+        diagnose_against_library
+    )
 
 
 test "a library callee that keeps its handler names the captured scoped callable":
-    allow FileRead, Environment:
-        marked: String =
-            |import:
-            |    network/tcp: Connection, Listener, serve
-            |func relay(listener: Listener, notify: scoped () -> Void) -> Void:
-            |    listener.serve(4, [[func(connection: Connection) -> Void: notify()]])
-            |
+    marked: String =
+        |import:
+        |    network/tcp: Connection, Listener, serve
+        |func relay(listener: Listener, notify: scoped () -> Void) -> Void:
+        |    listener.serve(4, [[func(connection: Connection) -> Void: notify()]])
+        |
 
-        assert rejects_marked_impure(
-            marked,
-            "this handler captures notify, a scoped callable, but serve may keep the handler past this call or run it on another fiber",
-            "open what the handler needs inside it, or pass it plain values",
-            diagnose_against_library
-        )
+    assert rejects_marked_impure(
+        marked,
+        "this handler captures notify, a scoped callable, but serve may keep the handler past this call or run it on another fiber",
+        "open what the handler needs inside it, or pass it plain values",
+        diagnose_against_library
+    )
 
 
 pure test "a scoped promise belongs to its own parameter":

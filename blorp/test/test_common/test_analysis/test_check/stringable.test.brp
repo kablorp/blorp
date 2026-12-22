@@ -13,17 +13,144 @@ import:
         trait_number
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
-        PackagesSource(NoPackages),
-        load_program
+        PackagesSource(NoPackages)
     ../../../../src/common/syntax/names: name_spelling
     ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format), FloatFormat(Float64Format)
+    ../../../support/mock_fs:
+        VirtualFs,
+        add_files,
+        add_standard_library_at,
+        empty_fs,
+        load_program_in_fs
 
 
 -- These fixtures check against the configured library, so holes reach
 -- Stringable as _base declares it and int, float, uint8 and string (for
 -- String and Bool) implement it.
+-- A folder of the mock file system: the fixtures are the constants below, with no
+-- file on disk.
 private FIXTURES: String = "blorp/test/test_common/test_analysis/test_check/fixtures/stringable/"
+
+
+private BOUNDED: String =
+    raw
+        |pure func show[value: Stringable](value: value) -> String:
+        |    "<${value}>"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private CONSTRUCTOR: String =
+    raw
+        |union Flag:
+        |    Up
+        |
+        |
+        |func main() -> Int:
+        |    message = "${Up}"
+        |    0
+        |
+
+
+private EMPTY_LIST: String =
+    raw
+        |func main() -> Int:
+        |    message = "${[]}"
+        |    0
+        |
+
+
+private HOLES: String =
+    raw
+        |-- Int, Float, Bool and literal holes each call Stringable's member.
+        |func show(count: Int, ratio: Float, flag: Bool) -> String:
+        |    "${count} items, ratio ${ratio}, ${flag} ${3}"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private POINT: String =
+    raw
+        |record Point {
+        |    x: Int,
+        |    y: Int
+        |}
+        |
+        |
+        |func locate(point: Point) -> String:
+        |    "at ${point}"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private STRING_HOLES: String =
+    raw
+        |-- Every hole is a String once solved, so none calls a member: a binding, a
+        |-- literal, and a generic call whose result only its arguments solve.
+        |func greet(name: String, names: List[String]) -> String:
+        |    "hello ${name}, ${"friend"}, ${names.get_or(0, name)}"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private UNBOUNDED: String =
+    raw
+        |pure func show(value: value) -> String:
+        |    "<${value}>"
+        |
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+
+private VALUES: String =
+    |-- `to_string` named as a value is Stringable's member, so importing it from
+    |-- int reaches Float's implementation too.
+    |import:
+    |    int64: to_string
+    |    list: List methods
+    |
+    |
+    |func show(counts: List[Int], ratios: List[Float]) -> List[String]:
+    |    counts
+    |        .map(to_string)
+    |        .concat(ratios.map(to_string))
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private FIXTURE_FILES: List[(String, String)] = [
+    (FIXTURES + "bounded.brp", BOUNDED),
+    (FIXTURES + "constructor.brp", CONSTRUCTOR),
+    (FIXTURES + "empty_list.brp", EMPTY_LIST),
+    (FIXTURES + "holes.brp", HOLES),
+    (FIXTURES + "point.brp", POINT),
+    (FIXTURES + "string_holes.brp", STRING_HOLES),
+    (FIXTURES + "unbounded.brp", UNBOUNDED),
+    (FIXTURES + "values.brp", VALUES)
+]
+
+
+private FIXTURE_FS: VirtualFs = empty_fs()
+    .add_standard_library_at(LIBRARY_ROOT)
+    .add_files(FIXTURE_FILES)
 
 
 private LIBRARY_ROOT: String = "blorp/standard_library"
@@ -35,8 +162,13 @@ private record CheckedFixture {
 }
 
 
-private func checked_fixture(name: String) -> Option[CheckedFixture]:
-    match load_program(FIXTURES + name + ".brp", LibraryDirectory(LIBRARY_ROOT), NoPackages):
+private test func checked_fixture(name: String) -> Option[CheckedFixture]:
+    match load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + name + ".brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ):
         Err(_):
             None
         Ok(loaded):
@@ -91,8 +223,19 @@ private pure func to_string_receivers(fixture: CheckedFixture) -> List[Option[mo
 
 
 -- The single diagnostic, in the fixture itself, compared exactly.
-private func rejects(name: String, start: Int, end: Int, message: String, help: String) -> Bool:
-    match load_program(FIXTURES + name + ".brp", LibraryDirectory(LIBRARY_ROOT), NoPackages):
+private test func rejects(
+    name: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match load_program_in_fs(
+        FIXTURE_FS,
+        FIXTURES + name + ".brp",
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages
+    ):
         Err(_):
             False
         Ok(loaded):
@@ -115,46 +258,43 @@ private func rejects(name: String, start: Int, end: Int, message: String, help: 
 -- An Int, a Float, a Bool binding and an Int literal each call `to_string`
 -- on their own type, in written order.
 test func holes_call_to_string_on_their_type() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        fixture ?= checked_fixture("holes")
-        receivers = fixture.to_string_receivers()
+    fixture ?= checked_fixture("holes")
+    receivers = fixture.to_string_receivers()
 
-        match receivers:
-            [Some(first), Some(second), Some(third), Some(fourth)]:
-                assert first == model.IntegerType(Int64Format)
-                assert second == model.FloatType(Float64Format)
-                assert fourth == model.IntegerType(Int64Format)
+    match receivers:
+        [Some(first), Some(second), Some(third), Some(fourth)]:
+            assert first == model.IntegerType(Int64Format)
+            assert second == model.FloatType(Float64Format)
+            assert fourth == model.IntegerType(Int64Format)
 
-                match third:
-                    model.NominalType(_, []): void
-                    _: assert False, "expected the third hole to be a nongeneric nominal type"
-            _:
-                assert False, "expected four receivers, not ${debug.to_string(receivers)}"
+            match third:
+                model.NominalType(_, []): void
+                _: assert False, "expected the third hole to be a nongeneric nominal type"
+        _:
+            assert False, "expected four receivers, not ${debug.to_string(receivers)}"
 
-        Ok(void)
+    Ok(void)
 
 
 -- A hole whose solved type is String is its own value: freezing calls no
 -- member, even when only a call's arguments solve the type.
 test func string_holes_call_no_member() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        fixture ?= checked_fixture("string_holes")
-        receivers = fixture.to_string_receivers()
+    fixture ?= checked_fixture("string_holes")
+    receivers = fixture.to_string_receivers()
 
-        assert receivers.is_empty()
-        Ok(void)
+    assert receivers.is_empty()
+    Ok(void)
 
 
 test func a_bounded_parameter_hole_calls_to_string() -> Result[Void, TestFailure]:
-    allow FileRead, Environment:
-        fixture ?= checked_fixture("bounded")
-        receivers = fixture.to_string_receivers()
+    fixture ?= checked_fixture("bounded")
+    receivers = fixture.to_string_receivers()
 
-        match receivers:
-            [Some(model.ParameterType(_))]: void
-            _: assert False, "expected one parameter receiver, not ${debug.to_string(receivers)}"
+    match receivers:
+        [Some(model.ParameterType(_))]: void
+        _: assert False, "expected one parameter receiver, not ${debug.to_string(receivers)}"
 
-        Ok(void)
+    Ok(void)
 
 
 test "holes call to_string on their type":
@@ -170,56 +310,51 @@ test "a bounded parameter hole calls to_string":
 
 
 test "a hole without an implementation names the trait":
-    allow FileRead, Environment:
-        assert rejects(
-            "point",
-            89,
-            94,
-            "interpolation hole has type Point, which does not implement Stringable",
-            "implement Stringable for Point, or interpolate a value that implements it"
-        )
+    assert rejects(
+        "point",
+        89,
+        94,
+        "interpolation hole has type Point, which does not implement Stringable",
+        "implement Stringable for Point, or interpolate a value that implements it"
+    )
 
 
 -- A type parameter's missing bound is the ordinary bound error, as for `+`.
 test "an unbounded parameter hole needs the bound":
-    allow FileRead, Environment:
-        assert rejects(
-            "unbounded",
-            48,
-            53,
-            "type does not satisfy the required trait bound",
-            "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
-        )
+    assert rejects(
+        "unbounded",
+        48,
+        53,
+        "type does not satisfy the required trait bound",
+        "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
+    )
 
 
 -- A hole gives its expression no expected type, so a non-prelude bare
 -- constructor gets the constructor rule's error.
 test "a constructor hole needs an expected type":
-    allow FileRead, Environment:
-        assert rejects(
-            "constructor",
-            58,
-            60,
-            "constructor needs an expected union type",
-            "write Flag.Up, which names its union"
-        )
+    assert rejects(
+        "constructor",
+        58,
+        60,
+        "constructor needs an expected union type",
+        "write Flag.Up, which names its union"
+    )
 
 
 -- With no String expected, an empty List in a hole has no element type, and
 -- gets the empty-literal error rather than the Stringable one.
 test "an empty list hole needs an element type":
-    allow FileRead, Environment:
-        assert rejects(
-            "empty_list",
-            37,
-            39,
-            "cannot infer the element type of an empty list literal",
-            "give it a context with a List type, such as a List parameter, return type or append argument"
-        )
+    assert rejects(
+        "empty_list",
+        37,
+        39,
+        "cannot infer the element type of an empty list literal",
+        "give it a context with a List type, such as a List parameter, return type or append argument"
+    )
 
 
 -- Named as a value, `to_string` is the trait's member: importing it from int
 -- reaches Float's implementation as well.
 test "to_string as a value is the member":
-    allow FileRead, Environment:
-        assert checked_fixture("values").is_some()
+    assert checked_fixture("values").is_some()
