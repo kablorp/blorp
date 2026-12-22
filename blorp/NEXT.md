@@ -798,17 +798,14 @@ done.
     - ten area audits and two cross-area checks;
     - every claim the plan relies on verified at `99d082d62`;
     - eleven ranked landings, about 1,100 production lines, plus eight
-      decisions.
-  - **Next:** Keith picks which landings to run. Nothing is approved.
+      decisions;
+    - L1 to L3 landed on 2026-12-22.
+  - **Next:** Keith picks among L4 to L11 and the eight decisions.
 
 ## Smaller follow-ups
 
 None of these is planned yet. Each wants its own short design or brief.
 
-- **Hex constants in `string.brp` and `dict.brp`** (`INTEGER_LITERALS_PLAN.md`,
-  "Results"). They stayed decimal because the seed rejected `0x`. The seed
-  pinned on 2026-12-21 accepts it, so this is now part of `CLEANUP_PLAN.md`
-  landing L2.
 - **From finished plans** (deleted on 2026-12-01; read them with
   `git show 0f7c79c9c:blorp/<NAME>.md`):
   - **Private variants** (`PRIVATE_VARIANTS_PLAN.md`): memoized erasure,

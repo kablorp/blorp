@@ -7,8 +7,9 @@ the standard library. It looked for:
 - code that recent language changes would simplify;
 - redundancy across areas.
 
-This document ranks what the audit found and proposes landings. **Nothing
-here is approved.** Keith's standing rule for audits applies: "focus on
+This document ranks what the audit found and proposes landings. Keith picked
+L1 to L3 on 2026-12-22, and they landed together; **nothing else here is
+approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -112,6 +113,22 @@ Sizes are estimates from reading, in production lines.
 
 **Size:** about −120. **Risk:** low. **Evidence:** RC-12, RC-13, RC-14,
 LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
+
+**Landed**, smaller than estimated, at −17 production lines:
+- **Imports.** Only seven of the 70 candidates in `src` were unused. A selected
+  type also makes its module's methods available, so a type named nowhere in
+  the text can still be needed; the other 63 failed to compile without their
+  selection. Library modules were left alone for the same reason.
+- **Kept:**
+  - `blorp_carrier.id` is read by `scheduler_test.c`.
+  - `load_test_program_with_sources` pairs with `load_program_with_sources` as
+    `load_test_program` pairs with `load_program`; sharing their body would
+    need a helper returning three values to save about ten lines.
+  - The emitted Phase 3 comment is deleted by the permission-guards L5 branch,
+    so editing it here would only conflict.
+- **Evidence:** the compiler's C is byte-identical before and after, except the
+  four runtime strings edited, which shrink by exactly the removed text. A
+  probe using `random` and `dict` gives identical C with the hex constants.
 
 ### L3. Test that the evaluator's debug quoter matches the runtime's
 

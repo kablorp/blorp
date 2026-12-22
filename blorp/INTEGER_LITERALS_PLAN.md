@@ -339,6 +339,8 @@ imports both, so the pinned seed compiles them, and the seed rejects `0x`
 separators`). Step 2 rewrites the other two modules; the two waiting
 rewrites are kept as a patch in the landing's worktree, under
 `build/integer-literals/step2b/`, for the first rotation after this lands.
+The seed pinned on 2026-12-21 accepts `0x`, and `CLEANUP_PLAN.md` L2 made both
+rewrites, with identical C.
 
 ## Acceptance
 
