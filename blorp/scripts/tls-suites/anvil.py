@@ -24,7 +24,10 @@ EXPLAINED = {
     ),
     "KeyUpdate.appDataUnderNewKeysSucceeds": ("Did not receive a KeyUpdate in response",),
     "ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake": (
+        # With no retry, the client's change of cipher comes before its last flight.
         "received CHANGE_CIPHER_SPEC,CERTIFICATE,FINISHED,APPLICATION and socket is still open",
+        # After a retry, it went before the second hello instead (RFC 8446 appendix D.4).
+        "received CERTIFICATE,FINISHED,APPLICATION and socket is still open",
     ),
 }
 # How many tests this version of the suite has for what the client offers. Fewer means that

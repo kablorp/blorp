@@ -67,7 +67,7 @@ None is in this repository, and `run` downloads none.
 
 ## Results
 
-All under ASan and UBSan, on an M4 with macOS 26: TLS-Anvil on 2026-12-21, and the others
+All under ASan and UBSan, on an M4 with macOS 26: TLS-Anvil on 2026-12-22, and the others
 on 2026-12-16, then also on Ubuntu 26.04 for arm64 with GCC, with the same answers.
 
 **Wycheproof's ciphers:** all 1,507 vectors that apply pass: 316 of ChaCha20-Poly1305, 67
@@ -108,12 +108,12 @@ and certificates, 40 fail at least one of their cases. The others, such as a con
 that cannot be read, are for our own `certificates` suite to catch.
 
 **TLS-Anvil,** with each pair of parameters: 112 tests pass strictly and 3 do not, of the
-115 that apply, in 4,333 cases and 4,413 handshakes, of which more than four in five split
-the server's messages. 3,214 cases use AES-128-GCM and 852 ChaCha20-Poly1305; 3,364 use
-P-256 and 747 X25519. The 14 tests of `HelloRetryRequest` that apply pass, in 654 cases,
+115 that apply, in 4,334 cases and 4,428 handshakes, of which more than four in five split
+the server's messages. 3,211 cases use AES-128-GCM and 856 ChaCha20-Poly1305; 3,363 use
+P-256 and 749 X25519. The 14 tests of `HelloRetryRequest` that apply pass, in 654 cases,
 and so do `KeyShare.rejectsPointsNotOnCurve` and `abortsWhenSharedSecretIsZero`, both of
 `ComplianceRequirements`, and `RecordProtocol.invalidCiphertext`. No client crashed or
-hung. The run took 48 minutes, with the Mac kept awake: one that slept froze.
+hung. The run took 56 minutes, with the Mac kept awake: one that slept froze.
 
 | Test that fails | Why it may |
 | --- | --- |

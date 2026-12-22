@@ -517,12 +517,27 @@ the size of a landing.
      update, not before it: the request is sealed as the handshake ends, before the
      client reads again, and under AES in the sanitized build that took 11 ms. `anvil.py`
      accepts both texts, and expects 115 tests.
-   - **Follow-up:** after a retry the client sends two dummy change_cipher_spec records,
-     one before its second hello and one before its Finished, where appendix D.4
-     describes one before its second flight. Section 5 has a peer drop any more,
-     OpenSSL and the sites accept them, and every retry test of TLS-Anvil passes. Sending
-     the one before the Finished only when there was no retry fixes it; it is not for
-     this landing.
+   - **One change of cipher,** a follow-up landed after this landing. After a retry the
+     client sent two dummy change_cipher_spec records, one before its second hello and
+     one before its Finished, where appendix D.4 describes one before its second flight.
+     Section 5 has a peer drop any more, so servers and TLS-Anvil accepted them. Now
+     `Handshake` records whether the server asked for a second hello, and the client
+     sends the one before its Finished only if it did not. OpenSSL 3.6.5's client does
+     the same: against `openssl s_server -groups P-256` it sends one, before its second
+     hello. Checks of the client's last messages after a retry for a cookie, and after
+     one for P-256 under each suite, fail without the change.
+     - It adds 7 production lines (14 added, 7 removed).
+     - Compile allocations, on main and then with the change: the protocol checks
+       1,430,835 to 1,434,923, `https` 2,743,469 to 2,744,230 and `http_client`
+       2,826,958 to 2,827,719, all under their ceilings. A program that does not fetch
+       emits the same C.
+     - TLS-Anvil, on 2026-12-22: 112 of the 115 tests that apply pass strictly, as before,
+       in 4,334 cases and 4,428 handshakes, with no client broken, and the 14 tests of
+       `HelloRetryRequest` that apply pass. Stage 1's explained failure
+       `ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake`
+       now finds no change of cipher before the client's flight in its 11 cases on P-256,
+       which retry, so `anvil.py` accepts that text too. The run exited 1 on that text
+       alone; its saved results, judged again with the new `anvil.py`, pass.
 
 ## Release strategy
 

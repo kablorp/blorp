@@ -1176,11 +1176,17 @@ private pure func retries() -> Result[Void, String]:
     )
 
     hello_after = message(SERVER_HELLO, body_of(start.honest))
+    agreed_again ?= waiting(given(waiting_again, said(start.honest)))
 
     later: Start = { start |
+        greeted = waiting_again,
+        agreed = agreed_again[0],
         greeting = greeting,
         keys = handshake_keys(ChaCha20Poly1305, start.shared, greeting + hello_after)
     }
+
+    -- The change of cipher went before the second hello, so none goes before the Finished.
+    _ ?= last_flight(later, honest_messages(), EMPTY, EMPTY)
 
     -- A server sends a change of cipher after its retry, and part of it may come with that.
     whole = (
@@ -1586,11 +1592,13 @@ private pure func agreed_session(
         _: Err("an honest handshake agrees")
 
 
--- What the client answers the server's Finished with.
+-- What the client answers the server's Finished with, after `change`: its one change of
+-- cipher, or nothing if that went before a second hello (appendix D.4).
 private pure func last_flight(
     start: Start,
     messages: List[Bytes],
-    certificate: Bytes
+    certificate: Bytes,
+    change: Bytes
 ) -> Result[Void, String]:
     agreed ?= start.agreed_session(messages)
     transcript = transcript_to(start, start.with_finished(messages))
@@ -1600,7 +1608,6 @@ private pure func last_flight(
         + message(FINISHED, finished(start.keys.client, transcript + certificate).to_bytes())
     )
 
-    change = plain_records(CHANGE_CIPHER_SPEC, CHANGE)
     data = data_keys(start.keys, transcript)
 
     _ ?= check(agreed[0].client == data.client, "the client seals with its own keys for data")
@@ -1614,13 +1621,15 @@ private pure func last_flight(
 
 private pure func answers() -> Result[Void, String]:
     start ?= started()
-    _ ?= last_flight(start, honest_messages(), EMPTY)
+    change = plain_records(CHANGE_CIPHER_SPEC, CHANGE)
+    _ ?= last_flight(start, honest_messages(), EMPTY, change)
 
     -- Asked for a certificate, the client says that it has none.
     last_flight(
         start,
         honest_messages().inserted(1, honest_request()),
-        message(CERTIFICATE, from_list([0, 0, 0, 0]))
+        message(CERTIFICATE, from_list([0, 0, 0, 0])),
+        change
     )
 
 
@@ -2255,6 +2264,10 @@ private pure func p256_retries() -> Result[Void, String]:
         "a handshake after a retry for P-256: ${handshakes.join(", ")}"
     )
 
+    -- The change of cipher went before the second hello, so none goes before the Finished.
+    _ ?= last_flight(plain, honest_messages(), EMPTY, EMPTY)
+    _ ?= last_flight(on_chacha, honest_messages(), EMPTY, EMPTY)
+
     all_right(
         plain.greeted
             .wrong_endings([
@@ -2367,7 +2380,7 @@ private pure func aes_keys(secret: Bytes32) -> Direction:
 private pure func aes_session() -> Result[Void, String]:
     start ?= started()
     aes ?= start.picking_aes()
-    _ ?= last_flight(aes, honest_messages(), EMPTY)
+    _ ?= last_flight(aes, honest_messages(), EMPTY, plain_records(CHANGE_CIPHER_SPEC, CHANGE))
     agreed ?= aes.agreed_session(honest_messages())
     server = data_keys(aes.keys, transcript_to(aes, aes.with_finished(honest_messages()))).server
     _ ?= check(server == aes_keys(server.secret), "the keys for data are AES-128-GCM's")
