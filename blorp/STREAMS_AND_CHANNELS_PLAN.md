@@ -1,0 +1,1869 @@
+# Streams and channels: concurrency landing 6
+
+**Status: approved, 2026-12-22,** against main at `bd057ef06`. This is the
+design note for landing 6 of [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md)
+("the plan"), as [`FIBERS_PLAN.md`](FIBERS_PLAN.md) was for landing 5. It
+replaces the plan's Go-style channels with two blocks that share one pair of
+ends:
+- **a `stream` block,** which cannot deadlock;
+- **a `channel` block,** which wires its lines freely and gives a deadlock
+  back as a value.
+
+Keith decided its two questions: B1 and E1 ("B1, E1, land it"). It opens
+with a spike that measures what deadlock detection costs, and splits the
+landing into sub-landings 6a to 6j.
+The evidence is in the main checkout's ignored `build/concurrency/landing6/`:
+- `plan-evidence/` holds the streams spike;
+- `syntax-review/` holds the review of this surface: parser, ergonomics and
+  soundness, with their model checks;
+- `note-review/` holds this note's review, with a model of the runtime's
+  actions on a knot.
+
+**How landing 6 got here.** Keith, 2026-12-18: "Before we get into channels,
+I want to talk about whether they are truly needed, and how safe they can be.
+Currently our concurrency and parallel abilities are safe. I want to lean
+into 'fearless concurrency'." Then: "Write streams up". A streams-only draft
+followed and was not landed. On 2026-12-22 he weighed both: "It seems like
+channels may be worth the chance of deadlocks.... But having a stream
+capability could be a nice safe subset."
+
+**One form per job.** Sending the surface to review, Keith said: "I want to
+make clear that I want our solution to be clear and concise; I don't want a
+bunch of variations on the same thing.." The review converged on one surface,
+and "What review cut" lists what it removed.
+
+**Tests.** Approving this rewrite, Keith said: "Please pay attention to
+designing tests for these. We'll need tests that nest all the concurrency
+forms we have; and we'll need to test a wide range of program types; as well
+as ensuring that our deadlocks are properly reported. Reminder that we we
+don't want to create a ton of new e2e programs; we can create several which
+test a number of different things -- mostly we want to avoid lots of extra
+compilation." "Tests" answers this.
+
+**Typed headers.** Reading the draft, Keith said: "Just noting that
+"Sender" is pretty vague. It would be nice to have the type on the channel
+for readability. I think that could simplify inferrence as well." He chose
+the header `paths: Channel[Path](0)` and the end types `ChannelSender[t]` and
+`ChannelReceiver[t]`. A channel's type is written once, in its header, and
+nothing about it is inferred.
+
+**The buffered round trip's gap** is accepted (Keith, 2026-12-18: "Accept the
+gap"). Spike K measured a buffered round trip at 8.9 to 10.4× its C baseline.
+Channel state lives in runtime C ("The C runtime"), so no Blorp transition is
+on a send's path.
+
+## The case
+
+### What each block keeps
+
+| Property | Today, after landing 8 | `stream` block | `channel` block |
+| --- | --- | --- | --- |
+| No data races | value semantics | value semantics; elements are `Sendable` | the same |
+| No orphaned tasks | every block joins its tasks | the same | the same |
+| No deadlocks | by construction; 5k's console stall aside | by construction ("Why a stream block cannot deadlock") | found exactly at run time; the block gives `Err(Deadlock)`, naming the stuck tasks |
+| Assignment copies | always | always: an end is lent, never stored, returned or sent | the same |
+| Cleanup | automatic | a channel ends when its writer line finishes; nothing closes | the same |
+| Wiring | none | each line reads only channels written above it | free: feedback, request and reply, rings |
+
+### Three Go failures, and what each block does with them
+
+| Failure | `stream` block | `channel` block |
+| --- | --- | --- |
+| a forgotten close: the reader waits forever | cannot be written: there is no `close`, and a channel ends when its writer line finishes | the same |
+| a reader that stops early: the writer parks forever on a full buffer | the writer line is cancelled at its next wait | the writer's sends give `False` |
+| a cycle: two tasks each wait to send to the other | refused at compile time (rule S1) | allowed; if it knots, the block gives `Err(Deadlock)` |
+
+### What waits on landing 6
+
+1. **Event loops** (`TUI_PLAN.md`, TU-F; `LIBRARY_DOMAINS_PLAN.md`, LD4):
+   worked example 3.
+2. **Streaming with backpressure, and worker pools:** examples 1 and 2.
+3. **Work queues that feed themselves, and request and reply:** example 4.
+4. **State shared across `serve`'s handlers** (`NETWORKING_PLAN.md`, "No state
+   across requests"): not covered ("Not in landing 6").
+
+## The surface
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender
+    files/read: read_text
+    list: repeat
+    path: Path
+
+
+func offer_all(files: List[Path], paths: ChannelSender[Path]) -> Void:
+    for file in files:
+        if paths.send(file).not():
+            break                                  -- every reader has finished
+    void
+
+
+func count_lines(paths: ChannelReceiver[Path], counts: ChannelSender[Int]) -> Void:
+    for file in paths:                             -- ends once offer_all's line has finished
+        count = match file.read_text():
+            Ok(text): text.lines().length()
+            Err(_): 0
+        if counts.send(count).not():
+            break
+    void
+
+
+func count_all(workers: Int, paths: ChannelReceiver[Path], counts: ChannelSender[Int]) -> Void:
+    repeat(0, workers).concurrently(workers).each(func(_: Int) -> Void: count_lines(paths, counts))
+
+
+func sum_all(counts: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    for count in counts:
+        total = total + count
+    total
+
+
+func total_lines(files: List[Path], workers: Int) -> Int:
+    stream paths: Channel[Path](0), counts: Channel[Int](16):
+        offer_all(files, paths.sender)
+        count_all(workers, paths, counts.sender)   -- its workers share counts.sender
+        total = sum_all(counts)
+    total
+```
+
+### The ends
+
+| Form | Value | Behaviour |
+| --- | --- | --- |
+| `out.send(value)` | `Bool` | waits while the buffer is full; `True` once the value is buffered or handed to a reader; `False` once every reader line has finished, the channel has ended, or this task is cancelled |
+| `values.receive()` | `Option[t]` | waits while the buffer is empty; `None` once the channel has ended and its buffer is drained, or this task is cancelled |
+| `for item in values:` | a loop | receives until `None` |
+| a `first:` branch that is one `send` or `receive`, alone or as a variant's only payload | a commit | commits only if it wins: a losing receive takes nothing, and a losing send delivers nothing |
+
+### A block
+
+- **The header declares the channels,** each `name: Channel[t](capacity)`:
+  its name, the type of value it carries and how many values it holds.
+  `Channel[t]` names a channel only here; functions take its ends. A
+  capacity is an `Int` evaluated in the scope around the block before any
+  line starts. `0` hands each value straight to a reader, and a negative
+  capacity is `0`.
+- **In the block, `name` is the channel's `ChannelReceiver`,** and
+  `name.sender` is its `ChannelSender`. `.sender` resolves only on a channel
+  name of the block that declares it, never on a parameter or another
+  `ChannelReceiver`.
+- **Every line is a task,** as in `concurrent:`. The one line that mentions
+  `name.sender` is the channel's **writer line**. A line that mentions `name`
+  is one of its **reader lines**.
+- **A channel ends when its writer line finishes,** with every task that line
+  started. No end outlives its block.
+- **The ends are lent,** as a resource is. A line passes them to the calls
+  it makes, and a closure that captures one is scoped, so it may go to a
+  library function's `scoped` callback, as `fold_lines`' is. Unlike a
+  resource, an end may also be captured by the tasks a line starts, including
+  `concurrently`'s callbacks. An end is never stored, returned or sent.
+- **A task reaches at most one sender,** counting the senders its callbacks
+  capture. To send two kinds of value, send one channel of a union.
+- **A module that writes a block imports `Channel` from `channel`,** as one
+  that writes `first:` imports `First` from `first`.
+
+### The `stream` block: a statement that cannot deadlock
+
+- **A line reads only channels written above it.** So the wiring runs one
+  way, top to bottom, and no two lines wait on each other.
+- **When every reader line of a channel has finished,** its writer line is
+  cancelled. Every wait a cancel ends, a sleep, a send, a receive or a
+  cancellable read, ends at once; a regular-file read runs to its end, as
+  the README's cancellation table says.
+- **A writer line binds nothing,** since a cancel would lose the value. A
+  writer that can fail sends its failure as an element, as in
+  `ChannelSender[Result[String, ReadError]]`.
+- **The other lines' bindings join the scope after the block,** as a
+  `concurrent:` block's do.
+
+### The `channel` block: an expression that reports a deadlock
+
+```blorp
+func crawl(start: Url, workers: Int) -> Result[List[Page], Deadlock]:
+    channel work: Channel[Url](16), found: Channel[Found](16):
+        repeat(0, workers).concurrently(workers).each(func(_: Int) -> Void: fetch_all(work, found.sender))
+        dispatch(start, found, work.sender)        -- dedupes links and gives the pages
+```
+
+- **Any line may read any channel of the block,** its own included.
+- **When every reader line of a channel has finished,** its sends give
+  `False`. Nothing is cancelled.
+- **Its value is given once every line has finished:** `Ok` of the last
+  line's value, or `Err(deadlock)` if the runtime found a deadlock in the
+  block. No line's binding leaves the block.
+- **When stuck tasks that only each other could wake all wait to receive,
+  the work is done.** No value can arrive, so the channels they wait on end,
+  their receives give `None`, and the lines carry on. This is how the crawl
+  stops: no counter, no close.
+- **When such a group has a task waiting to send, it is a deadlock.** The
+  runtime cancels the innermost channel block that encloses every channel
+  the group waits on, and that block gives `Err(deadlock)`. A `Deadlock` is
+  `Stringable`, and its text names each stuck wait:
+
+```text
+deadlock in the channel block at ring.brp:14:5
+  ring.brp:6:12 in relay: a task waits to send on left, which is full
+  ring.brp:6:12 in relay: a task waits to send on right, which is full
+```
+
+### Polling
+
+A loop that must not wait races a receive against a zero deadline:
+
+```blorp
+next = first:
+    timeout(milliseconds(0))
+    snapshots.receive()          -- Finished(Some(s)); Finished(None) once ended; Timeout if nothing is ready
+```
+
+A `first:` tries its commits before it arms its deadline, so a ready value
+always beats a zero deadline, on any number of carriers. A deadline needs
+`Clock`, as every `first:` deadline does.
+
+### What a user can rely on
+
+The README's "Streams and channels" section states these.
+- **Order:** one sender's values arrive in the order sent. Several senders'
+  values interleave, so a pool's results come in completion order.
+- **`True` means accepted, not read.** Values buffered when every reader has
+  finished, or at a cancel, are dropped.
+- **Readers compete:** each value goes to one reader. There is no broadcast.
+- **An ended channel's `receive` gives `None` at once,** so it wins every
+  `first:` it is in. A loop over several sources merges them into one channel
+  of a union (worked example 3).
+- **A stage takes its input's `ChannelReceiver` and its output's
+  `ChannelSender`,** and the block wires the stages.
+- **A pure loop between two sends is not interrupted.** A cancelled writer
+  stops at its next send or wait, since Blorp's cancel is cooperative and has
+  no `return`.
+
+## The rules
+
+Each rule lives in the type model or the check IR, in the phase named. Its
+messages extend today's wording where a rule extends one. Every message is
+tested with its help and span ("Tests").
+
+### For both blocks
+
+**R1. Elements are `Sendable`.** An element type holds no function, at any
+depth. Ends and resources are lent, and a lent type cannot be a type
+argument, so `Sendable` rules out only callables, and with them the
+permissions a callable carries across tasks outside the permission analysis.
+Check derives it from a type's fields, as automatic equality is derived.
+
+| Program | Message / help |
+| --- | --- |
+| `func relay(values: ChannelReceiver[t], out: ChannelSender[t]) -> Void`, `t` unbounded | `ChannelReceiver[t] requires t: Sendable` / `add Sendable to t's bounds, importing it: channel: Sendable` |
+| `jobs: Channel[Job](4)` in a header, where `Job` holds `run: () -> Int` | `Job is not Sendable: Job.run is a function` / `a Sendable type holds no function; send the data the function needs, and call it where the value is received` |
+| `implements Sendable for Job:` | `Sendable is derived from a type's fields, so it cannot be implemented` / `remove this implementation; a type is Sendable when it holds no function` |
+
+**R2. Ends are lent.** A `ChannelSender` or `ChannelReceiver` is lent as a
+declared resource is, through the same classification (`LentType`, "Check"),
+so it gets the resource rules and their wording:
+- it may be a whole parameter or argument of an impure function or callable;
+- it is never a result, a field or other aggregate part, a `var`, a
+  constant or a type argument;
+- a closure that captures one is scoped, so it may be passed to a `scoped`
+  parameter, as example 2's callbacks are, and never to an unscoped one.
+
+Unlike a resource, an end may be captured by a `concurrent:` task, a
+`first:` branch and a `concurrently` callback, since each joins before the
+call that lent the end returns.
+
+| Program | Message / help |
+| --- | --- |
+| `func keep(out: ChannelSender[String]) -> ChannelSender[String]: out` | `the channel end ChannelSender[String] cannot be returned` / `send on it inside the call, and pass it to the functions that send` |
+| `record Holder { out: ChannelSender[String] }`, a `var`, a constant | `the channel end ChannelSender[String] cannot be stored` / `pass the sender to the functions that send on it` |
+| `ChannelReceiver[ChannelSender[Int]]`, `List[ChannelReceiver[Int]]` | `the channel end ChannelSender[Int] cannot be a type argument` / `pass the end itself to the function that uses it` |
+| `pure func fill(out: ChannelSender[Int]) -> Void` | `pure functions cannot take the channel end ChannelSender[Int]` / `remove pure from the function: sending is impure` |
+| `simulate(0, func() -> Void: fill(out))`; a `serve` handler that captures an end | `this body captures out, a sender, but simulate may keep the body past this call or run it on another fiber` / `send before or after the call, and pass the body plain values` (today's kept-capture message, with a new captured kind) |
+
+**R3. One writer line per channel.** Every `name.sender` sits in one line.
+
+| Program | Message / help |
+| --- | --- |
+| `paths.sender` in two lines | `paths.sender is used by two lines of this block` / `a channel has one writer line: send from one line, and start the tasks that share the sender from that line` |
+| no line uses `lines.sender` | `lines has no writer: no line of this block uses lines.sender` / `pass lines.sender to the line that sends, or remove lines` |
+| no line reads `lines` | `lines is never read: no line of this block reads it` / `read lines in a line of the block, or remove it` |
+| `offer_all(files, paths)`, the receiver where a sender is wanted | today's mismatch, `expected ChannelSender[Path], found ChannelReceiver[Path]` / `paths is the reading end; the writing end is paths.sender` |
+| `lines.close()` | today's unknown function / `a channel ends when its writer line finishes, so nothing closes it` |
+
+**R4. One sender per task.** A task reaches at most one sender of the channels
+declared outside it, counting the senders its callbacks and nested tasks
+capture. A line may share its sender with the tasks it starts, and a block
+nested in a line counts only the outer senders it uses, so a chain of nested
+blocks, each writing its own channel, is allowed. This is what keeps a stream
+block free of the artificial deadlock of bounded Kahn networks ("A task that
+writes two channels").
+
+| Program | Message / help |
+| --- | --- |
+| `merge(left, right, counts.sender, errors.sender)` in one line | `this task can reach two senders, counts.sender and errors.sender` / `a task sends on one channel; send one channel of a union, as ChannelSender[Event]` |
+
+**R5. `.sender` names a channel of its own block.**
+
+| Program | Message / help |
+| --- | --- |
+| `func feed(paths: ChannelReceiver[Path]) -> Void: offer_all(files, paths.sender)` | `.sender names the writing end of a block's channel, and paths is a parameter` / `pass the ChannelSender itself: the block's writer line passes paths.sender` |
+
+**R6. The header declares each channel's type and capacity,** as
+`name: Channel[t](capacity)`. The capacity is evaluated before the block
+starts any line, in the scope around the block, so it cannot read a channel.
+Every use of a channel is checked against its declared type, so a wrong use
+gets today's mismatch message at that use. `Channel` is resolved as any type
+is, so a module that writes a block imports it.
+
+| Program | Message / help |
+| --- | --- |
+| `stream lines(64):` | `a channel in a stream block's header names the type it carries` (or `a channel block's`) / `write lines: Channel[String](64)` (the parser) |
+| `stream lines: Channel[String]:` | `a channel in a stream block's header needs a capacity` (or `a channel block's`) / `give one, as lines: Channel[String](64), or (0) for each send to wait for a receive` (the parser) |
+| a header in a module that does not import `Channel` | 6b's `unknown type Channel` / `Channel is in the standard library; import it: channel: Channel` |
+| `count_all(workers, paths, lines.sender)` where `lines: Channel[String]` and a `ChannelSender[Int]` is wanted | today's mismatch, `expected ChannelSender[Int], found ChannelSender[String]` |
+| `stream sized: Channel[Int](lines.receive().get_or(8)), lines: Channel[Int](4):` | `lines is a channel of this block, and a capacity is evaluated before the block starts` / `use a value bound before the block as the capacity` |
+
+**R7. `Channel[t]` names a channel only in a header.** A channel stays in its
+block, so nothing else may have its type.
+
+| Program | Message / help |
+| --- | --- |
+| `func drain(lines: Channel[String]) -> Void` | `Channel[String] declares a channel in a block's header, so it cannot be a parameter's type` / `take ChannelReceiver[String] to read from it, or ChannelSender[String] to send on it` |
+
+**R8. A block's names end with it.** A channel's name is visible only in its
+block's lines, and does not join the scope after the block.
+
+| Program | Message / help |
+| --- | --- |
+| `total = sum_all(counts)` after the block that declares `counts` | `counts is a channel of the stream block above, so it ends with the block` / `read it in a line of the block` |
+
+**R9. Neither block may stand in a pure function,** since its lines send.
+
+| Program | Message / help |
+| --- | --- |
+| a `stream` block in a `pure func` | `a stream block's lines send, so a pure function cannot hold one` / `remove pure from the function` |
+
+
+### For the `stream` block
+
+**S1. A line reads only channels written above it.** A channel's reader
+lines come after its writer line, and the writer line cannot read it.
+
+| Program | Message / help |
+| --- | --- |
+| `total = sum_all(counts)` above `count_all(workers, paths, counts.sender)`: out of order, no cycle | `this line reads counts, whose writer line is below it` / `in a stream block a line reads only channels written above it; move this line below counts's writer` |
+| `relay(right, left.sender)` above `relay(left, right.sender)`: a cycle | `this line reads right, whose writer line is below it` / `these lines read each other's channels, so they can wait on each other; a channel block allows that, and gives Err(Deadlock) if they do` |
+| `echo(lines, lines.sender)` | `this line writes lines, so it cannot read it` / `read lines in a line below this one` |
+
+A stream line, like a `concurrent:` task, has no value, so a last line that
+is an expression must be `Void`: `this stream block's line gives a value that
+is unused` / `bind it, as total = sum_all(counts)`. A user used to the channel
+block's last line meets this first.
+
+**S2. The last reader cancels the writer.** When every reader line of a
+channel has finished, its writer line is cancelled, with every task under
+it. A reader line finishes when it returns, not when it leaves a loop, so a
+line that stops reading and then works for a long time keeps its writer
+parked until it returns. The README shows the restructure: read in a
+function that returns what the work needs, and do the work in a later line
+or after the block.
+
+**S3. A writer line binds nothing.**
+
+| Program | Message / help |
+| --- | --- |
+| `sent = offer_all(files, paths.sender)` | `this line writes paths, so it binds no value: a cancel would lose it` / `send what it computes, or bind it in a line that writes nothing` |
+
+**S4. A stream block is a statement.**
+
+| Program | Message / help |
+| --- | --- |
+| `total = stream counts: Channel[Int](4): ...` | `a stream block has no value` / `bind values in its lines: a line that writes nothing may bind, and the binding joins the scope after the block` |
+
+### For the `channel` block
+
+**C1. A channel block is an expression,** standing where `first:` may: as a
+binding's whole value or a body's last expression. Its type is
+`Result[t, Deadlock]`, with `t` the last line's type, or `Void` when the last
+line is not an expression. Its value is given once every line has finished.
+
+| Program | Message / help |
+| --- | --- |
+| `pages` read after the block, bound by a line that is not the last | `pages is bound by a line of this channel block, which gives only its last line's value` / `make that value the block's last line` |
+| a channel block as a statement, an argument or a `Void` function's tail | `first:`'s messages for the same places, worded for the channel block (`render.brp`'s race-position messages) |
+
+**C2. Abandonment refuses sends.** When every reader line of a channel has
+finished, its sends give `False`. The writer is not cancelled, since in a
+channel block it may still be reading for another line.
+
+**C3. The natural end.** A **knot** is a group of parked tasks whose waits
+only the group's own members could end, and which holds no smaller such group
+("The deadlock detector": a bottom component of the stuck set). When a knot
+only waits to receive or to join, no value can arrive on the channels it
+waits on. Those channels end: their receives give `None`, and a later send on
+one gives `False`.
+
+**C4. A deadlock is found exactly.** A knot with a task that waits to send is
+a deadlock. The runtime evaluates whenever a task of the block parks or
+finishes, so it reports every deadlock, and nothing that is not one. A task
+that waits on a knot without being in it is neither: it moves, or is
+evaluated again, once the knot is resolved.
+
+**C5. The innermost block is cancelled.** On a deadlock, the runtime cancels
+the innermost channel block enclosing every channel the knot waits on.
+Its cancelled waits return at once, its lines finish, and it gives
+`Err(deadlock)`. An enclosing block carries on and sees that value.
+
+**C6. A channel block that cannot deadlock is a stream block.** Its wiring is
+a graph from each channel's writer line to its reader lines. When that graph
+has no cycle, a line reading its own channel counting as one, and its last
+line writes no channel, the block is refused, whatever order its lines are
+in, so each job has one form and no caller handles an `Err` that cannot
+happen. A block whose last line writes is accepted: its value is a writer's,
+which a stream block cannot give (S3), since only a channel block never
+cancels its writers. Such a block cannot deadlock:
+"Why a stream block cannot deadlock" holds over the graph's order, and with
+C2 in place of S2 a send to finished readers returns `False`.
+
+| Program | Message / help |
+| --- | --- |
+| a `channel` block whose wiring has no cycle, and whose last line writes no channel | `this channel block cannot deadlock: no line waits, through its channels, on itself` / `write stream in place of channel, with each line below the writers of the channels it reads, and bind the last line's value, as total = sum_all(counts); a writer line then binds nothing, and is cancelled once its readers finish` |
+
+## Why a stream block cannot deadlock
+
+### Setting
+
+Every task is a line of a block: a `stream`, `channel`, `concurrent:` or
+`first:` block, or the program's root. A line is a task with everything it
+starts, including `concurrently`'s callbacks and `serve`'s handlers. A line
+can wait:
+- to receive from a channel of an enclosing block, written above it (S1);
+- to send on a sender lent to it: its own block's, or an enclosing block's
+  that its line holds (R2, R4);
+- for a block or `first:` it started, or for `concurrently`'s workers (a
+  join): `concurrently` runs at most its limit of workers, each claiming the
+  next item, so no task waits for a place;
+- for a timer, I/O or the console, which only add progress.
+
+A cancelled task's waits return at once, so cancellation only adds progress.
+
+**Exclusive queues.** A channel never has a parked sender and a parked
+receiver at once: a send hands its value to a parked receiver, a receive
+takes from the buffer or a parked sender, and a race tries every commit
+before it registers any. So a parked receiver means the channel is empty, and
+a parked sender means it is full.
+
+**A block's interface.** For a block B, its inputs are the channels B's lines
+may read that B does not declare, and its outputs are the senders lent into
+B.
+
+### The claim, and its proof
+
+**Claim.** If every unfinished task under a stream block B waits on a
+channel, a join or a race without a deadline, then some task under B waits on
+B's interface.
+
+**Proof, by induction on nesting.** Assume the claim for the blocks inside
+B's lines, and suppose no task under B waits on B's interface.
+1. Every unfinished line of B has a task waiting on a channel B declares.
+   Joins point at unfinished tasks under the same line, and a line's own
+   stream blocks wait, by the hypothesis, on their interface, which is made
+   of B's interface and B's channels. A line's own channel block either
+   waits on its interface in the same way or is resolved by C3 to C5: its
+   natural end or its cancel lets it finish.
+2. Let Lk be the last unfinished line. It does not wait to send on a channel
+   it writes: that channel's readers are later lines (S1), all finished, so
+   Lk's line has been cancelled (S2) and its sends return. So Lk waits to
+   receive on a channel written by an earlier line Lj.
+3. That channel is empty and has not ended, so Lj is unfinished, and it has a
+   task waiting on a channel of B. That task is not sending on the channel
+   Lk waits on, which has a parked receiver, so is empty (exclusive queues),
+   nor on another channel, since its tasks reach one sender (R4). So it
+   receives on a channel written by a line before Lj.
+4. Step 3 repeats along ever earlier lines of B, which is impossible.
+
+**Conclusion.** A program whose channel waits are all in stream blocks never
+sticks on them. A `first:` block declares no channel, so it is stuck only
+when a branch waits on its interface. A deadline always fires.
+
+The proof needs each rule: R2 and R4 for the interface, R8 so every reader
+is a line of its block, S1 for the descending chain, S2 so the last line
+never waits on its own readers, and the end on the writer line's finish in
+step 3.
+
+### A task that writes two channels
+
+Bounded Kahn process networks deadlock artificially when one process writes
+two channels whose paths meet at a reader that reads them in an order the
+writer does not keep (T. M. Parks, *Bounded Scheduling of Process Networks*,
+1995). R4 rules it out: no task reaches two senders. The review's extended
+spike shows the rule is needed: with one line owning two senders, 27
+programs of two tasks and two channels give 3 deadlocks ("Evidence").
+
+## The deadlock detector
+
+### What it decides
+
+A channel block's tasks are its lines and every task under them: nested
+blocks' tasks, `first:` branches and `concurrently`'s workers. Nested
+channel blocks, and every block inside them, share their outermost channel
+block's **region**: one lock and one set of records.
+
+A task of a region is **parked** while it waits on:
+- a channel of the region, to send or receive;
+- a race with no deadline: its commits, and a join on its work branches;
+- a join on a block it started, or on `concurrently`'s workers.
+
+Every other wait, a timer, I/O, the console, a blocking job, a race with a
+deadline or a channel outside the region, counts as moving: it ends without
+the region's help, or by the stream argument above.
+
+**Who can end a wait:**
+- a receive on channel c: any unfinished task under c's writer line, which
+  may send or finish and so end c;
+- a send on c: any unfinished task under c's reader lines, which may receive
+  or finish and so abandon c;
+- a join: the block's unfinished tasks;
+- a race: whoever can end any of its waits.
+
+**The stuck set** K is the largest set of parked tasks such that everyone who
+could end a member's wait is in K. The runtime finds it as the complement of
+a least fixed point: start from the unfinished tasks that are not parked,
+and add each parked task some member of the growing set could wake.
+
+**The runtime acts on K's bottom components,** not on K whole. K holds the
+knots and also tasks that only wait on a knot; acting on K whole would make
+the outcome depend on which of them parked first. In K's graph of "could be
+woken by", a bottom strongly connected component is a group whose members
+only its own members could wake:
+- **a bottom component of receives and joins** is the natural end (C3): the
+  channels its receives wait on end;
+- **a bottom component with a waiting send** is a deadlock (C4): the
+  innermost channel block enclosing its channels is cancelled (C5), and the
+  report names that component's waits;
+- **every other member of K** waits on a bottom component, and is evaluated
+  again once that component has moved.
+
+Both steps are linear in the region's tasks and their waits: the fixed point,
+then Tarjan's algorithm over K, with intrusive fields of the records as their
+stacks, so an evaluation allocates nothing. After a park it usually ends at
+once, since the parked task's first counterpart is moving.
+
+### When it runs, and why every record is under one lock
+
+The model checks found each condition necessary:
+- **Parks and finishes.** Evaluating only when a task parks misses knots that
+  a finish completes: a task waiting on a channel whose last other writer
+  just returned. Every finish in a region counts, a worker's or a nested
+  task's as much as a line's.
+- **One consistent view.** Under M:N, a detector that reads one task's record
+  a moment before the rest reports knots that do not exist. Every record is
+  therefore written under the region's lock, in the same critical section
+  that changes it, and the detector reads only those records.
+- **Bottom components.** Acting on K whole gives two outcomes for one
+  program: 443 of 5,000 random programs that obey R3, R4 and C6 changed
+  outcome with the schedule, and none did under bottom components
+  (`note-review/soundness/random-2.log`).
+
+**The invariant:** a record says parked only while its wait's end condition
+is unmet. Every party that starts, ends or joins a task in a region updates
+the records in the critical section that does it: a task started, a
+hand-over, an end, an abandonment, a task finished, a join's last task
+finishing and a cancel.
+
+**What it costs** is measured before anything else lands: 6a, "The spike".
+Only tasks in a region pay. A program with no channel block emits none of
+it.
+
+### Evidence
+
+All runs exhaustive over their tier unless random; each mode with a negative
+control that must fail.
+
+| Model | Programs | Result | Negative control |
+| --- | ---: | --- | --- |
+| stream rules, one writer per task (`plan-evidence/streams-spike`, mode 2) | 1,486,926 | 0 deadlocks | each relaxed rule deadlocks at 2 or 3 tasks |
+| one line owning two senders (`syntax-review/soundness/streams-spike-extended`, mode 7) | 27 | 3 deadlocks | is the control: R4 is needed |
+| a reader minting its input's sender (mode 8) | 45 | 1 deadlock | is the control: R5 is needed |
+| stream workers in `concurrently` callbacks (`followup/pool-spike`, mode 2) | 2,811,132 | 0 deadlocks | workers that also write their input: 9 of 45 deadlock |
+| channel detector, flat blocks of 2 and 3 (`channel-detector`, `flat2`, `flat3`) | 3,361,390 | exact detector: 0 false positives, 0 missed | a broken detector: 116,292 false positives caught |
+| channel detector, nested blocks (`nested`) | 43,492 | 0 false positives, 0 missed | park-only evaluation misses 3,284; torn reads report 3,924 false knots |
+| channel detector, random (`random`) | 12,000,000 | 0 false positives, 0 missed | — |
+| the runtime's actions: natural end and cancel (`note-review/soundness/runtime_model.py`, P1 to P5) | 5 shapes, every schedule | one outcome each under bottom components, the self-cancel and every finish evaluated | acting on K whole: 2 to 8 outcomes; skipping the parker's own cancel, or evaluating line finishes only: hangs |
+| the same actions, random (`random_search.py`, seed 2) | 5,000 | 0 programs whose outcome depends on the schedule | acting on K whole: 443 |
+| acyclic channel blocks in any line order, C6's claim (`note-review/soundness/round2/dag_search.py`) | 3,000, 1,512 with an inner block | 0 stuck sets, `Err`s or hangs on any schedule | an outer cycle allowed: 995 of 1,000 stick |
+
+The flat and nested tiers also classify every stuck end: some all-receive
+(the natural end), some with a waiting send (a deadlock). In race-free
+programs with room in every buffer, every all-receive end survives and every
+waiting-send end vanishes, which is why only a waiting send is a deadlock.
+`channel_detector.c`'s header states the model, the detectors and the six
+checks; each directory's `run.sh` reruns it.
+
+## Worked examples
+
+Each is complete and uses the surface as proposed, and every library call
+but example 4's `web` module exists on main.
+
+### 1. A worker pool
+
+"The surface" is one: `offer_all` feeds the `paths` channel, `count_all`
+runs a run-time number of workers that share `counts.sender`, and `sum_all`
+reads the counts. When `offer_all` returns, `paths` ends, each worker's loop
+ends, and `counts` ends with the last of them, so `sum_all` returns. Had
+`sum_all` stopped early, `count_all`'s line and its workers would have been
+cancelled (S2).
+
+### 2. A pipeline that stops early
+
+Read, clean and write a file too large for a `List`. A read error travels
+down the channel as its last element, so the writer fails and
+`with_atomic_writer` discards what it wrote. The writer stops on purpose
+after `limit` lines. Its line returns, so the cleaner is cancelled (S2); the
+cleaner's line returns, so the reader is cancelled; `fold_lines` stops at
+the next `send` and closes the file, and the rest is never read.
+
+```blorp
+import:
+    bytes: to_bytes
+    channel: Channel, ChannelReceiver, ChannelSender
+    files/read: ReadError, fold_lines
+    files/write: WriteError, Writer, with_atomic_writer, write_all
+    path: Path
+
+
+-- Why a copy failed.
+union CopyError:
+    Unreadable(ReadError)
+    Unwritable(WriteError)
+
+
+-- Why reading stopped before the end of the file.
+union ReadStop:
+    ReadFailed(ReadError)
+    NobodyReads
+
+
+-- Sends each line of source, then the read error if there is one.
+func read_lines(source: Path, out: ChannelSender[Result[String, ReadError]]) -> Void:
+    outcome = source.fold_lines(
+        0,
+        func(count: Int, line: String) -> Result[Int, ReadStop]: send_line(out, count, line),
+        pure func(error: ReadError) -> ReadStop: ReadFailed(error)
+    )
+    match outcome:
+        Err(ReadFailed(error)):
+            told = out.send(Err(error))
+            void
+        Ok(_) | Err(NobodyReads): void
+
+
+func send_line(out: ChannelSender[Result[String, ReadError]], count: Int, line: String) -> Result[Int, ReadStop]:
+    match out.send(Ok(line)):
+        True: Ok(count + 1)
+        False: Err(NobodyReads)
+
+
+-- Sends each line that is not a comment, trimmed, and passes an error on.
+func clean_lines(lines: ChannelReceiver[Result[String, ReadError]], out: ChannelSender[Result[String, ReadError]]) -> Void:
+    for item in lines:
+        listening = match item:
+            Ok(line):
+                cleaned = line.trim()
+                match cleaned.starts_with("#"):
+                    True: True
+                    False: out.send(Ok(cleaned))
+            Err(error): out.send(Err(error))
+        if listening.not():
+            break
+    void
+
+
+-- Writes until limit lines are written. A read error fails the copy.
+func write_first(writer: Writer, lines: ChannelReceiver[Result[String, ReadError]], limit: Int) -> Result[Int, CopyError]:
+    var written = 0
+    var failed: Option[CopyError] = None
+    for item in lines:
+        match item:
+            Ok(line):
+                match writer.write_all("${line}\n".to_bytes()):
+                    Ok(_): written = written + 1
+                    Err(error): failed = Some(Unwritable(error))
+            Err(error): failed = Some(Unreadable(error))
+        if failed.is_some().or(written == limit):
+            break
+    match failed:
+        Some(error): Err(error)
+        None: Ok(written)
+
+
+func copy_clean(source: Path, target: Path, limit: Int) -> Result[Int, CopyError]:
+    stream (
+        lines: Channel[Result[String, ReadError]](64),
+        cleaned: Channel[Result[String, ReadError]](64)
+    ):
+        read_lines(source, lines.sender)
+        clean_lines(lines, cleaned.sender)
+        written = target.with_atomic_writer(
+            func(writer: Writer) -> Result[Int, CopyError]: write_first(writer, cleaned, limit),
+            pure func(error: WriteError) -> CopyError: Unwritable(error)
+        )
+    written
+```
+
+### 3. The TUI loop of TU-F
+
+Keys, a frame deadline and a background task's results in one `first:`. Keys
+and loaded steps merge into one channel of a union, so the loop races one
+receive against its frame deadline. The key reader opens the terminal inside
+its own task, since the plan's decision 6 keeps resources out of tasks
+that did not open them. When the user
+quits, `run` returns, `events` is abandoned, and its writer line is
+cancelled: the key read and the loader's sleep end at once, and
+`with_alternate_screen` restores the screen.
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender
+    first: First(Finished, Timeout)
+    keys: EMPTY_DECODER, Key(Character, Escape), TerminalEvent(Closed, KeyPressed), read_events
+    terminal: Terminal, TerminalError, with_alternate_screen
+    time: milliseconds, seconds, sleep
+
+
+-- Everything the screen reacts to, merged into one channel.
+union Event:
+    -- The alternate screen is up, so drawing may start.
+    Opened
+    Input(List[TerminalEvent])
+    Loaded(Int)
+
+
+record View {
+    shown: Bool,
+    steps: Int,
+    open: Bool
+}
+
+
+-- Background work: ten slow steps, each sent as it finishes.
+func load_steps(out: ChannelSender[Event]) -> Void:
+    var step = 1
+    while step <= 10:
+        sleep(milliseconds(300))
+        if out.send(Loaded(step)).not():
+            break
+        step = step + 1
+    void
+
+
+-- Sends Opened, then each batch of key events, until nobody reads.
+func read_keys(terminal: Terminal, out: ChannelSender[Event]) -> Result[Void, String]:
+    var decoder = EMPTY_DECODER
+    var listening = out.send(Opened)
+    while listening:
+        read = terminal.read_events(decoder, seconds(60))    -- quitting cancels this wait (S2)
+        decoder = read.decoder
+        listening = out.send(Input(read.events))
+    Ok(void)
+
+
+-- The writer line: a task per source, each sending on the one sender.
+func all_events(out: ChannelSender[Event]) -> Void:
+    concurrent:
+        screen = with_alternate_screen(
+            func(terminal: Terminal) -> Result[Void, String]: read_keys(terminal, out),
+            pure func(error: TerminalError) -> String: "cannot use the terminal"
+        )
+        load_steps(out)
+    match screen:
+        Ok(_): void
+        Err(message): print_error(message)
+
+
+pure func handled(view: View, event: Event) -> View:
+    match event:
+        Opened: { view | shown = True }
+        Loaded(step): { view | steps = step }
+        Input(events): closed(view, events)
+
+
+pure func closed(view: View, events: List[TerminalEvent]) -> View:
+    var updated = view
+    for event in events:
+        match event:
+            KeyPressed(Character("q"), _) | KeyPressed(Escape, _) | Closed: updated = { updated | open = False }
+            _: void
+    updated
+
+
+pure func drawn(view: View) -> String:
+    "\u{1b}[H\u{1b}[2J${view.steps} of 10 steps. Press q to quit."
+
+
+func run(events: ChannelReceiver[Event]) -> Void:
+    var view: View = { shown = False, steps = 0, open = True }
+    while view.open:
+        if view.shown:
+            print_inline(drawn(view))
+        next = first:
+            timeout(milliseconds(250))                       -- the frame deadline
+            events.receive()                                 -- keys and steps alike
+        view = match next:
+            Finished(Some(event)): handled(view, event)
+            Finished(None): { view | open = False }
+            Timeout: view
+    void
+
+
+func main() -> Int:
+    allow Clock, Console, Terminal:
+        stream events: Channel[Event](4):
+            all_events(events.sender)
+            run(events)
+    0
+```
+
+### 4. A crawler that feeds itself
+
+Workers fetch pages and report their links; the dispatcher dedupes them and
+hands out new work. The wiring is a cycle, `work` to the workers to `found`
+to the dispatcher, so it is a channel block. The dispatcher races handing
+out the next url against taking the next report, so it never waits only to
+send. The crawl ends when nothing is in flight: every worker waits on
+`work`, the dispatcher waits on `found`, and that all-receive set is the
+natural end (C3). Both channels end, the dispatcher's receive gives `None`,
+and its line gives the pages.
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock
+    first: First(Finished, Timeout)
+    list: repeat
+    set: Set, from_list
+    web: Page, Url, fetch, links          -- a stand-in: an HTTP client and a link parser, with a Hashable Url
+
+
+-- What a worker reports for one url.
+union Found:
+    Fetched(Page, List[Url])
+    Unreachable(Url)
+
+
+-- One dispatcher turn: the frontier's head went to a worker, or a worker reported.
+union Step:
+    -- False: no worker reads any more.
+    Handed(Bool)
+    -- None: the crawl is done.
+    Reported(Option[Found])
+
+
+-- One worker: fetches each url it is handed and reports the page and its links.
+func fetch_all(work: ChannelReceiver[Url], found: ChannelSender[Found]) -> Void:
+    for url in work:
+        report = match url.fetch():
+            Ok(page): Fetched(page, page.links())
+            Err(_): Unreachable(url)
+        if found.send(report).not():
+            break
+    void
+
+
+-- Hands out the head of the frontier, or takes the next report, whichever is ready first.
+func next_step(next: Url, work: ChannelSender[Url], found: ChannelReceiver[Found]) -> Step:
+    raced = first:
+        Handed(work.send(next))
+        Reported(found.receive())
+    match raced:
+        Finished(step): step
+        Timeout: Reported(None)        -- no deadline: only a cancel of this task gets here
+
+
+-- Keeps the frontier and the pages until the crawl is done.
+func dispatch(start: Url, found: ChannelReceiver[Found], work: ChannelSender[Url]) -> List[Page]:
+    var frontier = [start]
+    var seen: Set[Url] = from_list([start])
+    var pages: List[Page] = []
+    var crawling = True
+    while crawling:
+        step = match frontier.get(0):
+            Some(next): next_step(next, work, found)
+            None: Reported(found.receive())
+        match step:
+            Handed(True): frontier = frontier.drop(1)
+            Handed(False): crawling = False
+            Reported(Some(Fetched(page, links))):
+                pages = pages.append(page)
+                for link in links:
+                    if seen.contains(link).not():
+                        seen = seen.insert(link)
+                        frontier = frontier.append(link)
+            Reported(Some(Unreachable(_))): void
+            Reported(None): crawling = False
+    pages
+
+
+func crawl(start: Url, workers: Int) -> Result[List[Page], Deadlock]:
+    channel work: Channel[Url](16), found: Channel[Found](16):
+        repeat(0, workers).concurrently(workers).each(func(_: Int) -> Void: fetch_all(work, found.sender))
+        dispatch(start, found, work.sender)
+```
+
+## Tests
+
+### How the tests are shaped
+
+- **Few native programs, each checking many things.** Landing 6 adds three
+  e2e programs, and a PTY fixture for TU-F at 6j. Each compiles once per run
+  and executes several times. Every case in a program is a function that
+  prints one line and flushes it (`console/output`'s `flush`); `main` calls
+  them in order. On a timeout the harness prints the stdout it captured, as
+  it prints stderr today (`capture_for_timeout`), so a hang names the last
+  case that finished.
+- **Every run is cheap beside a compile,** so each program runs with
+  `BLORP_THREADS` unset, 1, 4 and 8: the concurrency suite's three counts,
+  and 8, since the region lock's races grow with carriers. Each run must
+  print the same exact stdout.
+- **Balanced allocations, exact where the schedule cannot change them.**
+  `streams.brp` and `nesting.brp` check an exact count
+  (`BalancedAllocations`). To keep it exact, every case that stops at a
+  cancel or an abandonment sends `Int`s or values built before the block, no
+  race arm allocates, and a ring is allocated whole when its block opens;
+  cases that drain fully send managed values and check each is released
+  once. `channels.brp` checks balance at any count (`BalancedAtAnyCount`),
+  since the crawler's and the retry queue's collections grow in completion
+  order, and so does `streams.brp`'s I/O run, whose readers stop early while
+  the writers read managed lines.
+- **Output never depends on scheduling.** A case prints a sum, a count, a
+  sorted list or a report whose knot every schedule reaches. Where order is
+  the point, the case runs inside `simulate` with several seeds and prints
+  the same line for each, and one seed's exact interleaving. A claim about
+  timing, such as a ready value beating a zero deadline on many carriers, is
+  the runtime probe's, with an injected interleaving.
+- **Rules are component tests, not programs.** Every refusal is checked by
+  the check suites in process, with exact message, help and span; nothing is
+  compiled to C. So the rules add no compile time to the e2e groups.
+- **The runtime is tested in C,** by one probe compiled once and run in many
+  modes, and the same probe under ThreadSanitizer, under `AGENTS.md`'s direct
+  C exception for runtime helpers.
+- **The programs grow with the sub-landings.** Each sub-landing adds its
+  cases to the same files ("The landing sequence"), so no sub-landing adds a
+  program after 6e and 6i create them. Each sub-landing lists the breaks
+  that make its cases fail; a missed cancel or a missed deadlock hangs, and
+  the harness's time limit catches it.
+
+| New program | Created by | Cases from |
+| --- | --- | --- |
+| `fixtures/channels/streams.brp` | 6e | 6e, 6f, 6g, 6h |
+| `fixtures/channels/nesting.brp` | 6e | 6e, 6g, 6h, 6i |
+| `fixtures/channels/channels.brp` | 6i | 6i: the channel-block programs, then every deadlock case and near miss |
+| the TU-F PTY fixture, in the terminal suite | 6j | 6j |
+
+Their cases are listed in `test/test_compile/channels.test.brp`, one `test`
+per program, in the platform group (`PLATFORM_SUITES`), as the concurrency
+suite is, and selectable as `TARGET_E2E_SUITES=channels`. Each program's
+compile ceiling is its measured allocations plus 15%, as the concurrency
+suite's are. `streams.brp` runs once more with an argument that selects its
+I/O cases, the file pipeline and the standard-input filter, with standard
+input a FIFO held open, as `jobs.test.brp` runs
+`simulate/nested_console_admission`.
+
+### A wide range of program types
+
+Every channel-block case names its cycle, since C6 refuses one without.
+
+| Program type | Block | Program | What the case checks |
+| --- | --- | --- | --- |
+| rendezvous hand-off | stream | `streams` | capacity 0; 1,000 managed values arrive in order and are released once |
+| bounded pipeline | stream | `streams` | three stages, capacity 4, 10,000 values in order |
+| early stop and search | stream | `streams` | a reader takes 5 `Int`s of an endless writer; a writer asleep between sends ends at once; three stages cancel upstream in turn |
+| a file pipeline | stream | `streams`, its I/O run | example 2's shape: `fold_lines` and `with_atomic_writer` callbacks that capture ends, over a file the case writes first; the reader stops early, and the writer's regular-file read finishes before the cancel ends its send |
+| a standard-input filter | stream | `streams`, its I/O run | the reader stops after 5 lines, and the cancel ends the writer's read of a FIFO no one closes |
+| errors as elements | stream | `streams` | a writer's `Err` arrives last and the reader reports it |
+| merged sources, aggregated | stream | `streams` | two sources in one writer line's `concurrent:`; one owner line totals the events per variant |
+| worker pool | stream | `streams` | 8 workers from a run-time count, in `concurrently` callbacks; the sum is exact |
+| commits | stream | `streams` | a send commit against a deadline; a receive commit wrapped in a variant, `Tick(ticks.receive())` |
+| polling and game loop | stream | `streams` | a zero-deadline poll loop collects every value in order and then `Finished(None)`, however many `Timeout`s it sees; under `simulate`, one seed's exact sequence; a paced loop sees every event in order |
+| a chain built at run time | stream | `streams` | 50 stages by recursion, each a nested block |
+| competing readers | stream | `streams` | two reader lines of one channel; every value read once |
+| an empty and a negative capacity | stream | `streams` | a writer that sends nothing; `(-1)` behaves as `(0)` |
+| feedback work queue | channel | `channels` | the crawler over a synthetic link graph, 8 workers, ends at the natural end; under `simulate`, seeds 1 to 5, the same pages |
+| request and reply | channel | `channels` | 1,000 requests answered in order; a replier that finishes without answering gives the waiting request `None` |
+| ring | channel | `channels` | a token around four relays ten times, then the natural end |
+| retry queue | channel | `channels` | failed items fed back up to three times, then the natural end |
+| abandonment without cancel | channel | `channels` | a worker whose reader finished keeps answering another line and counts its refused sends |
+| sends after the natural end | channel | `channels` | a task woken by the end gets `False` from a later send |
+| the block as a value | channel | `channels` | as a binding's value and a body's last expression; a `Void` last line |
+
+### Every concurrency form, nested both ways
+
+The forms today are impure and pure `concurrent:` blocks, `parallel`'s map
+and filter, `concurrently`'s `each` and `map`, `first:` with work branches,
+commits and deadlines, `simulate` and `serve`; landing 6 adds `stream` and
+`channel`. `nesting.brp` puts each inside and around a stream line and a
+channel line, and cancels through each.
+
+| Form | A block inside it | It inside a line | A cancel through it | A deadlock through it |
+| --- | --- | --- | --- | --- |
+| impure `concurrent:` | a stream and a channel block in a task | tasks share the line's sender and read its channels | a stopped reader cancels a writer line's nested tasks | a channel block whose line joins a nested block |
+| pure `concurrent:`, `parallel` | refused (R9), in the check suites | a reader line maps and filters each received batch | — | — |
+| `concurrently` | a block per callback | `each` and `map` callbacks capture the line's ends | a stopped reader cancels a writer's workers | a deadlock counts its 4 stuck workers |
+| `first:` | a block in a work branch | commits and work branches in one race; a race over an inner and an outer block's channels | a losing branch's block is cancelled; a deadline cancels a branch's channel block | a race of commits with no deadline is stuck |
+| `simulate` | a block in the body, under several seeds | `simulate` in a line; a body that captures an end is refused (R2) | — | a deadlock inside `simulate` gives the same report |
+| `serve` | a stream block per connection: one new case in the network suite's server fixture | — | `serve`'s shutdown cancels a handler's block | — |
+| `stream` | a stream block in a stream line; 50 deep in `streams` | the same | the inner block's writer is cancelled with the outer line | — |
+| `channel` | a channel block in a channel line, and in a stream line | a stream block in a channel line | an outer deadlock cancels the inner block | the inner knot is the inner block's `Err`; a knot across both is the outer's |
+
+### Deadlocks are reported properly
+
+`channels.brp`'s second half has a case per kind of knot and per near miss.
+Each prints the `Deadlock`'s text exactly, or `ok`. Every schedule reaches
+the same knots (C3, C4), so the text is the same at every thread count and
+seed.
+
+| Case | Expected |
+| --- | --- |
+| two lines each send twice into a capacity-1 channel the other reads | the report names both sends |
+| a line sends on a channel only it reads | the report names it, and the line, cancelled by its own park, finishes |
+| a ring of three relays with full buffers | three sends |
+| a knot through a join: a line waits for its nested block, whose tasks wait to send to a line that waits on the first | the join and the sends |
+| a knot that a `concurrently` worker's return completes, not a line's | the report, at once |
+| a race of commits with no deadline, all stuck | the race's site, "to send on work or to receive from found" |
+| four `concurrently` workers stuck sending | one site, "4 tasks" |
+| an inner channel block that knots while an outer line waits on the line holding it | the inner block's `Err`; the outer block is `Ok` |
+| a knot across an inner and an outer block | the outer block's `Err`; the inner block is cancelled |
+| a knot that forms after the last line has finished | `Err`, since the value waits for every line |
+| a deadlock inside `simulate`, seeds 1 to 5 | the same report for each |
+| a deadlock in each of three `concurrently` workers' blocks | three reports |
+| a channel block that knots in a `first:` work branch under a 10-second deadline | `Err` well before the deadline |
+| a knot of receives that a third line waits to send to | `ok`: the natural end ends the knot's channels, and the third line's value is then read |
+| every stuck task waits to receive | `ok`: the natural end |
+| a receiver waits while its writer sleeps 50 ms | `ok` |
+| a receiver waits while its writer reads a file on a blocking helper | `ok` |
+| stuck tasks beside a `first:` whose deadline then wakes the writer | `ok` |
+| 10,000 rendezvous round trips between two lines, and a 64-worker feedback pool over 100,000 items | `ok` at every thread count: no torn view reports a knot |
+
+The stuck-state backstop, for a stall outside every channel block, keeps its
+existing fixture, `simulate/nested_console_admission`, whose expected stderr
+becomes the report ("Finding a stuck state").
+
+### The component suites
+
+In process, with no C compiled:
+- **check:** `stream_blocks.test.brp` and `channel_blocks.test.brp` in
+  `test/test_common/test_analysis/test_check/`: every message of "The rules",
+  with its help and span, and what each rule accepts: a header's type
+  checked against every use, a qualified `channel.Channel`, capture by
+  `concurrently`'s callbacks, a closure that
+  captures an end passed to a `scoped` parameter, a line sharing its sender
+  with nested tasks, nesting of each block in the other, and C6 over a
+  cycle written in either order, a self-loop, an acyclic block written out
+  of order, and an acyclic block whose last line writes, which it accepts.
+- **the `Sendable` derivation:** through a private variant, a phantom
+  parameter, a recursive union, `Dict`, `Option`, tuples and `List`, and a
+  user's own `Sendable` type in a module that does not import `channel`.
+- **parse, format and the language server:** the contextual keywords
+  (`stream = 5` and `stream(5)` stay a binding and a call), the header with
+  its missing-type and missing-capacity messages, the formatter's wrapped
+  header, the keywords' tokens, and hover on a channel's name showing its
+  declared type.
+
+### The runtime probe
+
+`channel_probe.brp` and `channel_suite.test.brp` in
+`test/test_common/test_codegen/test_runtime/`, each mode a `test`, and
+`channel_tsan.test.brp`, the same probe under ThreadSanitizer at 2 to 8
+carriers:
+- **queues:** first in, first out; a rendezvous; a full buffer parks its
+  sender; the end waking receivers after the drain; abandonment waking
+  senders with `False` and dropping buffered values under the strict leak
+  check; the end and abandonment re-reading a queue's head after each wake;
+- **cancel:** a stream writer asleep, and the tasks under it; a cancelled
+  task's send and receive yield once and take nothing;
+- **races:** a losing receive takes nothing and a losing send delivers
+  nothing; with a value made ready before the race starts, by an injected
+  stall, a ready commit beats a zero deadline 10,000 times on 8 carriers; a
+  race opened in a cancelled task registers nothing; a race over two blocks
+  whose addresses map to one lock shard takes it once;
+- **the detector, against an oracle:** every region record set up to three
+  tasks and three channels, with each wait kind, compared with knots found
+  by trying every subset (the smallest nonempty sets closed under "could be
+  woken by"), and with the block each knot cancels;
+- **the detector's events:** the model check's first park-only miss, which
+  only a finish completes; a knot that a worker's finish completes; a knot
+  that a park completes, whose parker cancels itself;
+- **the report:** sites sorted by position, grouped with their task counts;
+- **under ThreadSanitizer:** a rendezvous storm, parks and finishes racing
+  in one region, races over nested blocks' channels against the cancel walk,
+  and 100,000 park and wake cycles with the detector evaluating, none of
+  which may report a knot.
+
+## Keith's decisions
+
+Keith, 2026-12-22: "B1, E1, land it". The options he did not choose stay
+below, so the reasons are kept.
+
+### B. Where `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock` and `Sendable` live
+
+The blocks are syntax, but a header names `Channel`, and a function that
+takes an end names its type.
+
+**B1. A module, `channel.brp`, imported explicitly (chosen):**
+`import: channel: Channel, ChannelReceiver, ChannelSender`.
+- **As `first:` does:** a module that writes `first:` imports `First` from
+  `first`, and one that writes a block imports `Channel` (R6).
+- **No prelude cost and no rotation,** since `src` never imports it, and no
+  name is reserved: a user module that does not import `channel` may declare
+  its own `Sendable`.
+- **Its cost:** an import per program that names an end; 6b's hint names it
+  when a program forgets it.
+
+**B2, not chosen. In `_base`, with a prelude row,** as `concurrently` is:
+no import, but every program pays the prelude's reading of the row (about
+2.5% of a small program's compile instructions, `PARALLEL_LIST_PLAN.md`), the
+new types need a seed rotation, and `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock`
+and `Sendable` become reserved; no fixture or library module declares them
+today. 6b is then not needed for these types.
+
+### E. Whether `simulate` changes
+
+`FIBERS_PLAN.md`'s decision 2, which Keith accepted on 2026-12-01, gives
+`simulate` the type `Result[t, Deadlock]` with landing 6. This design makes
+deadlocks values of the channel block that has them, so the question is
+whether `simulate` still needs one.
+
+**E1. Keep `simulate(seed, body) -> t` (chosen),** withdrawing decision 2
+(`FIBERS_PLAN.md` records it). An end cannot cross into or out of `simulate`: it is lent, so a body that
+captures one is refused (R2), and none can be returned. A stream block cannot
+deadlock, and a channel block inside the body gives its own `Err`. What is
+left is 5k's console stall, which stops the program with its report ("Finding
+a stuck state"). No caller changes, and `first.brp` never imports `channel`.
+
+**E2, not chosen. Keep decision 2:** `simulate[t: Sendable](seed, body) -> Result[t,
+Deadlock]`, for the console stall alone. About 38 call sites in 18 files
+change, and `first.brp` imports `Sendable`, so every program that writes
+`first:` runs the derivation. About 220 production and 380 test lines.
+
+## What review cut
+
+One line each, so no variant returns:
+- **a header form whose writer declares `sends T`,** with an implicit
+  `send` and an `as` binding: a second form for the same job;
+- **one keyword whose type the checker decides:** two keywords say which
+  guarantee a block gives;
+- **a `for … in stream` shorthand:** a second way to write a block;
+- **naming both ends:** `name.sender` is enough;
+- **`take_ready`:** polling is a `first:` with a zero deadline;
+- **a detector that follows chains of single waiters:** it missed knots the
+  exact detector finds;
+- **`produce`, `Stream` and `Sink`,** the streams-only draft's surface;
+- **a `report` function on `Deadlock`:** it is `Stringable`, as other
+  library errors are;
+- **a wait for a place under `concurrently`'s limit:** workers claim items,
+  so no task waits for one;
+- **a channel's type inferred from its uses,** and the names `Sender` and
+  `Receiver`: the header names the type (Keith).
+
+## The design, by phase
+
+### Syntax
+
+```ebnf
+(* `stream` and `channel` head a block only before an identifier, or before "("
+   and an identifier and ":". So `stream = 5`, `stream(5)` and `channel.sender`
+   read as before. The annotation must name Channel, which check verifies (R6). *)
+stream_block   = "stream" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
+channel_block  = "channel" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
+channel_header = channel_list | "(" spaces channel_list spaces ")" ;
+channel_list   = channel_decl { spaces "," spaces channel_decl } ;
+channel_decl   = value_name spaces ":" spaces named_type spaces "(" spaces expression spaces ")" ;
+```
+
+- **The parser** extends today's contextual heads (`block_head_word`,
+  `at_block_colon`, `contextual_block` in `parse.brp`) with one lookahead: the
+  keyword and an identifier, or the keyword, `(`, an identifier and `:`.
+  Blorp has no application by juxtaposition, so `stream paths` is never an
+  expression today. `stream_block` joins `statement`;
+  `channel_block` stands where `first_block` does.
+- **The formatter** keeps a header on one line within the width, and
+  otherwise puts each channel on its own line inside parentheses after the
+  keyword, as example 2's header is.
+- **The language server** colours both keywords, and `name.sender` as a
+  member.
+- **`grammar.ebnf` states what each block's last line means:** a task in a
+  stream block, and the value in a channel block.
+
+### Load and namespace
+
+- `LibraryContents` gains `channel_path`, and assembly `channel_home`, as
+  `first_path` and `terminal_path`.
+- `TypeHead` gains `ChannelHead`, `ChannelSenderHead` and
+  `ChannelReceiverHead`. `RuntimeOperation` gains
+  `ChannelCall(ChannelOperation, element)`, whose effect is
+  `ImpureEffect(RuntimeScheduler)`, so it needs no permission.
+- **6b's import hint.** When check finds an unknown type, the
+  compile command looks through the library's modules for one that publicly
+  declares it, parsing them on the error path only, and names the import:
+
+```text
+before: pool.brp:4:22: error: type does not accept a type argument
+        help: apply a declared generic union or record, such as Box[Int]
+after:  pool.brp:4:22: error: unknown type ChannelReceiver
+        help: ChannelReceiver is in the standard library; import it: channel: ChannelReceiver
+```
+
+  The spelling serves only a diagnostic, which `blorp/AGENTS.md` principle 4
+  allows, and the shell still does all reading (principle 5).
+
+### Check
+
+**The types.** `TypeRef` gains `ChannelSenderType(TypeRef)` and
+`ChannelReceiverType(TypeRef)` beside `ListType`, with 4f's audit of every
+`TypeRef`, `InferenceType` and `TypeHead` match as the model.
+
+**Lent types.** `as_resource` (`check/resource_types.brp`) becomes the one
+place that classifies a lent type:
+
+```blorp
+-- What makes a type lent: a declared resource, or an end of a channel.
+union LentType:
+    DeclaredResource(AggregateId)
+    -- ChannelSender[t] or ChannelReceiver[t], the type itself, for its messages. Tasks, branches and
+    -- concurrently's callbacks may capture one.
+    ChannelEnd(TypeRef)
+```
+
+Every loan rule reads it, so a closure that captures an end is scoped, as
+one that captures a resource is, and the resource messages name "the channel
+end ChannelSender[String]" where they name "the resource type X" today. The
+task-capture rule (`errors.TaskResource`) refuses only `DeclaredResource`,
+and `CapturedKind` gains `CapturedChannelEnd`, rendered "a sender" or "a
+receiver" from the type.
+
+**A block.** Both blocks resolve to one model, distinguished by the
+guarantee they give:
+
+```blorp
+-- A stream or channel block, resolved: its channels and the lines that start as its fibers.
+record ChannelBlock {
+    kind: ChannelBlockKind,
+    -- In header order, each with its writer line and its reader lines.
+    channels: List[BlockChannel],
+    -- The block's lines, in order, each a fiber.
+    lines: List[BlockTask]
+}
+
+
+union ChannelBlockKind:
+    -- Readers below writers, writer lines cancelled by their last reader; no value.
+    StreamKind
+    -- Free wiring; the value of the last line, as Result[t, Deadlock].
+    ChannelKind(TypeRef)
+
+
+record BlockChannel {
+    name: ScopedBindingId,
+    -- The t of the header's Channel[t], resolved as any type annotation is.
+    element: TypeRef,
+    -- Checked in the scope around the block, evaluated before it starts a line.
+    capacity: CheckedExpr,
+    -- By position among the block's lines: one writer, at least one reader.
+    writer: Int,
+    readers: List[Int]
+}
+```
+
+- **Writers and readers are positions in the block's own line list,**
+  validated once where the block is built: every position is in range, each
+  channel has one writer and at least one reader, and under `StreamKind`
+  every reader is after its writer. They come from the lines' captures, so a
+  worker inside a line's call is part of that line.
+- **R4 is checked from the captures the block already computes:** each line,
+  and each task and callback it starts, reaches at most one sender of a
+  channel declared outside it.
+- **C6** looks for a cycle in the graph from each channel's writer to its
+  readers, a self-loop included, by one depth-first pass over the block's
+  lines; under `ChannelKind` a block without one is refused unless its last
+  line writes a channel. S1's help reads the same pass, so it suggests a
+  channel block only for lines that form a cycle.
+- **A channel's type comes from its header,** before any line is checked:
+  the annotation must resolve to `ChannelHead` (R6), and its argument must
+  be `Sendable` (R1). Each line is then checked against known types, with no
+  element type left to infer. `ChannelHead` resolves anywhere else only to
+  be refused (R7).
+- **A channel's name** is in scope in the lines only, never in a capacity,
+  and leaves no binding after the block (R8). Under `StreamKind` the lines
+  that write nothing bind into the enclosing scope; under `ChannelKind` no
+  line does.
+- **A block with channels always starts fibers,** since pure code cannot
+  touch an end (R2, R9), so every channel operation runs on one.
+
+**`concurrently`'s callbacks are tasks.** Today `each` and `map` take
+unscoped callbacks, which is all that keeps resources out of them (README,
+"Bounded fan-out"). 6h makes each a library function whose body is its
+builtin operation over the `ConcurrentList` itself, and check, knowing a
+call of either by that operation's identity, checks the callback argument
+with the task-capture rules of a `concurrent:` task:
+- it may capture an end;
+- it still may not capture a resource or a scoped callable, with today's
+  messages;
+- a callable parameter forwarded to `each` is a scoped callable, so it is
+  refused: `a concurrently callback runs as a task, so it cannot be the
+  callable parameter action` / `pass a lambda that calls it`.
+
+**The `Sendable` derivation** follows automatic equality
+(`complete_equality_availability` in `check/traits.brp`). Candidates are
+every record and every union that is not a resource; check makes base rows
+for `Int`, `UInt8`, `Int32`, `Float`, `Float32`, `String` and `Void`, and
+`List[t]` and each tuple arity requiring `Sendable` of their elements;
+callables get none. Equality's member summaries infer each candidate's
+requirements, private variants included, and a phantom parameter gets no
+requirement. The result is memberless `Sendable` rows in the implementation
+table, so every later proof is the ordinary bound proof. A failure records
+the path to the function:
+
+```blorp
+-- Why a type is not Sendable: the path to the function it holds.
+record SendableUnavailable {
+    owner: AggregateId,
+    path: List[EqualityMember]
+}
+```
+
+It runs only in programs that import `channel`.
+
+**The operations** are impure library functions with builtin bodies, so they
+resolve to `DeclaredTarget`s, as `cancelled` does, and a pure caller gets
+today's "pure functions cannot call impure functions".
+
+**`for` over a receiver** is a third `CheckedIteration` variant,
+`ChannelReceiverIteration`, beside the list and range forms.
+
+**Commits in `first:`.** A race's branches are all `BlockTask`s today. A
+branch becomes work or a commit:
+
+```blorp
+-- Work that runs as a fiber, or one channel operation that commits only if it wins.
+union RaceBranch:
+    WorkBranch(BlockTask)
+    CommitBranch(ChannelCommit)
+
+
+record ChannelCommit {
+    operation: CommitOperation,
+    element: TypeRef,
+    -- The variant whose only payload is the operation, if any.
+    wrap: Option[VariantId],
+    span: Span
+}
+
+
+-- Only a send carries a value, so the value lives in its variant.
+union CommitOperation:
+    -- The receiver; gives Option[t].
+    CommitReceive(CheckedExpr)
+    -- The sender and the value; gives Bool.
+    CommitSend(CheckedExpr, CheckedExpr)
+```
+
+- **What a commit is:** `resolve_first` makes a branch a commit when it is a
+  `send` or `receive` call, in either call syntax, or a variant constructor
+  whose only payload is one. A commit's end, and a send's value, are
+  evaluated before the race, in branch order, after the deadline.
+- **A branch that hides a channel operation** could lose a value it took, so
+  a `send`, a `receive` or a `for` over a receiver that is not the whole
+  branch is refused: `values.receive() inside map(...) could lose its value
+  if this branch loses` / `write the branch as Loaded(values.receive()), or
+  receive before the race`, and the same for a send and a loop.
+- **A block of commits alone is allowed.** The grammar's "at least one work
+  branch" becomes "at least one branch".
+
+### Specialize, own, verify and emit
+
+- **Specialize:** `ChannelSenderType` and `ChannelReceiverType` become
+  concrete; each operation becomes a runtime call naming its element instance,
+  as `ListAppend` does; `ChannelBlock` and `ChannelCommit` take their concrete
+  forms, and a race's branches become work or commit instances.
+- **Own:** an end is a lent pointer, never counted. `send` borrows its value,
+  and the channel retains its own copy when it buffers or hands one over. A
+  received value is the receiver's.
+- **Verify:** ends are unmanaged pointers; a race's operand count matches its
+  branches.
+- **Emit:** a `struct blorp_channel_type` per element instance; each channel
+  in its block's runtime slots, opened with its ring before the block starts
+  a line; each line's trampoline tells the runtime that the line finished;
+  after the join, the channels are closed and their rings freed. Each `send`
+  and `receive` passes a static site, the call's position and function, for
+  the report. `receive`'s `Option` is built from the returned flag, as
+  `ListGet`'s is, and `ChannelReceiverIteration` is a loop that leaves on 0.
+
+```c
+/* stream lines: Channel[String](64): read_all(paths, lines.sender); total = sum_scores(lines)   (names illustrative) */
+blorp_channel_open(&blorp_runtime_7.channel_0,&blorp_channel_type_2,&blorp_runtime_7.block,64,&blorp_channel_name_7_0);
+blorp_scope_start(&blorp_scope_7,&blorp_runtime_7.task_0,line_7_0,&blorp_runtime_7);  /* read_all, then blorp_block_line_done */
+blorp_scope_start(&blorp_scope_7,&blorp_runtime_7.task_1,line_7_1,&blorp_runtime_7);  /* sum_scores, then blorp_block_line_done */
+blorp_scope_wait(&blorp_scope_7);
+blorp_channel_close(&blorp_runtime_7.channel_0);
+```
+
+### The C runtime
+
+Channel state is runtime C, as Go keeps `hchan` in its runtime: the
+scheduler keeps its state in one language, and the cancel walk, races and
+detector read a waiter directly. A channel cannot outlive its block, so it
+lives in that block's slots, with no count. The core is `CHANNEL_RUNTIME` in
+`src/common/codegen/runtime/channel.brp`, emitted only by programs that use
+a block; the detector is emitted only by programs with a channel block.
+
+```c
+/* What a channel needs of its element type, one per instance: emit's storage operations, NULL where t has no count. */
+struct blorp_channel_type {
+    size_t size;
+    void (*retain)(const void *value);
+    void (*release)(void *value);
+};
+/* In its block's slots, which outlive every line of the block: lent, so never counted. */
+struct blorp_channel {
+    const struct blorp_channel_type *type;
+    struct blorp_block *block;                        /* its block: the writer and reader lines, and the lock */
+    unsigned char *ring;                              /* allocated whole at open when capacity > 0 */
+    size_t head,count,capacity;
+    struct blorp_channel_waiters senders,receivers;   /* first in, first out; intrusive, doubly linked */
+    size_t writer_line;                               /* the line whose finish ends it */
+    size_t open_readers;                              /* its reader lines still running */
+    int ended;                                        /* its writer line finished, or the natural end */
+};
+```
+
+**Locks.** M:N carriers landed in `29206aa56`, so every channel operation
+takes a lock. Each block's channels use one lock: its region's when it is in
+a channel block, else its own stream block's. Block locks are static sharded
+leaf locks, keyed by the block's address, as `blorp_task_locks` are, and
+join the scheduler's lock order at its level 8 ("never nest two"), with one
+exception: a race over channels of several blocks, and the cancel walk's
+race case, take the shards those blocks map to in index order, each once.
+Two blocks can share a shard, so an order by nesting would not do: it could
+take one lock twice, which `blorp_kernel_lock` cannot, or two shards in
+opposite orders.
+
+A task that parks takes its task lock (level 7) and then the block lock, as
+console admission does, since parking writes the task's wait, which the task
+lock guards, and the cancel walk takes the task lock before any leaf lock. A
+wake is claimed under the block lock with the fiber's wait word, and the
+fiber is made ready after both locks are released. Anything that takes the
+tree lock (level 6), such as S2's cancel of a writer line, runs after them.
+
+**A send,** in outline:
+
+```c
+int blorp_channel_send(struct blorp_channel *channel,const void *value,const struct blorp_site *site){
+struct blorp_task *const self=blorp_task_running;          /* never NULL: lines always run as fibers */
+if(blorp_task_cancelled(self)){blorp_task_yield(self);return 0;}   /* takes nothing, after yielding once, as sleep does */
+blorp_block_lock(channel->block);
+if(channel->ended||channel->open_readers==0){blorp_block_unlock(channel->block);return 0;}
+struct blorp_channel_waiter *const receiver=blorp_channel_claim_first(&channel->receivers);
+if(receiver!=NULL){blorp_channel_hand_over(channel,receiver,value);blorp_block_unlock_and_wake(channel->block,receiver);return 1;}
+if(channel->count<channel->capacity){blorp_channel_buffer(channel,value);blorp_block_unlock(channel->block);return 1;}
+return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value,site);  /* records the wait; in a region, evaluates */
+}
+/* Simplified: a send that may park takes the task lock first (blorp_task_lock(self), then
+   blorp_block_lock), so that the park writes self->wait under it; one that cannot park
+   releases it at once. 6a measures this protocol. */
+```
+
+- **A line's finish** (`blorp_block_line_done`) ends the channels it writes,
+  waking every receiver, and counts down the channels it reads; a count that
+  reaches zero wakes every sender with `False` and drops buffered values, and
+  in a stream block cancels the writer line (S2) after the block lock is
+  released. In a region, it records the finish and evaluates.
+- **Every task in a region is recorded,** not only its lines: in programs
+  with a channel block, `blorp_scope_add`, `blorp_scope_wait` and
+  `blorp_task_finish` update the region's records when a callback, a
+  `concurrent:` task or a branch starts, joins or finishes, and every finish
+  evaluates. A knot that a worker's return completes is otherwise missed and
+  hangs (the model's P5).
+- **The cancel walk** gains `BLORP_TASK_WAIT_CHANNEL`: under the block lock it
+  unlinks the waiter, in a region updating its record. The walk's switch has
+  no default, so `-Wswitch` finds the case.
+- **Cancelling a writer line** is `blorp_scope_cancel`'s worklist rooted at
+  one task, never the running one: only a reader's finish cancels, and no
+  reader runs under its writer. It runs after the block lock is released.
+- **A race** (`blorp_race_offer`) tries its commits before it arms its
+  deadline, in an order drawn from the scheduler's generator, seeded under
+  `simulate`. For the first ready commit it decides its own race, then claims
+  the counterpart. With none ready, it registers a waiter per commit, then
+  arms the deadline. Losing takes nothing: the decision unlinks the race's
+  other waiters. A branch's index is emit's, passed to `blorp_race_claim`,
+  since commits sit among the work branches and are not tasks.
+
+**The detector.** A region keeps, under its lock, a record per task: moving,
+parked on a wait it names, or finished, and per line its counts of
+unfinished and parked tasks. A park or a finish in the region runs the
+evaluation of "The deadlock detector" over those records alone, using
+intrusive fields of the records as its worklist, so it allocates nothing.
+- **A deadlock** marks the block it cancels, so later events do not report it
+  again, builds the report from the knot's static sites, and cancels the
+  block after releasing the lock, since `blorp_scope_cancel` takes the tree
+  lock (level 6). A knot that a park completes holds the parker, which
+  `blorp_scope_cancel` skips as the running task, so when the cancelled block
+  encloses the parker, the parker marks itself cancelled and returns from
+  the park without waiting. In the critical section where it finds itself
+  in the knot, it unlinks its own waiter, clears its record and drops its
+  armed wait, as the cancel walk's channel case does for every other task,
+  so no later end or abandonment can claim a waiter whose frame has
+  returned. Otherwise a line that sends on a channel only it
+  reads would park forever (the model's P4b). Bottom components make the
+  window between unlocking and cancelling harmless: a later event finds the
+  same knot, already marked.
+- **The natural end** marks the channels a knot's receives wait on as ended
+  and wakes those receivers under the lock.
+
+**Finding a stuck state.** `blorp_carrier_run` breaks an invariant today when
+no fiber can run, nothing is in flight and no timer is armed. It now looks
+first for a task waiting for console admission: 5k's stall, a nested
+`simulate` whose body uses the console while an outer task holds admission.
+That stall is reported:
+
+```text
+deadlock: every task is waiting
+  a task waits for the console, which a task outside this simulate holds
+help: a simulate run cannot use the console while a terminal read outside it waits to finish; use the console before or after simulate
+```
+
+Any other stuck state, channel waits included, stays a broken invariant,
+whose message says the stream rules and the detector should make it
+impossible. The report goes to stderr, standard output is flushed first
+(`blorp_console_flush_stream`), since glibc's `abort()` drops what `print`
+left buffered, and the program stops with `abort()`.
+
+### The library
+
+```blorp
+-- channel.brp: 6d brings the trait, 6e the ends, 6i Deadlock.
+---
+Channels between the lines of a stream or channel block. A channel ends when its
+writer line finishes, and its sends give False once every line that reads it
+has finished.
+---
+import:
+    _base: Bool, Int, List, Option, String, Void
+
+
+---
+A type a channel can carry: one that holds no function, at any depth. The
+compiler derives it from the type's fields.
+---
+trait Sendable = builtin
+
+
+---
+A channel, as a block's header declares it: `name: Channel[t](capacity)`. Only a
+header names it; functions take its ends.
+---
+type Channel[t: Sendable] = builtin
+
+
+---
+The reading end of a block's channel: the channel's name in the block.
+---
+type ChannelReceiver[t: Sendable] = builtin
+
+
+---
+The writing end of a block's channel: `name.sender`, in the channel's writer line.
+---
+type ChannelSender[t: Sendable] = builtin
+
+
+---
+What a channel block gives when its tasks deadlock: the stuck waits.
+---
+type Deadlock = builtin
+
+
+---
+Waits for room, then buffers `value` or hands it to a reader: True. False once
+every reader has finished, the channel has ended, or this task is cancelled.
+---
+func send[t: Sendable](out: ChannelSender[t], value: t) -> Bool:
+    builtin("channel.send", scheduler)
+
+
+---
+Waits for a value: Some(value), or None once the channel has ended and every
+value has been read, or when this task is cancelled.
+---
+func receive[t: Sendable](values: ChannelReceiver[t]) -> Option[t]:
+    builtin("channel.receive", scheduler)
+
+
+---
+The stuck waits, one line each, by source position: where, in which function, how
+many tasks, and what each waits for.
+---
+implements Stringable for Deadlock:
+    pure func to_string(value: Self) -> String:
+        builtin("channel.deadlock_text", runtime)
+```
+
+`builtin_type` gains `Channel`, `ChannelSender`, `ChannelReceiver` and
+`Deadlock`, and `trait_declaration` gains `= builtin`, a trait whose
+implementations check derives; each is accepted only in the channel home, as
+4f's `Guarded` was.
+
+### New types and targets
+
+| Name | Phase | Producer | Consumers |
+| --- | --- | --- | --- |
+| `stream_block`, `channel_block`, `channel_decl` | syntax | parse | check, format, language server |
+| `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock` builtins; `trait ... = builtin` | syntax | parse | namespace |
+| the library's module paths | load | the loader | the compile command's import hint (6b) |
+| `channel_path`, `channel_home` | load, assembly | the loader | namespace; check's home rule |
+| `ChannelHead`, `ChannelSenderHead`, `ChannelReceiverHead`, `ChannelCall` | namespace | builtins | check (the header, R6; elsewhere, R7), specialize |
+| `ChannelSenderType`, `ChannelReceiverType` | check | type resolution | every `TypeRef` match; specialize |
+| `LentType`, `CapturedChannelEnd` | check | `resource_types.brp` | the loan rules; render |
+| `ChannelBlock`, `ChannelBlockKind`, `BlockChannel` | check | the block's resolution | permissions, specialize |
+| `Sendable` rows, `SendableUnavailable` | check | the derivation | the bound proof; render |
+| `ChannelReceiverIteration` | check | `resolve_for` | permissions, recursion, resource scopes, specialize, lower |
+| `RaceBranch`, `ChannelCommit`, `CommitOperation` | check | `resolve_first` | specialize |
+| the concrete forms of the above | specialize | specialize | own, verify, emit |
+| `blorp_channel`, `_type`, `_waiter`, `blorp_block`, `blorp_site` | C | emit; the core | the scheduler; the detector |
+| `BLORP_TASK_WAIT_CHANNEL`; the region records | C | the core | the cancel walk; the detector; the report |
+| `channel.brp` | library | the home | users |
+
+## The landing sequence
+
+**Calibration,** from `FIBERS_PLAN.md`'s estimates against its results:
+production ran 1.45× overall. Ceilings use runtime C × 1.1, other production
+× 1.45 and tests × 1.24, and, where 4f's compiled `Guarded` applies, its
+actuals (+630 production net outside the runtime, +1,899 tests) × 1.1. Every
+figure is an estimate from uncompiled sketches; exceeding one triggers a
+growth audit (root `AGENTS.md`).
+
+**Self-compile ceilings** (`scripts/self-compile-cost`, fixed-input row):
+allocations and peak heap +0.01%, and instructions ±0.15%, for every
+sub-landing but 6e, which adds two `TypeRef` variants to every phase, as 4f
+added one (ceiling ±0.5%, measured +0.19%); so 6e's is ±0.5%. The compiler
+imports `channel` nowhere.
+
+**E2E ceilings.** Every e2e fixture compiled by the base and the candidate
+gives the same status, stdout and stderr. Each sub-landing says which
+fixtures' C may change.
+
+**No sub-landing rotates the seed** under B1. Each sub-landing's tests run
+without a later one's.
+
+| Sub-landing | Production | Tests |
+| --- | ---: | ---: |
+| 6a. The spike: what detection costs | 0 | 0 |
+| 6b. The unknown applied type, with an import hint | 175 | 190 |
+| 6c. The channel core, in C | 600 | 990 |
+| 6d. `Sendable` | 550 | 620 |
+| 6e. Stream blocks, end to end | 1,990 | 3,430 |
+| 6f. `for item in receiver:` | 330 | 500 |
+| 6g. Commits in `first:` | 820 | 1,040 |
+| 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
+| 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
+| 6j. TU-F | 0 | 80 |
+| **Total** | **5,995** | **8,920** |
+
+
+**6a. The spike: what detection costs.** Before any production change. A
+direct-C prototype of the channel core with block locks, the region records
+and the detector, built on today's `SCHEDULER_RUNTIME` and kept as evidence
+under `build/concurrency/landing6/detector-spike/`, as Spike K was.
+- **Workloads,** each at `BLORP_THREADS` 1, 4 and 8, as a channel block
+  and as a baseline of the same wiring without region records (for acyclic
+  wiring, a stream block):
+  - 1,000,000 rendezvous round trips;
+  - a three-stage pipeline of 1,000,000 values at capacity 64;
+  - a feedback pool of 64 workers over 100,000 items;
+  - 1,000 parked workers while a dispatcher parks and wakes 100,000 times;
+  - the detector's worst case, where a parked task can move only through a
+    chain of parked tasks: a token around a ring of 1,000 relays, 1,000 times,
+    and a 100-stage stream pipeline inside a channel line, 100,000 values.
+- **Measures:** retired instructions and elapsed time per operation, per hop
+  in the ring and the inner pipeline, and lock waits per operation on 8
+  carriers.
+- **Ceilings, set now:** a channel block's operations within 1.3× of the
+  baseline in the first two workloads, 1.5× in the next two, and 2× per hop
+  in the last two; a stream block's operations within 1.1× of the core with
+  no block lock beyond the channel's own; ThreadSanitizer clean; the
+  prototype's detector agreeing with the oracle of "The runtime probe" on
+  every record set.
+- **If a ceiling is missed,** the spike stops and its measurements go to
+  Keith before 6c starts.
+
+**6b. The unknown applied type, with an import hint.** The
+`NonApplicableType` fix, the loader's library paths and the hint, before the
+ends give users a library type to forget.
+- **Tests:** `ChannelReceiver[Int]` and `SortedList[Int]` without an import; a
+  type no module declares gives no hint.
+- **Bites:** hint without parsing the module that declares it, and the
+  no-hint test fails; restore `NonApplicableType`, and the unknown-type test
+  fails.
+- **Ceilings:** production 175 (raw 120 × 1.45), tests 190 (raw 150 × 1.24).
+  Every fixture's status and C unchanged.
+
+**6c. The channel core, in C.** `CHANNEL_RUNTIME`'s structs and operations
+without the detector: block locks, waiters and their claims, the end and
+abandonment, the writer line's cancel, the cancel walk's case and the
+cancelled task's yield; the stuck-state report, its flush and stop. The
+probe drives it, since nothing emits it yet.
+- **Tests:** the probe's queue, cancel and ThreadSanitizer modes; the
+  console stall's existing fixture expecting its report, with a channel
+  reader waiting under it; output printed before the stop kept under glibc.
+- **Bites:** serve last in, first out; skip a cancel's unlink; drop nothing
+  at abandonment; skip the writer's cancel (the sleep mode hits its time
+  limit); remove the flush (the glibc check fails).
+- **Ceilings:** production 600 (raw 420 × 1.1, plus raw 120 × 1.1 for the
+  locks), tests 990 (raw 800 × 1.24). `SCHEDULER_RUNTIME` gains the wait kind
+  and the admission check, so every fiber fixture's C changes inside it and
+  no other fixture's does; allocations unchanged.
+
+**6d. `Sendable`.** The builtin trait form, the home holding only the trait,
+the derivation, its base rows, the refused implementation and the messages.
+- **Tests:** the derivation cases of "The component suites", each message.
+- **Bites:** leave private variants out (a function behind an opaque wrapper
+  passes); require phantom parameters; drop the import from the help.
+- **Ceilings:** production 550 (raw 380 × 1.45), tests 620 (raw 500 × 1.24).
+  Fixtures without `channel` keep identical C and compile cost.
+
+**6e. Stream blocks, end to end.** Before it starts, the typed header, which
+Keith chose after both reviews, gets the parser and ergonomics check that
+new syntax needs. The syntax, formatter and language
+server; `Channel`, `ChannelSender` and `ChannelReceiver` through every
+phase; `send` and `receive`;
+`LentType` and the capture exception; `ChannelBlock` under `StreamKind`; R1
+to R9 and S1 to S4 with their messages, and the wiring's cycle pass that
+S1's help and C6 share; emit's descriptors, slots, rings and trampoline
+calls; the harness printing a timed-out run's stdout; the README's "Streams
+and channels" section; the plan's "Channels" marked replaced.
+- **Tests:** `streams.brp` and `nesting.brp` created, written with `while`
+  and `receive` since `for` is 6f's: the rendezvous, pipeline, early-stop,
+  file-pipeline, standard-input, errors, merge, competing-reader, capacity
+  and chain cases, and the nesting rows for `concurrent:`, `first:` work
+  branches, `simulate`, nested stream blocks and `serve`; the check suite's
+  stream half; the parser, formatter and token tests; emit tests of the
+  generated C.
+- **Bites:** leave out a reader's line-done call (the early-stop case hits
+  its time limit); count readers by type, not line (a pool's input is
+  abandoned while workers read); let a channel name join the enclosing scope
+  (R8's refusal compiles); drop R4's check (its refusal compiles); treat a
+  closure that captures an end as unscoped (the file pipeline's
+  `fold_lines` call is refused).
+- **Ceilings:** production 1,990 (4f's 630 × 1.1 = 690 for the types through
+  the phases, plus raw 895 × 1.45 = 1,300); tests 3,430 (4f's 1,899 × 1.1 =
+  2,090, plus raw 1,080 × 1.24 = 1,340); self-compile instructions ±0.5%;
+  10,000 values through a capacity-64 channel make exactly one allocation,
+  the ring. Fixtures without blocks keep identical C. The likeliest growth
+  audit.
+
+**6f. `for item in receiver:`.** `ChannelReceiverIteration`, lower's loop, and
+the purity message (`for value in values receives, so a pure function cannot
+use it` / `remove pure from the function`).
+- **Tests:** `streams.brp`'s cases rewritten with `for`; the end and drain, a
+  cancel, `break`, `continue`, a carried `var`, a header read with `receive`
+  before the loop.
+- **Bite:** end only at the writer's finish, ignoring a cancel, and the
+  cancel case hits its time limit.
+- **Ceilings:** production 330 (raw 230 × 1.45), tests 500 (raw 400 × 1.24).
+  A `for` over a receiver makes exactly the allocations of the same `while`
+  loop.
+
+**6g. Commits in `first:`.** `RaceBranch`, the hidden-operation rule and its
+messages, emit's waiters and wraps, the explicit index, `blorp_race_offer`
+with its commits tried before the deadline is armed, and race waiters in the
+cancel walk.
+- **Tests:** `streams.brp`'s commit, polling and game-loop cases;
+  `nesting.brp`'s race rows, the race over an inner and an outer block's
+  channels included; the probe's race modes, the shared-shard mode included.
+- **Bites:** count siblings for the index (a mixed race picks the wrong
+  winner); arm the deadline first (the probe's ready commit loses to a zero
+  deadline); hold the end's next waiter across a wake (the two-receive mode
+  breaks the claim invariant); take shards by nesting, not index (the
+  shared-shard mode hangs).
+- **Ceilings:** production 820 (raw 430 × 1.45, plus raw 180 × 1.1), tests
+  1,040 (raw 840 × 1.24). 10,000 selections over two channels allocate
+  nothing; race fixtures' C changes only by the index argument.
+
+**6h. Ends in `concurrently`'s callbacks.** `each` and `map` become
+builtin operations over the `ConcurrentList`, and check applies the task
+rules to their callbacks ("Check").
+- **Tests:** `streams.brp`'s worker pool and aggregator; `nesting.brp`'s
+  `concurrently` rows, `map` included; the check suite's capture cases; and
+  today's refusals of a resource and a scoped callable in a callback
+  (`concurrent_list.test.brp`), unchanged.
+- **Bites:** check the callback as an ordinary scoped argument, and today's
+  resource refusal compiles; skip the forwarded-parameter refusal, and its
+  test compiles.
+- **Ceilings:** production 320, tests 420. `concurrently` fixtures keep
+  identical C.
+
+**6i. Channel blocks, the detector and `Deadlock`.** `ChannelKind`, C1 to C6
+with their messages, the region records, the detector, the natural end, the
+cancel of the innermost block, `Deadlock` and its text.
+- **Tests:** `channels.brp` created; `nesting.brp`'s channel rows; the
+  check suite's channel half; the probe's detector, events, report and
+  ThreadSanitizer modes.
+- **Bites:** evaluate on parks only (the finish-completed knot hangs);
+  evaluate on line finishes only (the worker-completed knot hangs); read a
+  task's state outside the region lock (the storm case reports a false knot
+  under ThreadSanitizer or at 8 threads); count a sleeping task as parked
+  (the sleep case reports a deadlock); act on the whole stuck set (the
+  hanger-on case prints a report on some schedules, and the oracle
+  disagrees); skip the parker's own cancel (the self-send case hangs);
+  cancel the outermost block (the nested case's output changes); report a
+  natural end as a deadlock (the crawler prints a report).
+- **Ceilings:** production 1,210 (runtime C raw 660 × 1.1 = 730, for the
+  records, the fixed point, bottom components, the self-cancel and the scope
+  hooks; other raw 330 × 1.45 = 480), tests 1,650 (raw 1,330 × 1.24). Programs
+  without a channel block emit no detector, so their C is identical to 6h's.
+
+**6j. TU-F.** Worked example 3 as a PTY fixture, the README's loops, and
+TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
+80.
+
+## Risks, and the obligations each sub-landing discharges
+
+| Risk or obligation | Discharged by |
+| --- | --- |
+| the detector costs too much | 6a, before any production change |
+| a waiter outliving its frame or channel | 6c: a channel lives in its block's slots, which outlive every line; ASan |
+| a value lost or doubled at the end, abandonment, a cancel or a lost race | 6c, 6g: a leak-checked mode per path |
+| readers miscounted: a worker counted, or a reader missed | 6e: readers are lines, from captures; the pool case |
+| a cancel reaching a channel still read | 6e: R4; its refusal test |
+| a writer's failure read as a clean end | 6e: errors as elements; the errors case |
+| a channel operation off a fiber | 6e: a block with channels always starts fibers; 6c asserts it |
+| a false or missed deadlock under M:N | 6i: one lock per region, evaluation on every park and every task's finish; the oracle, the storm and the events modes |
+| an outcome that depends on the schedule | 6i: action on bottom components only; the hanger-on case and the oracle |
+| a lock taken twice, or two locks in opposite orders | 6c, 6g: the task lock before the block lock; shards in index order, each once; the shared-shard probe mode |
+| a parker that misses its own cancel | 6i: the self-cancel; the self-send case |
+| a natural end reported as a deadlock, or a deadlock as an end | 6i: only a waiting send is a deadlock; the crawler and the knot cases |
+| the wrong block cancelled | 6i: the nested cases |
+| a stall reported as a defect | 6c: admission checked first |
+| the stream argument wrong | the spikes; a broken invariant names channel waits |
+
+## Not in landing 6
+
+- **State across `serve`'s handlers.** A handler could send to an owner's
+  channel only if it could capture an end, and could get a reply only from a
+  channel made for it, which a lent sender cannot be sent to set up. State
+  that spans requests stays outside the process, in a file or a database,
+  as `NETWORKING_PLAN.md` says; the README states the gap.
+- **Helpers beyond `send` and `receive`,** such as sending a whole `List`:
+  follow-ups once a program wants them.
+
+## Found, not fixed
+
+- **Today's infrastructure stops lose printed output on Linux.**
+  `blorp_scheduler_broken` and the memory stop write to stderr and call
+  `abort()`, which under glibc drops what `print` left buffered. 6c flushes
+  only in the stuck-state stop; a shared flushing stop is a change of its
+  own.
+- **5k's console stall itself** stays possible. Removing it needs `simulate`
+  to own its console admission, a fibers change of its own; the report makes
+  it understandable meanwhile.
+- **The generic "cannot infer the type parameter" help** suggests a concrete
+  helper; it could name an annotation wherever a parameter appears only in
+  the result.

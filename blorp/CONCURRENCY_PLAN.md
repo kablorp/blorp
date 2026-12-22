@@ -2601,6 +2601,10 @@ and 5.
   still lets a hot transition move to C one for one, if the buffered gap
   stays after the compiler work. Whether that residual is acceptable is
   Keith's judgement.
+- **Keith accepted the gap** on 2026-12-18: "Accept the gap". A channel
+  transition need not move to C for speed. Landing 6's design note,
+  [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md), keeps
+  channel state in runtime C.
 
 **Costs to remove,** each removable by the compiler:
 - **The record rebuild per transition:**
@@ -5607,11 +5611,18 @@ compiled code.
 
    The first user is the e2e test driver, which runs its cases as processes
    with timeouts: exactly the MVP's shape, outside compiler source.
-6. **Channels:**
-   - `Channel[T]` and the `Message` bound;
-   - `for item in channel:`;
-   - channel branches in `first:`;
-   - Spike K's design changes 7 and 8.
+6. **Channels,** now proposed as stream and channel blocks (design note:
+   [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md)).
+   Keith, 2026-12-18: "Before we get into channels, I want to talk about whether
+   they are truly needed, and how safe they can be. Currently our concurrency
+   and parallel abilities are safe. I want to lean into 'fearless
+   concurrency'."
+   On 2026-12-22: "It seems like channels may be worth the chance of
+   deadlocks.... But having a stream capability could be a nice safe
+   subset." He approved the note on 2026-12-22 ("B1, E1, land it"), and it
+   replaces this plan's landing 6: `Channel[T]` and the `Message` bound,
+   `for item in channel:`, channel branches in `first:` and Spike K's
+   design changes 7 and 8. Its spike, 6a, comes first.
 
    It waits for in-place reuse of a uniquely owned record, a compiler change
    of its own, which must exclude kernel cells. Without it, Spike K's channel
@@ -5657,7 +5668,12 @@ Keith settled these on 2026-11-24:
 6. **No resources in concurrent tasks.**
 7. **Parallelism first,** now pure tasks first.
 8. **No task-group value.**
-9. **Channels close explicitly, and are one handle.**
+9. **Channels close explicitly, and are one handle.** Reopened on
+   2026-12-18 (landing 6, above).
+   [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md), approved
+   2026-12-22, decides in its place that a channel ends when its writer
+   line finishes and that its ends are lent to the lines of its block, so
+   nothing closes and no copy aliases outside the block.
 10. **`concurrent for`** runs each iteration as a task. A plain `for` is
     always sequential. Replaced on 2026-11-30 (Keith): `concurrent for` is
     dropped for `concurrently`; a plain `for` stays sequential.

@@ -132,7 +132,10 @@ question, the decision and where its options and code are.
    Deadlock]` with landing 6. No MVP deadlock is possible, since admission
    passes over suspended schedulers, and an admitted holder whose
    scheduler is suspended gives way to `simulate`'s users (blocks 5d).
-   See "The library".
+   See "The library". **Withdrawn 2026-12-22** (Keith: "B1, E1, land it"):
+   `simulate` keeps `-> t`, since a channel block gives its own deadlock as
+   a value ([`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md),
+   decision E).
 3. **`First`'s home:** `concurrency.brp`, which each module that writes
    `first:` imports itself, with no automatic load (5e). See "`first:`".
    Main removed this home on 2026-12-04 (`744bca53e`, `21d38006e`);
@@ -580,7 +583,7 @@ func cancelled() -> Bool:
 Runs `body` as the first fiber of its own scheduler, with a virtual clock and
 every choice drawn from `seed`.
 ---
-func simulate(seed: Int, body: () -> t) -> t: -- decision 2's B: -> Result[t, Deadlock]
+func simulate(seed: Int, body: () -> t) -> t: -- decision 2's B was withdrawn (STREAMS_AND_CHANNELS_PLAN.md, E1)
     native_simulate(seed, body)
 
 

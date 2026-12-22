@@ -95,8 +95,17 @@ done.
       names its cell, with guard's and put's values moved in; nothing called
       the kernel, and step 5r removed it (`FIBERS_PLAN.md`, "5r results"),
       keeping the lock the pool, the scheduler and the fiber cache use.
-  - **Next:** landing 5, which generates every job from the
-    table.
+  - **Next:** landing 6. Keith redirected it toward "fearless concurrency"
+    on 2026-12-18, and on 2026-12-22 weighed channels against streams: "It
+    seems like channels may be worth the chance of deadlocks.... But having
+    a stream capability could be a nice safe subset." Its design note,
+    [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md),
+    proposes a `stream` block that cannot deadlock and a `channel` block
+    that returns a deadlock as a value. Keith approved it on 2026-12-22
+    ("B1, E1, land it"). Next is the spike of the deadlock detector's cost
+    (6a), then sub-landings 6b to 6j; the typed header gets a parser and
+    ergonomics check before 6e.
+  - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
       ten decisions. Sub-landings 5a (the scheduler core), 5r (the kernel's
@@ -149,14 +158,10 @@ done.
       fixed-input `+0.0000%` allocs / `+0.0000%` peak / `+0.0209%` insns,
       stage-2 `-0.0287%` insns, byte-identical C `fb7da751cda8a533`; bite
       verified; macOS 5,496/5,496, Linux Clang/GCC 4,687/4,687, TSan 101/101).
-      All landing 5 sub-landings are complete (5h, 5i, 5s, and 5j queued to
-      land).
-    - Before landing 6's channels: a decision on the buffered round trip's
-      remaining gap. In-place reuse of a uniquely owned record is done
-      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
-      L1 `0bfa05852`); a channel step reuses its state only if it owns its
-      base, which union reuse's U2 now infers when the step rebuilds a
-      parameter, and which landing 6 tests.
+      All landing 5 sub-landings are on main.
+    - Keith accepted the buffered round trip's gap on 2026-12-18: "Accept
+      the gap". Landing 6 keeps channel state in runtime C, so no Blorp
+      transition is on a send's path.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
       fan-out (Keith, 2026-11-30); per `FIBERS_PLAN.md` choice 8, the generic
       impure-callback help stays "use a for loop for impure work" while
