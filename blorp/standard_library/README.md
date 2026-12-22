@@ -11,7 +11,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | --- | --- | --- | --- |
 | `_base` | the builtin types and the core traits | pure | none |
 | `prelude` | the implicit import of user modules | mixed (selects `console/output` print functions and `concurrent_list`'s `map`/`each`) | `Console` (for `console/output`'s `print*`) |
-| `_methods` | the implicit import of library modules | pure | none |
+| `_library_prelude` | the implicit import of library modules | pure | none |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
 | `_display_width_tables` | the generated code point ranges that `display_width` bisects; Unicode 18.0.0 | internal, pure | none |
@@ -117,7 +117,7 @@ The library root contains three designated foundation modules:
   and `print_error_inline`. It is the implicit import of user modules:
   application roots and ordinary user helper modules receive its selections, and
   it cannot be imported explicitly.
-- `_methods.brp` imports the methods of Option, Result and Bool. It is the
+- `_library_prelude.brp` imports the methods of Option, Result and Bool. It is the
   implicit import of library modules: every library module except `option`,
   `result` and `bool`, which it imports, receives its `methods` selections,
   and it cannot be imported explicitly.
@@ -129,7 +129,7 @@ counts, but the embedded library records only `.brp` files, so a folder with non
 (a README alone) does not count there.
 
 Library modules receive no prelude. Apart from the methods of Option, Result
-and Bool, which `_methods.brp` supplies, each one imports what it uses,
+and Bool, which `_library_prelude.brp` supplies, each one imports what it uses,
 including base types, for example `_base: Int, Bool` in `int64.brp`.
 Each user-facing library module starts with a `---` block, its module text,
 whose first paragraph says in a sentence what the module is for: `blorp doc`
@@ -154,7 +154,7 @@ implements Equatable and Orderable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
 interpolation hole that is not already a String calls. Int, UInt8, Int32,
 Float, Float32, String (as the identity) and Bool (`True` and `False`) implement it (`string.brp`
-implements `Stringable` for both `String` and `Bool` so `_methods.brp`'s
+implements `Stringable` for both `String` and `Bool` so `_library_prelude.brp`'s
 `bool: Bool methods` does not inject `to_string` into every library module).
 Each arithmetic trait has one member: `add`, `subtract`, `multiply`, `divide` and
 `remainder` take `(left: Self, right: Self)`, `power` takes `(base: Self,
@@ -790,7 +790,7 @@ base unions. The prelude selects both modules' methods, so a user module calls
 them as methods, as in `args.get(1).get_or("none")`, without an import. A direct
 call such as `is_some(value)` still needs the function imported by name. A
 library module receives no prelude, but it receives these methods and Bool's
-from `_methods.brp`, except in the three modules `_methods` imports.
+from `_library_prelude.brp`, except in the three modules `_library_prelude` imports.
 
 The five callback signatures keep their type parameters independent:
 
@@ -885,8 +885,8 @@ original code negated. `_native_errors` and the other modules whose names start
 with `_` are internal, and the loader rejects a program's import of one. Blorp
 has neither re-exports nor module-private imports, so their types and helpers are
 public by necessity, but they are not part of the library's API and may change
-without notice. (`_base` and `_methods` are the exceptions: `_base` is importable
-by any module, and `_methods` is implicitly imported by library
+without notice. (`_base` and `_library_prelude` are the exceptions: `_base` is importable
+by any module, and `_library_prelude` is implicitly imported by library
 modules.) The protocol decoders and encoders in the `files/`, `console/`,
 `environment/`, `process` and `terminal` modules are public for the same reason:
 tests bind them to literal codes, and they are not API.

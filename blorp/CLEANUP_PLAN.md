@@ -1,0 +1,455 @@
+# Cleanup plan, 2026-12-22
+
+Keith asked for an exhaustive cleanup audit of the runtime, the compiler and
+the standard library. It looked for:
+- legacy code;
+- excess and redundant code;
+- code that recent language changes would simplify;
+- redundancy across areas.
+
+This document ranks what the audit found and proposes landings. **Nothing
+here is approved.** Keith's standing rule for audits applies: "focus on
+correctness and long-term maintainability. Only high ROI changes should be
+considered." Each landing below is one change, gets its own brief and review,
+and lands only when Keith picks it.
+
+## Summary
+
+The code is already lean.
+- Scripted scans over every area found almost no dead code:
+  - of 557 runtime C names, every one is used;
+  - of 1,158 top-level names in loading and the tools, only one is unused;
+  - every standard library native is bound and used;
+  - no checker error variant goes unraised.
+- `da7503958` and `a9b3db46e` removed most of what an audit would have found.
+
+What remains is mostly **the same job written several times**:
+- small text helpers copied module by module;
+- hand-written failure loops that the existing helpers already cover;
+- repeated system-call idioms in the runtime C;
+- two or three spellings of one permission fact;
+- a few places where the compiler copies a library function it could call.
+
+There is also:
+- **one finished migration with its shim still in place**, the
+  `_library_prelude.brp` rename;
+- **one block of unreachable validation**, in the lexer;
+- **one real test gap**, the constant evaluator's debug quoter.
+
+The recommended landings L1 to L11 remove about **1,100 production lines**,
+under 1% of the 204,000 audited. Their value is that each job is then written
+once. Four landings need a `blorp/scripts/self-compile-cost` comparison first,
+and they say so.
+
+## Recommended landings, ranked
+
+Sizes are estimates from reading, in production lines.
+- Each landing gets the usual code review.
+- Each landing that touches the compiler gets matched self-compile numbers
+  where it says "measure".
+- None needs a seed rotation; each was checked against the pinned seed,
+  `e8fad17d6`.
+- The finding IDs point into the reports listed under "Method".
+
+### L1. Finish the `_library_prelude.brp` rename
+
+- **Where:**
+  - `src/common/analysis/load/load.brp:93-94`
+    (`LEGACY_FOUNDATION_METHODS_PATH`, commented "Temporary fallback until a
+    seed that reads `_library_prelude.brp` is pinned");
+  - `:300` and `legacy_methods_path`;
+  - `:2236-2246` (`foundation_methods_path`);
+  - `:1365-1378` and `:1566-1576` (`target_is_legacy_methods`, threaded
+    through `import_diagnostic`).
+- **Change:**
+  - rename `standard_library/_methods.brp` to `_library_prelude.brp`;
+  - delete the fallback and the Bool;
+  - update the seven mentions in `standard_library/README.md` and the comments
+    in `bool.brp`, `result.brp` and `string.brp`.
+- **Why now:** `d385f8c1c`, which taught the loader the new name, is an
+  ancestor of the pinned seed. So the condition the comment waits for has held
+  since 2026-12-21.
+- **Size:** about −45. **Risk:** low. **Evidence:** LOAD-1, verified.
+- **Landed:** −53 production lines, all in the loader. The seed builds the
+  compiler with the renamed module. The seven reduced test libraries were
+  renamed too.
+
+### L2. Remove dead code and stale claims
+
+**Dead code**, each checked to have no use beyond its definition:
+- `manifest_load_failure`, at `load.brp:157`.
+- `BLORP_JOIN_MAX_THREADS`, at `runtime/join.brp:23`.
+- `blorp_carrier.id`, written at `scheduler.brp:1336` and never read.
+- The discarded `scheduler` parameter of `blorp_poller_wait_idle`, at
+  `poller.brp:40` and `:554`.
+- About 50 unused imports in `check/`, and a few in the library.
+  - Unused imports are not errors (Keith, 2026-10-02), so they collect.
+  - Eight spot checks all held.
+- `load_test_program_with_sources`, a test-only copy of
+  `load_program_with_sources` (LOAD-4).
+
+**Stale claims:**
+- `float32_rounding.brp:3` says the seed has no Float32. It has had one since
+  `877c5f8d4`.
+- `permissions.brp:185` mentions "Phase 2+".
+- Four comments cite "host GRAMMAR" sections of a document not in the
+  repository (`lex.brp:2125`, `:2303`, `names.brp:13`).
+- `emit.brp:4913` writes a "Phase 3 (MANIFEST_PERMISSIONS_PLAN.md) hook"
+  comment into the C of every mocked function. Move it to a Blorp comment.
+- `random.brp:55` says "Blorp has no hexadecimal literals". It has them
+  (`d47242f85`), and a pattern that reaches the top bit is negative in a
+  signed type. So write the constants as hex:
+  - `GOLDEN_GAMMA` as `0x9E37_79B9_7F4A_7C15`, and the other mix constants
+    the same way;
+  - `dict.brp:65` `HASH_SPREAD`, which is the same value;
+  - `string.brp:27`, the FNV basis `0xCBF2_9CE4_8422_2325`.
+
+  Check that the C is identical.
+  - `NEXT.md` keeps the `string.brp` and `dict.brp` constants decimal "until
+    the next seed rotation", because the compiler imports both modules.
+  - That rotation happened on 2026-12-21: the pinned seed `e8fad17d6`
+    contains `d47242f85`. So this closes that follow-up.
+
+**Size:** about −120. **Risk:** low. **Evidence:** RC-12, RC-13, RC-14,
+LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
+
+### L3. Test that the evaluator's debug quoter matches the runtime's
+
+- **The two quoters:**
+  - The constant evaluator's `debug_quote_constant` (`evaluate.brp:1263-1300`)
+    must produce the bytes of the runtime's `blorp_debug_quote_string`
+    (`runtime/string.brp:374-406`), or a folded `debug` string differs from
+    an unfolded one.
+  - Both quote correctly today.
+- **The gap:**
+  - Only `\n` in a constant is tested on the evaluator side (`debug_e2e`).
+  - The `\u{xx}` branch for other control bytes, and DEL, are untested there.
+- **Change:** add one end-to-end case that folds a constant containing ESC,
+  `\u{01}` and DEL, and compares it with the same text built at run time.
+- **Size:** test only. **Risk:** none. **Payoff:** correctness; it guards a
+  mirror that nothing else checks. **Evidence:** XT-2, verified.
+
+### L4. One spelling of each permission fact
+
+- **The manifest's list.** Its unknown-permission help
+  (`analysis/load/manifest.brp:457-462`) lists the twelve permission names by
+  hand, in a different order from `ALL_PERMISSIONS` and from the parser's
+  `VALID_PERMISSIONS_HELP` (`parse.brp:3111`). Build it from
+  `ALL_PERMISSIONS`.
+  - The help text's order changes, so update its test.
+- **`allow` and `disallow`.** Their spelling from `PermissionScopeKind` is
+  written in five places:
+  - `parse.brp:3070`;
+  - `check/render.brp:2424` and `:2913`;
+  - `check/permission/render.brp:111`;
+  - `format/layout.brp:1732`.
+
+  Make it one function beside the type in `syntax/permissions.brp`.
+- **`Domain(gateway, ...)` names.** They are rendered twice:
+  - `manifest_spec_names` in `analysis/assemble.brp:242`;
+  - `capability_display_names` in `check/permission/render.brp:154`.
+
+  Keep one.
+- **Size:** about −40. **Risk:** low. **Payoff:** correctness; a new
+  permission or scope can no longer be spelled one way in one message and
+  another way elsewhere. **Evidence:** PV-1 and SYN-4, verified.
+
+### L5. The compiler calls the library instead of copying it
+
+- **Percent encoding.** The language server's percent encoding and decoding
+  (`lsp/protocol.brp:318-420`) becomes `url.brp`'s `percent_encode` and
+  `percent_decode_bytes`.
+  - The encoded sets are identical except `/`, which the caller already
+    splits on.
+  - Do not switch to `to_url`, which would change which URIs the server
+    accepts.
+- **The offset converter.** `codepoint_to_byte_offset`
+  (`manifest.brp:152-176`, 25 lines) becomes
+  `text.slice(0, n).byte_length()`, using the code-point slice from
+  `d2ee6d390`.
+- **Line and column.** `render_text_location` (`cli/report.brp:34-54`) counts
+  line and column by hand. It becomes `positions.brp`'s `position_of`, as
+  `assemble.brp:170` (`written_place`) already does.
+  - They differ only on a lone carriage return, and the lexer rejects every
+    carriage return.
+  - Build the line index once per file.
+- **Size:** about −140. **Risk:** low.
+  - Measure: the compiler newly imports `url`, which adds one library module
+    to every self-compile.
+- **Evidence:** XT-3, XT-4, LOAD-2b, SYN-1 and SYN-7. Three auditors found
+  each of these independently.
+
+### L6. Remove the lexer's unreachable UTF-8 validation
+
+- **The dead code.** `lex.brp:526-566` and `:709-813` validate UTF-8 in full:
+  - bad lead bytes, overlong forms, surrogates and values above U+10FFFF;
+  - three diagnostics (`:147-156`, `:368`).
+
+  But the lexer reads a `String`, and "A `String` is an immutable sequence of
+  valid UTF-8 bytes" (`README.md:747`). So none of that can fire.
+- **The evidence.**
+  - Its tests are commented out, with a TODO saying no invalid input can reach
+    the lexer (`test_lex/pipe_strings.test.brp`).
+  - The parser (`parse.brp:1380`) and `positions.brp:33` already rely on the
+    guarantee.
+- **What the lexer still needs:** the width of a scalar for literals, and a
+  comment's scalar value for the C1 and line-separator rules.
+- **Size:** about −150, +25. **Risk:** low.
+  - Measure: the lexer is on every self-compile.
+  - If decoding comment scalars through `codepoint_at` raises allocations,
+    keep a 15-line decoder that doesn't validate.
+- **Evidence:** XT-1, likely. The `README` guarantee is verified, but not
+  every runtime string producer was read.
+
+### L7. Small duplicates in the checker and specialization
+
+Each item is independent and could be its own commit.
+- **The mock-target walk.** It is written twice, in `bodies.brp:8893-9025`
+  and `recursion.brp:1456-1560`. The targets are the bindings' targets with
+  duplicates removed, so keep one walk. About −65.
+- **`chained_operand`.** It is defined twice, in `permission/eval.brp:1862`
+  and `specialize.brp:3488`. Both are exhaustive over `CallTarget` and apply
+  the same rule. Move one into `check/model.brp`. About −15. Allocation in
+  `specialize` falls.
+- **`merge_hint`.** Its `TupleEquality` and `NominalEquality` arms are
+  identical (`inference.brp:588-639`). About −30.
+- **Accepted-type loops.** The "every argument accepted" loop is written three
+  times in `inference.brp`, at `:1316`, `:1325` and `:1343`. Make it one
+  `accepted_types` function. About −25.
+- **Permission work stacks.** The three `{items, depth}` work stacks in
+  `permission/structure.brp`, `trace.brp` and `mocks.brp` become one
+  `WorkStack[item]` in `utils/stack.brp`. `push_rev` and `push_trace_rev`
+  differ only in their wrapper's arguments. About −70.
+- **CLI option readers.** The `--library-root`, `--packages-root` and
+  `--release` readers are copied in `launch.brp:74`, `compile_command.brp:102`
+  and `doc_command.brp:140`. Their five-line help block is repeated in four
+  help texts. About −45.
+
+**Size:** about −250. **Risk:** low; there is no behaviour change. **Evidence:**
+XS-10, XS-6, CHK-5, XS-11, XS-7 and SYN-3, verified.
+
+### L8. Move the cold failure loops onto the existing helpers
+
+- **The loops.** `blorp/src` has 254 `var failure: Option[...]` loops.
+- **The sample.** A classification of 93 of them, scaled to the rest with
+  about ±8 per class, found:
+
+  | Class | Loops |
+  | --- | --- |
+  | Exactly `translated_list` | about 15 |
+  | Exactly `first_error` | about 7 |
+  | A helper plus `enumerate` or `zip` | about 33 |
+  | Fits a new state-threading fold | about 33 |
+  | Genuinely bespoke | about 165 |
+- **Change:** convert the first three classes, about 55 loops, except the hot
+  ones:
+  - `expressions.brp:1220` and `:1242`;
+  - `lower.brp:577` and `:610`;
+  - `own.brp:4272` and `:4823`;
+  - `model.brp:202`;
+  - `specialize.brp:1119` and `:2311`.
+- **Size:** about −200. **Risk:** medium, for cost.
+  - The 2026-11-17 audit converted 17 loops and measured +0.38% instructions,
+    from closure allocation.
+  - Proposed ceiling: no more than +0.3% instructions and +0.3% allocations.
+  - Measure before and after.
+- **Not included:** forwarding `Err(e): Err(e)` arms (CHK-3). `?=` cannot
+  stand inside a `match`, `if` or loop (`README.md:3220`), so most of the 150
+  sites would need `.and_then` closures. That costs allocations for little
+  gain.
+- **Evidence:** XS-1, CHK-1, CHK-4, CHK-5 (declarations), MID-2 and RIO-6.
+
+### L9. Shared system-call idioms in the runtime C
+
+- **`EINTR` retries.**
+  - `BLORP_FS_RETRY` (`runtime/fs.brp:79`) has 47 uses. Because it lives in the
+    file-system fragment, other runtime files write 23 hand loops instead:
+    `tcp.brp`, `process.brp`, `console.brp`, `poller.brp`, `blocking.brp`,
+    `terminal.brp` and `connection_ceiling.brp`.
+  - Hoist the macro into an always-emitted fragment under a neutral name, and
+    use it.
+- **Non-blocking descriptors.** The `F_GETFL`/`O_NONBLOCK` pair is open-coded
+  six times beside `blorp_process_nonblocking`, at:
+  - `termination.brp:57`;
+  - `terminal.brp:443`;
+  - `blocking.brp:320`;
+  - `tcp.brp:102` and `:662`.
+- **A duplicated function.** `blorp_process_cancelled` and
+  `blorp_console_cancelled` are identical.
+- **Poller adaptors.** The four in `tcp.brp` (`:253`, `:367`, `:428`, `:507`)
+  differ only by event and cancellable flag. Make them one.
+- **Size:** about −90. **Risk:** medium.
+  - Emitted C changes for every program that uses I/O.
+  - Measure with stage-2 compilers, because `self-compile-cost` runs the seed's
+    runtime.
+  - Run the runtime probes and the networking end-to-end suite on macOS and on
+    the Linux image.
+- **Evidence:** RIO-1, RIO-3, RIO-4, RC-1 and the RC cross-area suspects. Two
+  auditors found these independently.
+
+### L10. One set of byte helpers in the library
+
+- **The copies.** Small ASCII helpers are copied module by module:
+  - a hex-digit decoder, ten times, in `hex`, `json`, `toml`, `url`,
+    `network/http`, `ip_address`, `_certificate_names`, `display_width` and
+    the language server;
+  - `byte_is`, eight times;
+  - `within`, six times;
+  - the `membership` table builder, three times;
+  - `segment`/`piece`, four times.
+- **Change:**
+  - add one internal module, `_ascii.brp`, holding these;
+  - have `json`, `toml`, `url`, `media_type`, `http`, `ip_address` and the rest
+    import it;
+  - leave the per-module byte constants, which document intent.
+- **The compiler's copies stay.** The compiler cannot import `_` modules
+  (`load.brp:1411`).
+- **Size:** about −230, +60. **Risk:** low.
+  - The copies agree today, so behaviour does not change.
+  - The library adds import edges, so compare the library suites' time in
+    `make -C blorp test`.
+- **Evidence:** STDLIB-1 and SYS-4.
+
+### L11. `url` recognizes IP addresses with `network/ip_address`
+
+- **The copy.** `url.brp:529-606` has its own `is_ipv4`, `is_ipv6` and
+  helpers, used once at `:634`.
+- **Change:** `network/ip_address.to_ip_address` accepts the same text except
+  bare IPv4, so guard it with a colon test.
+- **Size:** about −70. **Risk:** low to medium. Add a differential test over
+  the existing `url` cases first.
+- **Evidence:** XT-5, likely.
+
+## Decisions for Keith
+
+These are not routine cleanups. Each changes behaviour or a public API, or
+adds machinery.
+
+1. **Merge `process.Exit` and `terminal.RunExit`** (SYS-1).
+   - The two have the same three variants.
+   - Their `Cancelled` differs: `process` kills the child's process group,
+     while `terminal` kills only the child.
+   - Merging is an API change, and that difference must be kept or named.
+2. **A position-aware `toml.parse`** (LOAD-2).
+   - `manifest.brp:180-340` re-scans `blorp.toml` line by line only to place
+     error spans. It misses multiline strings and dotted keys.
+   - Spans from `toml.parse` would delete that scanner, but it is a library
+     design change.
+3. **TOML and `time` disagree on second 60** (STDLIB-5).
+   - `toml.brp:765-950` rejects a leap second that `time.to_instant` accepts.
+   - Pick one rule.
+4. **A state-threading fold helper** (XS-1 class c2), such as
+   `folded(values, start, step) -> Result[acc, e]`.
+   - It would convert about 33 more cold loops.
+   - It is one more helper to learn.
+5. **Production code kept only for tests** (MID-4), about 100 lines:
+   - `own.brp`'s `Labelling` variants `AllBorrowed` and
+     `AllOwnedExceptPinned`, `insert_function` and `EveryCallBorrows`;
+   - `unconsumed_owned_labels`;
+   - `specialize`'s `runtime_signature` and `specialize()` wrappers.
+
+   The `Labelling` variants may be deliberate test oracles.
+6. **Merge the two overlap unifiers** (CHK-6, CHK-2 and XS-4).
+   - `model.brp`'s `patterns_overlap` and `inference.brp`'s `types_overlap`
+     apply the same rule, and no case was found where they differ.
+   - Replacing one saves about 90 lines, after a differential test. Worth a
+     spike.
+7. **Library modules with no consumer in the repository** (STDLIB-11):
+   - `glob`, `argument_parser`, `media_type`, `Set`, `toml.render`, the
+     `sum_*` functions and `result.errors`.
+
+   They are public library API under `LIBRARY_DOMAINS_PLAN.md`. The audit
+   recommends keeping them, and lists them only because they were flagged.
+8. **The verifier's manifest ceiling** (PV, design question).
+   - `verify_with_policy` receives `manifest_coarse_ceiling`
+     (`generate_c.brp:62`), which widens `Network(a.b)` to all of `Network`.
+   - So the verifier checks less finely than the checker's gateway narrowing.
+   - Confirm this is the intended split.
+
+## Not recommended now
+
+- **Merging the scheduler's three idle and park mechanisms** (RC-11): high risk.
+- **Starting the join pool's workers with `blorp_thread_start`** (RC-20): it
+  changes their signal masks.
+- **Sharing the three PRNGs or the three `getentropy` calls**: their failure
+  policies differ on purpose.
+- **Generating the native error-code tables from one side** (XT-8): about 52
+  codes, already pinned by literal tests. Generating them costs more than it
+  saves.
+- **One quoter for `json` and `toml`** (STDLIB-3, XT-10): they differ on DEL,
+  and the compiler could not share the result.
+- **Sharing the `blorp test` protocol constants between `_test_runner.brp`
+  and `src/test`** (SYN-6): the compiler cannot import `_` modules. A shared
+  argument-list builder (XT-7) is optional and small.
+- **Mapping `concrete_operation` generically** (MID-3): it only moves 180
+  lines.
+- **A node enumeration for the concrete IR** (MID-1):
+  - It would serve two of five walks.
+  - All five are exhaustive, so they cannot drift silently.
+  - The checked tree already has `child_expressions`.
+- **One type substitution** (XS-3): the strict-by-owner and lenient versions
+  are different rules.
+- **Loops over `ALL_PERMISSIONS` in place of the 12-way permission ladders**
+  (PV-2, SYN-5): about −60 lines, but they sit on a costed path. Measure
+  first if wanted.
+- **`RuntimeRequirements`' 40 Bool fields** (RIO-7): restructuring them is
+  churn, not payoff.
+- **The SHA-1, SHA-256 and SHA-512 drivers taking the word size as a
+  parameter** (SYS-2): `_sha512` works on 64-bit words and 128-byte blocks, so
+  it is not a copy. Small payoff.
+- **The compiler's CLI on `argument_parser`**: it changes every usage message.
+  L7's shared option reader is the cheap step.
+- **`display_width` in the formatter**: the formatter's one column per code
+  point is a separate measure, and switching it would change formatting.
+
+## Checked and justified
+
+These look like duplicates but are required, so they should not be
+re-investigated:
+- **The constant evaluator's mirrors of runtime semantics** (debug quoting,
+  Float operations). The evaluator cannot call C. L3 adds the missing test.
+- **The verifier re-deriving facts beside the checker and `own`.** It is
+  independent on purpose. Its `restrict_to` walk shares nothing with
+  `permission/eval.brp` beyond name rendering.
+- **`callable_types.type_may_carry_callable` and the verifier's
+  `callable_holders`.** They answer the same question over different type
+  models, for independence.
+- **Cycle detection in `assemble`, `specialize`, `verify` and the checker.**
+  These are different graphs.
+- **`nearest_float32`, used only by tests.** `INT32_FLOAT32_PLAN.md` keeps it
+  as an independent oracle, "so a wrong rounding cannot verify itself".
+- **The reserved words.** `detach`, `foreign`, `alias`, `from` and `try` have
+  no parser use, and are reserved in `grammar.ebnf` on purpose.
+
+## Method
+
+- **Pass 1:** ten Sonnet auditors read one area each, against `AGENTS.md`,
+  `docs/CODE_STYLE.md` and a shared brief:
+  - the runtime's concurrency core;
+  - the runtime's I/O C and the emitter;
+  - syntax and the small commands;
+  - loading, namespaces and the tools;
+  - the checker's core;
+  - the checker's declarations and diagnostics;
+  - permissions and the verifier;
+  - the middle end;
+  - the library's systems modules;
+  - the library's core modules.
+- **Pass 2:** two cross-area agents checked the overlaps between areas. Each
+  one only one auditor had raised, or that none had confirmed.
+- **Pass 3:** the coordinator verified every claim this plan rests on, against
+  the code at `99d082d62`.
+  - Two claims were overstated and are corrected above: SYN-10 counted 4
+    "GRAMMAR" comments, not 29, and SYS-2 is not a copy.
+- **Coverage:**
+  - Every area had a scripted unused-name scan.
+  - The long bodies of `parse.brp`, `bodies.brp`'s `elaborate_value`, most of
+    `own.brp`'s insertion and the crypto arithmetic were read only in part. So
+    a later pass there could find more.
+
+The raw reports, with every finding's evidence, are in the ignored
+`build/audit-2026-12-22/` of the `cleanup-audit` worktree and of the main
+checkout:
+- `BRIEF.md`;
+- one report per area;
+- `cross-text-data.md` and `cross-compiler-structure.md`.

@@ -2351,14 +2351,14 @@ the function another name.
 
 Library modules receive no prelude, and cannot import user modules or
 first-party packages. Instead, every library module receives the `methods`
-selections of [`_methods`](standard_library/_methods.brp): the methods of
-Option, Result and Bool, without their names. The modules `_methods` imports
-(`option`, `result` and `bool`) do not receive it, since it is built from them.
-If one of them imported another library module, it would close a cycle through
-`_methods`, which is rejected like any other. No module may import `_methods`
-("_methods cannot be imported explicitly"), and it cannot be an application
-root. User and standard library modules may import the foundation module as
-`_base`.
+selections of [`_library_prelude`](standard_library/_library_prelude.brp): the
+methods of Option, Result and Bool, without their names. The modules
+`_library_prelude` imports (`option`, `result` and `bool`) do not receive it,
+since it is built from them. If one of them imported another library module, it
+would close a cycle through `_library_prelude`, which is rejected like any
+other. No module may import `_library_prelude` ("_library_prelude cannot be
+imported explicitly"), and it cannot be an application root. User and
+standard library modules may import the foundation module as `_base`.
 
 First-party packages live under `blorp/packages/<pkg>/src/` and share the bare
 import namespace (`import: <pkg>` resolves `<pkg>/src/<pkg>.brp` and
@@ -3365,11 +3365,11 @@ The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `Float32`, `String`, `Void` and `List`, the unions `Bool`, `Option`, `Result`
 and `MathError`, and the `Equatable`, `Orderable`, `Hashable`, `Stringable`,
 `Bitwise` and arithmetic traits; only it may declare builtin types.
-`prelude.brp` is the implicit import of user modules, `_methods.brp` that of
-library modules, and the operation modules implement the traits and provide
-functions, some with `builtin("label")` bodies that name a compiler-known
-operation. The [standard library README](standard_library/README.md) owns every
-contract.
+`prelude.brp` is the implicit import of user modules, `_library_prelude.brp`
+that of library modules, and the operation modules implement the traits and
+provide functions, some with `builtin("label")` bodies that name a
+compiler-known operation. The
+[standard library README](standard_library/README.md) owns every contract.
 
 Impure `builtin("label", Authority)` declarations are restricted to library
 modules (or their owning first-party package: `audio.*` builtins are private to
@@ -3762,7 +3762,7 @@ the output may already be new.
    records, unions and owner-qualified variants) and fixes the module
    dependency order, rejecting import cycles.
 3. **Load** ([`load`](src/common/analysis/load/load.brp)) reads the root, `_base.brp`, the
-   prelude, `_methods.brp` and every imported module once per logically normalized path
+   prelude, `_library_prelude.brp` and every imported module once per logically normalized path
    (symlinks are not resolved), lexes and parses each, and publishes the
    `ParsedProgram` with the source inventory diagnostics render from.
    `load_program_with_sources(root_path, library, packages, sources, probe)` accepts frozen
@@ -3780,7 +3780,7 @@ the output may already be new.
 4. **Namespace** ([`namespace`](src/common/analysis/namespace/namespace.brp)), the first step
    of checking, gives each module one frozen scope in dependency order: its
    declarations, its imports and its implicit source: the prelude for a user
-   module, and `_methods.brp`'s methods for a library module. A spelling
+   module, and `_library_prelude.brp`'s methods for a library module. A spelling
    denotes at most one entity per space: functions and constructors share the
    value space, types have their own, and an alias claims both.
    [`builtins.brp`](src/common/analysis/namespace/builtins.brp) validates the foundation and

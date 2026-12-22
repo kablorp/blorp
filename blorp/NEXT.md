@@ -793,15 +793,22 @@ done.
     API and permission stability at publish, and components over frameworks
     (`git show 01af568c7:docs/PACKAGES.md`).
 
+- **Cleanup:** [`CLEANUP_PLAN.md`](CLEANUP_PLAN.md).
+  - **Status:** audit finished on 2026-12-22:
+    - ten area audits and two cross-area checks;
+    - every claim the plan relies on verified at `99d082d62`;
+    - eleven ranked landings, about 1,100 production lines, plus eight
+      decisions.
+  - **Next:** Keith picks which landings to run. Nothing is approved.
+
 ## Smaller follow-ups
 
 None of these is planned yet. Each wants its own short design or brief.
 
 - **Hex constants in `string.brp` and `dict.brp`** (`INTEGER_LITERALS_PLAN.md`,
-  "Results"). The compiler imports both modules and the pinned seed rejects
-  `0x`, so their hash constants stay decimal until the next seed rotation.
-  The plan's "First consumers" spells the constants. Any other module the
-  compiler imports has the same limit.
+  "Results"). They stayed decimal because the seed rejected `0x`. The seed
+  pinned on 2026-12-21 accepts it, so this is now part of `CLEANUP_PLAN.md`
+  landing L2.
 - **From finished plans** (deleted on 2026-12-01; read them with
   `git show 0f7c79c9c:blorp/<NAME>.md`):
   - **Private variants** (`PRIVATE_VARIANTS_PLAN.md`): memoized erasure,
