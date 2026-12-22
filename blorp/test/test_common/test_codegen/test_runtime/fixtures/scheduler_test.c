@@ -2265,32 +2265,46 @@ static int concurrent_cancel_stress(void) {
 
 /* ---- L7c multi-carrier stress tests (BLORP_THREADS=4) ---- */
 
-enum { MC_STEAL_TASKS = 200 };
+/* MC_STEAL_CARRIERS: how many carriers must run one of the fibers, which with all of them queued on one carrier takes
+ * a steal. */
+enum { MC_STEAL_TASKS = 200, MC_STEAL_CARRIERS = 2 };
 struct mc_steal_task {
     struct blorp_task task;
     int index;
     int64_t *value;
 };
-static atomic_int mc_carrier_hits[64];
+/* Whether each carrier has run one of the fibers, and how many have. */
+static atomic_int mc_carrier_ran[64];
+static atomic_int mc_carriers_seen;
+static void mc_note_carrier(const struct blorp_carrier *carrier) {
+    if (atomic_exchange(&mc_carrier_ran[carrier->id], 1) == 0) atomic_fetch_add(&mc_carriers_seen, 1);
+}
+/* The first fiber to run holds its carrier until a fiber has run on a second one, which only a steal from the held
+ * carrier's local queue can bring about; with no stealing, the alarm ends the test. Waiting for the event rather than
+ * for time keeps a loaded machine, whose OS may run one carrier thread alone through all 200 fibers, from failing the
+ * test. */
 static void mc_steal_work(void *argument) {
     struct mc_steal_task *const self = argument;
     struct blorp_carrier *const before = blorp_carrier_self_get();
     assert(before != NULL);
-    atomic_fetch_add(&mc_carrier_hits[before->id], 1);
+    mc_note_carrier(before);
+    while (atomic_load(&mc_carriers_seen) < MC_STEAL_CARRIERS) blorp_thread_pause();
     if (self->index % 3 == 0) blorp_task_sleep(&self->task, MILLISECOND);
     else if (self->index % 3 == 1) blorp_task_yield(&self->task);
     struct blorp_carrier *const after = blorp_carrier_self_get();
     assert(after != NULL);
-    atomic_fetch_add(&mc_carrier_hits[after->id], 1);
+    mc_note_carrier(after);
     self->value = blorp_memory_allocate(sizeof *self->value);
     assert(self->value != NULL);
     *self->value = self->index * 7 + 3;
 }
-static int multi_carrier_stealing(void) {
-    setenv("BLORP_THREADS", "4", 1);
-    alarm(ALARM_SECONDS);
-    struct mc_steal_task *const items = calloc(MC_STEAL_TASKS, sizeof *items);
-    assert(items != NULL);
+/* A fiber starts all 200, so they queue on its carrier's local queue, which has room for them all; the opener, on no
+ * carrier, would queue them globally, where any carrier takes them without stealing. The casts compare constants of
+ * two enums, which GCC's -Wenum-compare otherwise refuses. */
+_Static_assert((int)MC_STEAL_TASKS <= (int)BLORP_CARRIER_LOCAL_CAP,
+               "the stealing test's fibers fit one carrier's local queue");
+static void mc_steal_spawn(void *argument) {
+    struct mc_steal_task *const items = argument;
     struct blorp_scope scope;
     blorp_scope_open(&scope);
     for (int index = 0; index < MC_STEAL_TASKS; index++) {
@@ -2298,12 +2312,16 @@ static int multi_carrier_stealing(void) {
         blorp_scope_start(&scope, &items[index].task, mc_steal_work, &items[index]);
     }
     blorp_scope_wait(&scope);
+}
+static int multi_carrier_stealing(void) {
+    setenv("BLORP_THREADS", "4", 1);
+    alarm(ALARM_SECONDS);
+    struct mc_steal_task *const items = calloc(MC_STEAL_TASKS, sizeof *items);
+    assert(items != NULL);
+    struct blorp_task spawner;
+    run_in_scope(&spawner, mc_steal_spawn, items);
     assert(blorp_carriers != NULL && ((uintptr_t)blorp_carriers % BLORP_CARRIER_CACHE_LINE) == 0);
-    int carriers_used = 0;
-    for (int id = 0; id < 4; id++) {
-        if (atomic_load(&mc_carrier_hits[id]) > 0) carriers_used++;
-    }
-    assert(carriers_used >= 2);
+    assert(atomic_load(&mc_carriers_seen) >= MC_STEAL_CARRIERS);
     for (int index = 0; index < MC_STEAL_TASKS; index++) {
         assert(items[index].value != NULL && *items[index].value == index * 7 + 3);
         blorp_memory_release(items[index].value);
