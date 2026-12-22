@@ -391,7 +391,7 @@ private PATH_ROOT: String = "/"
 private END_TO_END_ARGUMENTS: Int = 5
 
 
-USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...]"
+USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted prepare-e2e GROUP COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SUITE...]\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [LIBRARY...] [-- SOURCE...]"
 
 
 NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
@@ -436,8 +436,12 @@ pure func shard_groups(groups: List[ComponentGroup], shard: Shard) -> List[Compo
         .map(pure func(numbered) -> ComponentGroup: numbered[1])
 
 
--- Where the selectable suites' files are.
-private SELECTABLE_ROOT: String = "blorp/test/test_compile/"
+-- Where the suites that can be chosen by name are.
+private NAMED_SUITE_ROOT: String = "blorp/test/test_compile/"
+
+
+-- The driver whose lists say which e2e and ThreadSanitizer suites exist.
+private DRIVER_SOURCE: String = "blorp/test/driver/driver.brp"
 
 
 -- How an e2e `.test.brp` suite is sharded across workers.
@@ -449,8 +453,9 @@ fixed union ShardStrategy:
     ByFile
 
 
--- An e2e `.test.brp` suite of a group. `name` is Some(stem) for selectable
--- `test_compile/` suites and None for group-only suites.
+-- An e2e `.test.brp` suite of a group. Any suite can be chosen by its `source`;
+-- `name` is Some(stem) for a `test_compile/` suite, which can also be chosen by
+-- that name, and None for a runtime suite, whose stem is not unique.
 record E2eSuite {
     name: Option[String],
     source: String,
@@ -468,18 +473,14 @@ pure func sources_by_strategy(suites: List[E2eSuite], strategy: ShardStrategy) -
         .map(pure func(suite: E2eSuite) -> String: suite.source)
 
 
--- Whether `request` names the selectable suite: by its name or by its `.test.brp` file.
+-- Whether `request` names the suite: by its `.test.brp` file, or by its name if it has one.
 private pure func names_suite(request: String, suite: E2eSuite) -> Bool:
-    match suite.name:
-        Some(name):
-            request
-                .equals(name)
-                .or(request.equals(suite.source))
-        None:
-            False
+    request
+        .equals(suite.source)
+        .or(suite.name == Some(request))
 
 
-private pure func selectable_names(suites: List[E2eSuite]) -> List[String]:
+private pure func suite_names(suites: List[E2eSuite]) -> List[String]:
     var names: List[String] = []
 
     for suite in suites:
@@ -490,16 +491,23 @@ private pure func selectable_names(suites: List[E2eSuite]) -> List[String]:
     names
 
 
-private pure func selection_help(names: List[String]) -> String:
-    listed = names
+-- What a request may name. A ThreadSanitizer suite is built and run apart from
+-- the sharded e2e groups, so it is chosen through its own target.
+private pure func selection_help(suites: List[E2eSuite]) -> String:
+    names = suite_names(suites)
         .sort()
         .join(", ")
 
-    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_FILE_SUFFIX}"
+    (
+        "help: choose a suite of ${NAMED_SUITE_ROOT} by name (${names}), or any suite in "
+        + "PLATFORM_SUITES or LANGUAGE_SUITES of ${DRIVER_SOURCE} by its path\n"
+        + "help: a ThreadSanitizer suite runs with make -C blorp test-runtime-tsan "
+        + "TARGET_TSAN_SOURCES=PATH"
+    )
 
 
 -- The suites `requested` names, each once in list order, or the rejection that
--- names every unknown request and the names that can be chosen.
+-- names every unknown request and what can be chosen.
 pure func selected_suites(
     suites: List[E2eSuite],
     requested: List[String]
@@ -511,26 +519,49 @@ pure func selected_suites(
     )
 
     if requested.is_empty():
-        Err(
-            (
-                "no e2e suites selected; name them in TARGET_E2E_SUITES\n"
-                + selection_help(selectable_names(suites))
-            )
-        )
+        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(suites))
     else if unknown.length() > 0:
         rejections = unknown
             .map(
-                pure func(request: String): "${request}: no suite of ${SELECTABLE_ROOT} has this name"
+                pure func(request: String): "${request}: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path"
             )
             .join("\n")
 
-        Err(rejections + "\n" + selection_help(selectable_names(suites)))
+        Err(rejections + "\n" + selection_help(suites))
     else:
         Ok(
             suites.filter(pure func(suite: E2eSuite) -> Bool:
                 requested.any(pure func(request: String) -> Bool: names_suite(request, suite))
             )
         )
+
+
+-- The ThreadSanitizer sources `requested` names by path, each once in list
+-- order, or every listed source when nothing is requested.
+pure func selected_tsan_sources(
+    listed: List[String],
+    requested: List[String]
+) -> Result[List[String], String]:
+    unknown = requested.filter(
+        pure func(request: String) -> Bool: listed
+            .contains(request)
+            .not()
+    )
+
+    if unknown.length() > 0:
+        rejections = unknown
+            .map(pure func(request: String): "${request}: TSAN_SOURCES does not list this path")
+            .join("\n")
+
+        choices = listed
+            .map(pure func(source: String): "  ${source}")
+            .join("\n")
+
+        Err("${rejections}\nhelp: choose from TSAN_SOURCES of ${DRIVER_SOURCE}:\n${choices}")
+    else if requested.is_empty():
+        Ok(listed)
+    else:
+        Ok(listed.filter(pure func(source: String) -> Bool: requested.contains(source)))
 
 
 fixed union EndToEndGroup:
@@ -565,7 +596,9 @@ record EndToEndRun {
 
 record ThreadSanitizerRun {
     tools: Tools,
-    temporary_parent: String
+    temporary_parent: String,
+    -- Empty runs every listed source.
+    requested: List[String]
 }
 
 
@@ -766,13 +799,16 @@ private pure func parse_thread_sanitized(rest: List[String]) -> Result[Invocatio
             .and(is_absolute(c_compiler))
             .and(is_absolute(temporary_parent))
     ):
+        (libraries, requested) = split_at_separator(rest.drop(4))
+
         run: ThreadSanitizerRun = {
             tools = {
                 compiler = compiler,
                 c_compiler = { path = c_compiler, stack_probe = stack_probe },
-                libraries = rest.drop(4)
+                libraries = libraries
             },
-            temporary_parent = temporary_parent
+            temporary_parent = temporary_parent,
+            requested = requested
         }
 
         invocation: Invocation = ThreadSanitizer(run)

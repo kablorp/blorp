@@ -59,9 +59,11 @@ DEFAULT_STACK_KIB := 8192
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
-# The suites of test/test_compile that test-target-e2e runs, each by name or as
-# blorp/test/test_compile/NAME.test.brp, as in TARGET_E2E_SUITES="wav toml".
+# The e2e suites that test-target-e2e runs: a suite of test/test_compile by name,
+# as in TARGET_E2E_SUITES="wav toml", or any suite the driver lists by its path.
 TARGET_E2E_SUITES :=
+# The ThreadSanitizer suites that test-runtime-tsan runs, by path; empty runs all.
+TARGET_TSAN_SOURCES :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs mirror their root under
 # BUILD_ROOT (standard_library/, src/, packages/, scripts/, test/), so none
@@ -281,4 +283,5 @@ test-runtime-tsan: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
 		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" runtime-tsan "$$compiler_path" "$$cc_path" \
-			"$(STACK_PROBE_FLAG)" "$$temporary_parent" $(TEST_COMPILER_LIBRARIES)
+			"$(STACK_PROBE_FLAG)" "$$temporary_parent" $(TEST_COMPILER_LIBRARIES) \
+			-- $(TARGET_TSAN_SOURCES)

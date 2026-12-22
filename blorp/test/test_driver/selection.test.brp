@@ -46,6 +46,7 @@ import:
         parse_invocation,
         parse_shard,
         selected_suites,
+        selected_tsan_sources,
         shard_groups,
         USAGE,
         NOT_ABSOLUTE,
@@ -721,7 +722,8 @@ pure test "runtime-tsan takes the compilers, stack probe, temporary parent and l
             c_compiler = { path = "/cc", stack_probe = "-fstack-clash-protection" },
             libraries = ["-lm", "-lpthread"]
         },
-        temporary_parent = "/tmp"
+        temporary_parent = "/tmp",
+        requested = []
     }
 
     invocation: Invocation = ThreadSanitizer(expected)
@@ -874,12 +876,15 @@ pure test "suites partition cleanly by shard strategy":
     )
 
 
-test "each unknown suite is rejected with the names that can be chosen":
+test "each unknown suite is rejected with what can be chosen":
     expected = (
-        "netwrk: no suite of blorp/test/test_compile/ has this name\n"
-        + "test_compile/toml.test.brp: no suite of blorp/test/test_compile/ has this name\n"
-        + "blorp/test/test_compile/wav.brp: no suite of blorp/test/test_compile/ has this name\n"
-        + "help: choose from toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp"
+        "netwrk: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path\n"
+        + "test_compile/toml.test.brp: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path\n"
+        + "blorp/test/test_compile/wav.brp: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path\n"
+        + "help: choose a suite of blorp/test/test_compile/ by name (toml, wav), or any suite in "
+        + "PLATFORM_SUITES or LANGUAGE_SUITES of blorp/test/driver/driver.brp by its path\n"
+        + "help: a ThreadSanitizer suite runs with make -C blorp test-runtime-tsan "
+        + "TARGET_TSAN_SOURCES=PATH"
     )
 
     assert (
@@ -893,20 +898,121 @@ test "each unknown suite is rejected with the names that can be chosen":
     )
 
 
-test "a suite that only its group runs cannot be chosen":
+test "a runtime suite is chosen by its path, beside a suite chosen by name":
+    runtime = "blorp/test/test_common/test_codegen/test_runtime/value_record_suite.test.brp"
+
+    assert (
+        selected_summary(["wav", runtime])
+        == Ok([runtime, "blorp/test/test_compile/wav.test.brp"])
+    )
+
+
+test "a runtime suite has no name to choose it by":
     expected = (
-        "runtime: no suite of blorp/test/test_compile/ has this name\n"
-        + "value_record_suite: no suite of blorp/test/test_compile/ has this name\n"
-        + "help: choose from toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp"
+        "runtime: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path\n"
+        + "value_record_suite: no suite in PLATFORM_SUITES or LANGUAGE_SUITES has this name or path\n"
+        + "help: choose a suite of blorp/test/test_compile/ by name (toml, wav), or any suite in "
+        + "PLATFORM_SUITES or LANGUAGE_SUITES of blorp/test/driver/driver.brp by its path\n"
+        + "help: a ThreadSanitizer suite runs with make -C blorp test-runtime-tsan "
+        + "TARGET_TSAN_SOURCES=PATH"
     )
 
     assert selected_summary(["runtime", "value_record_suite"]) == Err(expected)
 
 
+pure func example_tsan_sources() -> List[String]:
+    [
+        "blorp/test/test_common/test_codegen/test_runtime/mock_tsan.test.brp",
+        "blorp/test/test_common/test_codegen/test_runtime/pool_tsan.test.brp"
+    ]
+
+
+pure test "runtime-tsan runs only the sources after the separator":
+    expected: ThreadSanitizerRun = {
+        tools = {
+            compiler = "/compiler",
+            c_compiler = { path = "/cc", stack_probe = "-fstack-check" },
+            libraries = ["-lm"]
+        },
+        temporary_parent = "/tmp",
+        requested = ["blorp/test/test_common/test_codegen/test_runtime/pool_tsan.test.brp"]
+    }
+
+    invocation: Invocation = ThreadSanitizer(expected)
+
+    assert (
+        parse_invocation([
+            "driver",
+            "runtime-tsan",
+            "/compiler",
+            "/cc",
+            "-fstack-check",
+            "/tmp",
+            "-lm",
+            "--",
+            "blorp/test/test_common/test_codegen/test_runtime/pool_tsan.test.brp"
+        ])
+        == Ok(invocation)
+    )
+
+
+pure test "runtime-tsan with nothing after the separator runs every source, as CI's plain run does":
+    expected: ThreadSanitizerRun = {
+        tools = {
+            compiler = "/compiler",
+            c_compiler = { path = "/cc", stack_probe = "-fstack-check" },
+            libraries = ["-lm"]
+        },
+        temporary_parent = "/tmp",
+        requested = []
+    }
+
+    invocation: Invocation = ThreadSanitizer(expected)
+
+    assert (
+        parse_invocation([
+            "driver",
+            "runtime-tsan",
+            "/compiler",
+            "/cc",
+            "-fstack-check",
+            "/tmp",
+            "-lm",
+            "--"
+        ])
+        == Ok(invocation)
+    )
+
+
+pure test "a ThreadSanitizer run with no request runs every listed source":
+    assert selected_tsan_sources(example_tsan_sources(), []) == Ok(example_tsan_sources())
+
+
+pure test "a ThreadSanitizer run takes each requested source once, in list order":
+    pool = "blorp/test/test_common/test_codegen/test_runtime/pool_tsan.test.brp"
+    mocks = "blorp/test/test_common/test_codegen/test_runtime/mock_tsan.test.brp"
+
+    assert selected_tsan_sources(example_tsan_sources(), [pool, mocks, pool]) == Ok([mocks, pool])
+
+
+pure test "an unlisted ThreadSanitizer source is rejected with the sources that can be chosen":
+    expected = (
+        "pool_tsan: TSAN_SOURCES does not list this path\n"
+        + "help: choose from TSAN_SOURCES of blorp/test/driver/driver.brp:\n"
+        + "  blorp/test/test_common/test_codegen/test_runtime/mock_tsan.test.brp\n"
+        + "  blorp/test/test_common/test_codegen/test_runtime/pool_tsan.test.brp"
+    )
+
+    assert selected_tsan_sources(example_tsan_sources(), ["pool_tsan"]) == Err(expected)
+
+
 test "a request for no suite is an error, not a pass":
     expected = (
         "no e2e suites selected; name them in TARGET_E2E_SUITES\n"
-        + "help: choose from toml, wav, each by name or as blorp/test/test_compile/NAME.test.brp"
+        + "help: choose a suite of blorp/test/test_compile/ by name (toml, wav), or any suite in "
+        + "PLATFORM_SUITES or LANGUAGE_SUITES of blorp/test/driver/driver.brp by its path\n"
+        + "help: a ThreadSanitizer suite runs with make -C blorp test-runtime-tsan "
+        + "TARGET_TSAN_SOURCES=PATH"
     )
 
     assert selected_summary([]) == Err(expected)

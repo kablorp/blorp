@@ -104,8 +104,9 @@ Commands, from the repository root:
 make -C blorp compiler                  # build the compiler from the pinned seed
 make -C blorp test                      # components and native e2e
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=<paths>   # one suite
-make -C blorp test-target-e2e TARGET_E2E_SUITES=<names or paths>          # e2e suites of test/test_compile
+make -C blorp test-target-e2e TARGET_E2E_SUITES=<names or paths>          # chosen e2e suites
 make -C blorp test-runtime-tsan         # threaded runtime suites under ThreadSanitizer (Clang; CI's Linux x64 job)
+make -C blorp test-runtime-tsan TARGET_TSAN_SOURCES=<paths>               # chosen ThreadSanitizer suites
 scripts/blorp-fixpoint --prove          # A builds B, B builds C; B == C, A and B agree on fixtures
 bash blorp/test/test_bootstrap/test_bootstrap.sh   # bootstrap resolver and Makefile recipes
 bash benchmarks/bench.sh <name>           # cross-language speed table (see benchmarks/README.md)
@@ -198,8 +199,11 @@ the compiler, the C compiler or the work directory runs through
 `check_in_context` in `test/driver/e2e.brp`, whose `check_program`,
 `check_rejection` and `check_unpublished*` are built on it.
 `make -C blorp test-target-e2e TARGET_E2E_SUITES="wav toml"` runs only those
-suites, each given by name or as `blorp/test/test_compile/NAME.test.brp`; like
-`test-target-components`, it uses the already-built test compiler. Make runs
+suites: a suite of `blorp/test/test_compile/` by name, or any suite in
+`PLATFORM_SUITES` or `LANGUAGE_SUITES` by its path, runtime suites included.
+`make -C blorp test-runtime-tsan TARGET_TSAN_SOURCES=<paths>` runs only the
+ThreadSanitizer suites at the given paths. Like `test-target-components`, both use
+the already-built test compiler. Make runs
 `prepare-e2e` once per group before starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
 validate the fixture binary cache and pre-build the group's
 `--test-suite` binaries once ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a;
