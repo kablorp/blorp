@@ -8,8 +8,8 @@ the standard library. It looked for:
 - redundancy across areas.
 
 This document ranks what the audit found and proposes landings. Keith picked
-L1 to L3 on 2026-12-22, and they landed together; **nothing else here is
-approved.** Keith's standing rule for audits applies: "focus on
+L1 to L3 on 2026-12-22, and they landed together, then L4; **nothing else
+here is approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -171,6 +171,21 @@ LOAD-4, CHK-2, SYN-10, PV-8, RIO-9, XT-6 and SYS-7.
 - **Size:** about −40. **Risk:** low. **Payoff:** correctness; a new
   permission or scope can no longer be spelled one way in one message and
   another way elsewhere. **Evidence:** PV-1 and SYN-4, verified.
+- **Landed**, at −14 production lines and +47 test lines:
+  - `PermissionScopeKind` is in `syntax/syntax.brp`, not `permissions.brp`, so
+    `scope_keyword` sits beside it there.
+  - `VALID_PERMISSIONS_HELP` moved from the parser to `permissions.brp`, and
+    the manifest uses it. Only the manifest's message was tested, not its help;
+    the test now checks both.
+  - `permission_names_with_gateways` in `permissions.brp` names a set of whole
+    domains and gateways. The audit missed a third copy, in
+    `manifest_excess_names`, which named each uncovered gateway on its own. So
+    a dependency's excess read `Network(a), Network(b)` where the checker reads
+    `Network(a, b)`. All three now call the shared function, and a test covers
+    the grouped form.
+  - Less came out than estimated, because the shared function's comment and
+    the formatter's layout of its non-empty test take back most of the
+    savings.
 
 ### L5. The compiler calls the library instead of copying it
 
