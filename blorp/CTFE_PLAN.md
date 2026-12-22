@@ -11,7 +11,10 @@ landed on 2026-11-29 as b004d5e92, see
 [L3](#l3-computed-constants-measured-2026-11-28). K5 (NaN's sign) landed on
 2026-11-29 in three steps, K5a 1ecf1a469, the seed rotation 456f4520f and
 K5b 8f83834c6, see [K5](#landings). L4 (the consumers) landed on 2026-11-29,
-see [L4](#landings).
+see [L4](#landings). On 2026-12-21 Keith decided that the libm functions stay
+refused in constants ([decision 11](#keith-2026-12-21)). L5, hosting the five
+Float operations whose results are the same on every platform, landed on
+2026-12-21, see [L5](#landings).
 
 **The direction:**
 
@@ -139,6 +142,15 @@ compiler change in `own` and `emit`, with its own measurement.
     component suites' CPU time and 1.26% to the compiler's own self-compile.
     Making the evaluator faster comes next, rather than keeping the names a
     function until it is.
+
+### Keith, 2026-12-21
+
+11. **The libm functions: "keep refusing."** A constant still cannot call
+    `sin`, `cos`, `tan`, `log` or `atan2`, or compute a Float `^`. Their last
+    bit differs between macOS and glibc, so a constant would depend on the
+    machine that compiled it. Raw bit reinterpretation stays refused too
+    (K5). The five operations that are exact on every platform are outside
+    this question, and Keith asked for them to be planned: L5.
 
 ### Settled on 2026-11-24, as recommended
 
@@ -590,6 +602,11 @@ part in UFCS.
 so `copysign` counts a NaN sign as positive, and `emit` writes every NaN as
 `NAN` (`emit/float_literal.brp`).
 
+**Exact Float functions are hosted; libm's are not** (L5, decision 11). The
+square root, the roundings and the conversion to Int give the same bits on
+every platform. `sin`, `cos`, `tan`, `log`, `atan2` and `^` do not, so a
+constant cannot call them.
+
 **Natives.** Every pure native is a `RuntimeOperation`. A future
 `foreign func` reached from an initializer is rejected in the dependency
 pass.
@@ -966,8 +983,9 @@ identical (`c94d03743c2b3294`), allocations -0.0084% (1,212 fewer, since the
 seed now writes compiler-source constants as static data), peak heap
 unchanged, fixed-input instructions -0.11% (own source -0.04%). The fixpoint,
 the bootstrap test and `make -C blorp test` pass on it. Of the five operations L3
-left unhosted, the bit operations are delegated since 2026-12-15, and the libm
-functions wait for Keith's decision on host dependence.
+left unhosted, the bit operations are delegated since 2026-12-15. The libm
+functions stay refused ([decision 11](#keith-2026-12-21)), and L5 hosts the
+conversion to Int and the exact unary functions.
 
 **K5b landed on 2026-11-29 as 8f83834c6,** at -16 production and -19 test
 lines. Its fixed-input row uses K5b's own source as the input, because K5b
@@ -1023,6 +1041,134 @@ twelve constants. The C is identical (2fd375b369384f46). Fixed input:
 -0.04% (20,854,044,350 from 20,862,253,722). Own source: allocations -0.03%
 and instructions -0.01%, since each value is small and replaces a call.
 
+**L5: the exact Float operations.** A constant cannot round a Float today:
+
+```blorp
+WHOLE: Int = (640.to_float() * 1.5).round()
+```
+
+```
+error: `float.round` is not yet available while compiling a constant
+help: compute this value in `main` and pass it where it is needed
+```
+
+`evaluate` refuses every `FloatUnary` and every `FloatToInt` (`evaluate.brp`,
+the arm after `IntegerBitwise`). Five of those operations, in both Float and
+Float32, give the same bits on every platform:
+
+- `square_root`, which IEEE 754 rounds correctly;
+- `floor`, `ceil` and `round` (halves away from zero), which are exact;
+- the conversion to Int, `blorp_float_to_int`, which is defined for every
+  input: NaN gives 0, and it saturates beyond `INT_MIN` and `INT_MAX`
+  (`runtime/float.brp`).
+
+That they agree across platforms rests on those definitions: IEEE 754 and
+C99 for the C functions, which Float32 calls in their `f` forms with no
+widening, and the runtime's own C for the conversion. The Float runtime
+asserts `FLT_EVAL_METHOD==0` and turns contraction off, and no build uses
+fast-math flags. The tests below check that a constant agrees with run time,
+on each platform the gates run.
+
+The README already says that "every platform gives the same bits" for
+`square_root`, `floor`, `ceiling`, `round`, `truncate` and `to_float`. Since
+`floor`, `ceiling`, `round` and `truncate` all return an Int through the
+conversion, refusing it refuses all four. The README also understates the gap.
+It names only `^` and bit reinterpretation as refused, but `sin`, `sqrt` and
+`floor` are refused too.
+
+- **What changes.** `evaluate` delegates the five as it delegates `copysign`,
+  through the compiler's own compiled runtime:
+
+  ```blorp
+  -- before: one refusal for all of them
+  builtins.FloatUnary(_, _) | builtins.FloatBinary(_, _) | builtins.FloatToInt(_) | ...:
+      operation.not_hosted(span)
+
+  -- after
+  builtins.FloatUnary(format, function):
+      operands.float_unary(format, function, operation, span)
+  builtins.FloatToInt(format):
+      match operands:
+          [FloatConstant(value)]:
+              Int64Constant(value.truncate()).in_float_format(format, Float64Format, span)
+          [Float32Constant(value)]:
+              Int64Constant(float32_ops.truncate(value)).in_float_format(format, Float32Format, span)
+          _:
+              mismatched(span)
+  builtins.FloatBinary(_, _) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
+      operation.not_hosted(span)
+  ```
+
+  `float_unary` follows `float_arithmetic`'s shape: one row for each function
+  and format, and `not_hosted` for `Sine`, `Cosine`, `Tangent` and
+  `NaturalLogarithm`. `square_root` and `truncate` are the library's public
+  functions. The library keeps the Float-valued roundings private
+  (`floor_float` and the others), so `evaluate` declares its own, as it does
+  `host_to_bytes`:
+
+  ```blorp
+  private pure func host_floor(value: Float) -> Float:
+      builtin("float.floor")
+  ```
+
+  `FloatToInt` leaves `unhosted_label`, which no longer reaches it.
+- **No new primitive, no rotation.** The seed already hosts all five labels.
+- **NaN.** The square root of a negative number is NaN. Constants already
+  make NaN by hosted arithmetic, such as an infinity minus itself, and `emit`
+  writes every NaN as `NAN` (K5). So nothing new becomes observable.
+- **What stays refused:** `sin`, `cos`, `tan`, `log`, `atan2` and `^`, by
+  [decision 11](#keith-2026-12-21), and bit reinterpretation, by K5. The
+  README sentence names exactly these.
+
+**L5, measured 2026-12-21,** on ee7c3f5d3, its parent at landing, at +85
+production lines, all in `evaluate.brp`, and +117 test lines:
+- six host builtins, three for each format;
+- the `FloatUnaryFunction` import, which the formatter writes one variant to
+  a line;
+- `float_unary` and the `FloatToInt` arm.
+
+`WHOLE` above compiles to 960. The oracle's new rows agree with run time on
+square roots, subnormal ones included, halves rounded away from zero, `-0`,
+NaN to 0, and saturation at both ends. With `Floor` running `ceil`, the
+oracle's constant row read `3/3/3/2` against run time's `2/3/3/2`, so it
+catches a wrong delegation.
+
+Fixed-input self-compile against ee7c3f5d3, 5 rounds on macOS arm64: the C is
+identical, allocations and peak heap are unchanged, and instructions are
+-0.12%. Own source: allocations +0.055%, instructions -0.32%. A first run
+beside the gate read +0.44%, with the same C and allocations; this quiet rerun
+replaces it. `make -C blorp test` passed on the spike's base, 5,537 tests.
+Rebased on ee7c3f5d3 it passed but for one HTTP client case, which found no
+listener while the cost run loaded the machine, and passed when rerun.
+
+- **Tests.**
+  - The constant oracle (`test/test_compile/fixtures/constant/oracle/all.brp`)
+    gains rows for the five, in both formats. They cover halves both ways,
+    negatives, `-0`, both infinities, NaN, and values beyond the Int limits.
+    The oracle prints each value computed while compiling and again at run
+    time, so the two must agree exactly. It runs in the `calls` e2e suite, so
+    it runs on macOS here, and on Linux arm64 and amd64 in the jobs
+    `scripts/land` starts.
+  - `float32_constants.test.brp`: five of the refused-label test's cases,
+    `float32.sqrt`, `float32.to_int`, and the library's `square_root`,
+    `truncate` and `floor`, move to a test of their values. The refused-label
+    test keeps `^`, and gains `float.sin`, `float32.log` and `float.atan2`,
+    with their messages asserted, so each refused family and both formats
+    still name their labels.
+  - The README sentence lists what a constant still cannot compute.
+- **Acceptance.**
+  - `make -C blorp test` passes.
+  - The oracle agrees on every new row. Breaking one delegation, such as
+    `Floor` running `ceil`, fails the oracle.
+  - `WHOLE` compiles to 960.
+  - Every refused operation keeps its message and its span.
+  - Fixed-input self-compile is within the ceilings below. The compiler's
+    own constants use none of the five, so this measures only the larger
+    `evaluate`. The production ceiling is the spike's compiled +85 lines with
+    a little room. The test ceiling is an estimate: about 40 lines of oracle
+    rows, 50 for the moved cases and their value test, and 30 for the new
+    refused labels.
+
 **After L4.** The sizes landings T1 (sizes in types), T2 (the bounds-checked
 read for `at`) and T3 (`vector.brp`) belong to the plan that T6 splits out.
 
@@ -1041,6 +1187,7 @@ the landing for a growth audit (`../AGENTS.md`).
 | K5 rotation | reported | reported | reported | 0 | 0 |
 | K5b | +0.1% | +0.05% | +0.1% | 0 | +40 |
 | L4 | reported | reported | reported | 0 | 0 |
+| L5 | +0.05% | +0.01% | +0.05% | +90 | +150 |
 
 **L2's line ceilings were corrected on 2026-11-28** by the coordinator, under
 the standing delegation for routine budget corrections (`../AGENTS.md`):
@@ -1160,6 +1307,11 @@ body that is never evaluated, each beside native code's allocation counts.
 - [x] **L4:**
   - the five consumers and the Bytes signature are constants;
   - L4 adds no `into_opaque`.
+- [x] **L5:**
+  - the oracle agrees on the five, in both formats, and fails when one
+    delegation is wrong;
+  - `WHOLE` compiles to 960;
+  - every refused operation keeps its message and its span.
 - [ ] **Each landing:** the ceilings hold, and the gates pass.
 
 ## Measurements

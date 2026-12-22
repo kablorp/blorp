@@ -19,7 +19,7 @@ values that emission writes as static data (CTFE_PLAN.md, K9).
 ---
 import:
     float32 as float32_ops
-    float64: copysign
+    float64: copysign, square_root, truncate
     int64: to_uint8
     list: drop, repeat, take
     string:
@@ -59,6 +59,16 @@ import:
         FloatConversion(WidenToFloat, NarrowToFloat32),
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
+        FloatUnaryFunction(
+            SquareRoot,
+            Floor,
+            Ceiling,
+            Round,
+            Sine,
+            Cosine,
+            Tangent,
+            NaturalLogarithm
+        ),
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         bitwise_integer_format,
@@ -596,6 +606,30 @@ private pure func host_to_text(data: List[UInt8]) -> Option[String]:
     builtin("bytes.to_text")
 
 
+private pure func host_floor(value: Float) -> Float:
+    builtin("float.floor")
+
+
+private pure func host_ceiling(value: Float) -> Float:
+    builtin("float.ceil")
+
+
+private pure func host_round(value: Float) -> Float:
+    builtin("float.round")
+
+
+private pure func host_floor32(value: Float32) -> Float32:
+    builtin("float32.floor")
+
+
+private pure func host_ceiling32(value: Float32) -> Float32:
+    builtin("float32.ceil")
+
+
+private pure func host_round32(value: Float32) -> Float32:
+    builtin("float32.round")
+
+
 -- An operation's Option result in the program's Option layout.
 private pure func optional(
     found: Option[t],
@@ -703,6 +737,43 @@ private pure func not_hosted(
     span: Span
 ) -> Applied:
     AppliedProblem(OperationNotHostedYet(operation, span))
+
+
+-- A Float function on one operand. The square root and the roundings are
+-- exact or correctly rounded, so every platform gives the same bits; the
+-- trigonometric functions and the logarithm are libm's and are not hosted.
+private pure func float_unary(
+    operands: List[ConstantValue],
+    format: FloatFormat,
+    function: FloatUnaryFunction,
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
+    span: Span
+) -> Applied:
+    match (function, operands):
+        (Sine | Cosine | Tangent | NaturalLogarithm, _):
+            operation.not_hosted(span)
+        (SquareRoot, [FloatConstant(value)]):
+            FloatConstant(value.square_root()).in_float_format(format, Float64Format, span)
+        (Floor, [FloatConstant(value)]):
+            FloatConstant(host_floor(value)).in_float_format(format, Float64Format, span)
+        (Ceiling, [FloatConstant(value)]):
+            FloatConstant(host_ceiling(value)).in_float_format(format, Float64Format, span)
+        (Round, [FloatConstant(value)]):
+            FloatConstant(host_round(value)).in_float_format(format, Float64Format, span)
+        (SquareRoot, [Float32Constant(value)]):
+            Float32Constant(float32_ops.square_root(value)).in_float_format(
+                format,
+                Float32Format,
+                span
+            )
+        (Floor, [Float32Constant(value)]):
+            Float32Constant(host_floor32(value)).in_float_format(format, Float32Format, span)
+        (Ceiling, [Float32Constant(value)]):
+            Float32Constant(host_ceiling32(value)).in_float_format(format, Float32Format, span)
+        (Round, [Float32Constant(value)]):
+            Float32Constant(host_round32(value)).in_float_format(format, Float32Format, span)
+        _:
+            mismatched(span)
 
 
 private pure func integer_arithmetic(
@@ -956,10 +1027,25 @@ private pure func apply_operation(
                     mismatched(span)
         builtins.IntegerBitwise(format, kind):
             operands.bitwise(format.bitwise_integer_format(), kind, span)
-        -- libm functions, FloatToInt, and raw Float bit reinterpretation (which would
-        -- expose host-dependent NaN sign bits under CTFE_PLAN.md K5) remain unhosted in
-        -- constant evaluation.
-        builtins.FloatUnary(_, _) | builtins.FloatBinary(_, _) | builtins.FloatToInt(_) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
+        builtins.FloatUnary(format, function):
+            operands.float_unary(format, function, operation, span)
+        builtins.FloatToInt(format):
+            match operands:
+                [FloatConstant(value)]:
+                    Int64Constant(value.truncate()).in_float_format(format, Float64Format, span)
+                [Float32Constant(value)]:
+                    Int64Constant(float32_ops.truncate(value)).in_float_format(
+                        format,
+                        Float32Format,
+                        span
+                    )
+                _:
+                    mismatched(span)
+        -- The libm functions, whose last bit differs between platforms, stay
+        -- unhosted (CTFE_PLAN.md, decision 11), and so does raw Float bit
+        -- reinterpretation, which would expose a NaN's platform-dependent sign
+        -- bit (K5).
+        builtins.FloatBinary(_, _) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
             operation.not_hosted(span)
         builtins.StringByteLength:
             operands.string_length(byte_length, span)
@@ -2299,7 +2385,6 @@ private pure func unhosted_label(
     parsed: Option[syntax.ParsedRuntimeOperation] = match operation:
         builtins.FloatUnary(format, function): Some(syntax.FloatUnaryBuiltin(format, function))
         builtins.FloatBinary(format, function): Some(syntax.FloatBinaryBuiltin(format, function))
-        builtins.FloatToInt(format): Some(syntax.FloatToIntBuiltin(format))
         builtins.FloatToBits(format): Some(syntax.FloatToBitsBuiltin(format))
         builtins.FloatFromBits(format): Some(syntax.FloatFromBitsBuiltin(format))
         _: None

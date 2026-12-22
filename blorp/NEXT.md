@@ -203,10 +203,11 @@ done.
     wrapper instances in every program's C. It landed on 2026-12-18 (Dict
     steps −20.8%, fixed-input instructions −0.81%), and by D5 the evaluator
     pauses here.
-    Then delegating the five operations L3 left unhosted, once Keith decides
-    whether constants may use the libm functions, whose results depend on the
-    host. The sizes
-    half moves to its own plan before T1 (T6); a compiled form for
+    Keith decided on 2026-12-21 that the libm functions, whose last bit
+    depends on the host, stay refused in constants. L5, which hosts the five
+    Float operations that are exact on every platform (`square_root`, the
+    roundings and the conversion to Int), landed on 2026-12-21.
+    The sizes half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
 - **UInt8 and Bytes:** [`UINT8_BYTES_PLAN.md`](UINT8_BYTES_PLAN.md).
   - **Status:** U1 to U9 and B1 to B3 are decided. L0, the

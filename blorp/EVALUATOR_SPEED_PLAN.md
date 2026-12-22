@@ -521,8 +521,9 @@ while outcome.is_none():
   - folding check's five direct update targets into E1b: they set ownership
     in `check`, and they cannot be mocked;
   - one-operation functions written in Blorp, which would need inlining;
-  - the five operations L3 left unhosted, which wait for Keith's libm
-    decision;
+  - the five operations L3 left unhosted. Keith decided on 2026-12-21 that
+    the libm functions stay refused, and CTFE_PLAN.md's L5 hosted the exact
+    ones on 2026-12-21;
   - emit still writing C for functions only initializers reach;
   - record-cell reuse.
 

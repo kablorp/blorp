@@ -611,9 +611,10 @@ as `atan2(dy, dx)`, are imported from `float64`, as in `float64: E, PI, atan2`:
 correctly rounded, so every platform gives the same bits. The other functions
 and a Float `^` are the platform's libm, which may differ in the last bit between
 macOS and glibc, so a result that must replay bit for bit on every platform
-should not depend on them. A constant cannot yet compute a Float or Float32 `^`,
-nor call `to_bits`/`float_from_bits`/`float32_from_bits` (which expose
-platform-dependent NaN sign bits).
+should not depend on them. A constant can call the exact functions, in Float or
+Float32, but for the same reason not `sin`, `cos`, `tan`, `atan2`, `log` or `^`.
+Nor can it call `to_bits`, `float_from_bits` or `float32_from_bits`, which
+expose platform-dependent NaN sign bits.
 
 `Int` and `UInt8` implement the prelude's `Bitwise` trait: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,
