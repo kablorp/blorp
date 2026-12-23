@@ -6,10 +6,10 @@ the coordinator on its numbers and is not landed; it stays on branch
 `claude/generated-c-bloat-db6a12` (`41d2d1ac5`). Landing 2a (no `(void)x;`,
 one warning pragma around the function bodies) landed as `4c435761c`. Landing
 4 (a String literal's bytes as a C string literal) landed as `0b04068fb`.
-Landing 2c (a decision node that only enters an arm is not written) is this
-commit. `static` on every function is held for Keith. Landings 2d, 2b and 3
-follow, in the order their gain favours; Landing 5 is not started. Six
-questions wait for Keith.
+Landing 2c (a decision node that only enters an arm is not written) landed as
+`5161ed29f`. Landing 2d (a loop falls into its labels) is this commit. `static`
+on every function is held for Keith. Landings 2b and 3 follow, in the order
+their gain favours; Landing 5 is not started. Six questions wait for Keith.
 
 ## Problem
 
@@ -219,7 +219,7 @@ It is Keith's call.
 
 Item 3. Four independent changes, each landed alone.
 
-**2a: no `(void)x;`. Landed in this commit.** Owning code, all in emit.brp:
+**2a: no `(void)x;`. Landed as `4c435761c`.** Owning code, all in emit.brp:
 `append_regular_value`, `append_boolean`, `append_optional_value`,
 `append_result_call`, `append_task_join`, `append_fiber_start`,
 `append_list_construction` and `append_loop` (the snapshots) wrote
@@ -267,7 +267,7 @@ a smaller frame at `-O0`, where each C local has its own stack slot
 ([STACK_FRAMES_PLAN.md](STACK_FRAMES_PLAN.md)). Ceiling: production lines at
 most +40.
 
-**2c: decision nodes jump straight to their target. Landed in this commit.**
+**2c: decision nodes jump straight to their target. Landed as `5161ed29f`.**
 A node that is `own.EnterArm(edge)` with no edge operations and no arm inputs
 only does `goto arm`. A private record `SelectionEmissionContext` (scope,
 selection, arms) is built once in `append_selection`; `direct_arm` says which
@@ -277,10 +277,15 @@ arm's label in its place, and the node loop skips such a node. The branches of
 `append_jump_target`. Estimate: -1.4 MB (2.9%). Ceiling: production lines at
 most +60. Result: -3.6% of the C and 26,017 node labels fewer, in +49 lines.
 
-**2d: no trailing `goto break;`.** `append_loop` writes `goto break;` before
-`break:;` so the label always has a lexical use. With 2a's pragma the label
-needs none, so the line goes and no "has a Break exit" fact is needed.
-Estimate: -107 KB. Ceiling: net -4 production lines.
+**2d: a loop falls into its labels. Landed in this commit.** `append_loop` wrote
+`goto header;header:{body}goto break;break:;`, each goto to the label that
+follows it, so that both labels always had a lexical use. The pragma of 2a
+needs no use, so both gotos go, with the `-Wunused-label` line added to the
+pragma, and no "has a Break exit" fact is needed. A loop whose body always
+breaks leaves its header unused; the e2e fixture `source_loops/exits.brp`
+builds one under `-Werror`, and without the pragma line clang fails it with
+"unused label". Estimate: -107 KB. Ceiling: net -4 production lines. Result:
+-0.30% of the C, in -2 lines.
 
 All four: self-compile allocations and instructions within +0.5%; the
 fixpoint holds; the C compiler's warnings under the CI flags (`-std=c11 -Wall
@@ -372,7 +377,7 @@ owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unles
 | 2a (done) | `append_regular_value`, `append_boolean`, `append_optional_value`, `append_result_call`, `append_task_join`, `append_fiber_start`, `append_list_construction`, `append_loop` (snapshots), `append_selection_body` and `append_join` (the removed `append_input_uses` call), the race switch in `append_race_start`, and `emit_program`, which writes `FUNCTION_BODIES_BEGIN` and `FUNCTION_BODIES_END` around the function loop. `append_ownership_operation(s)` are untouched. |
 | 2b | `append_operation` (the `ParameterDefinition` arm), the callable adapters and the mock trampoline that read `blorp_p_` |
 | 2c (done) | `append_selection`, `c_selection_branch`, `append_selection_node`; new `SelectionEmissionContext`, `direct_arm`, `append_jump_target` |
-| 2d | `append_loop` |
+| 2d (done) | `append_loop`, `FUNCTION_BODIES_BEGIN` |
 | 3 | every emitter that writes `;` or a brace, with `append_function` joining them |
 | 4 (done) | `append_static_string`, `append_byte_array`; new `append_byte_initializer`, `append_string_literal`, `append_plain_run`, `literal_escape` and the byte constants; `append_byte_list` now writes its own braces. The macro in runtime/string.brp is unchanged |
 | 5 | the record, union, list and callable helper generators |
@@ -456,7 +461,7 @@ Landing 1b. Recommendation: not by itself; decide it with Landing 5, where
 - Items 7 to 10 of the review (names, `#line`, `switch`, `Bool`) are the design
   questions above.
 - After 2c, 7,745 selections still start with `goto node;node:{`, the entry
-  jump to the label that follows it (238,539 bytes, 0.6% of the C); 2d removed
+  jump to the label that follows it (238,539 bytes, 0.6% of the C); 2d removes
   the same shape from loops. In those the entry node is the first one
   written, so skipping the jump when the entry is the first written node
   removes it; it is a candidate 2e, not started.
@@ -686,4 +691,46 @@ test is 2d's. The clauses of `direct_arm` no program reaches are recorded under
 "Found, not done" instead of tested, since no source builds them. Nits applied:
 `SelectionJumps` is now `SelectionEmissionContext`, and `entered_directly` is
 `direct_arm`, and the test's comment says the checker builds the nodes.
+
+**Landing 2d (2026-12-23)**, `5161ed29f` (Landing 2c) to the landing commit.
+Same host and load as the 2c record. The C is the compiler's own source compiled
+by the base compiler and by the candidate.
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 40,736,417 | 40,614,795 | -121,622 (-0.30%) |
+| lines | 23,400 | 23,401 | +1 |
+| `goto` to a loop label | 10,926 | 6,066 | -4,860 (2 per loop, 2,430 loops) |
+| `-O0` compile of the C, instructions, median of 3 | 105.44 G | 103.96 G | -1.4% |
+| `-O2` compile, instructions, one run | 485.79 G | 489.19 G | +0.7% |
+| object size, `-O0` and `-O2` | 14,276,232 and 13,293,592 | the same | 0 |
+| self-compile allocations, fixed input | 20,982,278 | 20,974,988 | -0.03% |
+| self-compile allocations, own source | 20,982,278 | 20,974,058 | -0.04% |
+| self-compile peak heap, fixed input | 287,123,084 | 287,123,084 | 0 |
+| self-compile instructions, fixed input, median of 3 | 23,875 M | 23,589 M | -1.20% |
+| self-compile instructions, own source, median of 3 | 23,933 M | 23,816 M | -0.49% |
+| stage 2 instructions, median of 3 (the same program in both) | 21,762 M | 21,554 M | -0.96% |
+
+The instruction rows are not a gain: `cc1cost.sh` repeated on one unchanged file
+at `-O0` gives 103.7 G, 104.4 G and 105.0 G (and the rows above are medians of
+three such runs), and the stage 2 row, which runs one program, moves by 1%. The
+change removes tokens the C compiler parses and branches it never needed, so a
+real effect is small and bounded by the 0.3% of C text. The allocations are
+exact. Production lines: `emit.brp` +11 -13, net -2, against a ceiling of -4,
+which was set from an uncompiled sketch; two comments (the loop's and the
+pragma's) say why the labels may be unused, and I kept them. Tests: the loop
+case in `jumps.test.brp` +27 -1, the e2e fixture `source_loops/exits.brp` +35 and
+its case in `control.test.brp` +18.
+
+*Gates.* Fixpoint: stage 2 and stage 3 are byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`. GCC
+13.3 compiles the stage-2 C at `-O0` and `-O2` under `-Werror -pedantic` with no
+output. Emit suites (183) and the `control` e2e suite (47) pass. The attribution
+tool's `--stage build --stage markers` passes with the same local rename of
+`PushMocks` and `PopMocks` as for 2c: the marked C, stripped, is byte-identical.
+`make -C blorp test` runs in `scripts/land`'s before-landing jobs.
+
+*Review.* The reviewer's findings on 2d: the pragma line had no test that fails
+without it (the e2e fixture is that test), the two changes were one commit (they
+are two), and the pragma comment line was over 100 columns (rewrapped).
 
