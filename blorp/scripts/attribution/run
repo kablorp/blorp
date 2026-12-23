@@ -190,30 +190,21 @@ if wants timing; then
     begin timing
     need "$OUT/self.c"
     rm -rf "$OUT/timing" && mkdir -p "$OUT/timing"
-    # Plain counts: every atomic read-modify-write on a reference count becomes a relaxed
-    # load and store (what a single-threaded runtime would do). Orders are dropped with it.
-    # The one other read-modify-write the normal build runs, `atomic_fetch_add` on the
-    # fs runtime's temporary-name counter (once per written file), becomes plain too, so
-    # the check below can require none at all.
-    {
-        echo '#include <stdatomic.h>'
-        echo '#define blorp_plain_fetch_add_explicit(p,v,order) ({ __typeof__(__c11_atomic_load((p),__ATOMIC_RELAXED)) blorp_old=__c11_atomic_load((p),__ATOMIC_RELAXED); __c11_atomic_store((p),blorp_old+(v),__ATOMIC_RELAXED); blorp_old; })'
-        echo '#define blorp_plain_fetch_sub_explicit(p,v,order) ({ __typeof__(__c11_atomic_load((p),__ATOMIC_RELAXED)) blorp_old=__c11_atomic_load((p),__ATOMIC_RELAXED); __c11_atomic_store((p),blorp_old-(v),__ATOMIC_RELAXED); blorp_old; })'
-        echo '#define blorp_plain_fetch_add(p,v) blorp_plain_fetch_add_explicit((p),(v),memory_order_seq_cst)'
-        sed -e 's/atomic_fetch_add_explicit(/blorp_plain_fetch_add_explicit(/g' \
-            -e 's/atomic_fetch_sub_explicit(/blorp_plain_fetch_sub_explicit(/g' \
-            -e 's/atomic_fetch_add(/blorp_plain_fetch_add(/g' "$OUT/self.c"
-    } > "$OUT/timing/plain.c"
+    # Plain counts: every atomic add on a count becomes a relaxed load and store.
+    python3 -I "$HERE/plain_counts.py" "$OUT/self.c" "$OUT/timing/plain.c"
     build_c -O2 "$OUT/self.c" -o "$OUT/timing/atomic"
     build_c -O2 "$OUT/timing/plain.c" -o "$OUT/timing/plain"
-    # The atomic build must contain arm64 atomic read-modify-write instructions and the plain
-    # build none; otherwise the comparison measures nothing.
+    # The atomic build must contain arm64 atomic adds and the plain build none; otherwise the
+    # comparison measures nothing. A count compiles to an add (ldadd*), so only adds are
+    # required gone. Exchanges and compare-exchanges (swp*, cas*) stay atomic in both builds:
+    # the runtime's locks and the terminal's phase transitions use them, they are not counts,
+    # and a compile runs them rarely or never.
     for build in atomic plain; do
         count=$(objdump -d --no-show-raw-insn "$OUT/timing/$build" \
-            | grep -c -E '[[:space:]](ldadd|ldaddal|ldadda|ldaddl|swp|swpal|cas|casal)[[:space:]]' || true)
-        echo "$build read-modify-write instructions: $count" | tee -a "$OUT/timing/instructions.txt"
-        if [ "$build" = atomic ] && [ "$count" -eq 0 ]; then die "the atomic build has no atomic instructions (no LSE?)"; fi
-        if [ "$build" = plain ] && [ "$count" -ne 0 ]; then die "the plain build still has $count atomic instructions"; fi
+            | grep -c -E '[[:space:]](ldadd|ldaddal|ldadda|ldaddl)[[:space:]]' || true)
+        echo "$build atomic add instructions: $count" | tee -a "$OUT/timing/instructions.txt"
+        if [ "$build" = atomic ] && [ "$count" -eq 0 ]; then die "the atomic build has no atomic adds (no LSE?)"; fi
+        if [ "$build" = plain ] && [ "$count" -ne 0 ]; then die "the plain build still has $count atomic adds"; fi
     done
     : > "$OUT/timing/runs.tsv"
     for sample_number in $(seq 1 $TIMING_SAMPLES); do

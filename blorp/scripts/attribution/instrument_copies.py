@@ -19,8 +19,13 @@ List slots or String bytes it moved:
 Helpers are marked noinline and every statement is put on its own line so that
 `-g` line numbers name the call. The program writes $BLORP_PROF_OUT at exit.
 """
+import os
 import re
 import sys
+
+# `python3 -I` leaves this script's directory off the module path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import c_literals  # noqa: E402
 
 PRELUDE = r'''
 #include <stdint.h>
@@ -134,7 +139,9 @@ def main():
         sys.exit(__doc__)
     with open(sys.argv[1]) as handle:
         text = handle.read()
-    instrumented = split_statements(instrument(text))
+    # The rewrites see only code; split_statements tracks literals itself.
+    hidden, literals = c_literals.hide(text)
+    instrumented = split_statements(c_literals.restore(instrument(hidden), literals))
     with open(sys.argv[2], "w") as handle:
         handle.write(instrumented)
     for label, count in sorted(helpers.items()):

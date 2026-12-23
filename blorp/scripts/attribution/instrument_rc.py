@@ -63,9 +63,14 @@ diagnostic build's `#define blorp_string_release blorp_string_release_counted`
 renames a helper, so a helper's name may appear as the name of a `#define` that the
 normal build does not keep.
 """
+import os
 import re
 import subprocess
 import sys
+
+# `python3 -I` leaves this script's directory off the module path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import c_literals  # noqa: E402
 
 KINDS = ["record", "list", "union", "string", "other"]
 CATEGORY_BITS = 7
@@ -88,10 +93,9 @@ DEFINED_NAME = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", re.M)
 # A line of `cc -E -dM` output: the macro's name, and `(` when it is function-like.
 PREPROCESSED_DEFINE = re.compile(r"^#define (\w+)(\()?", re.M)
 MARKER = re.compile(r"/\*RC:([^*]*)\*/")
-# Top-level tokens the brace scan must step over without counting their braces.
-SCAN = re.compile(
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*|^[ \t]*#(?:\\\n|[^\n])*|[{}]',
-    re.S | re.M)
+# Top-level tokens the brace scan must step over without counting their braces: literals,
+# comments and directives. It runs on hidden text, where every string literal is a placeholder.
+SCAN = re.compile(c_literals.LITERAL_SCAN.pattern + r'|^[ \t]*#(?:\\\n|[^\n])*|[{}]', re.S | re.M)
 
 
 def fail(message):
@@ -364,11 +368,12 @@ def main():
     with open(source_path) as handle:
         source = handle.read()
     macros, function_macros = normal_build_macros(source_path)
+    source, literals = c_literals.hide(source)
     check_only_calls(source, macros)
     rewritten, categories = rewrite(source, mode, function_macros)
     limit = max([int(m.group(1)) for m in re.finditer(r"\bblorp_f_(\d+)\(", source)] or [0])
     with open(output_path, "w") as handle:
-        handle.write(prelude(mode, limit) + rewritten)
+        handle.write(prelude(mode, limit) + c_literals.restore(rewritten, literals))
     if categories_path:
         with open(categories_path, "w") as handle:
             handle.write("".join("%d\t%s\n" % (index, name) for index, name in enumerate(categories.names)))

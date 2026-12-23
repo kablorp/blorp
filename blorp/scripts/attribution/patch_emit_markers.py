@@ -79,8 +79,8 @@ private pure func rc_reason_before_definition(operations: List[OwnershipOperatio
         Some(AcquireOwner(_, _, _)): rc_reason_before_definition(operations, index + 1)
         Some(DropOwner(_, _)): rc_reason_before_definition(operations, index + 1)
         Some(ReleaseForReuse(_, _, _)): rc_reason_before_definition(operations, index + 1)
-        Some(PushMocks(_)): rc_reason_before_definition(operations, index + 1)
-        Some(PopMocks(_)): rc_reason_before_definition(operations, index + 1)
+        Some(PushFrame(_)): rc_reason_before_definition(operations, index + 1)
+        Some(PopFrame(_)): rc_reason_before_definition(operations, index + 1)
         Some(DefineValue(definition)):
             match definition.operation:
                 CallDefinition(_, _) | InvokeCallableDefinition(_, _): "call"
@@ -125,8 +125,8 @@ private pure func rc_drops_owner_after(operations: List[OwnershipOperation], ind
             else:
                 rc_drops_owner_after(operations, index + 1, owner, definitions_left)
         Some(AcquireOwner(_, _, _)): rc_drops_owner_after(operations, index + 1, owner, definitions_left)
-        Some(PushMocks(_)): rc_drops_owner_after(operations, index + 1, owner, definitions_left)
-        Some(PopMocks(_)): rc_drops_owner_after(operations, index + 1, owner, definitions_left)
+        Some(PushFrame(_)): rc_drops_owner_after(operations, index + 1, owner, definitions_left)
+        Some(PopFrame(_)): rc_drops_owner_after(operations, index + 1, owner, definitions_left)
         Some(DefineValue(_)):
             if definitions_left > 0:
                 rc_drops_owner_after(operations, index + 1, owner, definitions_left - 1)
@@ -151,8 +151,8 @@ private pure func rc_partner_reason(operations: List[OwnershipOperation], index:
                             rc_partner_reason(operations, index - 1, owner, definitions_left)
                     _: rc_partner_reason(operations, index - 1, owner, definitions_left)
             Some(DropOwner(_, _)): rc_partner_reason(operations, index - 1, owner, definitions_left)
-            Some(PushMocks(_)): rc_partner_reason(operations, index - 1, owner, definitions_left)
-            Some(PopMocks(_)): rc_partner_reason(operations, index - 1, owner, definitions_left)
+            Some(PushFrame(_)): rc_partner_reason(operations, index - 1, owner, definitions_left)
+            Some(PopFrame(_)): rc_partner_reason(operations, index - 1, owner, definitions_left)
             Some(DefineValue(_)):
                 if definitions_left > 0:
                     rc_partner_reason(operations, index - 1, owner, definitions_left - 1)
