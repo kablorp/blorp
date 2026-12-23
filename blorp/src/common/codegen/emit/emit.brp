@@ -5,6 +5,7 @@ import:
         FrameBindings(MockBindings, GuardBindings),
         MatchArmId,
         DecisionNodeId,
+        decision_node_id,
         ListLengthTest(ExactLength, MinimumLength)
     ../../analysis/ids as ids: FunctionId
     ../../analysis/namespace/builtins:
@@ -4388,8 +4389,53 @@ private pure func append_selection_edge(
             )
 
 
-private pure func c_selection_branch(
+-- What emitting one selection's decision nodes reads: the naming scope, the
+-- selection and its arms. A decision node that only enters an arm, with no
+-- ownership operation to run and no input to assign first, is a jump to that
+-- arm already, so every branch to it goes to the arm instead and the node is
+-- not written.
+private record SelectionEmissionContext {
     scope: SelectionEmissionScope,
+    selection: own.OwnedSelection,
+    arms: List[SelectionEmissionArm]
+}
+
+
+-- The arm a decision node enters for nothing but the jump, if that is all it does.
+private pure func direct_arm(
+    context: SelectionEmissionContext,
+    node: DecisionNodeId
+) -> Option[MatchArmId]:
+    match context.selection.nodes.get(node.decision_node_number()):
+        Some(own.EnterArm(edge)):
+            match context.arms.get(edge.arm.match_arm_number()):
+                Some(arm):
+                    if (
+                        edge.operations
+                            .is_empty()
+                            .and(arm.inputs.is_empty())
+                    ):
+                        Some(edge.arm)
+                    else:
+                        None
+                None:
+                    None
+        _:
+            None
+
+
+private pure func append_jump_target(
+    output: String,
+    context: SelectionEmissionContext,
+    node: DecisionNodeId
+) -> String:
+    match context.direct_arm(node):
+        Some(arm): output.append_selection_arm_name(context.scope, arm)
+        None: output.append_decision_name(context.scope, node)
+
+
+private pure func c_selection_branch(
+    context: SelectionEmissionContext,
     test: String,
     yes: DecisionNodeId,
     no: DecisionNodeId
@@ -4397,17 +4443,15 @@ private pure func c_selection_branch(
     "if("
         .concat(test)
         .concat(")goto ")
-        .append_decision_name(scope, yes)
+        .append_jump_target(context, yes)
         .concat(";goto ")
-        .append_decision_name(scope, no)
+        .append_jump_target(context, no)
         .concat(";")
 
 
 private pure func append_selection_node(
-    scope: SelectionEmissionScope,
-    selection: own.OwnedSelection,
+    context: SelectionEmissionContext,
     node: own.OwnedDecisionNode,
-    arms: List[SelectionEmissionArm],
     unions: List[ConcreteUnion],
     owners: List[own.Owner],
     records: List[ConcreteRecord],
@@ -4417,17 +4461,17 @@ private pure func append_selection_node(
     match node:
         own.TestVariant(place, variant, yes, no):
             match place.c_variant_test(
-                selection.scrutinee.argument_value(),
+                context.selection.scrutinee.argument_value(),
                 variant,
                 unions,
                 records,
                 COMPILER_SPAN
             ):
                 Err(error): Err(error)
-                Ok(test): Ok(scope.c_selection_branch(test, yes, no))
+                Ok(test): Ok(context.c_selection_branch(test, yes, no))
         own.TestListLength(place, length, yes, no):
             match place.c_pattern_place(
-                selection.scrutinee.argument_value(),
+                context.selection.scrutinee.argument_value(),
                 unions,
                 records,
                 COMPILER_SPAN
@@ -4439,10 +4483,10 @@ private pure func append_selection_node(
                         ExactLength(count): "(${base})->length==INT64_C(${count})"
                         MinimumLength(count): "(${base})->length>=INT64_C(${count})"
 
-                    Ok(scope.c_selection_branch(test, yes, no))
+                    Ok(context.c_selection_branch(test, yes, no))
         own.TestLiteral(place, literal, yes, no):
             match place.c_pattern_place(
-                selection.scrutinee.argument_value(),
+                context.selection.scrutinee.argument_value(),
                 unions,
                 records,
                 COMPILER_SPAN
@@ -4457,12 +4501,12 @@ private pure func append_selection_node(
                             name = "blorp_pattern_bytes"
                             data = "".append_byte_array(name, bytes)
                             test = "(${base})->length==INT64_C(${bytes.byte_length()})&&memcmp((${base})->bytes,${name},(size_t)${bytes.byte_length()})==0"
-                            Ok(data.concat(scope.c_selection_branch(test, yes, no)))
+                            Ok(data.concat(context.c_selection_branch(test, yes, no)))
                         -- Verification proved that the value fits the place's format, and C
                         -- compares promoted values exactly, so an Int64 constant serves every format.
                         ExactInt(value):
                             Ok(
-                                scope.c_selection_branch(
+                                context.c_selection_branch(
                                     "(${base})==".append_integer(value),
                                     yes,
                                     no
@@ -4471,11 +4515,11 @@ private pure func append_selection_node(
         -- One unsigned comparison tests both bounds: a negative index wraps
         -- above every length.
         own.TestListIndex(index, yes, no):
-            list = "".append_local_name(selection.scrutinee.argument_value())
+            list = "".append_local_name(context.selection.scrutinee.argument_value())
             position = "".append_local_name(index)
 
             Ok(
-                scope.c_selection_branch(
+                context.c_selection_branch(
                     "(uint64_t)${position}<(uint64_t)(${list})->length",
                     yes,
                     no
@@ -4483,9 +4527,9 @@ private pure func append_selection_node(
             )
         own.EnterArm(edge):
             "".append_selection_edge(
-                scope,
+                context.scope,
                 edge,
-                arms,
+                context.arms,
                 unions,
                 owners,
                 records,
@@ -4520,35 +4564,40 @@ private pure func append_selection(
         Some(error): Err(error)
         None: Ok(void)
 
+    context: SelectionEmissionContext = { scope = scope, selection = selection, arms = arms }
+
     result = result
         .concat("goto ")
-        .append_decision_name(scope, selection.entry)
+        .append_jump_target(context, selection.entry)
         .concat(";")
 
     var position = 0
 
     for node in selection.nodes:
-        match scope.append_selection_node(
-            selection,
-            node,
-            arms,
-            unions,
-            owners,
-            records,
-            nearest,
-            fiber_blocks
+        if (
+            context
+                .direct_arm(decision_node_id(position))
+                .is_none()
         ):
-            Ok(emitted):
-                result = result
-                    .append_selection_scope_name(scope)
-                    .concat("_node_")
-                    .append_int(position)
-                    .concat(":{")
-                    .concat(emitted)
-                    .concat("}")
-            Err(error):
-                failure = Some(error)
-                break
+            match context.append_selection_node(
+                node,
+                unions,
+                owners,
+                records,
+                nearest,
+                fiber_blocks
+            ):
+                Ok(emitted):
+                    result = result
+                        .append_selection_scope_name(scope)
+                        .concat("_node_")
+                        .append_int(position)
+                        .concat(":{")
+                        .concat(emitted)
+                        .concat("}")
+                Err(error):
+                    failure = Some(error)
+                    break
 
         position = position + 1
 

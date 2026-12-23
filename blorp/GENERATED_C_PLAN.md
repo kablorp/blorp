@@ -5,10 +5,11 @@
 the coordinator on its numbers and is not landed; it stays on branch
 `claude/generated-c-bloat-db6a12` (`41d2d1ac5`). Landing 2a (no `(void)x;`,
 one warning pragma around the function bodies) landed as `4c435761c`. Landing
-4 (a String literal's bytes as a C string literal) is this commit. `static`
-on every function is held for Keith. Landings 2c with 2d, 2b and 3 follow, in
-the order their gain favours; Landing 5 is not started. Six questions wait
-for Keith.
+4 (a String literal's bytes as a C string literal) landed as `0b04068fb`.
+Landing 2c (a decision node that only enters an arm is not written) is this
+commit. `static` on every function is held for Keith. Landings 2d, 2b and 3
+follow, in the order their gain favours; Landing 5 is not started. Six
+questions wait for Keith.
 
 ## Problem
 
@@ -216,7 +217,7 @@ It is Keith's call.
 
 ### Landing 2: drop the scaffolding
 
-Item 3. Three independent changes, each landed alone.
+Item 3. Four independent changes, each landed alone.
 
 **2a: no `(void)x;`. Landed in this commit.** Owning code, all in emit.brp:
 `append_regular_value`, `append_boolean`, `append_optional_value`,
@@ -266,11 +267,15 @@ a smaller frame at `-O0`, where each C local has its own stack slot
 ([STACK_FRAMES_PLAN.md](STACK_FRAMES_PLAN.md)). Ceiling: production lines at
 most +40.
 
-**2c: decision nodes jump straight to their target.** A node that is
-`own.EnterArm(edge)` with no edge operations and no arm inputs only does
-`goto arm`. `append_selection` and `c_selection_branch` resolve such a target
-to the arm's label and skip the node's block. Estimate: -1.4 MB (2.9%).
-Ceiling: production lines at most +60.
+**2c: decision nodes jump straight to their target. Landed in this commit.**
+A node that is `own.EnterArm(edge)` with no edge operations and no arm inputs
+only does `goto arm`. A private record `SelectionEmissionContext` (scope,
+selection, arms) is built once in `append_selection`; `direct_arm` says which
+arm a node enters for nothing but the jump, `append_jump_target` writes that
+arm's label in its place, and the node loop skips such a node. The branches of
+`c_selection_branch` and the selection's entry jump go through
+`append_jump_target`. Estimate: -1.4 MB (2.9%). Ceiling: production lines at
+most +60. Result: -3.6% of the C and 26,017 node labels fewer, in +49 lines.
 
 **2d: no trailing `goto break;`.** `append_loop` writes `goto break;` before
 `break:;` so the label always has a lexical use. With 2a's pragma the label
@@ -366,7 +371,7 @@ owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unles
 | 1b (held) | `append_signature` |
 | 2a (done) | `append_regular_value`, `append_boolean`, `append_optional_value`, `append_result_call`, `append_task_join`, `append_fiber_start`, `append_list_construction`, `append_loop` (snapshots), `append_selection_body` and `append_join` (the removed `append_input_uses` call), the race switch in `append_race_start`, and `emit_program`, which writes `FUNCTION_BODIES_BEGIN` and `FUNCTION_BODIES_END` around the function loop. `append_ownership_operation(s)` are untouched. |
 | 2b | `append_operation` (the `ParameterDefinition` arm), the callable adapters and the mock trampoline that read `blorp_p_` |
-| 2c | `append_selection`, `c_selection_branch`, `append_selection_node` |
+| 2c (done) | `append_selection`, `c_selection_branch`, `append_selection_node`; new `SelectionEmissionContext`, `direct_arm`, `append_jump_target` |
 | 2d | `append_loop` |
 | 3 | every emitter that writes `;` or a brace, with `append_function` joining them |
 | 4 (done) | `append_static_string`, `append_byte_array`; new `append_byte_initializer`, `append_string_literal`, `append_plain_run`, `literal_escape` and the byte constants; `append_byte_list` now writes its own braces. The macro in runtime/string.brp is unchanged |
@@ -450,6 +455,18 @@ Landing 1b. Recommendation: not by itself; decide it with Landing 5, where
   follow-ups from the coordinator, not to this plan.
 - Items 7 to 10 of the review (names, `#line`, `switch`, `Bool`) are the design
   questions above.
+- After 2c, 7,745 selections still start with `goto node;node:{`, the entry
+  jump to the label that follows it (238,539 bytes, 0.6% of the C); 2d removed
+  the same shape from loops. In those the entry node is the first one
+  written, so skipping the jump when the entry is the first written node
+  removes it; it is a candidate 2e, not started.
+- The `edge.operations.is_empty()` clause of `direct_arm` has no test and no
+  program reaches it: of the 15,143 nodes 2c still writes in the compiler's own
+  C, every one assigns an arm input. It stays because `own` is free to put an
+  ownership operation on an edge with no input, and a missing clause would
+  drop it silently. A selection whose entry node is itself an `EnterArm` is
+  likewise untested: a one-arm match on an Int or on a union compiles to no
+  decision node at all.
 
 ## Records
 
@@ -621,3 +638,52 @@ None); the run is now skipped when empty and the comment says why, as
 fixture now matches on them, including the empty text and a prefix. The plan
 was not current. All fixed; the reviewer's nits on a single `Option[String]`
 escape and README wrapping are done as well.
+
+**Landing 2c (2026-12-23)**, `4c435761c` to the landing commit (`535d04a5a`, a
+lexer change, moved main in between and does not touch `emit`). Apple M4, macOS
+26.7.1, Apple clang 21, load average 30 to 70 from other sessions, so retired
+instructions are the signal and wall-clock times are not recorded. The C is the
+compiler's own source compiled by the base compiler and by the candidate.
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 42,251,657 | 40,726,858 | -1,524,799 (-3.6%) |
+| lines | 23,391 | 23,391 | 0 |
+| longest line | 3,864,900 | 3,859,036 | -0.2% |
+| decision-node labels | 65,392 | 39,375 | -26,017 |
+| `-O0` compile of the C, instructions | 106.10 G | 105.46 G | -0.6% |
+| `-O2` compile, instructions | 508.87 G | 503.71 G | -1.0% |
+| object size, `-O0` and `-O2` | 14,376,632 and 13,284,848 | 14,272,696 and 13,291,264 | -0.7% and +0.05% |
+| self-compile allocations, fixed input | 21,010,965 | 20,975,853 | -0.17% |
+| self-compile allocations, own source | 21,010,965 | 20,982,278 | -0.14% |
+| self-compile peak heap, fixed input | 287,040,775 | 287,040,775 | 0 |
+| self-compile instructions, fixed input, median of 3 | 23,541 M | 23,549 M | +0.04% |
+| self-compile instructions, own source, median of 3 | 23,372 M | 23,520 M | +0.63% |
+| stage 2 instructions, median of 3 (the same program in both) | 21,772 M | 21,985 M | +0.98% |
+
+The stage 2 row runs one program under two compilers and still moves by 1%, with
+samples from 21.68 to 22.27 G in the candidate, so +0.63% on the own-source row
+is noise; the fixed input is the same work for both and moves by +0.04%. The
+allocations fall because a node that is not written is not allocated.
+Production lines: `emit.brp` +87 -38, net +49, against a ceiling of +60.
+Tests: the new `jumps.test.brp` +68 (two programs, one with a three-arm match
+and one whose arm binds a value; they count `_node_`: 10 and 6 before the change,
+4 and 4 after) and the driver list +1.
+
+*Gates.* Fixpoint: stage 2 and stage 3 are byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`. GCC
+13.3 compiles the stage-2 C at `-O0` and `-O2` under `-Werror -pedantic` with no
+output. Emit suites 180 pass. The attribution tool's `--stage build --stage
+markers` passes only with its patcher's `PushMocks` and `PopMocks` renamed to
+`PushFrame` and `PopFrame`, as the permission-guards landing renamed them (a
+local edit, not in this commit): the marked C, stripped, is byte-identical to
+the normal C. `make -C blorp test` runs in `scripts/land`'s before-landing jobs.
+
+*Review.* code-reviewer, on this change and 2d together: approve after three
+should-fixes and six nits. Done: the two landings are two commits (the reviewer
+and AGENTS.md rule 2 asked for it; 2d is the next landing); the pragma line's
+test is 2d's. The clauses of `direct_arm` no program reaches are recorded under
+"Found, not done" instead of tested, since no source builds them. Nits applied:
+`SelectionJumps` is now `SelectionEmissionContext`, and `entered_directly` is
+`direct_arm`, and the test's comment says the checker builds the nodes.
+
