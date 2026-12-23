@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Show which compiler functions a change's retired instructions move between.
+
+    instruction-profile BASE CANDIDATE [--top N] [--optimize FLAGS] [--output DIR]
+                        [--fixed-input base|candidate]
+
+self-compile-cost reports how many instructions each compiler retires
+compiling a fixed input; this script says where they are retired. BASE and
+CANDIDATE are git revisions. Both are built from the pinned Linux seed in one
+Docker container, and each compiles the fixed input (the base's
+blorp/src/main.brp and library, or the candidate's with --fixed-input
+candidate) under `valgrind --tool=cachegrind --cache-sim=no`. Cachegrind
+counts every instruction the compile retires, so one run per side is exact
+and the per-function differences carry no sampling noise.
+
+The container is made from the CI image of the base's
+scripts/ci-image/Dockerfile (blorp-ci, which scripts/ci builds the same way)
+plus valgrind, as the image blorp-profile. Building blorp-profile downloads
+valgrind and Ubuntu's package lists once; the runs themselves have no network.
+Seeds come from the seed store scripts/ci uses (~/blorp-seeds, or
+BLORP_CI_SEED_STORE).
+
+Each `blorp_f_N` symbol is named by the label emit writes on its definition
+(`/* module.function */`, `/* module.function lambda */` or
+`/* equality for Type */`), read from that side's generated compiler C, since
+N differs between the two builds. The C names no record or union type, so a
+type-numbered helper such as blorp_record_dup_12 is counted by kind, with its
+digits written as N. Inlined functions count in their callers; --optimize
+"-O2 -fno-inline" keeps them apart. Counts are of a Linux build, so they
+attribute a macOS self-compile-cost change rather than reproduce it exactly.
+
+Python 3 standard library only.
+"""
+
+import argparse
+import hashlib
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SIDES = ("base", "candidate")
+CI_IMAGE_REPOSITORY = "blorp-ci"
+PROFILE_IMAGE_REPOSITORY = "blorp-profile"
+CI_DOCKERFILE = "scripts/ci-image/Dockerfile"
+# The image's user, whose home holds the job's trees and its output.
+CONTAINER_HOME = "/home/ci"
+# Emit writes each Blorp function's label before its definition, which is one
+# line. A lambda's or a derived equality's label has spaces.
+LABELED_DEFINITION = re.compile(r"^/\* (.+?) \*/ [^(]*?\bblorp_f_(\d+)\(", re.MULTILINE)
+DIGITS = re.compile(r"\d+")
+TOTAL_LINE = re.compile(r"^summary: (\d+)$", re.MULTILINE)
+# The report's width for a function's name; a longer one is shortened, and
+# functions.tsv keeps it whole.
+NAME_WIDTH = 56
+# Docker Desktop on macOS keeps its CLI here, on PATH only through the shell's
+# startup files; scripts/ci adds it the same way.
+DOCKER_DESKTOP_BIN = Path.home() / ".docker/bin"
+
+# The profile image adds valgrind to the CI image. The CI image ends as its
+# unprivileged user, so the install switches to root and back.
+PROFILE_DOCKERFILE = """FROM {ci_image}
+USER root
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends valgrind \\
+    && rm -rf /var/lib/apt/lists/*
+USER ci
+"""
+
+# Runs in the container as the image's user: builds both compilers at once,
+# then profiles both at once, each compiling the fixed tree's source from that
+# tree, as self-compile-cost's fixed-input workload does.
+JOB = r"""#!/bin/bash
+set -euo pipefail
+fixed=$1 optimize=$2
+export BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds
+out=$HOME/out
+mkdir -p "$out"
+build() {
+    mkdir -p "$HOME/$1" && cp -R "/src/$1/." "$HOME/$1/" && cd "$HOME/$1"
+    make -C blorp --no-print-directory generate-compiler \
+        BLORP_COMPILER_C=blorp/build/profile/compiler.c
+    make -C blorp --no-print-directory link-compiler "TEST_COMPILER_FLAGS=$optimize" \
+        BLORP_COMPILER_C=blorp/build/profile/compiler.c BLORP_COMPILER=blorp/build/profile/compiler
+    cp blorp/build/profile/compiler.c "$out/$1-compiler.c"
+}
+profile() {
+    cd "$HOME/$fixed"
+    valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file="$out/$1.cachegrind" \
+        "$HOME/$1/blorp/build/profile/compiler" compile blorp/src/main.brp \
+        --library-root blorp/standard_library -o "$out/$1.c" 2> "$out/$1-valgrind.log"
+}
+build base > "$out/base-build.log" 2>&1 & base_build=$!
+build candidate > "$out/candidate-build.log" 2>&1 & candidate_build=$!
+wait $base_build || { echo "the base did not build:"; tail -n 20 "$out/base-build.log"; exit 1; }
+wait $candidate_build || { echo "the candidate did not build:"; tail -n 20 "$out/candidate-build.log"; exit 1; }
+profile base & base_profile=$!
+profile candidate & candidate_profile=$!
+wait $base_profile || { echo "the base's profile failed:"; tail -n 20 "$out/base-valgrind.log"; exit 1; }
+wait $candidate_profile || { echo "the candidate's profile failed:"; tail -n 20 "$out/candidate-valgrind.log"; exit 1; }
+"""
+
+
+def fail(message):
+    sys.exit("error: instruction-profile: " + message)
+
+
+def run(command, **options):
+    result = subprocess.run(command, capture_output=True, text=True, **options)
+    if result.returncode != 0:
+        fail("%s failed:\n%s" % (" ".join(command[:3]), (result.stdout + result.stderr)[-2000:]))
+    return result.stdout
+
+
+def git(*arguments, **options):
+    return run(["git", "-C", str(ROOT), *arguments], **options).strip()
+
+
+def docker_architecture():
+    machine = platform.machine()
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    if machine in ("x86_64", "AMD64"):
+        return "amd64"
+    fail("no Linux image for this machine (%s)" % machine)
+
+
+def ensure_image(name, dockerfile, architecture):
+    """Builds `name` from `dockerfile` unless Docker already has it."""
+    if subprocess.run(["docker", "image", "inspect", name], capture_output=True).returncode == 0:
+        return
+    print("building %s" % name, flush=True)
+    run(["docker", "build", "--quiet", "--platform", "linux/" + architecture, "--tag", name, "-"],
+        input=dockerfile)
+
+
+def profile_image(base, architecture):
+    """The profile image for the base's CI Dockerfile, tagged by that file's
+    text as scripts/ci tags the CI image."""
+    dockerfile = git("show", "%s:%s" % (base, CI_DOCKERFILE)) + "\n"
+    tag = git("hash-object", "--stdin", input=dockerfile)[:12] + "-" + architecture
+    ci_image = "%s:%s" % (CI_IMAGE_REPOSITORY, tag)
+    ensure_image(ci_image, dockerfile, architecture)
+    image = "%s:%s" % (PROFILE_IMAGE_REPOSITORY, tag)
+    ensure_image(image, PROFILE_DOCKERFILE.format(ci_image=ci_image), architecture)
+    return image
+
+
+def run_container(image, architecture, revisions, fixed_input, optimize, output):
+    """Profiles both revisions in one container and copies its output to `output`."""
+    seed_store = os.environ.get("BLORP_CI_SEED_STORE", str(Path.home() / "blorp-seeds"))
+    if not Path(seed_store).is_dir():
+        fail("no seed store at %s" % seed_store)
+    container = run(["docker", "create", "--platform", "linux/" + architecture, "--network", "none",
+                     "--volume", seed_store + ":/seeds:ro", image,
+                     "bash", "/profile-job", fixed_input, optimize]).strip()
+    try:
+        for side in SIDES:
+            # Each revision's tree arrives as scripts/ci's does, so nothing in
+            # the container can write this checkout.
+            archive = subprocess.Popen(["git", "-C", str(ROOT), "archive",
+                                        "--prefix=src/%s/" % side, revisions[side]],
+                                       stdout=subprocess.PIPE)
+            copied = subprocess.run(["docker", "cp", "-", container + ":/"], stdin=archive.stdout,
+                                    capture_output=True, text=True)
+            archive.stdout.close()
+            if archive.wait() != 0 or copied.returncode != 0:
+                fail("could not copy the %s's tree into the container: %s"
+                     % (side, copied.stderr.strip()))
+        with tempfile.NamedTemporaryFile("w", suffix=".sh") as job:
+            job.write(JOB)
+            job.flush()
+            # docker cp keeps the mode, and the job runs as the image's user,
+            # not as the file's owner, so it must be readable by all.
+            os.chmod(job.name, 0o644)
+            run(["docker", "cp", job.name, container + ":/profile-job"])
+        print("building and profiling both compilers (several minutes)", flush=True)
+        started = subprocess.run(["docker", "start", "--attach", container],
+                                 capture_output=True, text=True)
+        subprocess.run(["docker", "cp", container + ":%s/out/." % CONTAINER_HOME, str(output)],
+                       capture_output=True)
+        if started.returncode != 0:
+            fail("the container's job failed; logs in %s\n%s"
+                 % (output, (started.stdout + started.stderr)[-2000:]))
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+
+
+def labels(compiler_c):
+    """Maps each `blorp_f_N` of one build to its Blorp label."""
+    text = compiler_c.read_text(errors="replace")
+    return {"blorp_f_" + number: label for label, number in LABELED_DEFINITION.findall(text)}
+
+
+def function_name(symbol, labeled):
+    """A symbol's name in the report: its Blorp label, or its kind for a
+    type-numbered runtime helper."""
+    if symbol.startswith("blorp_"):
+        # GCC names the clones it makes of a function (.constprop.0, .isra.0,
+        # .part.0, .cold) by suffixing its name, and Blorp's C names have no dot.
+        symbol = symbol.split(".", 1)[0]
+    if symbol in labeled:
+        return labeled[symbol]
+    if symbol.startswith("blorp_"):
+        return DIGITS.sub("N", symbol)
+    return symbol
+
+
+def instructions_by_function(cachegrind, labeled):
+    """Sums one cachegrind output's instructions by reported name; returns the
+    sums and the run's total."""
+    counts = Counter()
+    name = None
+    text = cachegrind.read_text(errors="replace")
+    for line in text.splitlines():
+        if line.startswith("fn="):
+            name = function_name(line[3:], labeled)
+        elif line[:1].isdigit() and name is not None:
+            counts[name] += int(line.split()[-1])
+    total = TOTAL_LINE.search(text)
+    if not total:
+        fail("no summary line in %s" % cachegrind)
+    if sum(counts.values()) != int(total.group(1)):
+        fail("%s's functions sum to %d, not its total %s: the parse missed lines"
+             % (cachegrind, sum(counts.values()), total.group(1)))
+    return counts, int(total.group(1))
+
+
+def module(name, label_names):
+    """The report's group for a name: a Blorp label's module, or the runtime."""
+    if name in label_names:
+        qualified = name.split(" ", 1)[0]
+        return qualified.split(".", 1)[0] if "." in qualified else "(derived equality)"
+    return "(runtime and helpers)" if name.startswith("blorp_") else "(C library)"
+
+
+def percent(base, candidate):
+    return "%+.4f%%" % ((candidate - base) * 100.0 / base) if base else "n/a"
+
+
+def shortened(name):
+    return name if len(name) <= NAME_WIDTH else name[:NAME_WIDTH - 3] + "..."
+
+
+def table(title, rows):
+    lines = ["", "%-*s %15s %15s %13s" % (NAME_WIDTH, title, "base", "candidate", "change")]
+    for name, base, candidate in rows:
+        lines.append("%-*s %15s %15s %13s" % (NAME_WIDTH, shortened(name), format(base, ","),
+                                              format(candidate, ","), format(candidate - base, "+,")))
+    return lines
+
+
+def report(revisions, fixed_input, optimize, counts, totals, identity, label_names, top):
+    names = set(counts["base"]) | set(counts["candidate"])
+    rows = sorted(((name, counts["base"][name], counts["candidate"][name]) for name in names),
+                  key=lambda row: row[2] - row[1])
+    by_module = defaultdict(lambda: [0, 0])
+    for name, base, candidate in rows:
+        by_module[module(name, label_names)][0] += base
+        by_module[module(name, label_names)][1] += candidate
+    module_rows = sorted(((name, base, candidate) for name, (base, candidate) in by_module.items()),
+                         key=lambda row: row[1] - row[2])
+    lines = ["instructions of base %s and candidate %s compiling the %s's source (%s)"
+             % (revisions["base"][:9], revisions["candidate"][:9], fixed_input, optimize),
+             "%-*s %15s %15s %13s" % (NAME_WIDTH, "", "base", "candidate", "change"),
+             "%-*s %15s %15s %13s" % (NAME_WIDTH, "retired instructions", format(totals["base"], ","),
+                                      format(totals["candidate"], ","),
+                                      percent(totals["base"], totals["candidate"])),
+             "emitted C: %s" % ("identical" if identity["base"] == identity["candidate"]
+                                else "DIFFERENT")]
+    lines += table("largest increases", [row for row in reversed(rows) if row[2] > row[1]][:top])
+    lines += table("largest decreases", [row for row in rows if row[2] < row[1]][:top])
+    lines += table("by module", [row for row in module_rows if row[1] != row[2]])
+    return "\n".join(lines)
+
+
+def positive_count(text):
+    count = int(text)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return count
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare two revisions' instructions by function.")
+    parser.add_argument("base")
+    parser.add_argument("candidate")
+    parser.add_argument("--top", type=positive_count, default=30, help="rows in each function table")
+    parser.add_argument("--optimize", default="-O2", help="C flags for both compilers")
+    parser.add_argument("--fixed-input", choices=SIDES, default="base",
+                        help="whose source and library both compilers compile (default base; "
+                             "candidate when the candidate rejects the base's source)")
+    parser.add_argument("--output", help="the run's directory (default "
+                        "blorp/build/instruction-profile/BASE-CANDIDATE/run-*)")
+    arguments = parser.parse_args()
+    revisions = {side: git("rev-parse", "--verify", revision + "^{commit}")
+                 for side, revision in zip(SIDES, (arguments.base, arguments.candidate))}
+    if shutil.which("docker") is None and (DOCKER_DESKTOP_BIN / "docker").is_file():
+        os.environ["PATH"] = "%s%s%s" % (DOCKER_DESKTOP_BIN, os.pathsep, os.environ["PATH"])
+    if shutil.which("docker") is None:
+        fail("no docker on PATH or in %s: install Docker, or put its CLI on PATH"
+             % DOCKER_DESKTOP_BIN)
+    if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        fail("Docker is not running")
+    if arguments.output:
+        output = Path(arguments.output).resolve()
+        output.mkdir(parents=True, exist_ok=True)
+    else:
+        pair = ROOT / "blorp/build/instruction-profile" / (
+            "%s-%s" % (revisions["base"][:9], revisions["candidate"][:9]))
+        pair.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="run-", dir=pair))
+    print("output: %s" % output, flush=True)
+    architecture = docker_architecture()
+    image = profile_image(revisions["base"], architecture)
+    run_container(image, architecture, revisions, arguments.fixed_input, arguments.optimize, output)
+    counts, totals, identity, label_names = {}, {}, {}, set()
+    for side in SIDES:
+        labeled = labels(output / ("%s-compiler.c" % side))
+        label_names |= set(labeled.values())
+        counts[side], totals[side] = instructions_by_function(output / ("%s.cachegrind" % side),
+                                                              labeled)
+        identity[side] = hashlib.sha256((output / ("%s.c" % side)).read_bytes()).hexdigest()
+    with open(output / "functions.tsv", "w") as functions:
+        functions.write("function\tbase\tcandidate\n")
+        for name in sorted(set(counts["base"]) | set(counts["candidate"])):
+            functions.write("%s\t%d\t%d\n" % (name, counts["base"][name], counts["candidate"][name]))
+    text = report(revisions, arguments.fixed_input, arguments.optimize, counts, totals, identity,
+                  label_names, arguments.top)
+    (output / "report.txt").write_text(text + "\n")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

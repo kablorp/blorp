@@ -4025,6 +4025,39 @@ about 240 MB, or about 380 MB with `--stage2`, mostly emitted C), so delete
 the `run-*` directories you no longer need. A run removes its worktrees when it ends; after a killed one,
 `git worktree remove --force` those left in its directory.
 
+### Instructions by function
+
+```sh
+blorp/scripts/instruction-profile BASE CANDIDATE [--top N] [--optimize FLAGS] [--output DIR]
+                                  [--fixed-input base|candidate]
+```
+
+[`instruction-profile`](scripts/instruction-profile) says where a change's
+fixed-input instructions go, when `self-compile-cost` shows how many. It
+builds both revisions from the pinned Linux seed in one Docker container, with
+no network, and runs each compiler on the fixed input under
+`valgrind --tool=cachegrind --cache-sim=no`. That counts every retired
+instruction exactly, so one run per side is enough and the differences have no
+sampling noise. It prints the total and whether the emitted C is identical,
+then the `--top` functions (default 30) whose instructions rose and fell most,
+and the change by module. Each Blorp function is named by the label emit
+writes on it (`module.function`, `module.function lambda` or
+`equality for Type`). Record and union helpers are numbered by type, which the
+C does not name, so they are counted by kind (`blorp_record_dup_N`), and a rise
+in one does not say which functions call it more; callgrind with
+`--separate-callers=1`, on compilers built from the kept C, does. Inlined functions
+count in their callers; `--optimize "-O2 -fno-inline"` keeps them apart.
+
+The container's image, `blorp-profile`, is the CI image of the base's
+`scripts/ci-image/Dockerfile` plus valgrind. Building it once downloads
+valgrind and Ubuntu's package lists. Seeds come from the seed store
+`scripts/ci` uses. The counts are of a Linux build, so they attribute a macOS
+`self-compile-cost` change rather than reproduce it. A run takes several
+minutes. Its directory, `blorp/build/instruction-profile/<base>-<candidate>/run-<random>/`
+unless `--output` names one, keeps `report.txt`, every function's counts in
+`functions.tsv`, the cachegrind output, the build logs and both generated
+compilers' C.
+
 ### Self-compile attribution
 
 ```sh
