@@ -460,10 +460,7 @@ to "counted cell", and its test with it.
   - moving payloads out of a unique node instead of acquiring and releasing
     them;
   - pairing across lists or functions;
-  - inline unions, which have no node, and kernel cells;
-  - `scripts/attribution/patch_emit_markers.py`, which already matches the
-    old two-field `ConstructDefinition`; U1's third field leaves it
-    further behind, a known gap that NEXT.md lists.
+  - inline unions, which have no node, and kernel cells.
 
 ## Risks and unknowns
 

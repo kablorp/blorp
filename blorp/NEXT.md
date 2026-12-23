@@ -834,12 +834,6 @@ None of these is planned yet. Each wants its own short design or brief.
     as a large record would want a boxing rule, as Rust's
     `large_enum_variant` lint suggests.
 
-- **Attribution `rc` markers.** `scripts/attribution/patch_emit_markers.py`
-  no longer finds its anchors in `emit.brp`, and it marked owner bindings,
-  which the emitter no longer writes (`STACK_FRAMES_PLAN.md`), so the stage
-  needs new anchors. A repair written for the old bindings waits on branch
-  `claude/attribution-tools-repair` (c0b49ce0b).
-
 - **Patterns.**
   - Guards, such as `Exited(status) if status != 0`.
   - Whole-value binding while destructuring.
@@ -924,9 +918,6 @@ None of these is planned yet. Each wants its own short design or brief.
   of allocations and about 0.8% of instructions to a self-compile, two
   thirds of it the extra insertions label solving makes (S1): a candidate
   for making label solving cheaper.
-  `scripts/attribution/patch_emit_markers.py` still matches the two-payload
-  `ConstructRecordDefinition` and `ConstructDefinition`, and has no
-  `ReleaseForReuse` case.
 - **SIMD, measured 2026-12-01; no plan yet.** Clang vectorizes from `-O2`,
   which every build uses.
   - **`for x in xs` is not vectorized.** It ends when a checked `get` returns

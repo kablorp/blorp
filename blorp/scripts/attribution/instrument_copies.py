@@ -91,7 +91,11 @@ def instrument(text):
 
 
 def split_statements(source):
-    """Put each C statement on its own line (outside literals and preprocessor lines)."""
+    """Put each C statement on its own line (outside literals and preprocessor lines).
+
+    A directive runs to the first newline that no backslash continues, as in
+    `BLORP_STATIC_LIST`, whose definition spans three lines.
+    """
     out, i, n, quote, directive = [], 0, len(source), None, False
     at_line_start = True
     while i < n:
@@ -117,7 +121,7 @@ def split_statements(source):
                 directive = True
             out.append(c)
             if c == '\n':
-                directive = False
+                directive = directive and source[i - 1] == '\\'
             elif not directive and c in ';{}':
                 out.append('\n')
         at_line_start = (c == '\n') or (at_line_start and c in ' \t')

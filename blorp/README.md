@@ -4042,10 +4042,13 @@ markdown tables go to the ignored `build/attribution/`.
 
 The `markers` stage builds a compiler from a scratch copy of `src` whose
 `emit.brp` is patched to mark each reference-count operation with its source;
-the `copies` and `rc` stages rewrite the generated C. Their patchers anchor on
-exact lines of `emit.brp` and on the runtime helpers' C shapes, so an edit to
-either can break them, and no gate runs them. A patcher that no longer fits
-stops its stage and names the anchor or pattern; update it in
+the `copies` and `rc` stages rewrite the generated C. The emit patcher replaces
+the two functions that emit ownership operations, keeping the signatures it
+finds, and reads each owner's kind from the blocks that `own` publishes, so
+changes to how emit writes C leave it working. Renaming those functions, or a
+change to the ownership IR or to the runtime helpers' C shapes, can still
+break a patcher, and no gate runs them. A patcher that no longer fits stops its
+stage and says what it expected; update it in
 [`patch_emit_markers.py`](scripts/attribution/patch_emit_markers.py) or the
 instrumenter.
 
