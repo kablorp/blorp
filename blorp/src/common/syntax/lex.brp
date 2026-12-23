@@ -99,8 +99,9 @@ import:
             CharLiteral,
             CompletionHoleToken
         ),
-        StringForm(QuotedStringForm, PipeStringForm),
+        StringForm(QuotedStringForm, PipeStringForm, TemplateStringForm),
         UTF8_CONTINUATION_START,
+        WrittenName,
         diagnostic,
         utf8_scalar_bytes
 
@@ -398,6 +399,15 @@ private CHAR_CONTROL_BYTE: ErrorText = {
 private NESTED_INTERPOLATION: ErrorText = {
     message = "an interpolated String cannot appear inside an interpolation hole",
     help = "bind the inner interpolated String before the outer String, then use that binding in the hole"
+}
+
+
+-- The lexer finds a hole's end before the hole is parsed, so it cannot tell a
+-- template literal's own quotes from the hole's: it refuses one, as it refuses
+-- an interpolated String.
+private TEMPLATE_IN_HOLE: ErrorText = {
+    message = "a hole cannot hold a template literal",
+    help = "bind the literal to a name first, then put the name in the hole"
 }
 
 
@@ -1036,11 +1046,23 @@ pure func word_kind(spelling: String) -> Option[TokenKind]:
         _: None
 
 
+-- A template literal's name, scanned before the quote it touches: its
+-- spelling and byte range.
+private record TemplateName {
+    spelling: String,
+    start: Int,
+    end: Int
+}
+
+
 -- Identifier IDs are minted after the scan (see `lex`); until then an
--- identifier keeps its spelling and byte range. The scan's word arm reads the
--- spelling once, into the batch `intern_names` receives.
+-- identifier, and a template literal's name, keeps its spelling and byte
+-- range. The scan's word arm reads the spelling once, into the batch
+-- `intern_names` receives.
 private union ScannedToken:
     WordToken(String, Int, Int, NameForm)
+    -- A template literal's opening, its name and the quote it touches.
+    TemplateOpening(TemplateName)
     ReadyToken(Token)
 
 
@@ -1353,8 +1375,25 @@ private pure func interpolation_tokens(
                                     tokens = tokens.append(scanned)
 
                                     match scanned:
-                                        WordToken(_, _, end, _):
-                                            Ok(end)
+                                        WordToken(_, start, end, _):
+                                            if text.byte_is(end, ASCII_DOUBLE_QUOTE):
+                                                Err(
+                                                    error_at(
+                                                        text,
+                                                        start,
+                                                        end + 1,
+                                                        TEMPLATE_IN_HOLE
+                                                    )
+                                                )
+                                            else:
+                                                Ok(end)
+                                        TemplateOpening(_):
+                                            Err(
+                                                internal_error(
+                                                    COMPILER_SPAN,
+                                                    "a word scan made a template opening"
+                                                )
+                                            )
                                         ReadyToken(ready):
                                             match ready.kind:
                                                 SymbolToken(LeftBrace): braces = braces + 1
@@ -1367,15 +1406,23 @@ private pure func interpolation_tokens(
     Ok({ tokens = tokens, end = end })
 
 
+-- The String whose quote is at `opening`, or the template literal `template`
+-- names. A String without holes is one QuotedString token; anything else has
+-- boundaries, and a template literal always does, so that its opening carries
+-- its name.
 private pure func quoted_tokens(
     text: SourceText,
     opening: Int,
-    completion_hole: Option[CompletionHole]
+    completion_hole: Option[CompletionHole],
+    template: Option[TemplateName]
 ) -> Result[ScannedCode, Diagnostic]:
     contents = opening + 1
     var scan: Result[Int, Diagnostic] = Ok(contents)
     var start = contents
-    var tokens: List[ScannedToken] = []
+
+    var tokens: List[ScannedToken] = match template:
+        Some(name): [TemplateOpening(name)]
+        None: []
 
     while True:
         match scan:
@@ -1516,7 +1563,8 @@ private pure func code_comment_end(
                     ready.span.end == cursor
                 _:
                     False
-        None:
+        -- A template literal's opening is followed by its text, never a comment.
+        Some(TemplateOpening(_)) | None:
             False
 
     if after_value:
@@ -2092,6 +2140,7 @@ private pure func word_spellings(tokens: List[ScannedToken]) -> List[String]:
     for scanned in tokens:
         match scanned:
             WordToken(spelling, _, _, _): spellings = spellings.append(spelling)
+            TemplateOpening(name): spellings = spellings.append(name.spelling)
             ReadyToken(_): void
 
     spellings
@@ -2100,9 +2149,9 @@ private pure func word_spellings(tokens: List[ScannedToken]) -> List[String]:
 -- The program the scanned tokens and comments make. Interning during the scan
 -- would extend a table the loop still holds, which the host copies for each
 -- new spelling, so one `intern_names` call mints the IDs of all the scanned
--- spellings. Its `ids` hold one ID per WordToken in order, so the `None` arm,
--- the only failure, never runs; it would leave a prefix holding the tokens
--- converted before it, so it is reported ahead of any scan error.
+-- spellings. Its `ids` hold one ID per word or template name, in order, so
+-- the `None` arm, the only failure, never runs; it would leave a prefix of
+-- the converted tokens, so it is reported ahead of any scan error.
 private pure func lexed_program(
     text: SourceText,
     tokens: List[ScannedToken],
@@ -2115,24 +2164,27 @@ private pure func lexed_program(
     var missing: Option[Diagnostic] = None
 
     for scanned in tokens:
-        match scanned:
-            ReadyToken(ready):
+        match (scanned, interned.ids.get(word_position)):
+            (ReadyToken(ready), _):
                 lexed = lexed.append(ready)
-            WordToken(_, start, end, form):
-                match interned.ids.get(word_position):
-                    Some(id):
-                        lexed = lexed.append(token(text, IdentifierToken(id, form), start, end))
-                    None:
-                        missing = Some(
-                            internal_error(
-                                COMPILER_SPAN,
-                                "a scanned identifier has no interned ID"
-                            )
-                        )
-
-                        break
-
+            (WordToken(_, start, end, form), Some(id)):
+                lexed = lexed.append(token(text, IdentifierToken(id, form), start, end))
                 word_position = word_position + 1
+            (TemplateOpening(name), Some(id)):
+                written: WrittenName = {
+                    id = id,
+                    span = { source = text.origin, start = name.start, end = name.end }
+                }
+
+                opening: TokenKind = StringStart(TemplateStringForm(written))
+                lexed = lexed.append(token(text, opening, name.start, name.end + 1))
+                word_position = word_position + 1
+            (WordToken(_, _, _, _) | TemplateOpening(_), None):
+                missing = Some(
+                    internal_error(COMPILER_SPAN, "a scanned identifier has no interned ID")
+                )
+
+                break
 
     program: LexedProgram = {
         source_text = text.bytes,
@@ -2389,7 +2441,7 @@ private pure func lex_text(
                                         Err(error):
                                             Err(error)
                                 else if text.byte_is(cursor, ASCII_DOUBLE_QUOTE):
-                                    match text.quoted_tokens(cursor, completion_hole):
+                                    match text.quoted_tokens(cursor, completion_hole, None):
                                         Err(error):
                                             Err(error)
                                         Ok(quoted):
@@ -2401,13 +2453,44 @@ private pure func lex_text(
                                 else:
                                     match text.code_token(cursor):
                                         Ok(scanned):
-                                            tokens = tokens.append(scanned)
-
                                             match scanned:
-                                                WordToken(_, _, end, _):
+                                                WordToken(spelling, start, end, _):
                                                     last_colon = False
-                                                    Ok(end)
+
+                                                    -- A name touching a quote opens a template
+                                                    -- literal; a keyword touching one stays a
+                                                    -- keyword, as in `for c in"ab"`.
+                                                    if text.byte_is(end, ASCII_DOUBLE_QUOTE):
+                                                        name: TemplateName = {
+                                                            spelling = spelling,
+                                                            start = start,
+                                                            end = end
+                                                        }
+
+                                                        match text.quoted_tokens(
+                                                            end,
+                                                            completion_hole,
+                                                            Some(name)
+                                                        ):
+                                                            Err(error):
+                                                                Err(error)
+                                                            Ok(quoted):
+                                                                for item in quoted.tokens:
+                                                                    tokens = tokens.append(item)
+
+                                                                Ok(quoted.end)
+                                                    else:
+                                                        tokens = tokens.append(scanned)
+                                                        Ok(end)
+                                                TemplateOpening(_):
+                                                    Err(
+                                                        internal_error(
+                                                            COMPILER_SPAN,
+                                                            "a word scan made a template opening"
+                                                        )
+                                                    )
                                                 ReadyToken(ready):
+                                                    tokens = tokens.append(scanned)
                                                     brackets = brackets.bracket_depth(ready.kind)
                                                     last_colon = ready.kind.is_colon()
                                                     Ok(ready.span.end)

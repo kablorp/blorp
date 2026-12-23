@@ -67,7 +67,10 @@ import:
         FunctionId,
         FunctionRow,
         RecordId,
-        UnionId
+        TemplateId,
+        UnionId,
+        inventory_templates,
+        template_number
     ../namespace/builtins:
         OperationAuthority(Requires, LentResource, RuntimeFault, RuntimeScheduler),
         RuntimeEffect(PureEffect, ImpureEffect),
@@ -80,7 +83,7 @@ import:
         runtime_declaration_help
     ../namespace/namespace:
         Conflict,
-        Entity(Trait, Method, Function, Constant, Constructor, Type, Alias),
+        Entity(Trait, Method, Function, Constant, Constructor, Type, Alias, Template),
         NamespaceProblem(
             InvalidTraitInventory,
             InvalidImplementationTrait,
@@ -301,6 +304,10 @@ private pure func render_context_error(
             render_permission_error(context, error.span, rejection, gateways)
         errors.MockRejection(rejection):
             render_mock_error(error.span, rejection, context)
+        errors.TemplateRejection(rejection):
+            match rejection.template_wording(context, error.span):
+                Ok((message, help)): rendered(error.span, message, help)
+                Err(failure): failure
         errors.InternalInvariant(invariant):
             render_fault(error.span, invariant)
         errors.CompletionHoleReached(_):
@@ -523,6 +530,7 @@ private pure func entity_noun(entity: Entity) -> String:
         Constructor(_): "constructor"
         Type(_): "type"
         Alias(_): "module alias"
+        Template(_): "template"
 
 
 private pure func same_kind(left: Entity, right: Entity) -> Bool:
@@ -555,6 +563,10 @@ private pure func same_kind(left: Entity, right: Entity) -> Bool:
             match right:
                 Alias(_): True
                 _: False
+        Template(_):
+            match right:
+                Template(_): True
+                _: False
 
 
 -- One table for every name conflict. The message says what already holds the
@@ -573,8 +585,10 @@ private pure func render_conflict(
             previous = conflict.previous.entity.entity_noun()
 
             alias_previous: Bool = match conflict.previous.entity:
-                Alias(_): True
-                Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_): False
+                Alias(_):
+                    True
+                Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Template(_):
+                    False
 
             supplied = conflict.previous.name.supplied_by_compiler()
 
@@ -596,8 +610,10 @@ private pure func render_conflict(
                         "${incoming} name conflicts with a ${previous}"
 
             alias_incoming: Bool = match conflict.incoming.entity:
-                Alias(_): True
-                Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_): False
+                Alias(_):
+                    True
+                Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Template(_):
+                    False
 
             help = match conflict.incoming.origin:
                 Declared(_):
@@ -616,7 +632,11 @@ private pure func render_conflict(
                             if conflict.incoming.entity.same_kind(conflict.previous.entity):
                                 "give each ${incoming} in a module a distinct name"
                             else:
-                                "functions and constructors share one name space; give them distinct names"
+                                match (conflict.incoming.entity, conflict.previous.entity):
+                                    (Template(_), _) | (_, Template(_)):
+                                        "a module's templates and values need distinct names, so that importing one names one; rename one of them"
+                                    _:
+                                        "functions and constructors share one name space; give them distinct names"
                 Imported | Implicit:
                     if alias_incoming:
                         "choose another alias for this module"
@@ -654,7 +674,7 @@ private pure func methods_hint(entity: Entity, name: String, module: String) -> 
     match entity:
         Type(_):
             ", or write ${module}: ${name} methods to use the functions ${module} declares on ${name}"
-        Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_):
+        Trait(_) | Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_) | Template(_):
             ""
 
 
@@ -748,7 +768,7 @@ private pure func render_selection(
                                             Ok(
                                                 "import the union from the module that declares it, selecting ${union_name}(${name})"
                                             )
-                                Trait(_) | Method(_) | Function(_) | Constant(_) | Type(_) | Alias(_):
+                                Trait(_) | Method(_) | Function(_) | Constant(_) | Type(_) | Alias(_) | Template(_):
                                     Ok(
                                         "import ${name} from the module that declares it${entity.methods_hint(name, module)}"
                                     )
@@ -3196,6 +3216,187 @@ private pure func render_predicate_type_mismatch(
             "a predicate receives the arguments `${gateway_name}` checks, in order, and returns `True` to allow the call"
         )
     )
+
+
+-- The names a template declaration was written with.
+private record TemplateWords {
+    name: String,
+    text: String,
+    holes: String
+}
+
+
+private pure func template_words(
+    context: RenderContext,
+    id: TemplateId,
+    span: Span
+) -> Result[TemplateWords, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_templates()
+        .get(id.template_number())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    names = context.parsed.names
+    name ?= row.declaration.name.id.parsed_spelling(names, span)
+    text ?= row.declaration.text.id.parsed_spelling(names, span)
+    holes ?= row.declaration.holes.id.parsed_spelling(names, span)
+    Ok({ name = name, text = text, holes = holes })
+
+
+private pure func template_wording(
+    rejection: errors.TemplateError,
+    context: RenderContext,
+    span: Span
+) -> Result[(String, String), Diagnostic]:
+    match rejection:
+        errors.BrokenTemplateRule(id, rule):
+            context.rule_wording(id, rule, span)
+        errors.TemplateNameMisused(name, misuse):
+            name
+                .parsed_spelling(context.parsed.names, span)
+                .map(pure func(spelling) -> (String, String): misuse.misuse_wording(spelling))
+        errors.HoleWithoutTrait(id, actual):
+            context.hole_wording(id, actual, span)
+
+
+private pure func misuse_wording(
+    misuse: errors.TemplateNameMisuse,
+    name: String
+) -> (String, String):
+    match misuse:
+        errors.NotATemplate:
+            (
+                "${name} is not a template",
+                "import a template by name, or declare one with `template ${name}:`"
+            )
+        errors.FunctionNotTemplate:
+            ("${name} is a function, not a template", "call it as `${name}(\"...\")`")
+        errors.TemplateUsedAsValue:
+            ("${name} is a template, not a value", "write `${name}\"...\"`")
+
+
+-- A declaration's error names the rule it breaks and shows the expected
+-- signature.
+private pure func rule_wording(
+    context: RenderContext,
+    id: TemplateId,
+    rule: errors.TemplateRule,
+    span: Span
+) -> Result[(String, String), Diagnostic]:
+    -- T is written `T` where the text function, which gives it, is not known.
+    result: String ?= match rule:
+        errors.TextNotPublicFunction | errors.TextSignature:
+            Ok("T")
+        errors.HolesNotTrait(value) | errors.HolesMethodCount(value) | errors.HolesSignature(_, value) | errors.ResultCreatedElsewhere(value) | errors.ResultNotAddable(value):
+            value.type_spelling(context, span)
+
+    words ?= context.template_words(id, span)
+    builds = "where T is the type `${words.name}\"...\"` builds"
+
+    match rule:
+        errors.TextNotPublicFunction:
+            Ok(
+                (
+                    "the text of template ${words.name} must be a public function declared in its module",
+                    "declare `pure func ${words.text}(text: String) -> T` there, ${builds}"
+                )
+            )
+        errors.TextSignature:
+            Ok(
+                (
+                    "the text of template ${words.name} must be pure, take one String and have no type parameters",
+                    "declare it as `pure func ${words.text}(text: String) -> T`, ${builds}"
+                )
+            )
+        errors.HolesNotTrait(_):
+            Ok(
+                (
+                    "the holes of template ${words.name} must name a trait",
+                    "name a trait whose one method is `pure (Self) -> ${result}`"
+                )
+            )
+        errors.HolesMethodCount(_):
+            Ok(
+                (
+                    "${words.holes} must have exactly one method to fill the holes of template ${words.name}",
+                    "give ${words.holes} one method, `pure (Self) -> ${result}`"
+                )
+            )
+        errors.HolesSignature(method, _):
+            method
+                .method_spelling(context, span)
+                .map(
+                    pure func(spelling) -> (String, String): (
+                        "${words.holes}.${spelling.method_name} must be `pure (Self) -> ${result}` to fill the holes of template ${words.name}",
+                        "declare it as `pure func ${spelling.method_name}(part: Self) -> ${result}`"
+                    )
+                )
+        errors.ResultCreatedElsewhere(_):
+            Ok(
+                (
+                    "${result} must be created only in the module of template ${words.name}",
+                    "make ${words.text} return a type that module declares as a `private_create` record, or as a union whose variants are all `private_create`"
+                )
+            )
+        errors.ResultNotAddable(_):
+            Ok(
+                (
+                    "template ${words.name} joins its parts with +, so ${result} must implement Addable",
+                    "implement Addable for ${result}, with `pure func add(left: Self, right: Self) -> Self`"
+                )
+            )
+
+
+-- A hole whose type cannot fill it. A parameter needs the bound. A type the
+-- literal's module declares may implement the trait there; another may only
+-- be implemented beside it or the trait, so its text is interpolated
+-- instead. As for a String's holes, a resource cannot implement the trait,
+-- whose method is pure.
+private pure func hole_wording(
+    context: RenderContext,
+    id: TemplateId,
+    actual: check.TypeRef,
+    span: Span
+) -> Result[(String, String), Diagnostic]:
+    words ?= context.template_words(id, span)
+    spelled ?= actual.type_spelling(context, span)
+    held ?= actual.resource_name(context, span)
+    beside ?= actual.declared_beside(context, span)
+    trait_name = words.holes
+    message = "${spelled} does not implement ${trait_name}, so it cannot fill a hole in `${words.name}\"...\"`"
+
+    wording: (String, String) = match (actual, held, beside):
+        (check.ParameterType(_), _, _):
+            (
+                "${spelled} has no ${trait_name} bound",
+                "add the bound, as in `[${spelled}: ${trait_name}]`"
+            )
+        (_, Some(name), _):
+            (
+                message,
+                "${trait_name}'s method is pure, so a ${name} cannot implement ${trait_name}; interpolate a value read from the ${name} instead"
+            )
+        (_, None, True):
+            (message, "interpolate one of its fields, or implement ${trait_name} for ${spelled}")
+        (_, None, False):
+            (message, "interpolate its text, as in `$\{value.to_string()}`")
+
+    Ok(wording)
+
+
+-- Whether the module that holds `span` declares the head of `value`.
+private pure func declared_beside(
+    value: check.TypeRef,
+    context: RenderContext,
+    span: Span
+) -> Result[Bool, Diagnostic]:
+    match value:
+        check.NominalType(aggregate, _):
+            aggregate
+                .aggregate_home(context, span)
+                .map(pure func(home) -> Bool: Some(home.module) == span.source.source_module())
+        _:
+            Ok(False)
 
 
 private pure func render_mock_error(

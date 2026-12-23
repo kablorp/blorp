@@ -1,8 +1,9 @@
 ---
 The namespace: every module's scope, built once from the sealed parsed program
 before checking. In one module a spelling denotes at most one entity per space,
-except that the module's own variants may share one, and `enter` is the only
-place that rule is checked; `held_value` is the one reader of the value space.
+except that the module's own variants may share one, and a module may not
+declare a template and a value of one spelling. `enter` is the only place those
+rules are checked; `held_value` is the one reader of the value space.
 `offer`, and for variants `variant_offer` and `offer_variant`, alone decide
 what a module offers its importers, and `may_use_private` whether an importer
 also sees its private declarations. Modules are built in
@@ -45,6 +46,7 @@ import:
     ../ids:
         TraitId,
         ImplId,
+        TemplateId,
         TraitRow,
         TraitMethodRow,
         TraitMethodId,
@@ -59,6 +61,7 @@ import:
         UnionRow,
         VariantId,
         NominalRow(UnionDeclarationRow, RecordDeclarationRow),
+        inventory_templates,
         is_resource_union
     ./builtins:
         PrimitiveType(
@@ -134,6 +137,7 @@ union Entity:
     Constructor(VariantId)
     Type(TypeHead)
     Alias(AliasedModule)
+    Template(TemplateId)
 
 
 -- How a name entered its module: declared there, written in its import block
@@ -177,11 +181,14 @@ record Entry {
 }
 
 
--- A module's two name spaces: values (functions, constants, constructors) and types.
--- A module alias claims its spelling in both.
+-- A module's three name spaces: values (functions, constants, constructors),
+-- types, and templates, which are written only before a String, so a module
+-- that imports `html` may still bind a local `html`. A module alias claims its
+-- spelling as a value and as a type.
 private fixed union Space:
     Values
     Types
+    Templates
 
 
 -- A type selection, or `T methods`, imports the target's public receiver
@@ -382,6 +389,10 @@ private pure func same_entity(left: Entity, right: Entity) -> Bool:
             match right:
                 Alias(second): first.target == second.target
                 _: False
+        Template(first):
+            match right:
+                Template(second): first == second
+                _: False
 
 
 -- The head a builtin type declaration of the base declares.
@@ -421,14 +432,18 @@ private EMPTY_SCOPE: ModuleScope = {
 }
 
 
--- A spelling's entry in each space has its own key: 2n for values and 2n + 1
--- for types, where n is the spelling's `name_number`.
+-- A spelling's entry in each space has its own key: 3n for values, 3n + 1
+-- for types and 3n + 2 for templates, where n is the spelling's `name_number`.
+private SPACES: Int = 3
+
+
 private pure func space_key(space: Space, name: NameId) -> Int:
-    values_key = name.name_number() * 2
+    values_key = name.name_number() * SPACES
 
     match space:
         Values: values_key
         Types: values_key + 1
+        Templates: values_key + 2
 
 
 -- The entry `names` holds for `name` in `space`; the rule leaves at most one.
@@ -500,17 +515,39 @@ private pure func claimant(
             held_value(names, variants, name).map(held_entry)
         Type(_) | Trait(_):
             names.holder(Types, name)
+        Template(_):
+            names.holder(Templates, name)
         Alias(_):
             match held_value(names, variants, name):
                 Some(held): Some(held.held_entry())
                 None: names.holder(Types, name)
 
 
+-- What this module already declares in the other space when it declares a
+-- template, or a value, of the incoming spelling: the two may not share one,
+-- so that an importer's selection of that spelling names one entity.
+private pure func declared_rival(built: BuiltScope, incoming: Entry) -> Option[Entry]:
+    name = incoming.name.id
+
+    rival: Option[Entry] = match incoming.entity:
+        Template(_): held_value(built.names, built.variants, name).map(held_entry)
+        Method(_) | Function(_) | Constant(_) | Constructor(_): built.names.holder(Templates, name)
+        Type(_) | Trait(_) | Alias(_): None
+
+    match (incoming.origin, rival):
+        (Declared(_), Some(held)):
+            match held.origin:
+                Declared(_): rival
+                Imported | Implicit: None
+        _:
+            None
+
+
 -- `built` with `incoming` in each space it claims, and a variant after the
 -- others of its spelling. This is a scope's only writer, so a value key never
--- holds a type or a variant, a type key never holds a function, constant or
--- variant, and an alias is always `Imported` or `Implicit` (supplied by the
--- prelude).
+-- holds a type, a template or a variant, a type key never holds a function,
+-- constant, template or variant, a template key holds only templates, and an
+-- alias is always `Imported` or `Implicit` (supplied by the prelude).
 -- The arms that read those states (in `named_value`, `named_type`,
 -- `offered_value`, `offered_type`, `select_methods` and render) are
 -- unreachable. Typed per-space entries would remove them, but
@@ -546,6 +583,8 @@ private pure func claimed(built: BuiltScope, incoming: Entry) -> BuiltScope:
             { built | names = built.names.set(space_key(Values, name), incoming) }
         Type(_) | Trait(_):
             { built | names = built.names.set(space_key(Types, name), incoming) }
+        Template(_):
+            { built | names = built.names.set(space_key(Templates, name), incoming) }
         Alias(_):
             { built |
                 names = built.names
@@ -563,7 +602,15 @@ private pure func claimed(built: BuiltScope, incoming: Entry) -> BuiltScope:
 private pure func enter(built: BuiltScope, incoming: Entry) -> BuiltScope:
     match claimant(built.names, built.variants, incoming.name.id, incoming.entity):
         None:
-            built.claimed(incoming)
+            match built.declared_rival(incoming):
+                None:
+                    built.claimed(incoming)
+                Some(rival):
+                    { built |
+                        problem = built.problem.first_problem(
+                            NameConflict(incoming.staged_conflict(rival))
+                        )
+                    }
         Some(held):
             family_again = match held.entity:
                 Method(first):
@@ -601,13 +648,14 @@ private pure func enter(built: BuiltScope, incoming: Entry) -> BuiltScope:
                 }
 
 
--- Implementations enter after the module's ordinary declarations. Only this
--- new staged own-method case needs diagnostic orientation by written order.
+-- Implementations' methods enter after the module's ordinary declarations,
+-- and templates after the rest. Only these staged declarations need
+-- diagnostic orientation by written order.
 private pure func staged_conflict(incoming: Entry, previous: Entry) -> Conflict:
     conflict: Conflict = { incoming = incoming, previous = previous }
 
     match incoming.entity:
-        Method(_):
+        Method(_) | Template(_):
             match incoming.origin:
                 Declared(_):
                     match previous.origin:
@@ -636,7 +684,7 @@ private pure func offer(found: Option[Entry], opens_private: Bool) -> Result[Ent
             match entry.entity:
                 Alias(_):
                     Err(UnknownName)
-                Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Trait(_):
+                Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Trait(_) | Template(_):
                     match entry.origin:
                         Declared(Public):
                             Ok(entry.entity)
@@ -785,6 +833,8 @@ private pure func declared_entries(
     functions = parsed.declarations.inventory_functions()
     constants = parsed.declarations.inventory_constants()
     traits = parsed.declarations.inventory_traits()
+    templates = parsed.declarations.inventory_templates()
+    var templates_seen = 0
     var failure: Option[NamespaceProblem] = None
     var traits_seen = 0
     var builtins_seen = 0
@@ -967,6 +1017,27 @@ private pure func declared_entries(
                                         None:
                                             reading = False
 
+        -- Templates enter after the module's other declarations, so a
+        -- template meets any value of its spelling (`declared_rival`).
+        reading = True
+
+        while reading:
+            match templates.get(templates_seen):
+                Some(template_row):
+                    declaration = template_row.declaration
+                    reading = declaration.module == row.module
+
+                    if reading:
+                        entries = entries.append({
+                            name = declaration.name,
+                            entity = Template(template_row.id),
+                            origin = Declared(declaration.visibility)
+                        })
+
+                        templates_seen = templates_seen + 1
+                None:
+                    reading = False
+
         declared = declared.append(entries)
 
     match failure:
@@ -987,7 +1058,7 @@ private pure func provided(prelude: ModuleScope) -> List[Entry]:
                         -- Module aliases live in both Spaces; forward once so
                         -- `provide` does not re-insert the same alias twice.
                         key == space_key(Values, entry.name.id)
-                    Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Trait(_):
+                    Method(_) | Function(_) | Constant(_) | Constructor(_) | Type(_) | Trait(_) | Template(_):
                         True
 
                 if forward:
@@ -1383,9 +1454,10 @@ private pure func more_specific(
                 _: type_reason
 
 
--- A bare name selects the target's offered value or offered type of that
--- name; both make it ambiguous, and an offered constructor is named with its
--- union.
+-- A bare name selects the target's offered value, offered template or
+-- offered type of that name; a value and a type make it ambiguous, and an
+-- offered constructor is named with its union. No module offers a value and
+-- a template of one spelling (`declared_rival`).
 private pure func bare_selection(
     target: ModuleScope,
     name: NameId,
@@ -1414,13 +1486,27 @@ private pure func bare_selection(
                         Function(_) | Method(_): Err(AmbiguousFunction)
                         Constant(_): Err(AmbiguousConstant)
                         Constructor(variant): Err(BareConstructor(variant))
-                        Type(_) | Trait(_) | Alias(_): Err(NotOffered(UnknownName))
+                        Type(_) | Trait(_) | Alias(_) | Template(_): Err(NotOffered(UnknownName))
                 Err(_):
                     Ok(selected)
         Err(value_reason):
-            match selected_type:
-                Ok(selected): Ok(selected)
-                Err(type_reason): Err(value_reason.more_specific(type_reason))
+            template = target.names
+                .holder(Templates, name)
+                .offer(opens_private)
+
+            match template:
+                Ok(selected):
+                    Ok(selected)
+                Err(template_reason):
+                    match selected_type:
+                        Ok(selected):
+                            Ok(selected)
+                        Err(type_reason):
+                            Err(
+                                value_reason
+                                    .more_specific(NotOffered(template_reason))
+                                    .more_specific(type_reason)
+                            )
 
 
 -- A selected name enters this module; a selected type also imports the
@@ -1443,7 +1529,7 @@ private pure func bind(
                     name = name
                 })
             }
-        Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_) | Trait(_):
+        Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_) | Trait(_) | Template(_):
             entered
 
 
@@ -1635,12 +1721,12 @@ private pure func held_in(
     match space:
         Values:
             value_at(namespace, module, name).map(held_entry)
-        Types:
+        Types | Templates:
             scopes = match namespace:
                 Namespace.Underlying(scopes, _): scopes
 
             match scopes.get(module.module_number()):
-                Some(scope): scope.names.holder(Types, name)
+                Some(scope): scope.names.holder(space, name)
                 None: None
 
 
@@ -1683,7 +1769,7 @@ pure func entry_value(entry: Entry) -> Option[NamedValue]:
             Some(NamedAlias(aliased))
         Method(id):
             Some(NamedMethod(id))
-        Type(_) | Trait(_):
+        Type(_) | Trait(_) | Template(_):
             None
 
 
@@ -1703,9 +1789,24 @@ pure func value_binding(
                 Constant(_): Some(ConstantName(entry.name))
                 Constructor(_): Some(ConstructorName(entry.name))
                 Alias(_): Some(ModuleAliasName(entry.name))
-                Type(_) | Trait(_): None
+                Type(_) | Trait(_) | Template(_): None
 
             held_binding.map(pure func(binding): { binding = binding, origin = entry.origin })
+
+
+-- The template `name` denotes in `module`, written before a String.
+pure func named_template(
+    namespace: Namespace,
+    module: ModuleId,
+    name: NameId
+) -> Option[TemplateId]:
+    match namespace.held_in(module, Templates, name):
+        Some(entry):
+            match entry.entity:
+                Template(id): Some(id)
+                _: None
+        None:
+            None
 
 
 pure func named_trait(namespace: Namespace, module: ModuleId, name: NameId) -> Option[TraitId]:
@@ -1745,8 +1846,10 @@ pure func named_type(namespace: Namespace, module: ModuleId, name: NameId) -> Op
     match namespace.held_in(module, Types, name):
         Some(entry):
             match entry.entity:
-                Type(head): Some({ head = head, origin = entry.origin })
-                Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_) | Trait(_): None
+                Type(head):
+                    Some({ head = head, origin = entry.origin })
+                Method(_) | Function(_) | Constant(_) | Constructor(_) | Alias(_) | Trait(_) | Template(_):
+                    None
         None:
             None
 

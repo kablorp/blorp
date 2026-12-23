@@ -1,12 +1,12 @@
 # Template literals for SQL and HTML
 
-**Status:** revision 2, 2026-12-22; implementation not started. Revision 1
-recorded a design conversation. Keith chose per-language prefixes, `html"..."` and
-`sql"..."`, over a single `t"..."`, and asked that they work with multi-line
-pipe Strings. Revision 2 fixes the findings of a soundness review and an
-ergonomics review (see "Reviews"). Keith decided all six of its open questions
-the same day (see "Decisions"). The literal forms still need the parser
-specialist's input before implementation (see "Process").
+**Status:** revision 2, 2026-12-22; landing 1 reviewed and landing (see
+"Landing 1 results"). Revision 1 recorded a design conversation. Keith
+chose per-language prefixes, `html"..."` and `sql"..."`, over a single
+`t"..."`, and asked that they work with multi-line pipe Strings. Revision 2
+fixes the findings of a soundness review and an ergonomics review (see
+"Reviews"). Keith decided all six of its open questions the same day (see
+"Decisions").
 
 ## Problem
 
@@ -257,15 +257,15 @@ Dict literals are already rewritten. Each hole is checked against the trait as
 | `query("SELECT ...", decode)` | query takes an Sql, found String | write the query as `sql"..."`, so values become parameters |
 | `foo"..."`, no such template | foo is not a template | import a template, such as `html` from `html` |
 | `print"x"` | print is a function, not a template | call it as `print("x")` |
-| `sql "..."` with a space | a template name must touch its String | write `sql"..."` |
+| `sql "..."` with a space (landing 2) | a template name must touch its String | write `sql"..."` |
 | `x = sql` alone, or `sql(...)` | sql is a template, not a value | write `sql"..."`, or put `sql` before `\|` lines |
-| a hole of a type from the same module, without the trait | Order does not implement HtmlPart, so it cannot fill a hole in `html"..."` | interpolate a field, as in `${order.id}`, or implement HtmlPart for Order |
-| a hole of a type from another module | Duration does not implement HtmlPart | interpolate its text, as in `${value.to_string()}` |
+| a hole of a type from the same module, without the trait | Order does not implement HtmlPart, so it cannot fill a hole in `html"..."` | interpolate one of its fields, or implement HtmlPart for Order |
+| a hole of a type from another module | Duration does not implement HtmlPart, so it cannot fill a hole in `html"..."` | interpolate its text, as in `${value.to_string()}` |
 | a hole of an unbounded type parameter | t has no HtmlPart bound | add the bound, as in `[t: HtmlPart]` |
 | a template literal inside a hole | a hole cannot hold a template literal | bind the literal to a name first, then put the name in the hole |
 | markers at the name's indentation | the `\|` lines of `html` must be indented deeper than `html` | indent them one level |
 | `test"x":` | test needs a space before its description | write `test "x":` |
-| `page.html"..."`, through an import alias | a template is used by its imported name | import `html` from `html`, then write `html"..."` |
+| `page.html"..."`, through an import alias, or `name.html"..."` | a template literal cannot follow a dot | write `html"..."` without the dot, with `html` imported by name |
 | a malformed declaration | names the broken rule: `text`'s type, `T`'s module, `T` not `Addable`, or the trait's method count | shows the expected signature |
 
 A resource in a hole reuses today's interpolation message.
@@ -409,8 +409,10 @@ prints as its markup.
    space, which would otherwise end the value and start another attribute, as
    Go does there.
 2. **render follows the markup to find each hole's context.** The spec for
-   this is the context state machine of Go's `html/template`, and its tests
-   are ported as `render`'s tests. Following the markup must happen in
+   this is the context state machine of Go's `html/template`. `render`'s
+   tests are our own, written to cover the cases Go's tests cover; no Go code
+   or tests are copied, since third-party code is ruled out. Following the
+   markup must happen in
    `render`, not at compile time, because a fragment's context depends on where
    it is spliced at run time.
 3. **Every hole in a URL attribute value** (`href`, `src`, `action`,
@@ -594,6 +596,197 @@ Keith, 2026-12-22, on revision 2:
     language server, and `blorp doc` support for `template` declarations.
 - The sql module needs a database to drive: a Postgres client in pure Blorp
   over the existing TCP and TLS, since third-party code is ruled out.
+
+## Landings
+
+| Landing | Work | Production lines, estimated |
+|---|---|---|
+| 1 | one-line literals, the `template` declaration, its namespace, checking and the rewrite shared with Strings | 1,200 (was 1,000) |
+| 2 | the multi-line form | 250 |
+| 3 | the pipe-String token records `raw` | 100 |
+| 4 | language server and `blorp doc` | 250 |
+| 5 | spike of the pieces representation | — |
+| 6 | the html module | set by landing 5 |
+| 7 | the sql module, without a driver | set by landing 5 |
+
+- **Line estimates** come from uncompiled sketches, so exceeding one stops the
+  landing for a growth audit (`AGENTS.md`).
+- **Self-compile ceilings,** fixed-input allocations and retired
+  instructions: landing 1, +0.1% and +0.3%; landing 2, +0.05% and +0.15%;
+  landings 3 and 4, +0% and +0.05%. Landings 6 and 7 add library code the
+  compiler does not import, so they are measured by the spike's ceilings
+  instead.
+- **Landing 1 carries the parser-specialist role.** The soundness review
+  already probed the lexing (p06) and the ergonomics review the surface, so
+  the implementer records the token and node design in landing 1's results
+  rather than in a separate round.
+
+## Landing 1 results (2026-12-22)
+
+**Token and node design,** recorded by the parser-specialist role:
+- **Token.** The lexer reads a name that touches a quote, and the quote, as
+  one `StringStart(TemplateStringForm(WrittenName))` token spanning both. The
+  text and holes after it lex as an interpolated String's do. Only the lexer
+  sees that no space came between, so touching is a fact of the token, not
+  something the parser infers from spans. Keywords are classified first, so
+  `for c in"ab"` keeps `in`. The name is interned with the other words, so
+  the parser, namespace and diagnostics refer to it by `NameId`. A template
+  literal in a hole is refused in the lexer, which finds a hole's end before
+  the hole is parsed, as it refuses a nested interpolated String.
+- **Parts.** `InterpolatedString` and the new `TemplateLiteral(WrittenName,
+  parts)` both hold `List[InterpolationPart[ValueExpression]]`, each part a
+  `TextPart(String, Span)` or a `HolePart`. An interpolated String's text used
+  to be a `StringExpression` among its holes, so a quoted String in a hole
+  looked like the literal's own text. The plan's `TemplateExpression` is
+  named `TemplateLiteral`, after the other literal forms.
+- **Declaration.** `ParsedTemplate { start, module, visibility, name, text,
+  holes }`, with `text` and `holes` as written names. The parser recognises
+  `template` by identity where a declaration begins and a name follows it, so
+  `template` stays an ordinary name, and reads exactly a `text` line and then
+  a `holes` line. `private template` is accepted, as `private` is before
+  other declarations.
+- **Namespace.** Templates are a third space beside values and types, keyed
+  by `TemplateId`, as Rust keeps macros apart from values. An import selects a
+  template by name when the module offers no value of that name. A module
+  that declares a template and a value of one spelling is rejected.
+- **Checking.** `accept_templates` checks every declaration once, before any
+  body, and only it builds an `AcceptedTemplate { id, text: FunctionId, hole:
+  TraitMethodId, result: TypeRef, add: AcceptedMethodCall }`. T is checked
+  before the trait, since T comes from `text`, and `add` is accepted once,
+  since T is closed. A literal's target is
+  `InterpolationTarget`, `StringTarget` or `TemplateTarget(AcceptedTemplate)`,
+  and one fold, `freeze_interpolated`, serves both. Text runs pass through
+  `text`, or stay literals in a String; holes pass through the trait's method,
+  except a String hole in a String; the parts are joined left to right by
+  `StringConcat` or by the result's `add`. The declaration and hole checks
+  reuse the canonical members' `has_shape`.
+- **Errors.** `TemplateError` has three cases: `BrokenTemplateRule(TemplateId,
+  TemplateRule)`, one rule per declaration error; `TemplateNameMisused(NameId,
+  TemplateNameMisuse)`, a name used against its kind; and `HoleWithoutTrait`.
+  A body's unknown value, call, method or mock target whose spelling names a
+  template of its module, and nothing in its value space, becomes "is a
+  template, not a value" at the body's boundary (`as_template_error`), so
+  the resolvers never consult templates. `HoleWithoutTrait` renders as the
+  errors table says: a type parameter needs the bound, a type the literal's
+  module declares may implement the trait, and any other type is
+  interpolated as text, since only its module or the trait's may implement
+  the trait. A String hole's unbounded parameter keeps the ordinary bound
+  error, which a test pins.
+
+**Deviations from the plan,** for review:
+- Escapes are decoded by the parser, as an interpolated String's are.
+- `sql "..."` with a space has no error of its own yet: the parser reports
+  today's "expected a newline after the return expression" after the name.
+  Landing 2 owns it. It parses the same position for the multi-line form,
+  and can word an error after any name followed by a String to name both
+  readings, a template literal and a call, without knowing which the name
+  is.
+- The same-module hole help names no field, since a union has none.
+- `page.html"..."` says "a template literal cannot follow a dot", since a
+  value before the dot, as in `name.html"..."`, is the same mistake.
+- `x = sql` has the help ``write `sql"..."` `` without the `|` clause, since
+  the multi-line form is landing 2.
+- `foo"..."` has the help "import a template by name, or declare one with
+  `template foo:`", since no library module declares a template yet.
+- `text` must be public, as "The declaration" says; the brief did not.
+- Importing a name a module does not declare still says "declares no public
+  function or type", without templates.
+- The language server neither completes templates nor records their uses;
+  that is landing 4.
+
+**Tests.** Lexer (5), parser (11), namespace (4), check (23) and formatter
+(3) component suites, and an e2e suite, `templates`, of 4 cases. Its program
+calls `plain` and `to_shout` in written order, with a String hole, an Int
+hole, a hole-only literal, the empty literal, a quoted String in a hole and a
+template literal in a constant, evaluated at compile time. Its rejections are
+the three guarantees: a record literal, a record update and an outside
+`implements`. The check suite rejects the declarations that would break the
+guarantee: a T that is not `private_create`, a union T with a public
+variant, and a `private_create` T from another module. Reversing the holes
+of template literals in `FinishInterpolation` fails the program case with `hello 36, you are <ada>`;
+reversing every literal's holes first broke the test driver's own path
+Strings, since Strings share the rewrite.
+
+**Generated C** (`greeting.brp`): each literal is plain calls in written
+order, `plain("hello ")`, `to_shout(name)`, `add`, `plain(", you are ")`,
+`add`, `to_shout(36)`, `add`. `HEADER: Shout = shout"x ${1}"` is the static
+constant `{"x 1"}`. String interpolation still emits `concat_take_left` and
+`append_int_take_left`.
+
+**Lines,** against `d89f800e3`: production +1,416 and −217, net **+1,199**
+across 26 files, over the 1,000 estimate; tests +1,184 and −17 across 24
+files; `grammar.ebnf` +34 −8; README +108 −3. All production files are as
+`blorp format` writes them.
+
+**Growth audit.** The estimate came from an uncompiled sketch, so the
+coordinator decides whether to cut, accept or rescope. Net production lines
+by concern:
+
+| Concern | Files | Net |
+|---|---|---|
+| Lexing: the template token, the hole refusal | `lex`, `names`, `naming` | 96 |
+| Parsing: shared parts, the declaration, `test"x"`, the dotted error | `syntax`, `parse` | 195 |
+| Declaration ids and assembly | `ids`, `assemble` | 37 |
+| Namespace: the third space, conflicts, imports | `namespace` | 103 |
+| Declaration rules, name lookup and misuse refinement | `templates` | 269 |
+| The shared rewrite and its plumbing | `expressions`, `model`, `bodies`, `check` and 3 others | 204 |
+| Diagnostics: 11 errors' messages and help, three hole forms | `errors`, `render` | 234 |
+| Formatter | `format`, `layout`, `flat` | 25 |
+| Exhaustive matches in the language server and name uses | `completion`, `tokens`, `syntax_tokens`, `name_uses` | 26 |
+| The canonical members' shape check and the assumed-bound test, shared | `traits` | 10 |
+
+The sketch undercounted the diagnostics, about 200 lines of messages, help
+and name lookups for eleven errors, and the misuse refinement, about 45. The
+review's fixes came to net +2 (+203 −201): the per-literal Addable
+selection, the hole helpers, the lexer's second match and the completion
+`Option` went, and the three hole forms, the parameter bound, the accepted
+`add` and the reordered T check came in. No further cut is free; each costs
+something the brief or the plan asks for:
+- Without `as_template_error`, `x = shout` says "unknown value shout"
+  instead of "shout is a template, not a value": about −45.
+- One message per declaration line instead of one per rule: about −60, but
+  the brief asks for each rule to be its own error.
+- Dropping `private template`, which neither the brief nor the plan asks
+  for: about −10.
+
+**Ceiling correction.** Keith raised landing 1's production-line ceiling
+from 1,000 to 1,200 on 2026-12-22. The estimate undercounted the eleven
+errors' messages and help, and the code review found cuts of only 30 to 40
+lines that keep every planned behaviour, offset by its own fixes.
+
+**Self-compile cost** (`Darwin arm64`, Apple clang 21.0.0, seed
+`blorp-seed-e8fad17d6300`, `-O2`, `blorp/scripts/self-compile-cost d89f800e3
+07a54b8b4 --rounds 5`, raw samples
+`blorp/build/self-compile-cost/d89f800e3-07a54b8b4/run-gdj7yu97`;
+`07a54b8b4` differs from the landing commit only in this section). Five
+rounds, because the three-round run on `5944ea831` put the instructions at
++0.2574%, within 0.05% of the ceiling, with one candidate sample 1.9% above
+the others.
+- **Fixed input:** allocations `20,773,164 -> 20,752,007` (`-0.1018%`),
+  peak heap `281,417,427 -> 281,199,201` (`-0.0775%`), instructions median of
+  5 `23,041,535,857 -> 23,052,801,315` (`+0.0489%`; base `23109963005,
+  23049009511, 23041535857, 22977914583, 23013474224`, candidate
+  `23061269353, 23052801315, 23165819756, 22989376870, 23011722767`),
+  emitted C identical (`5839e2473d41a76c`). Both are within the ceilings,
+  +0.1% and +0.3%. Allocations fall because a String's text run is now a
+  `TextPart` rather than a whole `ValueExpression`, and checking enters only
+  the holes.
+- **Own source:** allocations `20,773,164 -> 20,927,481` (`+0.7429%`), peak
+  heap `281,417,426 -> 328,792,005` (`+16.8343%`), instructions median of 5
+  `23,119,473,079 -> 23,423,384,005` (`+1.3145%`; base `23178691961,
+  23119473079, 23098478827, 23182835511, 23119269810`, candidate
+  `23488351695, 23412946666, 23443524748, 23388758012, 23423384005`).
+- **The own-source peak is a step in the emitted C's String, not this
+  change's data.** The emitter appends the whole C to one String, whose
+  capacity doubles. Compiled by one test compiler under
+  `BLORP_LEAK_CHECK=strict`, `94bbc78ce`'s source peaks at 282,897,570 bytes
+  with 45,867,261 bytes of C, and this landing's at 328,778,159 with
+  45,880,232. Adding one 4,000-byte String literal to a reachable function in
+  `94bbc78ce`'s source, giving 45,880,389 bytes of C, moves its peak to
+  328,803,138; twelve small functions, giving 45,867,502, leave it at
+  282,940,428. The step, about 45.9 MB, is the C's size: the String outgrew
+  its capacity and doubled it. Streaming the C, or sizing its buffer once,
+  would remove the step; that belongs to the emitter, not this landing.
 
 ## Reviews
 

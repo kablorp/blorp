@@ -1,0 +1,269 @@
+---
+Template declarations and the names that use them. Each declaration is
+accepted once, before any body is checked, so a literal relies on its
+template's rules without checking them again.
+---
+import:
+    ../../syntax/names: NameId
+    ../../syntax/syntax:
+        Span,
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
+        Visibility(Public, Private),
+        WrittenName
+    ../../utils/results: translated_list
+    ../ids:
+        DeclarationInventory,
+        TemplateRow,
+        TraitId,
+        TraitMethodId,
+        function_number,
+        inventory_templates,
+        record_number,
+        template_number,
+        trait_method_owner,
+        trait_number,
+        union_number
+    ../namespace/namespace:
+        FunctionSource(DeclaredHere),
+        NamedValue(NamedFunction, NamedMethod),
+        Namespace,
+        named_template,
+        named_trait,
+        named_value
+    ./callables: ResolutionContext, accept_method_call
+    ./declarations: CheckedDeclarations
+    ./errors:
+        ArithmeticTrait(AddableTrait),
+        CanonicalFamily(ArithmeticFamily),
+        CheckError,
+        CheckErrorKind(CallRejection, MethodRejection, MockRejection, ValueRejection),
+        CallError(UnknownFunction),
+        CheckerInvariant(
+            InvalidFunctionContract,
+            InvalidRecordDeclaration,
+            InvalidUnionDeclaration
+        ),
+        MethodError(NoApplicableMethod),
+        MockError(UnknownMockTarget),
+        TemplateError(BrokenTemplateRule, TemplateNameMisused),
+        TemplateNameMisuse(NotATemplate, FunctionNotTemplate, TemplateUsedAsValue),
+        TemplateRule(
+            TextNotPublicFunction,
+            TextSignature,
+            HolesNotTrait,
+            HolesMethodCount,
+            HolesSignature,
+            ResultCreatedElsewhere,
+            ResultNotAddable
+        ),
+        TraitError(OperatorRequiresCanonical),
+        ValueError(UnknownValue),
+        or_checker_invariant,
+        template_error,
+        trait_error
+    ./model:
+        AcceptedTemplate,
+        AggregateId(RecordAggregate, UnionAggregate),
+        CheckedVariant,
+        ImplementationMatch(MatchedImplementation, NoImplementationMatch),
+        RecordCreation(CreatedOnlyIn),
+        TypeParameterOwner(TraitDeclaration),
+        TypeRef(NominalType, ParameterType, StringType),
+        canonical_operation_member,
+        match_implementation,
+        type_parameter_id
+    ./signatures: AcceptedFunction
+    ./traits: MemberShape, TraitAvailability, has_shape
+
+
+-- Every template's accepted rules, in TemplateId order, so that a literal
+-- finds its template's by id.
+pure func accept_templates(
+    inventory: DeclarationInventory,
+    namespace: Namespace,
+    functions: List[AcceptedFunction],
+    availability: TraitAvailability,
+    declarations: CheckedDeclarations
+) -> Result[List[AcceptedTemplate], CheckError]:
+    inventory
+        .inventory_templates()
+        .translated_list(
+            pure func(row) -> Result[AcceptedTemplate, CheckError]: row.accept_template(
+                namespace,
+                functions,
+                availability,
+                declarations
+            )
+        )
+
+
+-- A template's `text` is a public pure function of its module from String to
+-- some T, and its `holes` trait has one method, pure from Self to T. Only
+-- T's module creates a T, so a T comes from a literal, from `text`, or from
+-- that module's code; and T is Addable, whose `add` joins a literal's parts.
+-- T comes from `text`, so its rule is checked before the trait's, whose
+-- method must return it.
+private pure func accept_template(
+    row: TemplateRow,
+    namespace: Namespace,
+    functions: List[AcceptedFunction],
+    availability: TraitAvailability,
+    declarations: CheckedDeclarations
+) -> Result[AcceptedTemplate, CheckError]:
+    declaration = row.declaration
+    module = declaration.module
+    traits = availability.accepted_traits()
+
+    declared_text: Option[NamedValue] = namespace.named_value(module, declaration.text.id)
+
+    text: AcceptedFunction ?= match declared_text:
+        Some(NamedFunction(id, DeclaredHere)):
+            functions
+                .get(id.function_number())
+                .or_checker_invariant(declaration.text.span, InvalidFunctionContract)
+        _:
+            Err(row.broken_rule(declaration.text.span, TextNotPublicFunction))
+
+    signature = text.signature
+    result = signature.return_type.value_type
+
+    text_shape: MemberShape = { parameters = [StringType], result = result }
+
+    _: Void ?= match text.declaration.visibility:
+        Public:
+            if (
+                signature.type_parameters
+                    .is_empty()
+                    .and(signature.has_shape(text_shape))
+            ):
+                Ok(void)
+            else:
+                Err(row.broken_rule(declaration.text.span, TextSignature))
+        Private(_):
+            Err(row.broken_rule(declaration.text.span, TextNotPublicFunction))
+
+    -- Every issued id has its checked row.
+    created_only_here: Bool ?= match result:
+        NominalType(RecordAggregate(id), _):
+            declarations.records
+                .get(id.record_number())
+                .or_checker_invariant(declaration.name.span, InvalidRecordDeclaration(id))
+                .map(pure func(declared) -> Bool: declared.creation == CreatedOnlyIn(module))
+        NominalType(UnionAggregate(id), _):
+            declarations.unions
+                .get(id.union_number())
+                .or_checker_invariant(declaration.name.span, InvalidUnionDeclaration(id))
+                .map(
+                    pure func(declared) -> Bool: (declared.module == module).and(
+                        declared.variants.all(created_only_in_module)
+                    )
+                )
+        _:
+            Ok(False)
+
+    _: Void ?= if created_only_here:
+        Ok(void)
+    else:
+        Err(row.broken_rule(declaration.name.span, ResultCreatedElsewhere(result)))
+
+    trait_id: TraitId ?= match namespace.named_trait(module, declaration.holes.id):
+        Some(found): Ok(found)
+        None: Err(row.broken_rule(declaration.holes.span, HolesNotTrait(result)))
+
+    accepted_trait ?= traits.declarations
+        .get(trait_id.trait_number())
+        .or_checker_invariant(declaration.holes.span, InvalidFunctionContract)
+
+    hole: TraitMethodId ?= match accepted_trait.methods:
+        [method]:
+            self: TypeRef = ParameterType(type_parameter_id(TraitDeclaration(trait_id), 0))
+            hole_shape: MemberShape = { parameters = [self], result = result }
+
+            if method.signature.has_shape(hole_shape):
+                Ok(method.id)
+            else:
+                Err(row.broken_rule(declaration.holes.span, HolesSignature(method.id, result)))
+        _:
+            Err(row.broken_rule(declaration.holes.span, HolesMethodCount(result)))
+
+    addition: TraitMethodId ?= match traits.canonical.addition:
+        Some(present):
+            Ok(present.canonical_operation_member())
+        None:
+            Err(
+                trait_error(
+                    declaration.name.span,
+                    OperatorRequiresCanonical(ArithmeticFamily(AddableTrait))
+                )
+            )
+
+    _: Void ?= match traits.match_implementation(addition.trait_method_owner(), result):
+        MatchedImplementation(_, _): Ok(void)
+        NoImplementationMatch: Err(row.broken_rule(declaration.name.span, ResultNotAddable(result)))
+
+    -- T is closed, since `text` has no type parameters, so the call is
+    -- accepted once here with no assumptions, and every literal reuses it.
+    add ?= availability.accept_method_call(addition, result, [], declaration.name.span)
+    Ok({ id = row.id, text = text.id, hole = hole, result = result, add = add })
+
+
+-- The error for a rule that `row`'s declaration breaks, cited at `span`.
+private pure func broken_rule(row: TemplateRow, span: Span, rule: TemplateRule) -> CheckError:
+    template_error(span, BrokenTemplateRule(row.id, rule))
+
+
+private pure func created_only_in_module(variant: CheckedVariant) -> Bool:
+    match variant.visibility:
+        PrivateCreateVariant(_): True
+        PublicVariant | HiddenVariant(_): False
+
+
+-- The accepted template a literal's name denotes. A name that denotes no
+-- template there is a function called without parentheses, or no template
+-- at all.
+pure func written_template(
+    context: ResolutionContext,
+    name: WrittenName
+) -> Result[AcceptedTemplate, CheckError]:
+    match context.namespace.named_template(context.module, name.id):
+        Some(id):
+            context.templates
+                .get(id.template_number())
+                .or_checker_invariant(name.span, InvalidFunctionContract)
+        None:
+            match context.namespace.named_value(context.module, name.id):
+                Some(NamedFunction(_, _) | NamedMethod(_)):
+                    Err(
+                        template_error(
+                            name.span,
+                            TemplateNameMisused(name.id, FunctionNotTemplate)
+                        )
+                    )
+                _:
+                    Err(template_error(name.span, TemplateNameMisused(name.id, NotATemplate)))
+
+
+-- A value, call, method or mock target that a body cannot find, whose
+-- spelling names a template in the body's module and nothing in its value
+-- space, is that template written where only a String may follow it.
+pure func as_template_error(error: CheckError, context: ResolutionContext) -> CheckError:
+    unknown: Option[NameId] = match error.kind:
+        ValueRejection(UnknownValue(name)) | CallRejection(UnknownFunction(name)): Some(name)
+        MockRejection(UnknownMockTarget(name, _)): Some(name)
+        MethodRejection(NoApplicableMethod(missing)): Some(missing.name)
+        _: None
+
+    match unknown:
+        Some(name):
+            namespace = context.namespace
+
+            match (
+                namespace.named_template(context.module, name),
+                namespace.named_value(context.module, name)
+            ):
+                (Some(_), None):
+                    template_error(error.span, TemplateNameMisused(name, TemplateUsedAsValue))
+                _:
+                    error
+        None:
+            error

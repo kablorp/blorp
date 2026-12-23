@@ -12,6 +12,7 @@ import:
             DeclaredTypeParameter,
             DeclaredConstant,
             DeclaredFunction,
+            DeclaredTemplate,
             DeclaredParameter,
             DeclaredLocal,
             DeclaredField,
@@ -43,6 +44,7 @@ import:
             FloatExpression,
             StringExpression,
             InterpolatedString,
+            TemplateLiteral,
             NameExpression,
             DirectApplication,
             QualifiedName,
@@ -163,6 +165,8 @@ import:
         ParsedConstant,
         ParsedFunction,
         ParsedTrait,
+        ParsedTemplate,
+        InterpolationPart(TextPart, HolePart),
         ParsedTraitMethod(AbstractTraitMethod, DefaultTraitMethod),
         ParsedImplementationHeader,
         ParsedTypeParameter,
@@ -278,7 +282,7 @@ import:
             CompletionHoleToken
         ),
         NameForm(LowerSnake),
-        StringForm(QuotedStringForm, PipeStringForm),
+        StringForm(QuotedStringForm, PipeStringForm, TemplateStringForm),
         TypeSyntax(
             TypeParameterSyntax,
             AtomicType,
@@ -422,6 +426,7 @@ record ParsedModuleContents {
     unions: List[ParsedUnion],
     records: List[ParsedRecord],
     constants: List[ParsedConstant],
+    templates: List[ParsedTemplate],
     tests: List[ParsedTest],
     -- The function whose body holds the completion hole: only a probe's root
     -- has one, and checking reaches it first.
@@ -1900,9 +1905,9 @@ private record StringTextPiece {
 -- Decode against each physical span first, then publish one literal per
 -- contiguous text run, including a pipe run's joining LFs.
 private pure func append_string_text(
-    parts: List[ValueExpression],
+    parts: List[InterpolationPart[ValueExpression]],
     pieces: List[StringTextPiece]
-) -> List[ValueExpression]:
+) -> List[InterpolationPart[ValueExpression]]:
     match pieces.get(0):
         None:
             parts
@@ -1914,25 +1919,19 @@ private pure func append_string_text(
                 bytes = bytes.append(piece.bytes)
                 last = piece.span
 
-            span = { first.span | end = last.end }
-
-            parts.append({
-                base = StringExpression(bytes.join("")),
-                base_span = span,
-                applications = [],
-                parentheses = [],
-                span = span
-            })
+            parts.append(TextPart(bytes.join(""), { first.span | end = last.end }))
 
 
 -- Parts are flat and already located: no reparsing, fake declaration or
--- synthetic callable name is needed to parse a hole in its lexical scope.
+-- synthetic callable name is needed to parse a hole in its lexical scope. A
+-- template literal's opening carries its name, and its text decodes as a
+-- quoted String's does.
 private pure func consume_interpolated(
     start: ParserState,
     opening: Span,
     form: StringForm
 ) -> Result[ParsedBase, Diagnostic]:
-    var parts: List[ValueExpression] = []
+    var parts: List[InterpolationPart[ValueExpression]] = []
     var text: List[StringTextPiece] = []
     var scan: Result[ParserState, Diagnostic] = Ok(start.shifted(1))
     var end = opening.end
@@ -1952,8 +1951,10 @@ private pure func consume_interpolated(
                                 break
                             StringSegment(raw):
                                 decoded = match form:
-                                    QuotedStringForm: raw.string_value(token.span)
-                                    PipeStringForm: Ok(raw)
+                                    QuotedStringForm | TemplateStringForm(_):
+                                        raw.string_value(token.span)
+                                    PipeStringForm:
+                                        Ok(raw)
 
                                 scan = match decoded:
                                     Err(error):
@@ -1979,7 +1980,7 @@ private pure func consume_interpolated(
                                             Some(closing):
                                                 match closing.kind:
                                                     InterpolationClose:
-                                                        parts = parts.append(hole.body)
+                                                        parts = parts.append(HolePart(hole.body))
                                                         Ok(hole.next.shifted(1))
                                                     _:
                                                         Err(
@@ -2015,7 +2016,12 @@ private pure func consume_interpolated(
                         )
 
     next ?= scan
-    Ok({ base = InterpolatedString(parts), span = { opening | end = end }, next = next })
+
+    base: ExpressionBase = match form:
+        TemplateStringForm(name): TemplateLiteral(name, parts)
+        QuotedStringForm | PipeStringForm: InterpolatedString(parts)
+
+    Ok({ base = base, span = { opening | end = end }, next = next })
 
 
 private pure func consume_base(start: ParserState, token: Token) -> Result[ParsedBase, Diagnostic]:
@@ -2163,8 +2169,23 @@ private pure func past_hole_arguments(state: ParserState) -> Result[ParserState,
         Ok(state)
 
 
--- A field read or a receiver call after the dot at `state`.
+-- A field read or a receiver call after the dot at `state`. A template
+-- literal there is one reached through a module alias, or written as a method.
 private pure func consume_member(state: ParserState) -> Result[ParsedPostfix, Diagnostic]:
+    _: Void ?= match state.template_at():
+        Some(template):
+            spelling = state.input.lexed.names.spelling_of(template.id)
+
+            Err(
+                diagnostic(
+                    template.span,
+                    "a template literal cannot follow a dot",
+                    "write `${spelling}\"...\"` without the dot, with `${spelling}` imported by name"
+                )
+            )
+        None:
+            Ok(void)
+
     name ?= state.consume_used_name("expected a field or function name after '.'")
 
     _: Void ?= if DeclaredField.accepts(name.form):
@@ -9621,6 +9642,7 @@ private union Declaration:
     UnionDeclaration(ParsedUnion)
     RecordDeclaration(ParsedRecord)
     ConstantDeclaration(ParsedConstant)
+    TemplateDeclaration(ParsedTemplate)
     TestDeclaration(ParsedTest, Option[WrittenName])
 
 
@@ -9746,6 +9768,18 @@ private pure func consume_declaration(
                 Err(error)
     else if state.at_test():
         state.consume_test(module)
+    else if (
+        state
+            .after_purity()
+            .template_at()
+            .map(pure func(name) -> NameId: name.id)
+        == Some(state.recognized_words().test_word)
+    ):
+        Err(
+            state
+                .after_purity()
+                .spaceless_test()
+        )
     else if state.at_at_sign():
         state.consume_annotated_function(module)
     else if state.at_private_create():
@@ -9860,6 +9894,39 @@ private pure func test_description(state: ParserState) -> Result[String, Diagnos
                     Err(state.unnamed_test())
         None:
             Err(state.unnamed_test())
+
+
+-- The name of the template literal that opens at `state`, if one does.
+private pure func template_at(state: ParserState) -> Option[WrittenName]:
+    match state.current_token():
+        Some(token):
+            match token.kind:
+                StringStart(TemplateStringForm(name)): Some(name)
+                _: None
+        None:
+            None
+
+
+-- `state` is at `test"x"`, which reads as a template literal named `test`.
+-- The help repeats the description as written, after the missing space.
+private pure func spaceless_test(state: ParserState) -> Diagnostic:
+    match (state.current_token(), state.template_at()):
+        (Some(opening), Some(name)):
+            match state.consume_interpolated(opening.span, TemplateStringForm(name)):
+                Err(error):
+                    error
+                Ok(literal):
+                    description = state.input.lexed.source_text
+                        .byte_slice(name.span.end, literal.span.end)
+                        .get_or("")
+
+                    diagnostic(
+                        name.span,
+                        "test needs a space before its description",
+                        "write `test ${description}:`"
+                    )
+        _:
+            internal_error(state.parser_span(), "a spaceless test has no template literal")
 
 
 -- `state` is at `test` or `pure test`: a description and an indented body.
@@ -10064,6 +10131,16 @@ private pure func consume_visible_declaration(
         state.consume_record_declaration(declaration_start, module, record_visibility)
     else if (
         state
+            .at_word(state.recognized_words().template_word)
+            .and(
+                state
+                    .shifted(1)
+                    .at_identifier()
+            )
+    ):
+        state.consume_template(declaration_start, module, visibility)
+    else if (
+        state
             .at_identifier()
             .and(
                 state
@@ -10091,6 +10168,77 @@ private pure func consume_visible_declaration(
                         Err(error)
             None:
                 state.consume_remaining_declaration(declaration_start, module, visibility)
+
+
+private TEMPLATE_HELP: String = "write `template html:`, then indented below it `text = trusted_html`, naming a function, and `holes = HtmlPart`, naming a trait"
+
+
+-- `template NAME:` and its two lines, `text = function` then `holes = Trait`,
+-- in that order and nothing else.
+private pure func consume_template(
+    state: ParserState,
+    declaration_start: Span,
+    module: ModuleId,
+    visibility: Visibility
+) -> Result[DeclarationResult, Diagnostic]:
+    words = state.recognized_words()
+
+    name ?= state
+        .shifted(1)
+        .consume_declared_name(DeclaredTemplate, "expected the template's name")
+
+    colon ?= name.next.expect(
+        name.next.at_colon(),
+        "expected ':' after the template's name",
+        TEMPLATE_HELP
+    )
+
+    line ?= colon.expect(
+        colon.at_newline(),
+        "expected a line end after the template's ':'",
+        TEMPLATE_HELP
+    )
+
+    body ?= line.expect(
+        line.at_indent(),
+        "expected the template's lines, indented below it",
+        TEMPLATE_HELP
+    )
+
+    text ?= body.consume_template_line(words.text_word, "text = function")
+    holes ?= text.next.consume_template_line(words.holes_word, "holes = Trait")
+
+    next ?= holes.next.expect(
+        holes.next.at_dedent(),
+        "a template declaration holds only its `text` and `holes` lines",
+        TEMPLATE_HELP
+    )
+
+    Ok({
+        declaration = TemplateDeclaration({
+            start = declaration_start,
+            module = module,
+            visibility = visibility,
+            name = name.name,
+            text = text.name,
+            holes = holes.name
+        }),
+        next = next
+    })
+
+
+-- One line of a template declaration, `word = name`, written as `shape` says.
+private pure func consume_template_line(
+    state: ParserState,
+    word: NameId,
+    shape: String
+) -> Result[ParsedName, Diagnostic]:
+    message = "expected `${shape}` in the template declaration"
+    equals ?= state.expect(state.at_word(word), message, TEMPLATE_HELP)
+    value ?= equals.expect(equals.at_equals(), message, TEMPLATE_HELP)
+    named ?= value.consume_used_name(message)
+    next ?= named.next.consume_line_end(message, TEMPLATE_HELP)
+    Ok({ named | next = next })
 
 
 -- The `resource`, `fixed` and `private_create` errors, or else a function.
@@ -10156,6 +10304,7 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
     var unions: List[ParsedUnion] = []
     var records: List[ParsedRecord] = []
     var constants: List[ParsedConstant] = []
+    var templates: List[ParsedTemplate] = []
     var tests: List[ParsedTest] = []
     var completion_function: Option[WrittenName] = None
     -- Whether a declaration other than an import block has been read.
@@ -10215,6 +10364,9 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
                             ConstantDeclaration(declaration):
                                 constants = constants.append(declaration)
                                 declared = True
+                            TemplateDeclaration(declaration):
+                                templates = templates.append(declaration)
+                                declared = True
                             TestDeclaration(declaration, owner):
                                 if owner.is_some():
                                     completion_function = owner
@@ -10242,6 +10394,7 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
             unions = unions,
             records = records,
             constants = constants,
+            templates = templates,
             tests = tests,
             completion_function = completion_function,
             end = input.end

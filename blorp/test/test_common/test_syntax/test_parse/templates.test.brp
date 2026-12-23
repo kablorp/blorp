@@ -1,0 +1,208 @@
+---
+Parsing of template declarations and template literals: the declaration's
+shape, the literal's own node with text and hole parts, `template` as an
+ordinary name elsewhere, and each rejection with its message, help and span.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/names: name_spelling
+    ../../../../src/common/syntax/parse: ParsedModuleContents, module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(NameExpression, StringExpression, TemplateLiteral),
+        InterpolationPart(TextPart, HolePart),
+        ParsedBody(ParsedValueBody),
+        ParsedFunctionGroup(FreeFunction),
+        Span,
+        Visibility(Private, Public),
+        WrittenName
+    ./parse_rejection: parse_rejects, parsed
+
+
+private TEMPLATE_HELP: String = "write `template html:`, then indented below it `text = trusted_html`, naming a function, and `holes = HtmlPart`, naming a trait"
+
+
+private pure func contents(source: String) -> Option[ParsedModuleContents]:
+    match parsed(source):
+        Ok(module): Some(module.module_contents())
+        Err(_): None
+
+
+private pure func spelled(module: ParsedModuleContents, name: WrittenName) -> String:
+    name_spelling(module.names, name.id).get_or("?")
+
+
+private pure func written(source: String, span: Span) -> String:
+    source
+        .byte_slice(span.start, span.end)
+        .get_or("?")
+
+
+private pure test func a_template_declaration_names_its_text_function_and_hole_trait() -> Result[Void, TestFailure]:
+    source: String =
+        |template shout:
+        |    text = plain
+        |    holes = ShoutPart
+        |
+        |private template quiet:
+        |    text = hushed
+        |    holes = QuietPart
+        |
+
+    module ?= contents(source)
+
+    match module.templates:
+        [first, second]:
+            assert module.spelled(first.name) == "shout"
+            assert module.spelled(first.text) == "plain"
+            assert module.spelled(first.holes) == "ShoutPart"
+            assert source.written(first.text.span) == "plain"
+            assert first.visibility == Public
+            assert first.start.start == 0
+            assert module.spelled(second.name) == "quiet"
+
+            match second.visibility:
+                Private(_): void
+                Public: assert False, "expected the second template to be private"
+        _:
+            assert False, "expected 2 templates, not ${module.templates.length()}"
+
+    Ok(void)
+
+
+-- A quoted String in a hole stays a hole, apart from the literal's own text.
+private pure test func a_template_literal_keeps_text_apart_from_holes() -> Result[Void, TestFailure]:
+    source = "pure func greet(name: String) -> Shout:\n    shout\"a $\{name} $\{\"b\"}\"\n"
+    module ?= contents(source)
+
+    match module.functions:
+        [FreeFunction(function)]:
+            match function.body:
+                ParsedValueBody(value):
+                    assert source.written(value.span) == "shout\"a $\{name} $\{\"b\"}\""
+
+                    match value.base:
+                        TemplateLiteral(name, parts):
+                            assert module.spelled(name) == "shout"
+                            assert source.written(name.span) == "shout"
+
+                            match parts:
+                                [TextPart(first, first_span), HolePart(hole), TextPart(" ", _), HolePart(quoted)]:
+                                    assert first == "a "
+                                    assert source.written(first_span) == "a "
+
+                                    match (hole.base, quoted.base):
+                                        (NameExpression(_), StringExpression("b")): void
+                                        _: assert False, "expected a name hole and a String hole"
+                                _:
+                                    assert False, "expected text, hole, text, hole, not ${parts.length()} parts"
+                        _:
+                            assert False, "expected a template literal"
+                _:
+                    assert False, "expected a value body"
+        _:
+            assert False, "expected one function"
+
+    Ok(void)
+
+
+private pure test func the_word_template_is_an_ordinary_name_elsewhere() -> Result[Void, TestFailure]:
+    source: String =
+        |pure func template(template: Int) -> Int:
+        |    template + 1
+        |
+        |pure func render(count: Int) -> Int:
+        |    template = count.template()
+        |    template
+        |
+
+    module ?= contents(source)
+
+    assert module.templates.is_empty()
+    assert module.functions.length() == 2
+    Ok(void)
+
+
+pure test "a template declaration names its text function and hole trait":
+    assert a_template_declaration_names_its_text_function_and_hole_trait()
+
+
+pure test "a template literal keeps text apart from holes":
+    assert a_template_literal_keeps_text_apart_from_holes()
+
+
+pure test "the word template is an ordinary name elsewhere":
+    assert the_word_template_is_an_ordinary_name_elsewhere()
+
+
+pure test "a test needs a space before its description":
+    assert parse_rejects(
+        "pure [[test]]\"x\":\n    assert True\n",
+        "test needs a space before its description",
+        "write `test \"x\":`"
+    )
+
+
+pure test "a template's lines come in order":
+    assert parse_rejects(
+        "template shout:\n    [[holes]] = ShoutPart\n    text = plain\n",
+        "expected `text = function` in the template declaration",
+        TEMPLATE_HELP
+    )
+
+
+pure test "a template holds only its two lines":
+    assert parse_rejects(
+        "template shout:\n    text = plain\n    holes = ShoutPart\n    [[extra]] = x\n",
+        "a template declaration holds only its `text` and `holes` lines",
+        TEMPLATE_HELP
+    )
+
+
+pure test "a template's name ends with a colon":
+    assert parse_rejects(
+        "template shout[[\n]]    text = plain\n",
+        "expected ':' after the template's name",
+        TEMPLATE_HELP
+    )
+
+
+pure test "a template's name is lower_snake_case":
+    assert parse_rejects(
+        "template [[Shout]]:\n    text = plain\n    holes = ShoutPart\n",
+        "a template is written in lower_snake_case",
+        "write `shout`"
+    )
+
+
+pure test "a template's colon ends its line":
+    assert parse_rejects(
+        "template shout: [[x]]\n    text = plain\n",
+        "expected a line end after the template's ':'",
+        TEMPLATE_HELP
+    )
+
+
+pure test "a template's lines are indented below it":
+    assert parse_rejects(
+        "template shout:\n[[text]] = plain\n",
+        "expected the template's lines, indented below it",
+        TEMPLATE_HELP
+    )
+
+
+-- Neither a module alias nor a value can hold a template.
+pure test "a template literal cannot follow a dot":
+    message = "a template literal cannot follow a dot"
+    help = "write `shout\"...\"` without the dot, with `shout` imported by name"
+
+    assert parse_rejects(
+        "pure func f() -> Int:\n    x = page.[[shout]]\"a\"\n    1\n",
+        message,
+        help
+    )
+
+    assert parse_rejects(
+        "pure func f() -> Int:\n    x = name.[[shout]]\"a\"\n    1\n",
+        message,
+        help
+    )

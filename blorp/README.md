@@ -399,9 +399,9 @@ Identifiers are ASCII letters, digits and `_`, not starting with a digit.
 [`grammar.ebnf`](grammar.ebnf) lists the reserved words; declaring one reports
 "`match` is a reserved keyword and cannot be used as a name". `fixed`,
 `methods`, `tail_recursive`, `concurrent`, `first`, `timeout`, `private_create`,
-`test`, `and`, `or` and `not` are ordinary names. `concurrent` and `first` head blocks
+`test`, `template`, `and`, `or` and `not` are ordinary names. `concurrent` and `first` head blocks
 only before `:` and a line end; `timeout(...)` directly inside `first:` is
-its deadline clause.
+its deadline clause; `template` starts a declaration only before a name.
 
 ### Naming
 
@@ -411,7 +411,7 @@ The case of a declared name says what it is, and the compiler enforces it:
 | --- | --- | --- |
 | Types, variants, traits | `CapitalizedCamelCase` | `ReadError`, `URLError`, `UInt8` |
 | Module constants | `UPPER_SNAKE_CASE` | `MAX_DEPTH`, `LIMIT`, `MAX` |
-| Functions, methods, type parameters, parameters, locals, captures, fields, import aliases | `lower_snake_case` | `read_text`, `utf8_valid`, `x1`, `t`, `key` |
+| Functions, methods, templates, type parameters, parameters, locals, captures, fields, import aliases | `lower_snake_case` | `read_text`, `utf8_valid`, `x1`, `t`, `key` |
 
 Consecutive capitals are allowed, so `URLError` and `UInt8` stay valid. A single
 capital word such as `MAX` fits both the first two forms. `_` is the
@@ -783,6 +783,111 @@ lines makes a raw block, in which `${` is text.
 A literal is a static String that no evaluation allocates, and every
 evaluation shares it. Single-quoted Char literals are lexed but rejected
 ("Char literals are not supported yet").
+
+#### Template literals
+
+A name written directly before a quote is a template literal: `shout"hello
+${name}"`. A library declares the template, and its holes go through the
+library's own trait instead of becoming text, so a library can tell its own
+values from a caller's Strings. A program imports the template by name:
+
+```blorp
+import:
+    ./shout: shout, spoken
+
+
+func main() -> Int:
+    allow Console:
+        name = "ada"
+        print(spoken(shout"hello ${name}, you are ${36}"))
+    0
+```
+
+The library declares the template next to the type, trait and function it
+names:
+
+```blorp
+private_create record Shout {
+    text: String
+}
+
+
+trait ShoutPart:
+    pure func to_shout(part: Self) -> Shout
+
+
+implements ShoutPart for String:
+    pure func to_shout(part: Self) -> Shout:
+        { text = "<" + part + ">" }
+
+
+implements ShoutPart for Int:
+    pure func to_shout(part: Self) -> Shout:
+        { text = part.to_string() }
+
+
+implements Addable for Shout:
+    pure func add(left: Self, right: Self) -> Self:
+        { text = left.text + right.text }
+
+
+pure func plain(text: String) -> Shout:
+    { text = text }
+
+
+pure func spoken(value: Shout) -> String:
+    value.text
+
+
+template shout:
+    text = plain
+    holes = ShoutPart
+```
+
+The program prints `hello <ada>, you are 36`.
+
+Checking rewrites the literal into calls, so later phases see only calls:
+
+```blorp
+plain("hello ") + name.to_shout() + plain(", you are ") + 36.to_shout()
+```
+
+Each run of the literal's own text goes through `text`, and each hole
+through the hole trait's one method, even a String hole; the parts are
+joined left to right with `+`. Holes run once, in written order, and
+`shout""` is `plain("")`. The program imports neither `plain` nor
+`ShoutPart`: the literal calls them by identity. The text accepts a quoted
+String's escapes. A hole whose type does not implement the trait is an error
+("Float does not implement ShoutPart, so it cannot fill a hole in
+`shout"..."`"), whose help suggests implementing the trait when the
+literal's module declares the type, and interpolating its text otherwise; a
+type parameter needs the trait as its bound ("t has no ShoutPart bound"). A
+quoted String in a hole stays a hole, and a hole cannot hold a template
+literal: bind it to a name first.
+
+The declaration holds exactly a `text` line and then a `holes` line, and
+each of these rules is its own error:
+
+- `text` names a public pure function of the template's module from one
+  String to a type `T`.
+- `holes` names a trait with exactly one method, pure from `Self` to `T`.
+- `T` is declared in the template's module and created only there: a
+  `private_create` record, or a union whose variants are all
+  `private_create`. So code outside that module gets a `T` only from a
+  literal or from the module's own functions, `text` among them.
+- `T` implements `Addable`.
+
+`private template` keeps a template to its own module. Template names have
+their own namespace, so a module that imports `shout` may still name a local
+or parameter `shout`; a module may not declare a template and a value, such
+as a function or a trait method, of one name. A template name is used only
+before a quote ("shout is a template, not a value"), and only by its
+imported name, never after a dot. A function written before a quote is an
+error whose help calls it ("print is a function, not a template"). A keyword
+next to a String keeps its meaning, as in `for c in"ab"`. A test's
+description needs its space: `test"x":` is rejected ("test needs a space
+before its description"). A constant may hold a template literal, which
+constant evaluation computes.
 
 #### String operations
 

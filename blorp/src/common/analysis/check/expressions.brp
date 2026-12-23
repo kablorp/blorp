@@ -49,6 +49,7 @@ import:
             FloatExpression,
             StringExpression,
             InterpolatedString,
+            TemplateLiteral,
             NameExpression,
             DirectApplication,
             QualifiedName,
@@ -73,7 +74,9 @@ import:
             CompletionNameHole
         ),
         Purity(Pure, Impure),
-        TypeSyntax
+        TypeSyntax,
+        InterpolationPart(TextPart, HolePart),
+        interpolation_holes
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../ids:
@@ -273,7 +276,7 @@ import:
         receiver_members,
         PendingBase(
             PendingContext,
-            PendingInterpolatedString,
+            PendingInterpolation,
             PendingConstructTuple,
             PendingLambda,
             PendingMethodCallable,
@@ -444,7 +447,8 @@ import:
         ),
         TypeParameterId,
         CanonicalEquality,
-        CanonicalOperation
+        CanonicalOperation,
+        InterpolationTarget(StringTarget, TemplateTarget)
     ./name_uses:
         NameUse,
         Referent(
@@ -470,7 +474,8 @@ import:
         readable_names,
         readable_from
     ./signatures: AcceptedFunction, is_debug_log_function
-    ./traits: TraitAvailability
+    ./templates: written_template
+    ./traits: TraitAvailability, has_assumed_bound
     ./well_formed: TraitAvailability methods
 
 
@@ -655,7 +660,13 @@ private union ExpressionWork:
     ContinueList(ListProgress)
     ContinueDict(DictProgress)
     FinishTuple(OperandRange, Span, Span)
-    FinishInterpolation(OperandRange, Span, Span)
+    FinishInterpolation(
+        InterpolationTarget,
+        List[InterpolationPart[ValueExpression]],
+        OperandRange,
+        Span,
+        Span
+    )
     FinishList(ListElementSource, OperandRange, Span, Span)
     CheckList(ListElementSource, List[PendingValue], Span, Span)
     SolveConstraint(InferenceEquality)
@@ -1470,7 +1481,17 @@ private pure func plan_base(
         StringExpression(value):
             Ok(PlannedLeaf(AcceptedString(value), StringType, NoUses))
         InterpolatedString(parts):
-            Ok(PlannedInterpolation(parts))
+            Ok(PlannedInterpolation(StringTarget, parts))
+        TemplateLiteral(name, parts):
+            site
+                .site_context()
+                .written_template(name)
+                .map(
+                    pure func(template) -> PlannedBase: PlannedInterpolation(
+                        TemplateTarget(template),
+                        parts
+                    )
+                )
         IntegerExpression(literal):
             literal.plan_integer_literal(expectation, slots, body.base_span)
         FloatExpression(value):
@@ -1954,7 +1975,7 @@ private pure func plan_body_base(
         CompletionNameHole(hole):
             Err(scope.name_hole_reached(context, hole))
 
-        RecordExpression(_) | ListExpression(_) | TupleExpression(_) | VoidExpression | InterpolatedString(_) | StringExpression(_) | IntegerExpression(_) | FloatExpression(_):
+        RecordExpression(_) | ListExpression(_) | TupleExpression(_) | VoidExpression | InterpolatedString(_) | TemplateLiteral(_, _) | StringExpression(_) | IntegerExpression(_) | FloatExpression(_):
             Err(checker_invariant(body.span, InvalidInferenceWorklist))
 
 
@@ -3166,16 +3187,22 @@ private pure func elaborate_value(
                                                                     InvalidInferenceWorklist
                                                                 )
                                                             )
-                                            PlannedInterpolation(parts):
+                                            PlannedInterpolation(target, parts):
+                                                -- Only the holes are entered; the
+                                                -- text is the literal's own.
+                                                holes = parts.interpolation_holes()
+
                                                 range: OperandRange = {
                                                     start = operand_count,
-                                                    count = parts.length()
+                                                    count = holes.length()
                                                 }
 
                                                 work = work.push_at(
                                                     work_count,
                                                     Some(
                                                         FinishInterpolation(
+                                                            target,
+                                                            parts,
                                                             range,
                                                             written.base_span,
                                                             written.span
@@ -3184,12 +3211,12 @@ private pure func elaborate_value(
                                                 )
 
                                                 work_count = work_count + 1
-                                                var position = parts.length()
+                                                var position = holes.length()
 
                                                 while position > 0:
                                                     position = position - 1
 
-                                                    match parts.get(position):
+                                                    match holes.get(position):
                                                         None:
                                                             failure = Some(
                                                                 checker_invariant(
@@ -3290,19 +3317,30 @@ private pure func elaborate_value(
                                                     work = work.push_at(work_count, Some(entered))
 
                                                     work_count = work_count + 1
-                    FinishInterpolation(range, base_span, span):
-                        match operands.call_operands(range, base_span):
+                    FinishInterpolation(target, parts, range, base_span, span):
+                        match (
+                            operands
+                                .call_operands(range, base_span)
+                                .and_then(
+                                    pure func(
+                                        holes
+                                    ) -> Result[List[InterpolationPart[PendingValue]], CheckError]: parts.entered_parts(
+                                        holes,
+                                        base_span
+                                    )
+                                )
+                        ):
                             Err(error):
                                 failure = Some(error)
-                            Ok(parts):
+                            Ok(entered):
                                 for position in range.start..operand_count:
                                     operands = operands.set(position, None)
 
                                 operand_count = range.start
 
                                 value: PendingValue = {
-                                    base = PendingInterpolatedString(parts),
-                                    base_type = AcceptedType(StringType),
+                                    base = PendingInterpolation(target, entered),
+                                    base_type = AcceptedType(target.interpolation_type()),
                                     readiness = DeferredInference,
                                     base_span = base_span,
                                     span = span,
@@ -5163,34 +5201,74 @@ private pure func freeze_record_update(
     })
 
 
--- The parts joined as one left-nested chain, `(first + second) + third`, as a
--- written `+` sum is: each part is appended to the String the earlier parts
--- built, which only the chain holds, so it grows in place and no part but the
--- first is ever copied. Later phases walk the chain in a loop, as they walk a
--- long sum. Its parts evaluate once, in written order.
-private pure func concat_checked_parts(parts: List[CheckedExpr], span: Span) -> CheckedExpr:
-    match parts:
-        []:
-            { form = LiteralString(""), value_type = StringType, span = span }
-        [first, ..._]:
-            var joined = first
+-- The written parts with each hole, in order, replaced by its entered value.
+-- The holes are the parts' own, so each hole part has one.
+private pure func entered_parts(
+    parts: List[InterpolationPart[ValueExpression]],
+    holes: List[PendingValue],
+    span: Span
+) -> Result[List[InterpolationPart[PendingValue]], CheckError]:
+    var entered: List[InterpolationPart[PendingValue]] = []
+    var position = 0
 
-            for part in parts.drop(1):
-                operation: RuntimeOperation[VariantId, TypeRef] = builtins.StringConcat
+    for part in parts:
+        match part:
+            TextPart(text, text_span):
+                entered = entered.append(TextPart(text, text_span))
+            HolePart(_):
+                match holes.get(position):
+                    Some(hole): entered = entered.append(HolePart(hole))
+                    None: void
 
-                call: CheckedCall = {
-                    target = RuntimeFunction(operation),
-                    operands = [ValueOperand(joined), ValueOperand(part)],
-                    span = span
-                }
+                position = position + 1
 
-                joined = { form = InvokeFunction(call), value_type = StringType, span = span }
-
-            joined
+    if position == holes.length():
+        Ok(entered)
+    else:
+        Err(checker_invariant(span, InvalidInferenceWorklist))
 
 
+-- What a literal with holes evaluates to.
+private pure func interpolation_type(target: InterpolationTarget) -> TypeRef:
+    match target:
+        StringTarget: StringType
+        TemplateTarget(template): template.result
+
+
+-- A literal's own text: a String is it, and a template passes it to its
+-- `text` function, which its declaration names by identity, so the literal's
+-- module need not import that function.
+private pure func interpolated_text(
+    target: InterpolationTarget,
+    text: String,
+    span: Span
+) -> CheckedExpr:
+    literal: CheckedExpr = { form = LiteralString(text), value_type = StringType, span = span }
+
+    match target:
+        StringTarget:
+            literal
+        TemplateTarget(template):
+            call: CheckedCall = {
+                target = UserFunction(template.text, []),
+                operands = [ValueOperand(literal)],
+                span = span
+            }
+
+            { form = InvokeFunction(call), value_type = template.result, span = span }
+
+
+-- Strings and templates share this one rewrite. Each text run and each hole
+-- becomes one part, and the parts are joined as one left-nested chain,
+-- `(first + second) + third`, as a written `+` sum is. A String joins with
+-- StringConcat: each part is appended to the String the earlier parts built,
+-- which only the chain holds, so it grows in place and no part but the first
+-- is ever copied. A template joins with its result's Addable `add`. Later
+-- phases walk the chain in a loop, as they walk a long sum. Its parts evaluate
+-- once, in written order. A literal with no parts is its empty text.
 private pure func freeze_interpolated(
-    parts: List[PendingValue],
+    parts: List[InterpolationPart[PendingValue]],
+    target: InterpolationTarget,
     slots: List[InferenceSlot],
     captures: CaptureScope,
     constructions: List[ContextWork],
@@ -5202,53 +5280,120 @@ private pure func freeze_interpolated(
     var failure: Option[CheckError] = None
 
     for part in parts:
-        match part.freeze_pending_value(slots, captures, constructions, assumptions, traits):
+        piece: Result[CheckedExpr, CheckError] = match part:
+            TextPart(text, text_span):
+                Ok(target.interpolated_text(text, text_span))
+            HolePart(hole):
+                hole
+                    .freeze_pending_value(slots, captures, constructions, assumptions, traits)
+                    .and_then(
+                        pure func(value) -> Result[CheckedExpr, CheckError]: target.interpolated_hole(
+                            value,
+                            hole.span,
+                            assumptions,
+                            traits
+                        )
+                    )
+
+        match piece:
+            Ok(value):
+                checked = checked.append(value)
             Err(error):
                 failure = Some(error)
                 break
-            Ok(value):
-                if value.value_type == StringType:
-                    checked = checked.append(value)
-                else:
-                    match value.hole_to_string(part.span, assumptions, traits):
-                        Ok(text):
-                            checked = checked.append(text)
-                        Err(error):
-                            failure = Some(error)
-                            break
 
     _: Void ?= match failure:
         Some(error): Err(error)
         None: Ok(void)
 
-    Ok(checked.concat_checked_parts(span))
+    join: CallTarget ?= match target:
+        StringTarget: Ok(RuntimeFunction(builtins.StringConcat))
+        TemplateTarget(template): Ok(TraitMethod(template.add))
+
+    match checked:
+        []:
+            Ok(target.interpolated_text("", span))
+        [first, ..._]:
+            result = target.interpolation_type()
+            var joined = first
+
+            for part in checked.drop(1):
+                call: CheckedCall = {
+                    target = join,
+                    operands = [ValueOperand(joined), ValueOperand(part)],
+                    span = span
+                }
+
+                joined = { form = InvokeFunction(call), value_type = result, span = span }
+
+            Ok(joined)
 
 
--- A hole is entered with no expected type. Once frozen, a String hole is its
--- own text; any other calls the prelude-selected Stringable's member, which
--- needs an implementation for a concrete type and a bound for a parameter. A
--- concrete type is checked here first so that its error names the hole, not a
--- trait method call.
-private pure func hole_to_string(
+-- A hole is entered with no expected type. Once frozen, a String's String
+-- hole is its own text. Any other calls a trait's one member: the
+-- prelude-selected Stringable's for a String, the template's hole trait's for
+-- a template.
+private pure func interpolated_hole(
+    target: InterpolationTarget,
     value: CheckedExpr,
     span: Span,
     assumptions: List[model.TraitRequirement],
     traits: TraitAvailability
 ) -> Result[CheckedExpr, CheckError]:
-    accepted = traits.accepted_traits()
-    stringable ?= accepted.canonical.stringable.selected_contract(errors.StringableFamily, span)
-    member = stringable.canonical_operation_member()
+    match target:
+        StringTarget:
+            if value.value_type == StringType:
+                Ok(value)
+            else:
+                traits
+                    .accepted_traits().canonical.stringable
+                    .selected_contract(errors.StringableFamily, span)
+                    .and_then(
+                        pure func(stringable) -> Result[CheckedExpr, CheckError]: target.trait_hole(
+                            value,
+                            stringable.canonical_operation_member(),
+                            span,
+                            assumptions,
+                            traits
+                        )
+                    )
+        TemplateTarget(template):
+            target.trait_hole(value, template.hole, span, assumptions, traits)
 
-    implemented: Result[Void, CheckError] = match value.value_type:
-        ParameterType(_):
-            Ok(void)
+
+-- A hole that calls `member`. A concrete type needs an implementation, and a
+-- template's parameter a bound; each is checked here first so that its error
+-- names the hole, not a trait method call. A String hole's unbounded
+-- parameter keeps the ordinary bound error, as `+` does.
+private pure func trait_hole(
+    target: InterpolationTarget,
+    value: CheckedExpr,
+    member: TraitMethodId,
+    span: Span,
+    assumptions: List[model.TraitRequirement],
+    traits: TraitAvailability
+) -> Result[CheckedExpr, CheckError]:
+    receiver = value.value_type
+
+    fills: Bool = match (receiver, target):
+        (ParameterType(_), StringTarget):
+            True
+        (ParameterType(parameter), TemplateTarget(_)):
+            traits.has_assumed_bound(member.trait_method_owner(), parameter, assumptions)
         _:
-            match model.method_body(accepted, model.accepted_method(member, value.value_type)):
-                Some(_): Ok(void)
-                None: Err(value_error(span, InterpolationRequiresStringable(value.value_type)))
+            model
+                .method_body(traits.accepted_traits(), model.accepted_method(member, receiver))
+                .is_some()
 
-    _: Void ?= implemented
-    method ?= traits.accept_method_call(member, value.value_type, assumptions, span)
+    _: Void ?= match (fills, target):
+        (True, _):
+            Ok(void)
+        (False, StringTarget):
+            Err(value_error(span, InterpolationRequiresStringable(receiver)))
+        (False, TemplateTarget(template)):
+            Err(errors.template_error(span, errors.HoleWithoutTrait(template.id, receiver)))
+
+    method ?= traits.accept_method_call(member, receiver, assumptions, span)
 
     call: CheckedCall = {
         target = TraitMethod(method),
@@ -5256,7 +5401,7 @@ private pure func hole_to_string(
         span = span
     }
 
-    Ok({ form = InvokeFunction(call), value_type = StringType, span = span })
+    Ok({ form = InvokeFunction(call), value_type = target.interpolation_type(), span = span })
 
 
 -- A direct call and the value it forms: one link of a left-nested chain of
@@ -5524,9 +5669,10 @@ private pure func freeze_pending_form(
                         Err(error): Err(error)
                 Err(error):
                     Err(error)
-        PendingInterpolatedString(values):
-            values
+        PendingInterpolation(target, parts):
+            parts
                 .freeze_interpolated(
+                    target,
                     slots,
                     captures,
                     constructions,

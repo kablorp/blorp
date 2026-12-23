@@ -1,0 +1,522 @@
+---
+Checking template declarations and template literals against the standard
+library. A literal becomes one call of its template's text function per text
+run and one call of the hole trait's method per hole, joined left to right by
+Addable's `add`; each declaration rule and each misuse of a name is its own
+error. Roots import the library below as `./shout`, and each marks the span
+of its one diagnostic with `[[` and `]]`.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/check:
+        analyze,
+        check,
+        checked_functions,
+        declaration_span,
+        name_uses
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/name_uses: Referent(TemplateReferent)
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/ids:
+        TraitMethodRow,
+        function_number,
+        inventory_functions,
+        inventory_traits,
+        trait_method_header,
+        trait_method_number,
+        trait_method_owner,
+        trait_number
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/names: name_spelling
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, FunctionHeader, diagnostic
+    ../../../support/marked_rejection: rejects_marked_impure
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+
+
+private LIBRARY: String = "blorp/standard_library"
+private ROOT: String = "build/templates/root.brp"
+private SHOUT_PATH: String = "build/templates/shout.brp"
+
+
+-- A template whose String holes are marked and whose Int holes are digits.
+private SHOUT: String =
+    |private_create record Shout {
+    |    text: String
+    |}
+    |
+    |
+    |trait ShoutPart:
+    |    pure func to_shout(part: Self) -> Shout
+    |
+    |
+    |implements ShoutPart for String:
+    |    pure func to_shout(part: Self) -> Shout:
+    |        { text = "<" + part + ">" }
+    |
+    |
+    |implements ShoutPart for Int:
+    |    pure func to_shout(part: Self) -> Shout:
+    |        { text = part.to_string() }
+    |
+    |
+    |implements Addable for Shout:
+    |    pure func add(left: Self, right: Self) -> Self:
+    |        { text = left.text + right.text }
+    |
+    |
+    |pure func plain(text: String) -> Shout:
+    |    { text = text }
+    |
+    |
+    |template shout:
+    |    text = plain
+    |    holes = ShoutPart
+    |
+
+
+-- What a root declaring its own template starts with: T, a hole trait, T's
+-- Addable implementation and a text function, each of which a declaration
+-- test may replace or leave unused.
+private OWN_TEMPLATE: String =
+    |private_create record Loud {
+    |    text: String
+    |}
+    |
+    |
+    |trait LoudPart:
+    |    pure func to_loud(part: Self) -> Loud
+    |
+    |
+    |implements Addable for Loud:
+    |    pure func add(left: Self, right: Self) -> Self:
+    |        { text = left.text + right.text }
+    |
+    |
+    |pure func spoken(text: String) -> Loud:
+    |    { text = text }
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+    |
+
+
+private test func loaded(source: String) -> Result[ParsedProgram, Diagnostics]:
+    sources: List[SourceFile] = [
+        { path = ROOT, contents = source },
+        { path = SHOUT_PATH, contents = SHOUT }
+    ]
+
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        sources,
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(program):
+            Ok(program.program)
+
+
+private test func diagnose(source: String) -> Result[Void, Diagnostics]:
+    program ?= loaded(source)
+
+    check(program)
+        .map(pure func(_) -> Void: void)
+        .map_err(render_failure)
+
+
+private test func rejects(
+    marked: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    rejects_marked_impure(
+        marked,
+        message,
+        help,
+        func(source: String) -> Result[Void, Diagnostics]: diagnose(source)
+    )
+
+
+-- The same, analysed as an editor does, which checks a `test func` that no
+-- compilation reaches.
+private test func rejects_in_editor(
+    marked: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    rejects_marked_impure(
+        marked,
+        message,
+        help,
+        func(source: String) -> Result[Void, Diagnostics]: loaded(source).and_then(
+            pure func(program) -> Result[Void, Diagnostics]: analyze(program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+        )
+    )
+
+
+-- A root of `body`, the one function `greet(name: String) -> Shout`.
+private pure func greeting(body: String) -> String:
+    "import:\n    ./shout: Shout, shout\n\n\npure func greet(name: String) -> Shout:\n    ${body}\n\n\nfunc main() -> Int:\n    0\n"
+
+
+-- A call's callee: a function or trait method by its declared name.
+private pure func callee_name(program: ParsedProgram, call: model.CheckedCall) -> String:
+    contents = parsed_contents(program)
+
+    spelled = match call.target:
+        model.UserFunction(id, _):
+            contents.declarations
+                .inventory_functions()
+                .get(id.function_number())
+                .and_then(
+                    pure func(row) -> Option[String]: name_spelling(
+                        contents.names,
+                        row.declaration.function_name.id
+                    )
+                )
+        model.TraitMethod(accepted):
+            method = model.method_identity(accepted)
+
+            contents.declarations
+                .inventory_traits()
+                .get(
+                    method
+                        .trait_method_owner()
+                        .trait_number()
+                )
+                .and_then(
+                    pure func(row) -> Option[TraitMethodRow]: row.methods.get(
+                        method.trait_method_number()
+                    )
+                )
+                .and_then(
+                    pure func(row) -> Option[FunctionHeader]: row.trait_method_header(
+                        contents.declarations
+                    )
+                )
+                .and_then(
+                    pure func(header) -> Option[String]: name_spelling(
+                        contents.names,
+                        header.function_name.id
+                    )
+                )
+        _:
+            None
+
+    spelled.get_or("?")
+
+
+-- The callees `greet` calls, in the order the checked body visits them; a
+-- program that does not check gives its first message instead.
+private test func greet_calls(body: String) -> List[String]:
+    match loaded(greeting(body)):
+        Err(diagnostics):
+            [diagnostics.first.message]
+        Ok(program):
+            match check(program):
+                Err(failure): [render_failure(failure).first.message]
+                Ok(checked): program.calls_of_greet(checked_functions(checked).functions)
+
+
+private pure func calls_of_greet(
+    program: ParsedProgram,
+    functions: List[model.CheckedFunction]
+) -> List[String]:
+    contents = parsed_contents(program)
+    var calls: List[String] = []
+
+    for row in contents.declarations.inventory_functions():
+        if name_spelling(contents.names, row.declaration.function_name.id) == Some("greet"):
+            match functions.get(row.id.function_number()):
+                Some(function):
+                    calls = model
+                        .function_calls(function)
+                        .map(pure func(call) -> String: program.callee_name(call))
+                None:
+                    void
+
+    calls
+
+
+-- The text that each template use in `source` leads to in the shout
+-- library, as an editor's go-to-definition finds it.
+private test func template_declarations(source: String) -> List[Option[String]]:
+    match loaded(source):
+        Err(diagnostics):
+            [Some(diagnostics.first.message)]
+        Ok(program):
+            match analyze(program):
+                Err(failure):
+                    [Some(render_failure(failure).first.message)]
+                Ok(analysis):
+                    var declared: List[Option[String]] = []
+
+                    for use in analysis.name_uses():
+                        match use.referent:
+                            TemplateReferent(_):
+                                declared = declared.append(
+                                    analysis
+                                        .declaration_span(use.referent)
+                                        .and_then(
+                                            pure func(span) -> Option[String]: SHOUT.byte_slice(
+                                                span.start,
+                                                span.end
+                                            )
+                                        )
+                                )
+                            _:
+                                void
+
+                    declared
+
+
+test "a literal calls text and holes in written order, joined by add":
+    assert (
+        greet_calls("shout\"a $\{name} b $\{3}\"")
+        == ["plain", "to_shout", "add", "plain", "add", "to_shout", "add"]
+    )
+
+
+test "a literal of one hole is that hole's call":
+    assert greet_calls("shout\"$\{name}\"") == ["to_shout"]
+
+
+test "an empty literal is its text function given empty text":
+    assert greet_calls("shout\"\"") == ["plain"]
+
+
+-- A String hole goes through the hole trait too: only a String literal uses
+-- a String hole as it is.
+test "a String hole calls the hole trait":
+    assert greet_calls("shout\"$\{\"x\"}\"") == ["to_shout"]
+
+
+test "a module that imports a template may bind its name":
+    assert diagnose(
+        "import:\n    ./shout: shout\n\n\npure func twice(shout: Int) -> Int:\n    loud = shout + shout\n    loud\n\n\nfunc main() -> Int:\n    0\n"
+    ).is_ok()
+
+
+test "a literal's name must be a template":
+    assert rejects(
+        "func main() -> Int:\n    x = [[foo]]\"a\"\n    0\n",
+        "foo is not a template",
+        "import a template by name, or declare one with `template foo:`"
+    )
+
+
+test "a function before a String is not a template":
+    assert rejects(
+        "pure func twice(text: String) -> String:\n    text + text\n\n\nfunc main() -> Int:\n    x = [[twice]]\"a\"\n    0\n",
+        "twice is a function, not a template",
+        "call it as `twice(\"...\")`"
+    )
+
+
+test "a template is not a value, a call, a function value or a method":
+    help = "write `shout\"...\"`"
+    imports = "import:\n    ./shout: Shout, shout\n\n\n"
+
+    assert rejects(
+        imports + "func main() -> Int:\n    x = [[shout]]\n    0\n",
+        "shout is a template, not a value",
+        help
+    )
+
+    assert rejects(
+        imports + "func main() -> Int:\n    x = [[shout]](\"a\")\n    0\n",
+        "shout is a template, not a value",
+        help
+    )
+
+    assert rejects(
+        imports + "func main() -> Int:\n    f: pure (String) -> Shout = [[shout]]\n    0\n",
+        "shout is a template, not a value",
+        help
+    )
+
+    assert rejects(
+        imports + "func main() -> Int:\n    x = \"a\".[[shout]]()\n    0\n",
+        "shout is a template, not a value",
+        help
+    )
+
+
+test "a template is not a mock target":
+    assert rejects_in_editor(
+        "import:\n    ./shout: Shout, shout\n\n\nprivate test func mocked() -> Bool:\n    mock [[shout]] = pure func(text: String) -> Shout: shout\"a\":\n        True\n\n\nfunc main() -> Int:\n    0\n",
+        "shout is a template, not a value",
+        "write `shout\"...\"`"
+    )
+
+
+-- Only the type's module or the trait's may implement the trait, so a type
+-- declared elsewhere is interpolated as text.
+test "a hole of a type from another module suggests its text":
+    assert rejects(
+        greeting("shout\"a $\{[[1.5]]}\""),
+        "Float does not implement ShoutPart, so it cannot fill a hole in `shout\"...\"`",
+        "interpolate its text, as in `$\{value.to_string()}`"
+    )
+
+
+test "a hole of a type from the literal's module suggests a field or an implementation":
+    assert rejects(
+        "import:\n    ./shout: Shout, shout\n\n\nrecord Order {\n    id: Int\n}\n\n\npure func show(order: Order) -> Shout:\n    shout\"$\{[[order]]}\"\n\n\nfunc main() -> Int:\n    0\n",
+        "Order does not implement ShoutPart, so it cannot fill a hole in `shout\"...\"`",
+        "interpolate one of its fields, or implement ShoutPart for Order"
+    )
+
+
+test "a hole of a type parameter needs the hole trait as its bound":
+    assert rejects(
+        "import:\n    ./shout: Shout, shout\n\n\npure func show(value: t) -> Shout:\n    shout\"$\{[[value]]}\"\n\n\nfunc main() -> Int:\n    0\n",
+        "t has no ShoutPart bound",
+        "add the bound, as in `[t: ShoutPart]`"
+    )
+
+    assert diagnose(
+        "import:\n    ./shout: Shout, ShoutPart, shout\n\n\npure func show[t: ShoutPart](value: t) -> Shout:\n    shout\"$\{value}\"\n\n\nfunc main() -> Int:\n    0\n"
+    ).is_ok()
+
+
+test "a resource cannot fill a hole":
+    assert rejects(
+        "import:\n    ./shout: Shout, shout\n\n\nresource union Token:\n    private Underlying(Int)\n\n\nfunc show(token: Token) -> Shout:\n    shout\"$\{[[token]]}\"\n\n\nfunc main() -> Int:\n    0\n",
+        "Token does not implement ShoutPart, so it cannot fill a hole in `shout\"...\"`",
+        "ShoutPart's method is pure, so a Token cannot implement ShoutPart; interpolate a value read from the Token instead"
+    )
+
+
+test "a template's text is a public function of its module":
+    assert rejects(
+        OWN_TEMPLATE + "template loud:\n    text = [[spoken_aloud]]\n    holes = LoudPart\n",
+        "the text of template loud must be a public function declared in its module",
+        "declare `pure func spoken_aloud(text: String) -> T` there, where T is the type `loud\"...\"` builds"
+    )
+
+    assert rejects(
+        (
+            OWN_TEMPLATE
+            + "private pure func hushed(text: String) -> Loud:\n    { text = text }\n\n\ntemplate loud:\n    text = [[hushed]]\n    holes = LoudPart\n"
+        ),
+        "the text of template loud must be a public function declared in its module",
+        "declare `pure func hushed(text: String) -> T` there, where T is the type `loud\"...\"` builds"
+    )
+
+
+test "a template's text is pure from one String":
+    assert rejects(
+        (
+            OWN_TEMPLATE
+            + "func shouted(text: String) -> Loud:\n    { text = text }\n\n\ntemplate loud:\n    text = [[shouted]]\n    holes = LoudPart\n"
+        ),
+        "the text of template loud must be pure, take one String and have no type parameters",
+        "declare it as `pure func shouted(text: String) -> T`, where T is the type `loud\"...\"` builds"
+    )
+
+
+test "a template's holes name a trait":
+    assert rejects(
+        OWN_TEMPLATE + "template loud:\n    text = spoken\n    holes = [[Loud]]\n",
+        "the holes of template loud must name a trait",
+        "name a trait whose one method is `pure (Self) -> Loud`"
+    )
+
+
+test "a template's hole trait has one method":
+    assert rejects(
+        (
+            OWN_TEMPLATE
+            + "trait Parts:\n    pure func first(part: Self) -> Loud\n    pure func second(part: Self) -> Loud\n\n\ntemplate loud:\n    text = spoken\n    holes = [[Parts]]\n"
+        ),
+        "Parts must have exactly one method to fill the holes of template loud",
+        "give Parts one method, `pure (Self) -> Loud`"
+    )
+
+
+test "a template's hole method is pure from Self to its type":
+    assert rejects(
+        (
+            OWN_TEMPLATE
+            + "trait Parts:\n    pure func to_text(part: Self) -> String\n\n\ntemplate loud:\n    text = spoken\n    holes = [[Parts]]\n"
+        ),
+        "Parts.to_text must be `pure (Self) -> Loud` to fill the holes of template loud",
+        "declare it as `pure func to_text(part: Self) -> Loud`"
+    )
+
+
+test "a template's type is created only in its module":
+    help = "a type that module declares as a `private_create` record, or as a union whose variants are all `private_create`"
+
+    assert rejects(
+        "record Open {\n    text: String\n}\n\n\ntrait OpenPart:\n    pure func to_open(part: Self) -> Open\n\n\npure func opened(text: String) -> Open:\n    { text = text }\n\n\ntemplate [[open]]:\n    text = opened\n    holes = OpenPart\n\n\nfunc main() -> Int:\n    0\n",
+        "Open must be created only in the module of template open",
+        "make opened return " + help
+    )
+
+    assert rejects(
+        "union Piece:\n    Plain(String)\n    private_create Marked(String)\n\n\ntrait PiecePart:\n    pure func to_piece(part: Self) -> Piece\n\n\npure func plain_piece(text: String) -> Piece:\n    Plain(text)\n\n\ntemplate [[piece]]:\n    text = plain_piece\n    holes = PiecePart\n\n\nfunc main() -> Int:\n    0\n",
+        "Piece must be created only in the module of template piece",
+        "make plain_piece return " + help
+    )
+
+    assert rejects(
+        "import:\n    ./shout: Shout, ShoutPart, plain\n\n\npure func shouted(text: String) -> Shout:\n    plain(text)\n\n\ntemplate [[mine]]:\n    text = shouted\n    holes = ShoutPart\n\n\nfunc main() -> Int:\n    0\n",
+        "Shout must be created only in the module of template mine",
+        "make shouted return " + help
+    )
+
+
+-- T comes from `text`, so a T that breaks its rule is reported before the
+-- hole trait, whose method must return T, is compared with it.
+test "a template's type is checked before its hole trait":
+    assert rejects(
+        (
+            OWN_TEMPLATE
+            + "pure func bare(text: String) -> String:\n    text\n\n\ntemplate [[loud]]:\n    text = bare\n    holes = LoudPart\n"
+        ),
+        "String must be created only in the module of template loud",
+        "make bare return a type that module declares as a `private_create` record, or as a union whose variants are all `private_create`"
+    )
+
+
+test "a template's type implements Addable":
+    assert rejects(
+        "private_create record Quiet {\n    text: String\n}\n\n\ntrait QuietPart:\n    pure func to_quiet(part: Self) -> Quiet\n\n\npure func hushed(text: String) -> Quiet:\n    { text = text }\n\n\ntemplate [[quiet]]:\n    text = hushed\n    holes = QuietPart\n\n\nfunc main() -> Int:\n    0\n",
+        "template quiet joins its parts with +, so Quiet must implement Addable",
+        "implement Addable for Quiet, with `pure func add(left: Self, right: Self) -> Self`"
+    )
+
+
+-- A union qualifies when each of its variants is `private_create`.
+test "a template may build a union created only in its module":
+    assert diagnose(
+        "union Piece:\n    private_create Text(String)\n\n\ntrait PiecePart:\n    pure func to_piece(part: Self) -> Piece\n\n\nimplements Addable for Piece:\n    pure func add(left: Self, right: Self) -> Self:\n        left\n\n\npure func text_piece(text: String) -> Piece:\n    Text(text)\n\n\ntemplate piece:\n    text = text_piece\n    holes = PiecePart\n\n\nfunc main() -> Int:\n    0\n"
+    ).is_ok()
+
+
+test "an imported template's name leads to its declaration":
+    assert template_declarations(greeting("shout\"hi\"")) == [Some("shout")]
