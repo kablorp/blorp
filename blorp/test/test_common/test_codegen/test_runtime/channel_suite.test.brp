@@ -1,0 +1,203 @@
+---
+Native runtime probe suite for the channel core (`fixtures/channel_test.c`):
+a stream block's queues, its lines' finishes, the cancels that reach its
+waiters and the stuck-state stop. Each case runs on an ASan and UBSan probe
+with the strict leak check, and at -O2 as a program is built; a stop runs on
+both. ThreadSanitizer cases live in `channel_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited, Signaled)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: without_peak_heap
+    ./channel_probe: CHANNEL_PROBE
+    ./probe_cache: cached_probe_pair
+    ./threaded_probes: build_probe, write_runtimes
+
+
+-- Bounds a hang, not a duration, so a loaded machine cannot fail it (FIBERS_PLAN.md,
+-- "Native-job failures under load").
+private CHILD_TIMEOUT_MS: Int = 300000
+
+
+-- As the scheduler suite's probes.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan's fake stacks, which every switch must save and restore.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+-- SIGABRT, which a stop ends the program with.
+private ABORT_SIGNAL: Int = 6
+-- The racing cases' carriers on these probes; channel_tsan.test.brp varies them.
+private RACE_CARRIERS: String = "4"
+
+
+private OFF_FIBER_MESSAGE: String = "error: scheduler invariant broken: a channel operation ran off a fiber\n"
+
+
+private HUGE_CAPACITY_MESSAGE: String = "error: cannot hold a channel's 9223372036854775807 values: Cannot allocate memory\n"
+
+
+-- STREAMS_AND_CHANNELS_PLAN.md, "The C runtime": 5k's stall, reported as the
+-- user's to fix.
+private CONSOLE_STALL_REPORT: String = "deadlock: every task is waiting\n  a task waits for the console, which a task outside this simulate holds\nhelp: a simulate run cannot use the console while a terminal read outside it waits to finish; use the console before or after simulate\n"
+
+
+-- What the stall's case prints before the stop, which the stop must keep.
+private PRINTED_BEFORE_STOP: String = "printed before the stop\n"
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, CHANNEL_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, CHANNEL_PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, CHANNEL_PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A run with `arguments` under the strict leak check that must end as `exit`
+-- and print exactly `stdout` and `stderr`. With `reported`, the run's last
+-- line is its peak heap, which is left out.
+private func matches(
+    executable: String,
+    arguments: List[String],
+    reported: Bool,
+    exit: Exit,
+    stdout: String,
+    stderr: String
+) -> Result[Void, String]:
+    command ?= isolated(executable, arguments)
+    label = arguments.join(" ")
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture_within(label, { command | environment = environment }, CHILD_TIMEOUT_MS)
+
+    printed = match (reported, without_peak_heap(captured.stderr)):
+        (True, Ok(balanced)): balanced
+        _: captured.stderr
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == stdout)
+            .and(printed == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${label}: expected ${exit.ending()}, stdout [${stdout}] and stderr [${stderr}]; got ${captured.exit.ending()}, stdout [${captured.stdout}] and stderr [${captured.stderr}]"
+        )
+
+
+-- A run with `arguments` passes on both probes: the sanitized one's strict
+-- leak check counts `allocations`, each released, and the optimized one,
+-- without memory diagnostics, prints nothing.
+private func check_passes(arguments: List[String], allocations: Int) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("channel_runtime", build_probes)
+    (sanitized, optimized) = probes
+    balanced = "blorp: leak check: ${allocations} allocs, ${allocations} releases, 0 leaked, 0 bytes\n"
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(matches(sanitized, arguments, True, Exited(0), "", balanced))
+        from_harness_error(matches(optimized, arguments, False, Exited(0), "", ""))
+
+
+-- `mode` stops the program on both probes, having printed `stdout`, with
+-- `message`.
+private func check_stops(
+    mode: String,
+    stdout: String,
+    message: String
+) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("channel_runtime", build_probes)
+    (sanitized, optimized) = probes
+
+    allow Clock, Console, Process:
+        _ ?= from_harness_error(
+            matches(sanitized, [mode], False, Signaled(ABORT_SIGNAL), stdout, message)
+        )
+
+        from_harness_error(
+            matches(optimized, [mode], False, Signaled(ABORT_SIGNAL), stdout, message)
+        )
+
+
+test "receivers and senders each take their turn in the order they parked":
+    assert check_passes(["fifo"], 6)
+
+
+test "a rendezvous meets a parked sender, a parked receiver and a stream of values, in order":
+    assert check_passes(["rendezvous"], 1000)
+
+
+test "a full buffer parks its sender until a receive makes room for its value":
+    assert check_passes(["full_buffer"], 4)
+
+
+test "the writer's end refuses receives only once the buffer has drained":
+    assert check_passes(["end_after_drain"], 4)
+
+
+test "the last reader's finish refuses a parked send and drops what the buffer held":
+    assert check_passes(["abandonment"], 5)
+
+
+test "the last reader's finish drops values that wrap around the ring":
+    assert check_passes(["wrapped_abandonment"], 5)
+
+
+test "the end and abandonment each wake every parked waiter, not just the first":
+    assert check_passes(["rewake"], 3)
+
+
+test "the last reader's finish cancels a sleeping writer and the tasks under it":
+    assert check_passes(["sleep"], 1)
+
+
+test "a cancelled task's send and receive yield and take nothing":
+    assert check_passes(["cancelled_yield"], 3)
+
+
+test "a cancel unlinks a parked receive, so the next send reaches a live receiver":
+    assert check_passes(["cancel_unlinks"], 2)
+
+
+test "a cancel that lands between a receive's tries is seen by its park, which takes nothing":
+    assert check_passes(["cancel_between_tries", RACE_CARRIERS], 2)
+
+
+test "1,000 receives whose cancels race them take nothing and leave no waiter":
+    assert check_passes(["park_cancel_race", RACE_CARRIERS], 2000)
+
+
+test "four writers and their readers trade 20,000 values over rendezvous and buffers":
+    assert check_passes(["storm", RACE_CARRIERS], 20002)
+
+
+test "parks, claims, ends and abandonments racing the cancel walk lose no wake and leak nothing":
+    assert check_passes(["cancel_race", RACE_CARRIERS], 60050)
+
+
+test "a channel operation off a fiber stops the program":
+    assert check_stops("off_fiber", "", OFF_FIBER_MESSAGE)
+
+
+test "a capacity whose ring no memory can hold stops the program":
+    assert check_stops("huge_capacity", "", HUGE_CAPACITY_MESSAGE)
+
+
+test "a nested simulate's console stall with a channel reader waiting is reported after what was printed":
+    assert check_stops("console_stall", PRINTED_BEFORE_STOP, CONSOLE_STALL_REPORT)

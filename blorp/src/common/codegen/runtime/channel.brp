@@ -1,0 +1,319 @@
+-- The channel core (STREAMS_AND_CHANNELS_PLAN.md, "The C runtime"): the
+-- channels of a stream block, their queues of parked sends and receives, a
+-- line's finish, which ends the channels it writes and abandons those whose
+-- last reader it was, and the cancel walk's channel case. Channel state is
+-- runtime C, as Go keeps hchan in its runtime, so the scheduler's cancel walk
+-- reads a waiter directly. Like the poller's, the core comes in two parts:
+-- CHANNEL_HEADER_RUNTIME right before SCHEDULER_RUNTIME, whose wait kind and
+-- task field it turns on, and CHANNEL_RUNTIME right after it. A program that
+-- uses a block emits both; until emit does, only the channel probe does.
+
+
+-- The feature flag and the cancel walk's entry, before SCHEDULER_RUNTIME.
+CHANNEL_HEADER_RUNTIME: String =
+    raw
+        |
+        |#define BLORP_CHANNEL_RUNTIME 1
+        |struct blorp_task;
+        |struct blorp_channel_waiter;
+        |static enum blorp_wait_claim blorp_channel_cancel_wait(struct blorp_task *task);
+        |
+
+
+-- The core, after SCHEDULER_RUNTIME, whose locks, waits and cancel walk it
+-- uses.
+CHANNEL_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <stdatomic.h>
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |/* What a channel needs of its element type, one per instance: its size, and emit's storage operations, NULL where
+        |   the type has no count. */
+        |struct blorp_channel_type {
+        |    size_t size;
+        |    void (*retain)(const void *value);
+        |    void (*release)(void *value);
+        |};
+        |/* A channel's place in its block's wiring, which emit lays out once, statically: the line whose finish ends it, and
+        |   the lines whose finishes count it down, by their indexes among the block's lines. */
+        |struct blorp_channel_lines {
+        |    size_t writer;
+        |    const size_t *readers;
+        |    size_t reader_count;
+        |};
+        |/* A channel's parked sends or receives, the first to park first, linked through their waiters. */
+        |struct blorp_channel_waiters {
+        |    struct blorp_channel_waiter *head;
+        |    struct blorp_channel_waiter *tail;
+        |};
+        |/* A parked send or receive, on its task's fiber's stack. It is linked, unlinked and claimed only under its block's
+        |   lock, and a party ends its wait only by unlinking it, so a linked waiter's wait is armed and its frame alive. */
+        |struct blorp_channel_waiter {
+        |    struct blorp_channel_waiter *next;
+        |    struct blorp_channel_waiter *previous;
+        |    struct blorp_channel_waiters *queue; /* the queue it is linked in, or NULL once a claim or a cancel unlinks it */
+        |    struct blorp_channel *channel;
+        |    struct blorp_task *task;
+        |    void *value;                         /* a sender's value, never written through, or a receiver's slot */
+        |    uint64_t generation;                 /* the wait it parks for */
+        |};
+        |/* In its block's runtime slots, which outlive every line of the block, so it is lent and never counted. Opened
+        |   before the block starts a line, and closed after the block's join. */
+        |struct blorp_channel {
+        |    const struct blorp_channel_type *type;
+        |    const struct blorp_channel_lines *lines;
+        |    struct blorp_block *block;
+        |    unsigned char *ring;                 /* `capacity` values, allocated whole at open; NULL at capacity 0 */
+        |    size_t head,count,capacity;
+        |    struct blorp_channel_waiters senders,receivers;
+        |    size_t open_readers;                 /* its reader lines still running */
+        |    int ended;                           /* its writer line has finished */
+        |    size_t dropped;                      /* the values at `head` its last reader's finish took from the ring */
+        |};
+        |/* A stream block, in its runtime slots: its lines' tasks, by index, and its channels. */
+        |struct blorp_block {
+        |    struct blorp_task *tasks;
+        |    struct blorp_channel *channels;
+        |    size_t channel_count;
+        |};
+        |/* What an operation did: nothing, since its channel ended, its readers finished or its task was cancelled; its
+        |   transfer; or neither yet, so that it would park. A claim ends a parked operation with one of the first two. */
+        |enum blorp_channel_result {BLORP_CHANNEL_NOTHING,BLORP_CHANNEL_DONE,BLORP_CHANNEL_WOULD_PARK};
+        |enum blorp_channel_direction {BLORP_CHANNEL_SEND,BLORP_CHANNEL_RECEIVE};
+        |/* A block's channels share its lock: static sharded leaf locks at the scheduler's level 8, keyed by the block's
+        |   address as blorp_task_locks are by a task's. A task that parks takes its task lock, level 7, and then its block's,
+        |   so no path holds two block locks. */
+        |enum {BLORP_BLOCK_LOCK_SHARDS=64};
+        |_Static_assert(BLORP_BLOCK_LOCK_SHARDS==64,"blorp_block_locks initializer expects 64 shards");
+        |static struct blorp_kernel_lock blorp_block_locks[BLORP_BLOCK_LOCK_SHARDS]={BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16};
+        |static struct blorp_kernel_lock *blorp_block_lock_of(const struct blorp_block *block){
+        |return &blorp_block_locks[((uintptr_t)block>>6)&(BLORP_BLOCK_LOCK_SHARDS-1)];
+        |}
+        |/* Under the block's lock: unlinks `waiter` and ends its wait with `outcome`. Only an unlink ends a channel wait, so a
+        |   linked waiter's wait is armed. Its fiber may resume at once, so nothing reads the waiter after its wait ends. */
+        |static enum blorp_wait_claim blorp_channel_end_wait(struct blorp_channel_waiter *waiter,enum blorp_channel_result outcome){
+        |struct blorp_channel_waiters *const queue=waiter->queue;
+        |if(waiter->previous==NULL)queue->head=waiter->next;
+        |else waiter->previous->next=waiter->next;
+        |if(waiter->next==NULL)queue->tail=waiter->previous;
+        |else waiter->next->previous=waiter->previous;
+        |waiter->queue=NULL;
+        |const enum blorp_wait_claim claim=blorp_wait_end(waiter->task->fiber,waiter->generation,outcome);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a linked channel waiter's wait was ended by another party");
+        |return claim;
+        |}
+        |/* Under the block's lock: ends `waiter`'s wait with `outcome`, adding its task to `woken` when it is parked, to be
+        |   made ready once the locks are released. */
+        |static void blorp_channel_claim(struct blorp_channel_waiter *waiter,enum blorp_channel_result outcome,struct blorp_task_queue *woken){
+        |struct blorp_task *const task=waiter->task;
+        |if(blorp_channel_end_wait(waiter,outcome)==BLORP_WAIT_QUEUE)blorp_task_queue_push(woken,task);
+        |}
+        |/* Makes ready each task a claim found parked, after the claimer's locks are released. Each task's link is read before
+        |   it is queued, since another carrier may run it at once. */
+        |static void blorp_channel_wake(struct blorp_task_queue woken){
+        |for(struct blorp_task *task=woken.head;task!=NULL;){
+        |struct blorp_task *const next=task->next;
+        |blorp_scheduler_enqueue_turn(task->scope->scheduler,&task->turn);
+        |task=next;
+        |}
+        |}
+        |/* Under the block's lock: the channel's own copy of `value`, at the back of its ring. */
+        |static void blorp_channel_buffer(struct blorp_channel *channel,const void *value){
+        |const size_t back=channel->head+channel->count;
+        |unsigned char *const slot=channel->ring+(back<channel->capacity?back:back-channel->capacity)*channel->type->size;
+        |memcpy(slot,value,channel->type->size);
+        |if(channel->type->retain!=NULL)channel->type->retain(slot);
+        |channel->count++;
+        |}
+        |/* Under the block's lock: a send of *value or a receive into it, without parking. A send hands its value to the first
+        |   parked receiver, or else buffers it. A receive takes the oldest buffered value and refills the ring from the first
+        |   parked sender, or else takes that sender's value. The channel keeps its own reference to each value it buffers or
+        |   hands over, so a sender keeps its own, and a received value is the receiver's. */
+        |static enum blorp_channel_result blorp_channel_try(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,struct blorp_task_queue *woken){
+        |const struct blorp_channel_type *const type=channel->type;
+        |if(direction==BLORP_CHANNEL_SEND){
+        |if(channel->ended||channel->open_readers==0)return BLORP_CHANNEL_NOTHING;
+        |struct blorp_channel_waiter *const receiver=channel->receivers.head;
+        |if(receiver!=NULL){
+        |memcpy(receiver->value,value,type->size);
+        |if(type->retain!=NULL)type->retain(receiver->value);
+        |blorp_channel_claim(receiver,BLORP_CHANNEL_DONE,woken);
+        |return BLORP_CHANNEL_DONE;
+        |}
+        |if(channel->count==channel->capacity)return BLORP_CHANNEL_WOULD_PARK;
+        |blorp_channel_buffer(channel,value);
+        |return BLORP_CHANNEL_DONE;
+        |}
+        |struct blorp_channel_waiter *const sender=channel->senders.head;
+        |if(channel->count!=0){
+        |memcpy(value,channel->ring+channel->head*type->size,type->size);
+        |channel->head=channel->head+1==channel->capacity?0:channel->head+1;
+        |channel->count--;
+        |if(sender!=NULL){
+        |blorp_channel_buffer(channel,sender->value);
+        |blorp_channel_claim(sender,BLORP_CHANNEL_DONE,woken);
+        |}
+        |return BLORP_CHANNEL_DONE;
+        |}
+        |if(sender==NULL)return channel->ended?BLORP_CHANNEL_NOTHING:BLORP_CHANNEL_WOULD_PARK;
+        |memcpy(value,sender->value,type->size);
+        |if(type->retain!=NULL)type->retain(value);
+        |blorp_channel_claim(sender,BLORP_CHANNEL_DONE,woken);
+        |return BLORP_CHANNEL_DONE;
+        |}
+        |/* With `self`'s lock and its block's held, as its operation would park: links a waiter at the back of the queue for
+        |   `direction`, records the wait, releases both locks and parks until a claim or the cancel walk ends the wait. The
+        |   cancel walk marks a task before it takes the task's lock, so either the walk finds this wait or this finds the
+        |   mark, and a cancelled task yields once and takes nothing. */
+        |static int blorp_channel_park(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,struct blorp_task *self){
+        |struct blorp_kernel_lock *const lock=blorp_block_lock_of(channel->block);
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |struct blorp_channel_waiters *const queue=direction==BLORP_CHANNEL_SEND?&channel->senders:&channel->receivers;
+        |struct blorp_channel_waiter waiter={.previous=queue->tail,.queue=queue,.channel=channel,.task=self,.value=value,
+        |.generation=blorp_wait_arm(self->fiber)};
+        |if(queue->tail==NULL)queue->head=&waiter;
+        |else queue->tail->next=&waiter;
+        |queue->tail=&waiter;
+        |self->wait=BLORP_TASK_WAIT_CHANNEL;
+        |self->channel_waiter=&waiter;
+        |/* 6i: in a channel block, the park records the wait in its region and evaluates here. */
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |blorp_fiber_park(self->fiber);
+        |const int64_t outcome=blorp_wait_outcome(self->fiber,waiter.generation);
+        |if(waiter.queue!=NULL)blorp_scheduler_broken("a channel waiter resumed still linked");
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->channel_waiter=NULL;
+        |blorp_task_unlock(self);
+        |return outcome==BLORP_CHANNEL_DONE;
+        |}
+        |/* A send or a receive, on its task's fiber, since a block's lines always run as fibers. A cancelled task yields once
+        |   and takes nothing, as sleep does. The operation tries under the block's lock alone; only when it would park does it
+        |   take its task lock and then the block's, and try again, so that the park writes the task's wait under its lock.
+        |   Spike 6a measured taking the task lock first on every operation at 1.5x on a buffered pipeline, and this order at
+        |   2 to 4% slower than none on a rendezvous. */
+        |static int blorp_channel_operate(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value){
+        |struct blorp_task *const self=blorp_task_running_get();
+        |if(self==NULL)blorp_scheduler_broken("a channel operation ran off a fiber");
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |struct blorp_kernel_lock *const lock=blorp_block_lock_of(channel->block);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |blorp_kernel_lock(lock);
+        |enum blorp_channel_result result=blorp_channel_try(channel,direction,value,&woken);
+        |if(result==BLORP_CHANNEL_WOULD_PARK){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(lock);
+        |result=blorp_channel_try(channel,direction,value,&woken);
+        |/* Both tries would park, and a try that would park claims nothing, so `woken` is empty. */
+        |if(result==BLORP_CHANNEL_WOULD_PARK)return blorp_channel_park(channel,direction,value,self);
+        |blorp_task_unlock(self);
+        |}
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |return result==BLORP_CHANNEL_DONE;
+        |}
+        |/* The cancel walk's channel case, under `task`'s lock, which keeps the waiter's frame alive: unlinks the waiter unless
+        |   a claim has, and ends its wait with nothing done. 6i: in a channel block, it also updates the waiter's record. */
+        |static enum blorp_wait_claim blorp_channel_cancel_wait(struct blorp_task *task){
+        |struct blorp_channel_waiter *const waiter=task->channel_waiter;
+        |struct blorp_kernel_lock *const lock=blorp_block_lock_of(waiter->channel->block);
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_kernel_lock(lock);
+        |if(waiter->queue!=NULL)claim=blorp_channel_end_wait(waiter,BLORP_CHANNEL_NOTHING);
+        |blorp_kernel_unlock(lock);
+        |return claim;
+        |}
+        |/* Before its block starts a line, with the header's capacity, of which a negative one is 0. A ring that cannot be
+        |   held stops the program, as the console's input buffer does. */
+        |void blorp_channel_open(struct blorp_channel *channel,const struct blorp_channel_type *type,const struct blorp_channel_lines *lines,struct blorp_block *block,int64_t capacity){
+        |const uint64_t slots=capacity>0?(uint64_t)capacity:0;
+        |*channel=(struct blorp_channel){.type=type,.lines=lines,.block=block,.capacity=(size_t)slots,.open_readers=lines->reader_count};
+        |if(slots==0)return;
+        |channel->ring=slots>SIZE_MAX/type->size?NULL:blorp_memory_allocate((size_t)slots*type->size);
+        |if(channel->ring!=NULL)return;
+        |fprintf(stderr,"error: cannot hold a channel's %llu values: %s\n",(unsigned long long)slots,strerror(ENOMEM));
+        |abort();
+        |}
+        |/* After its block's join, once every line has finished: its writer's finish ended it, and its last reader's dropped
+        |   what its ring held. */
+        |void blorp_channel_close(struct blorp_channel *channel){
+        |if(!channel->ended||channel->open_readers!=0)blorp_scheduler_broken("a channel closed before every line of its block finished");
+        |blorp_memory_release(channel->ring);
+        |}
+        |/* send's C: 1 once the value is buffered or handed over, and 0 once the channel has ended, every reader line has
+        |   finished, or the task was cancelled. */
+        |int blorp_channel_send(struct blorp_channel *channel,const void *value){
+        |return blorp_channel_operate(channel,BLORP_CHANNEL_SEND,(void *)value);
+        |}
+        |/* receive's C: 1 with the oldest value in *value, or 0 once the channel has ended and its ring has drained, or the
+        |   task was cancelled. */
+        |int blorp_channel_receive(struct blorp_channel *channel,void *value){
+        |return blorp_channel_operate(channel,BLORP_CHANNEL_RECEIVE,value);
+        |}
+        |/* After its block's lock is released: releases the values its last reader's finish took from the ring, so that no
+        |   value's release runs under a lock that other blocks share. Nothing else touches the ring once every reader has
+        |   finished: a send then returns at once, and no receiver is left. */
+        |static void blorp_channel_drop(const struct blorp_channel *channel){
+        |const struct blorp_channel_type *const type=channel->type;
+        |if(type->release==NULL)return;
+        |for(size_t index=0;index<channel->dropped;index++){
+        |const size_t slot=channel->head+index;
+        |type->release(channel->ring+(slot<channel->capacity?slot:slot-channel->capacity)*type->size);
+        |}
+        |}
+        |/* On a line's fiber as its work returns: ends the channels the line writes and counts down those it reads. The end
+        |   gives each parked receiver nothing, since a receiver parks only on an empty ring. A count that reaches zero gives
+        |   each parked sender nothing and takes what the ring holds from it. Once the lock is released, those values are
+        |   dropped, and S2 cancels the writer line and every task under it, since the cancel walk takes blorp_tree_lock.
+        |   Each queue's head is read again after each claim. The writer is not this line, which reads its channel (S1); it
+        |   has started, since a stream block's lines read only channels written above them and emit starts lines in order;
+        |   and its record outlives the walk, since the block cannot join before this line finishes. 6i: a channel block has
+        |   no S2. */
+        |void blorp_block_line_done(struct blorp_block *block,size_t line){
+        |struct blorp_kernel_lock *const lock=blorp_block_lock_of(block);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |struct blorp_ptr_array abandoned,writers;
+        |blorp_ptr_array_init(&abandoned);
+        |blorp_ptr_array_init(&writers);
+        |blorp_kernel_lock(lock);
+        |for(size_t index=0;index<block->channel_count;index++){
+        |struct blorp_channel *const channel=&block->channels[index];
+        |if(channel->lines->writer==line){
+        |channel->ended=1;
+        |while(channel->receivers.head!=NULL)blorp_channel_claim(channel->receivers.head,BLORP_CHANNEL_NOTHING,&woken);
+        |}
+        |for(size_t reader=0;reader<channel->lines->reader_count;reader++){
+        |if(channel->lines->readers[reader]!=line)continue;
+        |channel->open_readers--;
+        |if(channel->open_readers!=0)continue;
+        |while(channel->senders.head!=NULL)blorp_channel_claim(channel->senders.head,BLORP_CHANNEL_NOTHING,&woken);
+        |channel->dropped=channel->count;
+        |channel->count=0;
+        |blorp_ptr_array_push(&abandoned,channel);
+        |if(!channel->ended)blorp_ptr_array_push(&writers,&block->tasks[channel->lines->writer]);
+        |}
+        |}
+        |/* 6i: in a channel block, the finish is recorded in its region and evaluated here. */
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |for(size_t index=0;index<abandoned.count;index++)blorp_channel_drop(abandoned.items[index]);
+        |for(size_t index=0;index<writers.count;index++)blorp_task_cancel_tree(writers.items[index]);
+        |blorp_ptr_array_free(&abandoned);
+        |blorp_ptr_array_free(&writers);
+        |}
+        |

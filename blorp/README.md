@@ -2068,7 +2068,10 @@ under it have finished. It is for testing concurrent code:
 - **It nests.** A `simulate` in a body, or called from a fiber, runs a
   scheduler of its own, whose clock starts at zero. Its caller's scheduler
   runs none of its tasks until it returns. A simulated caller's clock does not
-  move meanwhile; the real clock keeps time.
+  move meanwhile; the real clock keeps time. A body that uses the console
+  while a terminal read outside the `simulate` waits to finish could wait for
+  good, so the program stops with a report that says so: use the console
+  before or after `simulate`.
 
 ```blorp
 import:

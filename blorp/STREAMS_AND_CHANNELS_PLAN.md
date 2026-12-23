@@ -1065,8 +1065,9 @@ seed.
 | 10,000 rendezvous round trips between two lines, and a 64-worker feedback pool over 100,000 items | `ok` at every thread count: no torn view reports a knot |
 
 The stuck-state backstop, for a stall outside every channel block, keeps its
-existing fixture, `simulate/nested_console_admission`, whose expected stderr
-becomes the report ("Finding a stuck state").
+existing case, the scheduler probe's `input_finish_simulate_console_deadlock`
+mode, whose expected stderr becomes the report ("Finding a stuck state").
+(`simulate/nested_console_admission` is the stall avoided: it succeeds.)
 
 ### The component suites
 
@@ -1446,11 +1447,11 @@ struct blorp_channel_type {
 /* In its block's slots, which outlive every line of the block: lent, so never counted. */
 struct blorp_channel {
     const struct blorp_channel_type *type;
-    struct blorp_block *block;                        /* its block: the writer and reader lines, and the lock */
+    const struct blorp_channel_lines *lines;          /* emit's static wiring: its writer line and its reader lines */
+    struct blorp_block *block;                        /* its block: the lines' tasks, and the lock */
     unsigned char *ring;                              /* allocated whole at open when capacity > 0 */
     size_t head,count,capacity;
     struct blorp_channel_waiters senders,receivers;   /* first in, first out; intrusive, doubly linked */
-    size_t writer_line;                               /* the line whose finish ends it */
     size_t open_readers;                              /* its reader lines still running */
     int ended;                                        /* its writer line finished, or the natural end */
 };
@@ -1477,7 +1478,7 @@ tree lock (level 6), such as S2's cancel of a writer line, runs after them.
 **A send,** in outline:
 
 ```c
-int blorp_channel_send(struct blorp_channel *channel,const void *value,const struct blorp_site *site){
+int blorp_channel_send(struct blorp_channel *channel,const void *value){   /* 6i adds the site its report names */
 struct blorp_task *const self=blorp_task_running;          /* never NULL: lines always run as fibers */
 if(blorp_task_cancelled(self)){blorp_task_yield(self);return 0;}   /* takes nothing, after yielding once, as sleep does */
 blorp_block_lock(channel->block);
@@ -1485,7 +1486,7 @@ if(channel->ended||channel->open_readers==0){blorp_block_unlock(channel->block);
 struct blorp_channel_waiter *const receiver=blorp_channel_claim_first(&channel->receivers);
 if(receiver!=NULL){blorp_channel_hand_over(channel,receiver,value);blorp_block_unlock_and_wake(channel->block,receiver);return 1;}
 if(channel->count<channel->capacity){blorp_channel_buffer(channel,value);blorp_block_unlock(channel->block);return 1;}
-return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value,site);  /* records the wait; in a region, evaluates */
+return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value);  /* records the wait; in a region (6i), evaluates */
 }
 /* Simplified: a send that would park releases the block lock, takes the task lock and then
    the block lock, and checks again, so that the park writes self->wait under the task lock.
@@ -1560,9 +1561,11 @@ help: a simulate run cannot use the console while a terminal read outside it wai
 
 Any other stuck state, channel waits included, stays a broken invariant,
 whose message says the stream rules and the detector should make it
-impossible. The report goes to stderr, standard output is flushed first
-(`blorp_console_flush_stream`), since glibc's `abort()` drops what `print`
-left buffered, and the program stops with `abort()`.
+impossible. The report goes to stderr, standard output is flushed first,
+with SIGPIPE ignored, since glibc's `abort()` drops what `print` left
+buffered, and the program stops with `abort()`. The flush is written in
+`SCHEDULER_RUNTIME` itself: `blorp_console_flush_stream` is in the console
+helpers, which emit leaves out of print-only fiber programs.
 
 ### The library
 
@@ -1685,7 +1688,7 @@ without a later one's.
 | --- | ---: | ---: |
 | 6a. The spike: what detection costs | 0 | 0 |
 | 6b. The unknown applied type, with an import hint | 210 | 190 |
-| 6c. The channel core, in C | 600 | 990 |
+| 6c. The channel core, in C | 600 | 1,000 |
 | 6d. `Sendable` | 550 | 620 |
 | 6e. Stream blocks, end to end | 1,990 | 3,430 |
 | 6f. `for item in receiver:` | 330 | 500 |
@@ -1693,7 +1696,7 @@ without a later one's.
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
 | 6j. TU-F | 0 | 80 |
-| **Total** | **6,030** | **8,920** |
+| **Total** | **6,030** | **8,930** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -1780,6 +1783,23 @@ probe drives it, since nothing emits it yet.
   locks), tests 990 (raw 800 × 1.24). `SCHEDULER_RUNTIME` gains the wait kind
   and the admission check, so every fiber fixture's C changes inside it and
   no other fixture's does; allocations unchanged.
+- **Results:** production 377 lines net, tests 993, over their 990, which
+  the coordinator corrected to 1,000 for the cases review asked for: a cancel
+  racing the park, the same cancel forced between the two tries (the race
+  alone hits that window in at most 6 of 1,000 rounds), the oversized
+  capacity's stop, and abandonment wrapped around the ring. The probe's 17
+  modes pass under the strict leak check, and the storm and both cancel
+  races under ThreadSanitizer at 2, 4 and 8 carriers; each bite fails its
+  test, the flush's under glibc only, since macOS keeps standard output at
+  `abort()`. Abandoned values are released after the block's lock, so no
+  release runs under a shard lock other blocks share.
+  Of 422 fixtures, all give the same status and output, and 49 fiber
+  programs' C differs only inside `SCHEDULER_RUNTIME`; self-compile
+  allocations are unchanged. The reader waiting under the stall is the
+  channel probe's `console_stall` mode, since the scheduler probe has no
+  `CHANNEL_RUNTIME`. `send` and `receive` take no site until 6i's report
+  needs one. `blorp_scope_cancel` became a walk that can start at one task,
+  for S2's cancel of a writer line.
 
 **6d. `Sendable`.** The builtin trait form, the home holding only the trait,
 the derivation, its base rows, the refused implementation and the messages.
@@ -1812,6 +1832,10 @@ and channels" section; the plan's "Channels" marked replaced.
   (R8's refusal compiles); drop R4's check (its refusal compiles); treat a
   closure that captures an end as unscoped (the file pipeline's
   `fold_lines` call is refused).
+- **From 6c:** S2's cancel assumes a writer line has started before any of
+  its readers can finish, so emit starts a stream block's lines in source
+  order. `struct blorp_block` takes the line tasks as an array, and
+  `blorp_channel_open` treats a negative capacity as 0.
 - **From 6b:** the import hint reads a module's public unions and records,
   but `channel.brp` declares its types `= builtin`. 6e makes the hint read
   builtin type declarations too, which carry no visibility, so each counts,
