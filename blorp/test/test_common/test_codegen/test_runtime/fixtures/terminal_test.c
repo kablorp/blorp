@@ -1942,21 +1942,43 @@ static void continue_before_the_raise(void) {
  * thread takes then takes it over, stops the program, and after fg reaches its post-stop check first. Only the last stop
  * in flight takes the terminal back, so the first stop's raise stops the program cooked too, and only its fg makes it
  * raw. The main thread's SIG_DFL waits until the second thread's stop has returned; the second thread takes the
- * continue, then the Ctrl-Z, and fg's continue nests in its stop. */
+ * continue, then the Ctrl-Z, and fg's continue nests in its stop.
+ *
+ * The shell sends each signal as soon as it hears the second thread, so the second thread unblocks a signal before it
+ * says so, and then waits for it to have run. The main thread blocks every signal inside its handler, so the second
+ * thread is the only one that can take them. macOS (seen on Darwin 25.6) parks a signal that was generated while every
+ * thread blocked it on one thread, and a later unblock on another thread never sees it, so a notice sent just ahead of
+ * a sigsuspend, with the signal still blocked, could lose the signal. A handler runs on the second thread's own stack,
+ * so its code resumes only after the handler has returned, and stops_ended, which a continue's handler moves, shows
+ * that one ran. */
 static int second_stop_returned[2];
+
+/* Waits until a continue has counted past `resume_baseline`, then moves `resume_baseline` up to it. `what` is the
+ * failure if none did. */
+static void until_a_continue_counts(const char *what) {
+    until_continued();
+    const int ended = atomic_load(&blorp_terminal.stops_ended);
+    REQUIRE(ended != resume_baseline, what);
+    resume_baseline = ended;
+}
 
 static void *take_a_stray_continue_then_a_stop(void *unused) {
     (void)unused;
     REQUIRE(hear_within(second_thread_stall[0], EVENT_MILLISECONDS) == 's', "the stop's default action did not stall");
-    sigset_t all_but_continue, all_but_stop;
+    sigset_t all_but_continue, all_but_stop, started_with;
     sigfillset(&all_but_continue);
     sigdelset(&all_but_continue, SIGCONT);
     sigfillset(&all_but_stop);
     sigdelset(&all_but_stop, SIGTSTP);
+    resume_baseline = atomic_load(&blorp_terminal.stops_ended);
+    /* The shell sends each signal the moment it hears us, so unblock it first: see above. */
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &all_but_continue, &started_with) == 0, "pthread_sigmask");
     say(session_notice[1], 's');
-    (void)sigsuspend(&all_but_continue);
+    until_a_continue_counts("no continue counted on the second thread");
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &all_but_stop, NULL) == 0, "pthread_sigmask");
     say(session_notice[1], 'c');
-    (void)sigsuspend(&all_but_stop);
+    until_a_continue_counts("the second thread's stop did not return after fg");
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &started_with, NULL) == 0, "pthread_sigmask");
     say(second_stop_returned[1], 'd');
     for (;;) {
         pause();

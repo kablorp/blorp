@@ -537,6 +537,22 @@ again.
   the stray continue it takes, so `fg`'s continue runs on the stopped
   thread; residual 2 is not tested.
 
+  A test's second thread must be able to take a signal before it tells the
+  shell to send it: macOS parks a signal generated while every thread blocks
+  it on one thread, and a later unblock on another never sees it. The
+  two-stops case sets its mask first and waits on `stops_ended`. The
+  stray-continue case still says so, then calls `sigsuspend`, so a fast shell
+  can lose the continue and the case then passes without testing it; it
+  follows the two-stops case.
+
+  Known flake, not ours: on macOS under heavy load, a `fg` the moment the
+  shell sees a stop can leave the stopped program frozen at the first
+  instruction of its continue handler, where no later signal reaches it
+  except SIGKILL. A small C program that stops itself as `on_stop` does
+  loses one continue in about a thousand, without Blorp code. The suite
+  then fails on its 5 s wait with `fg did not report Resumed`, about once in
+  ten thousand runs of the two-stops case.
+
 **The wait of an entry for a stop in flight** is the wake pipe, not a timed
 retry like the claim's. The post-stop check already claims, so one byte it
 writes there ends the wait exactly when entry may take the terminal. No
