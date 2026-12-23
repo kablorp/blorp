@@ -5318,6 +5318,55 @@ private pure func passes_a_parameter(
     Ok(fed.any(pure func(row): row))
 
 
+-- A step of the walk `callee_first_order` makes over an instance.
+private fixed union OrderStep:
+    Enter(Int)
+    Leave(Int)
+
+
+-- Instance numbers callee first: a depth-first postorder over the calls from
+-- each instance in number order, so outside a cycle every callee precedes its
+-- callers. An unknown callee, which `solve_labels` reports, leads nowhere.
+private pure func callee_first_order(instances: List[Instance]) -> List[Int]:
+    -- Each instance's calls, until the walk enters it.
+    var unvisited = instances.map(
+        pure func(instance) -> Option[List[CallEdge]]: Some(instance.facts.calls)
+    )
+
+    var order: List[Int] = []
+    var steps: List[OrderStep] = []
+    var root = 0
+
+    while root < instances.length():
+        steps = steps.push_at(0, Enter(root))
+        var depth = 1
+
+        while depth > 0:
+            depth = depth - 1
+
+            match steps.get(depth):
+                Some(Leave(left)):
+                    order = order.append(left)
+                Some(Enter(entered)):
+                    match unvisited.get(entered):
+                        Some(Some(calls)):
+                            unvisited = unvisited.set(entered, None)
+                            steps = steps.push_at(depth, Leave(entered))
+                            depth = depth + 1
+
+                            for call in calls:
+                                steps = steps.push_at(depth, Enter(call.callee))
+                                depth = depth + 1
+                        _:
+                            void
+                None:
+                    void
+
+        root = root + 1
+
+    order
+
+
 private pure func solve_labels(
     instances: List[Instance],
     borrowed: List[List[OwnedParameter]],
@@ -5339,8 +5388,12 @@ private pure func solve_labels(
     for instance in instances:
         for call in instance.facts.calls:
             match callers.get(call.callee):
-                Some(found): callers = callers.set(call.callee, found.append(call))
-                None: failure = Some(internal_error(COMPILER_SPAN, "call to an unknown instance"))
+                Some(found):
+                    -- `get` shares the row, so empty it first or the append copies `found`.
+                    callers = callers.set(call.callee, no_callers)
+                    callers = callers.set(call.callee, found.append(call))
+                None:
+                    failure = Some(internal_error(COMPILER_SPAN, "call to an unknown instance"))
 
         if (
             instance.pinned
@@ -5351,92 +5404,97 @@ private pure func solve_labels(
 
         index = index + 1
 
-    -- Instances are numbered as specialization reaches them from the entry,
-    -- so a callee usually follows its callers. Visiting the highest queued
-    -- number first settles callees before their callers more often; the order
-    -- changes only the work, never the fixpoint.
-    var cursor = count - 1
+    -- Each pass visits queued instances callee first, so a callee usually settles
+    -- before its callers are analysed. A re-queued caller comes later in the pass
+    -- unless a cycle leads back to it, so passes repeat until one re-queues
+    -- nothing. The order changes only the work, never the fixpoint.
+    order = instances.callee_first_order()
+    var unsettled = True
 
-    while (cursor >= 0).and(failure.is_none()):
-        analysed = cursor
+    while unsettled.and(failure.is_none()):
+        unsettled = False
 
-        match (
-            queued.get(analysed),
-            instances.get(analysed),
-            labels.get(analysed),
-            callers.get(analysed)
-        ):
-            (Some(False), _, _, _):
-                cursor = analysed - 1
-            (Some(True), Some(instance), Some(current), Some(incoming)):
-                queued = queued.set(analysed, False)
-                -- Try the borrowed parameters that may reach reuse, directly or
-                -- through an owned callee position.
-                var reaching = instance.facts.reusing
+        for analysed in order:
+            if failure.is_some():
+                break
 
-                for call in instance.facts.calls:
-                    match labels.row_at(call.callee):
+            -- Most instances are unqueued: skip one before reading its rows.
+            match queued.row_at(analysed):
+                Ok(False): continue
+                Ok(True): void
+                Err(error): failure = Some(error)
+
+            match (instances.get(analysed), labels.get(analysed), callers.get(analysed)):
+                (Some(instance), Some(current), Some(incoming)):
+                    queued = queued.set(analysed, False)
+                    -- Try the borrowed parameters that may reach reuse, directly or
+                    -- through an owned callee position.
+                    var reaching = instance.facts.reusing
+
+                    for call in instance.facts.calls:
+                        match labels.row_at(call.callee):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(callee):
+                                match reaching.mark_owned_positions(
+                                    call.arguments,
+                                    callee.map(parameter_owned)
+                                ):
+                                    Ok(marked): reaching = marked
+                                    Err(error): failure = Some(error)
+
+                    match current.owning_rows(reaching):
                         Err(error):
                             failure = Some(error)
-                        Ok(callee):
-                            match reaching.mark_owned_positions(
-                                call.arguments,
-                                callee.map(parameter_owned)
+                        Ok(tried):
+                            -- A pinned caller re-queued by a flip tries nothing.
+                            if (
+                                failure
+                                    .is_none()
+                                    .and(instance.pinned.not())
+                                    .and(tried.owned_count() > current.owned_count())
                             ):
-                                Ok(marked): reaching = marked
-                                Err(error): failure = Some(error)
+                                match instance.function.analyse(
+                                    instance.facts.rebuilds_a_parameter,
+                                    tried,
+                                    current,
+                                    labels,
+                                    unions,
+                                    records
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                    Ok(analysis):
+                                        merged = analysis.merged
 
-                match current.owning_rows(reaching):
-                    Err(error):
-                        failure = Some(error)
-                    Ok(tried):
-                        -- A pinned caller re-queued by a flip tries nothing.
-                        if (
-                            failure
-                                .is_none()
-                                .and(instance.pinned.not())
-                                .and(tried.owned_count() > current.owned_count())
-                        ):
-                            match instance.function.analyse(
-                                instance.facts.rebuilds_a_parameter,
-                                tried,
-                                current,
-                                labels,
-                                unions,
-                                records
-                            ):
-                                Err(error):
-                                    failure = Some(error)
-                                Ok(analysis):
-                                    merged = analysis.merged
+                                        -- Keep the insertion only when its rows are final.
+                                        if merged.owned_count() == tried.owned_count():
+                                            kept = kept.set(analysed, Some(analysis.inserted))
+                                        else:
+                                            kept = kept.set(analysed, no_insertion)
 
-                                    -- Keep the insertion only when its rows are final.
-                                    if merged.owned_count() == tried.owned_count():
-                                        kept = kept.set(analysed, Some(analysis.inserted))
-                                    else:
-                                        kept = kept.set(analysed, no_insertion)
+                                        if merged.owned_count() > current.owned_count():
+                                            labels = labels.set(analysed, merged)
+                                            -- Once `analysed` flips to owned, its callers' calls to it pass obligations,
+                                            -- so no caller's kept insertion stays final. A caller passing a parameter
+                                            -- into a newly owned position may flip too: it is queued again.
+                                            owned = merged.map(parameter_owned)
 
-                                    if merged.owned_count() > current.owned_count():
-                                        labels = labels.set(analysed, merged)
-                                        -- Once `analysed` flips to owned, its callers' calls to it pass obligations,
-                                        -- so no caller's kept insertion stays final. A caller passing a parameter
-                                        -- into a newly owned position may flip too: it is queued again, and the
-                                        -- cursor rises to reach it.
-                                        owned = merged.map(parameter_owned)
+                                            for call in incoming:
+                                                kept = kept.set(call.caller, None)
 
-                                        for call in incoming:
-                                            kept = kept.set(call.caller, None)
-
-                                            match call.passes_a_parameter(instances, owned):
-                                                Err(error):
-                                                    failure = Some(error)
-                                                Ok(False):
-                                                    void
-                                                Ok(True):
-                                                    queued = queued.set(call.caller, True)
-                                                    cursor = call.caller.max(cursor)
-            _:
-                failure = Some(internal_error(COMPILER_SPAN, "analysed instance is missing a row"))
+                                                match call.passes_a_parameter(instances, owned):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(False):
+                                                        void
+                                                    Ok(True):
+                                                        queued = queued.set(call.caller, True)
+                                                        unsettled = True
+                _:
+                    failure = Some(
+                        internal_error(COMPILER_SPAN, "analysed instance is missing a row")
+                    )
 
     match failure:
         Some(error): Err(error)

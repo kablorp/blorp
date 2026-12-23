@@ -944,8 +944,11 @@ None of these is planned yet. Each wants its own short design or brief.
   union's node in a function that owns it, and U2 owns a parameter whose
   node or cell its function rebuilds, update bases included. U2 adds 0.92%
   of allocations and about 0.8% of instructions to a self-compile, two
-  thirds of it the extra insertions label solving makes (S1): a candidate
-  for making label solving cheaper.
+  thirds of it the extra insertions label solving makes (S1). Label
+  solving's cost is measured in
+  [`LABEL_SOLVING_PLAN.md`](LABEL_SOLVING_PLAN.md): visiting callees first
+  saves 2% to 2.5% of instructions and 3.16% of allocations, and a pre-check
+  before each analysis waits on Keith (its Q1).
 - **For-loop element follow-ups**
   ([`FOR_LOOP_ELEMENTS_PLAN.md`](FOR_LOOP_ELEMENTS_PLAN.md), "Scope and
   non-goals"):
