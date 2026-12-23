@@ -7,9 +7,10 @@ the coordinator on its numbers and is not landed; it stays on branch
 one warning pragma around the function bodies) landed as `4c435761c`. Landing
 4 (a String literal's bytes as a C string literal) landed as `0b04068fb`.
 Landing 2c (a decision node that only enters an arm is not written) landed as
-`5161ed29f`. Landing 2d (a loop falls into its labels) is this commit. `static`
-on every function is held for Keith. Landings 2b and 3 follow, in the order
-their gain favours; Landing 5 is not started. Six questions wait for Keith.
+`5161ed29f`. Landing 2d (a loop falls into its labels) landed as `5cf942213`. Landing 3
+(a line for each operation) is this commit. `static` on every function is held
+for Keith. Landing 2b follows; Landing 5 is not started. Six questions wait for
+Keith.
 
 ## Problem
 
@@ -291,18 +292,39 @@ All four: self-compile allocations and instructions within +0.5%; the
 fixpoint holds; the C compiler's warnings under the CI flags (`-std=c11 -Wall
 -Wextra -Werror -pedantic`) stay at zero.
 
-### Landing 3: a newline per statement or block
+### Landing 3: a line for each operation. Landed in this commit.
 
-Item 1. Owning code: every `.concat(";")` and brace in the emitters;
-the function emitter joins them into one string.
+Item 1. The first sketch put a newline after every `;` and brace, at the 165
+emitters that write a string ending in one, and measured +1.2 MB (+2.5%) and
+1,217,508 lines. The lines can follow the IR instead, with a handful of sites:
+`append_ownership_operations`, the one place a body's operations are joined,
+puts each operation on a line; `append_selection` ends the entry `goto` and each
+node, `append_selection_body` each arm, and `append_join` does not end `done:`
+(the operation join does); `append_loop` ends the loop's block;
+`append_function` puts the signature, the return and the closing brace on lines
+of their own; and the prototype loop ends each prototype with one. The
+statements of one operation (`const T x=...;retain(x);`) stay on its line. The
+operation lines are joined by one `join("\n")` (`append_operation_lines`), not
+by appending a newline to each operation's text, which cost 1.4% more
+self-compile allocations. Ceiling: production lines at most +30. Result: +5,
+and 384,678 lines for 23,385; the longest line left is a 333 KB static text.
 
-Estimate: +1.2 MB (+2.5%), 1,217,508 lines, longest line 332,814 bytes. No
-compile-time cost (`-O0` 103.15 G instructions against 103.80 G). Several tests find a function
-by the line it starts (`output.lines()` and `line.starts_with(label)`, as in
-`straight_line_arms.test.brp`); they change to search for the label, and
-`blorp/scripts/allocation-sites` and `blorp/scripts/attribution/*.py` read
-`/* label */ ... blorp_f_N(` from the same line, so each is checked in this
-landing. Ceiling: production lines at most +30.
+The comment in `emit_program` said that one line per body kept Clang's
+`-Wmisleading-indentation` check cheap. Measured on the compiler's own C, a
+line per operation is better for both compilers: GCC 13 at `-O0` takes about a
+third of the wall time, and clang `-O0` 4% fewer instructions (Records). The
+cause on the GCC side was not isolated; the comment now says only what was
+measured.
+
+Several tests found a function by its line (`straight_line_arms.test.brp`,
+`direct_builtin_calls.test.brp`): they now read from its label to the line
+before the next label or the pragma that ends the bodies. A closing `}` line is
+not a safe end, since a loop body that ends in a match leaves a bare `}` line
+inside the function. `function_lines.test.brp` checks the layout itself.
+`blorp/scripts/allocation-sites` reads the C as text and is unchanged. The
+attribution tool's marker patcher replaces `append_ownership_operations`, so
+its template puts the operations on their lines by calling
+`append_operation_lines`.
 
 ### Landing 4: text as string literals
 
@@ -378,7 +400,7 @@ owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unles
 | 2b | `append_operation` (the `ParameterDefinition` arm), the callable adapters and the mock trampoline that read `blorp_p_` |
 | 2c (done) | `append_selection`, `c_selection_branch`, `append_selection_node`; new `SelectionEmissionContext`, `direct_arm`, `append_jump_target` |
 | 2d (done) | `append_loop`, `FUNCTION_BODIES_BEGIN` |
-| 3 | every emitter that writes `;` or a brace, with `append_function` joining them |
+| 3 (done) | `append_ownership_operations` (new `append_operation_lines`), `append_selection`, `append_selection_body`, `append_loop`, `append_function`, the mock trampoline and the prototype loop in `emit_program`; the attribution marker patcher |
 | 4 (done) | `append_static_string`, `append_byte_array`; new `append_byte_initializer`, `append_string_literal`, `append_plain_run`, `literal_escape` and the byte constants; `append_byte_list` now writes its own braces. The macro in runtime/string.brp is unchanged |
 | 5 | the record, union, list and callable helper generators |
 
@@ -472,6 +494,13 @@ Landing 1b. Recommendation: not by itself; decide it with Landing 5, where
   drop it silently. A selection whose entry node is itself an `EnterArm` is
   likewise untested: a one-arm match on an Int or on a union compiles to no
   decision node at all.
+- Nothing runs `attribution/run` automatically, so the permission-guards
+  landing (`f2af0f37c`) broke its marker patcher unnoticed (`PushMocks`
+  renamed `PushFrame`) until `e0ed5845c` fixed it. A gate that runs
+  `--stage build --stage markers` would catch the next rename.
+- `body_of`, `main_lines` and `definition` are three tests' ways to read one
+  function's lines out of the C; a shared helper in `support/text_search` is a
+  follow-up.
 
 ## Records
 
@@ -733,4 +762,59 @@ tool's `--stage build --stage markers` passes with the same local rename of
 *Review.* The reviewer's findings on 2d: the pragma line had no test that fails
 without it (the e2e fixture is that test), the two changes were one commit (they
 are two), and the pragma comment line was over 100 columns (rewrapped).
+
+**Landing 3 (2026-12-23)**, `5cf942213` (Landing 2d) to the landing commit. Same
+host as the 2d record, under load average 35 to 60. The C is the compiler's own
+source compiled by the base compiler and by the candidate
+(`own-source-base.c`, `own-source-candidate.c` of the cost run).
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 39,598,083 | 39,959,967 | +361,884 (+0.91%) |
+| lines | 23,385 | 384,678 | +361,293 |
+| longest line, bytes | 3,669,455 | 332,935 | -91% |
+| GCC 13.3 `-O0` compile, wall seconds, two interleaved rounds | 280 and 246 | 104 and 80 | about a third |
+| clang `-O0` compile of the C, instructions, two runs | 98.99 G and 99.00 G | 94.52 G and 94.74 G | -4.4% |
+| clang `-O2` compile, instructions, one run | 481.77 G | 478.60 G | -0.7% |
+| object size, `-O0` and `-O2` | 14,274,736 and 13,292,032 | the same | 0 |
+| self-compile allocations, fixed input | 20,333,859 | 20,285,198 | -0.24% |
+| self-compile allocations, own source | 20,333,859 | 20,285,964 | -0.24% |
+| self-compile peak heap, fixed input | 287,176,103 | 287,176,103 | 0 |
+| self-compile instructions, fixed input, median of 5 | 22,757 M | 22,703 M | -0.24% |
+| self-compile instructions, own source, median of 5 | 22,780 M | 22,767 M | -0.06% |
+| stage 2 instructions, median of 5 (the same program in both) | 20,838 M | 20,846 M | +0.04% |
+
+The cost rows are five rounds from base `e0ed5845c` (the commit this change
+rebased onto); a first three-round run from `5cf942213` had read +0.56% on own
+source, inside the 0.8% spread of that row's samples, and does not repeat. The
+allocations are exact. The C rows (bytes, lines, the compile counts) come from
+that first run's two C files, which differ from a run on the new base only
+by the changes since. The `-O0` row is `cc1cost.sh` on those two files. The
+`-O2` row is the same count on the C of the spike's candidate, which wrote the
+newline by mapping each operation (the C above except 1,715 bytes); repeats
+vary by about 1%, so only the `-O0` gain is more than noise. The GCC row is the
+point of the landing: the same C, two interleaved rounds on the same machine,
+`-O0` and `-Wall -Wextra -pedantic`. Production lines: `emit.brp` +22 -17, net
++5, against a ceiling of +30 set from an uncompiled sketch. Tests:
+`function_lines.test.brp` and the other emit and specialize tests are listed
+by `git show --stat`; their expected C now has the line breaks.
+
+*Gates.* Fixpoint: stage 2 and stage 3 byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`. GCC
+13.3 compiles the stage-2 C at `-O0` and `-O2` under `-Werror -pedantic` with
+no output. Emit suites with `direct_builtin_calls` (192) and the `control`,
+`strings` and `lists` e2e suites (74) pass. The attribution tool's
+`--stage build --stage markers` passes.
+`make -C blorp test` runs in `scripts/land`'s before-landing jobs.
+
+*Review.* The reviewer's findings on Landing 3: `definition` in
+`direct_builtin_calls.test.brp` ended a function at the first `}` line, which a
+loop body ending in a match also writes (it now ends at the next label or the
+pragma, as `body_of` does); the `emit_program` comment described the layout
+this landing removes and claimed more than was measured (rewritten); the
+README bullet was too broad (a guard walker, job, adapter and runtime helper
+stay one line); `function_lines.test.brp` kept a hand-counted bound and had no
+loop (replaced by a count of definition lines and a loop, with messages); and the
+attribution patcher copied the newline instead of calling the one emitter's
+helper (it calls `append_operation_lines`).
 

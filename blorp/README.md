@@ -4069,7 +4069,11 @@ the output may already be new.
   error there either. The runtime, the constants and the wrapper stay checked.
 - A wrapper calls the entrypoint as `int main(void)` or
   `int main(int argc,char **argv)` and exits through `blorp_program_finish`.
-- Runtime helpers are emitted only when used, and the C has no indentation.
+- Runtime helpers are emitted only when used, and the C has no indentation. A
+  Blorp function's definition is a line for its signature, a line for each
+  operation, each selection node and arm, and each loop's `break` label, and a
+  line for its closing brace; its prototype is a line of its own. A guard
+  walker, a job, an adapter and a runtime helper are one line each.
 
 ## Measuring
 

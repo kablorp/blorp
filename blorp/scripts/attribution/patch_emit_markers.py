@@ -9,7 +9,9 @@ Never run it on the repository's own blorp/src.
 Usage: patch_emit_markers.py SCRATCH_SRC_DIR   (a copy of blorp/src)
 
 How it survives changes to emit. The patch touches emit.brp in as few places as
-it can, and none of them depends on how emit writes C:
+it can, and none of them depends on how emit writes C, except that the list
+emitter puts the operations on their lines by calling emit's `append_operation_lines`
+(a rename fails the marked build, as a rename of the two names below does):
   - It replaces `append_ownership_operations` whole, keeping the signature it finds,
     with a loop that marks each operation by its position in the list.
   - It renames `append_ownership_operation` and puts a marking wrapper with the same
@@ -347,7 +349,7 @@ def forwarded(name, names, first, item):
 def list_emitter(written, arguments):
     return textwrap.dedent("""\
         private pure func %s(%s) -> %s:
-            var fragments: List[String] = [output]
+            var fragments: List[String] = []
             var failure: Option[Diagnostic] = None
             var position = 0
 
@@ -363,7 +365,7 @@ def list_emitter(written, arguments):
 
             match failure:
                 Some(error): Err(error)
-                None: Ok(fragments.join(""))""") % (LIST, written, RESULT, UNMARKED, arguments)
+                None: Ok(output.append_operation_lines(fragments))""") % (LIST, written, RESULT, UNMARKED, arguments)
 
 
 def single_emitter(written, arguments):

@@ -36,9 +36,12 @@ done.
     String literal's bytes as a C string literal, a list beyond 4,095 bytes)
     removes a further 2.4% of the C and 4.2% of its `-O0` compile. Landing 2c
     (a decision node that only enters an arm is not written) removes 3.6%
-    more of the C, and Landing 2d (a loop falls into its labels) 0.3%. `static` on every function is held for Keith: the `-O2`
-    compile of the compiler's C is about 10% dearer for a 7% smaller binary.
-  - **Next:** 2b (no parameter copies) and 3 (a newline per statement); then
+    more of the C, and Landing 2d (a loop falls into its labels) 0.3%.
+    Landing 3 (a line for each operation) makes the C 0.9% bigger and 16 times
+    as many lines, and GCC's `-O0` compile of it about three times faster.
+    `static` on every function is held for Keith: the `-O2` compile of the
+    compiler's C is about 10% dearer for a 7% smaller binary.
+  - **Next:** 2b (no parameter copies); then
     exact helpers if Keith wants them. Six design questions
     wait for Keith: names in the C, `#line`, `switch`, `Bool`'s encoding, the
     unused-variable pragma, which could also take `-Woverlength-strings` and
