@@ -544,6 +544,10 @@ private NETGW_SOURCE: String =
     |    _ ?= connect(host)
     |    connect(host)
     |
+    |func connect_then_listen(host: String, port: Int) -> Result[Int, GwError]:
+    |    _ ?= connect(host)
+    |    listen(port)
+    |
     |func connect_and_read(host: String, key: String) -> Result[Int, GwError]:
     |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
     |    ignored = read_cfg(key)
@@ -641,7 +645,8 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
             dir,
             "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        allow Network:\n            ignored = gw.listen(8080)\n            void\n",
             [
-                "nested `allow` cannot add `Network` outside the enclosing `allow Network(netgw.connect)`"
+                "nested `allow` cannot add `Network` outside the enclosing `allow Network(netgw.connect)`",
+                "help: replace the `Network` operations in the enclosing `allow` with `Network` or remove it from the nested `allow`"
             ]
         )
 
@@ -688,20 +693,48 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         )
 
         -- Thin wrapper `connect_twice` inherits `netgw.connect` automatically, and
-        -- listing it in `allow Network(gw.connect_twice):` produces the wrapper teaching error.
+        -- listing it in `allow Network(gw.connect_twice):` produces the wrapper teaching error;
+        -- listing the gateway it calls, as the help says, is the program that compiles.
+        wrapper_listed = "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_twice):\n        ignored = gw.connect_twice(\"example.com\")\n        void\n"
+
         wrapper_inherits_ok = accepts_pkg(
             dir,
-            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect):\n        ignored = gw.connect_twice(\"example.com\")\n        void\n",
+            wrapper_listed.replace("Network(gw.connect_twice)", "Network(gw.connect)"),
             False
         )
 
-        wrapper_teaching_err = rejects_pkg(
-            dir,
-            "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_twice):\n        ignored = gw.connect_twice(\"example.com\")\n        void\n",
-            [
-                "`connect_twice` is not a permission gateway; it calls `netgw.connect`",
-                "help: list `netgw.connect` in `allow Network(...)` instead"
-            ]
+        wrapper_teaching_err = rejects_pkg(dir, wrapper_listed, [
+            "`connect_twice` is not a permission gateway; it calls `netgw.connect`",
+            "help: list every gateway it calls in `allow Network(...)`, spelled as your imports name it, or write `Network` for the whole domain"
+        ])
+
+        -- A wrapper of two gateways needs both listed: one is not enough, which is why the help
+        -- says "every".
+        two_gateway_wrapper_listed = "import:\n    netgw as gw\nfunc main() -> Void:\n    allow Network(gw.connect_then_listen):\n        ignored = gw.connect_then_listen(\"example.com\", 80)\n        void\n"
+
+        two_gateway_wrapper_err = and(
+            rejects_pkg(dir, two_gateway_wrapper_listed, [
+                "`connect_then_listen` is not a permission gateway; it calls `netgw.connect`, `netgw.listen`",
+                "help: list every gateway it calls in `allow Network(...)`, spelled as your imports name it, or write `Network` for the whole domain"
+            ]),
+            and(
+                rejects_pkg(
+                    dir,
+                    two_gateway_wrapper_listed.replace(
+                        "Network(gw.connect_then_listen)",
+                        "Network(gw.connect)"
+                    ),
+                    ["requires permission `Network(netgw.listen)`"]
+                ),
+                accepts_pkg(
+                    dir,
+                    two_gateway_wrapper_listed.replace(
+                        "Network(gw.connect_then_listen)",
+                        "Network(gw.connect, gw.listen)"
+                    ),
+                    False
+                )
+            )
         )
 
         -- `Console(print)` rejected with domain-has-no-gateways teaching error.
@@ -775,7 +808,10 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
                         and(
                             and(callback_missing, callback_ok),
                             and(
-                                and(wrapper_inherits_ok, wrapper_teaching_err),
+                                and(
+                                    wrapper_inherits_ok,
+                                    and(wrapper_teaching_err, two_gateway_wrapper_err)
+                                ),
                                 and(
                                     and(console_print_err, wrong_domain_err),
                                     and(
