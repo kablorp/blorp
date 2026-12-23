@@ -52,7 +52,15 @@
 # `scripts/ci status` prints every recorded run's status and summary, oldest
 # first. A run whose process has gone while it still says running is died.
 # A process killed outright cannot stop its jobs: their containers,
-# blorp-ci-<commit12>-<job>-<pid>, run to the end and then remove themselves.
+# blorp-ci-<commit12>-<job>-<pid>, run to the end and then remove themselves,
+# so a died run can keep the machine busy. Every container is labelled with its
+# run's record name and its job (blorp-ci.run, blorp-ci.job), so `status` also
+# asks this machine's Docker: it lists the jobs running there under their runs,
+# and, after the recorded runs, each run whose record is not in this checkout as
+# running. A landing's before-landing run is one: `--host` starts it from a
+# worktree, which keeps its record, and its containers run on the CI host.
+# `scripts/land status` runs `status` there, so it lists every run that host is
+# doing.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -80,6 +88,9 @@ seed_store_name=blorp-seeds
 # not see it. Deleting it costs only rebuilds.
 link_cache_name=blorp-link-cache
 image_repository=blorp-ci
+# The labels every job's container carries (see `status` in the help above).
+run_label=blorp-ci.run
+job_label=blorp-ci.job
 
 usage() {
     sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -90,17 +101,60 @@ die() {
     exit 2
 }
 
+# Docker Desktop on macOS keeps its CLI, and the credential helpers the CLI
+# runs, in ~/.docker/bin, and puts that on PATH only through the shell's
+# startup files. A shell that does not read them, as an agent's may not,
+# would not find docker, so the directory joins PATH when docker is missing.
+# This finds only the CLI here: with --host, the daemon's machine finds its own
+# docker through the PATH its ssh logins get.
+docker_desktop_bin=$HOME/.docker/bin
+if ! command -v docker > /dev/null 2>&1 && [ -x "$docker_desktop_bin/docker" ]; then
+    PATH=$docker_desktop_bin:$PATH
+fi
+
+# The jobs this machine's Docker is running, one "RUN JOB DOCKER-STATUS" line
+# each, whichever checkout started their run.
+running_jobs() {
+    docker ps --filter "label=$run_label" \
+        --format "{{.Label \"$run_label\"}} {{.Label \"$job_label\"}} {{.Status}}"
+}
+
+# Prints the jobs of run $1 among the lines $2 of running_jobs, under its header.
+print_running_jobs() {
+    local name job docker_status
+    while read -r name job docker_status; do
+        [ "$name" = "$1" ] || continue
+        printf '  %-18s %-12s %s\n' "$job" running "$docker_status"
+    done <<< "$2"
+}
+
 print_status() {
-    [ -d "$records_dir" ] || { echo "No CI runs are recorded in $records_dir."; return 0; }
-    local record state
+    local running record name state
+    if ! running=$(running_jobs 2> /dev/null); then
+        running=""
+        echo "Docker could not be asked which jobs are running ($(running_jobs 2>&1 | head -n 1));" \
+            "only the records are listed."
+    fi
+    if [ ! -d "$records_dir" ] && [ -z "$running" ]; then
+        echo "No CI runs are recorded in $records_dir."
+        return 0
+    fi
     for record in "$records_dir"/*/; do
         [ -f "$record/status" ] || continue
+        name=$(basename "$record")
         state=$(cat "$record/status")
         if [ "$state" = running ] && ! kill -0 "$(cat "$record/pid")" 2> /dev/null; then
             state=died
         fi
-        echo "$(basename "$record") $state"
+        echo "$name $state"
         [ -f "$record/summary.txt" ] && sed 's/^/  /' "$record/summary.txt"
+        print_running_jobs "$name" "$running"
+    done
+    # A run recorded elsewhere, which is running while its containers are.
+    for name in $(cut -d ' ' -f 1 <<< "$running" | sort -u); do
+        [ ! -d "$records_dir/$name" ] || continue
+        echo "$name running"
+        print_running_jobs "$name" "$running"
     done
     return 0
 }
@@ -162,16 +216,6 @@ else
     done
 fi
 
-# Docker Desktop on macOS keeps its CLI, and the credential helpers the CLI
-# runs, in ~/.docker/bin, and puts that on PATH only through the shell's
-# startup files. A shell that does not read them, as an agent's may not,
-# would not find docker, so the directory joins PATH when docker is missing.
-# This finds only the CLI here: with --host, the daemon's machine finds its own
-# docker through the PATH its ssh logins get.
-docker_desktop_bin=$HOME/.docker/bin
-if ! command -v docker > /dev/null 2>&1 && [ -x "$docker_desktop_bin/docker" ]; then
-    PATH=$docker_desktop_bin:$PATH
-fi
 command -v docker > /dev/null 2>&1 \
     || die "no docker on PATH or in $docker_desktop_bin: install Docker, or put its CLI on PATH"
 if [ -n "$host" ]; then
@@ -199,6 +243,7 @@ image_tag=$(printf '%s\n' "$dockerfile" | git hash-object --stdin | cut -c1-12)
 
 mkdir -p "$records_dir"
 record=$(mktemp -d "$records_dir/$(date -u +%Y%m%d-%H%M%S)-$short_commit-$landing-XXXX")
+run_name=$(basename "$record")
 echo $$ > "$record/pid"
 echo running > "$record/status"
 : > "$record/summary.txt"
@@ -277,6 +322,7 @@ run_job() {
                     --env BLORP_LINK_TOOLCHAIN="$(docker image inspect --format '{{.Id}}' "$image")") ;;
         esac
         docker create --name "$container" --platform "$platform" --network none \
+            --label "$run_label=$run_name" --label "$job_label=$name" \
             --env BLORP_CC="$cc" --env BLORP_CI_COMMIT="$commit" \
             --env BLORP_CI_COMMIT_DATE="$commit_date" \
             --volume "$seed_store:/seeds:ro" ${cache_arguments[@]+"${cache_arguments[@]}"} \

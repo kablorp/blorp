@@ -8,7 +8,9 @@ soundness review's 6 major and 6 minor findings. L1 to L5 have landed
 [L5 results](#l5-results)). On 2026-12-14 Keith approved trimming `--after`
 to skip `tsan` and already-run arm64 before-landing suites and moving seed
 qualification and release publishing to on-demand `scripts/land release`
-(`scripts/ci --release`). L6, hosted CI, waits until it is wanted.
+(`scripts/ci --release`). On 2026-12-23 `scripts/land status` began to list
+every run mac-studio is doing, before-landing runs included (see [Status lists
+every run](#status-lists-every-run)). L6, hosted CI, waits until it is wanted.
 
 ## Problem
 
@@ -140,7 +142,7 @@ scripts/ci                                 # the before-landing jobs, for HEAD, 
 scripts/ci --host mac-studio               # the same, on mac-studio's Docker
 scripts/ci --host mac-studio --after main  # the after-landing jobs, for main
 scripts/ci --job linux-arm64-gcc           # one job
-scripts/ci status                          # mac-studio's latest after-landing runs
+scripts/ci status                          # this machine's runs and running jobs
 ```
 
 - **What it tests is a commit.** `git archive <commit>` is streamed into a
@@ -321,7 +323,9 @@ it stops with a message.
 
 **Finding out about failures.** A failed run is seen in three places:
 
-- `scripts/ci status` lists the latest runs, with died runs marked;
+- `scripts/ci status` lists the recorded runs, with died runs marked, and
+  the runs its Docker is running now (see [Status lists every
+  run](#status-lists-every-run));
 - the next landing stops on it, so nothing lands on top of a red `main`
   unseen;
 - a flaky job is retried by running `scripts/ci --host mac-studio --after
@@ -639,6 +643,61 @@ rule, and the gates bullets in `blorp/AGENTS.md` describe what it runs.
   three majors added 34 lines, and shortening the help and four helpers
   took back 15. The coordinator corrected the ceiling from 250 to 270 lines
   for those fixes.
+
+## Status lists every run
+
+**Problem.** `scripts/land status` ran `scripts/ci status` in mac-studio's
+clone, which lists the records there: the after-landing and release runs that
+`scripts/land after` and `release-host` start in the clone. A landing's
+before-landing run is `scripts/ci --host mac-studio` run in the landing's
+worktree on another machine, so its record is in that worktree's `build/ci/`
+and mac-studio's clone has none. During spike 6a's timed sweeps on
+2026-12-23 (about 05:52 to 07:41 UTC), three CI runs started containers on
+mac-studio, `16025a2a29d0` at 05:52, `535d04a5a2e8` at 05:59 and one later;
+`scripts/land status` showed none of them, only `ssh mac-studio docker ps`
+did, and the sweeps that overlapped them were thrown away and rerun.
+
+**Solution.** The containers are what makes a host busy, and they outlive a
+killed runner, so `scripts/ci status` also asks its Docker, and each
+container now says which run and job it belongs to: `scripts/ci` labels it
+`blorp-ci.run=<the run's record name>` and `blorp-ci.job=<the job>`. The
+record name is `<start time>-<commit12>-<before|after|release>-<4 random>`,
+so one line, `<name> <state>`, gives a run's commit, kind and state, for a
+run recorded here or elsewhere. Under it, indented as a recorded run's
+summary is, come the jobs its containers are running:
+
+```text
+20261223-173153-c9e10aeaa9db-before-BtkK running
+  bootstrap          running      Up Less than a second
+```
+
+A run with a record here is listed once, with its running jobs under its
+record's state (a died run, whose runner was killed, can still have jobs
+running, and still keeps the host busy). A run whose containers are here and
+whose record is not in this checkout is listed as `running` after the
+recorded runs; a finished one leaves the list, since its result is in the
+landing that ran it. `scripts/land`'s step 1 reads these lines too, and takes
+the last run of `main`'s commit: so a retry started by hand with
+`scripts/ci --host mac-studio --after`, whose record is on the Mac, counts
+while it runs as main's latest after-landing run, as `scripts/land rerun`'s
+does, and leaves nothing on mac-studio when it ends. Use `rerun` for a retry
+the gate should remember.
+If Docker cannot be asked, the records are listed and a first line says so.
+A container made by a `scripts/ci` from before this change has no labels, so
+a before-landing run started from a worktree that has not been rebased onto it
+is not listed until it is. Only containers are visible: a run still building
+its image, or copying its tree in before its first job starts, is not listed
+yet. `ssh mac-studio docker ps` stays the ground truth for those.
+
+**Evidence.** `bash blorp/test/test_scripts/test_ci_status.sh` runs `scripts/ci`
+from two checkouts against a fake Docker: the clone lists the other
+checkout's running before-landing run, its own run once with its job under
+it, a died run's still-running job, and an unreachable daemon; a finished run
+leaves the list. With the labels left off it fails (the other checkout's run is
+missing). A real before-landing `bootstrap` job on this Mac's Docker,
+started from this worktree, was listed as above by `scripts/ci status` from a
+second checkout with no records (the output shown), and the list was empty
+again once the job ended.
 
 ## Acceptance criteria
 

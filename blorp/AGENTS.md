@@ -130,12 +130,15 @@ built from the same C (`scripts/cached-link`). `scripts/ci` sets them in its
 test lanes; a build here leaves them unset and compiles every time.
 
 **Tests.** Compiler tests are Blorp test files, not a test `main` or Python.
-The one sanctioned shell test is
-[test/test_bootstrap/test_bootstrap.sh](test/test_bootstrap/test_bootstrap.sh): it tests the
+There are two sanctioned shell tests.
+[test/test_bootstrap/test_bootstrap.sh](test/test_bootstrap/test_bootstrap.sh) tests the
 download, verify and cache failure modes of `scripts/blorp-compiler-bootstrap`
 and the Makefile recipes with fixture releases, which is shell tooling tested
 in shell. CI runs it after `make -C blorp test`; porting it to a Blorp
 program is a separate change.
+[test/test_scripts/test_ci_status.sh](test/test_scripts/test_ci_status.sh)
+starts `scripts/ci` against a fake Docker and tests what `scripts/ci status`
+lists. The CI image has no `git`, which it needs, so it runs here.
 Standard library unit tests live as sibling `*.test.brp` files alongside the
 modules they test under [standard_library/](standard_library/) (for example
 `standard_library/json.test.brp` and `standard_library/network/http.test.brp`);
@@ -307,8 +310,10 @@ other documents point here.
   jobs). A failed after-landing run stops the next landing until its fix
   lands with `--fixes`. The records are the evidence: `build/land/` and
   `build/ci/` in the landing's worktree, and `scripts/land status` for
-  mac-studio's. `scripts/ci` runs any of the jobs by hand, here or with
-  `--host mac-studio`.
+  mac-studio's. That lists every run mac-studio is doing, a landing's
+  before-landing run included, so run it before a timed measurement there to
+  see whether the host is busy. `scripts/ci` runs any of the jobs by hand,
+  here or with `--host mac-studio`.
 - The fixpoint proof and the suites under compiler B are the Seed job's
   steps, `scripts/blorp-seed-qualify`, run on demand by
   `scripts/land release [COMMIT]` (`scripts/ci --release`) on both Linux
@@ -321,7 +326,9 @@ other documents point here.
   (`CI_PLAN.md`, C4).
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
-  `blorp/bootstrap.env`.
+  `blorp/bootstrap.env`. `bash blorp/test/test_scripts/test_ci_status.sh` runs
+  when it touches what `scripts/ci status` lists or what `scripts/land` reads
+  from it.
 - `blorp/scripts/tls-suites/run` judges the client's TLS with four public suites,
   after a change to it and before a release. They are downloads, so they run
   by hand ([its README](scripts/tls-suites/README.md)).

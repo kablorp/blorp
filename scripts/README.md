@@ -18,7 +18,9 @@ This directory holds the shell entrypoints for building and proving Blorp:
 which suites a change runs before review, what `scripts/land` runs when it
 lands, and when `scripts/blorp-fixpoint --prove` and
 `bash blorp/test/test_bootstrap/test_bootstrap.sh` run; it owns the rest of
-the validation rules too.
+the validation rules too. A change to `scripts/ci`'s or `scripts/land`'s
+`status` runs `bash blorp/test/test_scripts/test_ci_status.sh`, which starts
+`scripts/ci` against a fake Docker.
 
 `scripts/ci` runs the Linux jobs, each in its own container made from
 `ci-image/Dockerfile` as the tested commit has it: `make -C blorp test` on
@@ -44,7 +46,10 @@ Deleting the folder is always safe; it costs one rebuild per lane.
 `--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
 NAME` picks jobs; `scripts/ci --help` has the rest. Each run records its
 logs, `summary.txt` and `status` under `build/ci/`, and `scripts/ci status`
-lists them.
+lists them, with the jobs that machine's Docker is running now under their
+runs: every container is labelled with its run and job, so a run started from
+another checkout, as a landing's before-landing run on mac-studio is, is
+listed as running where its containers are.
 
 `scripts/land` lands a reviewed commit from its worktree; `scripts/land
 --help` has its steps. It stops on a failed after-landing run of `main`, on
@@ -56,8 +61,10 @@ mac-studio, detached, to run `scripts/ci --after`. `scripts/land release`
 starts an on-demand seed qualification run (`scripts/ci --release`) on
 mac-studio and, when both seed jobs pass, publishes the release
 `blorp-seed-<commit12>` in `~/blorp-releases/` there and tags the commit
-in mac-studio's clone. `scripts/land status` lists mac-studio's runs, and
-`scripts/land rerun` starts an after-landing run again.
+in mac-studio's clone. `scripts/land status` lists every run mac-studio is
+doing, before-landing runs included, so it says whether mac-studio is busy
+before a timed measurement; `scripts/land rerun` starts an after-landing run
+again.
 
 The two GitHub CI workflows (`.github/workflows/blorp.yml` and
 `.github/workflows/blorp-seed.yml`) are what `scripts/ci` and `scripts/land`
@@ -132,9 +139,9 @@ compiler and runs its explicit self-hosted component and native e2e selections;
 Run the isolated behavioral shell tests with
 `bash blorp/test/test_bootstrap/test_bootstrap.sh`; they use fake transport,
 seed and C compiler tools, including quoted paths and parallel target requests.
-It is the one sanctioned shell test: the resolver and recipes it covers are
-shell tooling. Cold/warm clean-checkout qualification uses the actual
-published seed assets.
+It is one of two sanctioned shell tests, with `test_ci_status.sh` for
+`scripts/ci`: the resolver and recipes it covers are shell tooling. Cold/warm
+clean-checkout qualification uses the actual published seed assets.
 
 ## Blorp fixpoint
 
