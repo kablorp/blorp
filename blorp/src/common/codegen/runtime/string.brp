@@ -17,13 +17,33 @@ STRING_RUNTIME: String =
         |#include <stdio.h>
         |#include <stdlib.h>
         |#include <string.h>
-        |/* RFC 3629 section 4 byte ranges. Validate counted buffers and count Unicode scalars in one pass. */
+        |/* Eight bytes per step: a word is all ASCII when none of its bytes has bit 7 set. */
+        |enum {BLORP_UTF8_WORD_BYTES=sizeof(uint64_t)};
+        |#define BLORP_UTF8_HIGH_BITS UINT64_C(0x8080808080808080)
+        |/* RFC 3629 section 4 byte ranges. Validate counted buffers and count Unicode scalars in one pass.
+        | * Most text is mostly ASCII, so from the start of each ASCII run whole words of it
+        | * are skipped. A word with a non-ASCII byte stops the skip until the next non-ASCII
+        | * scalar, since the run ends within that word; text with no ASCII never tries it.
+        | * On the compiler's own source this takes about an eighth of the instructions that
+        | * a byte at a time did (CLEANUP_PLAN.md, "One-pass UTF-8"). */
         |static uint8_t blorp_utf8_validate_count(const char *bytes,size_t length,int64_t *code_points) {
         |size_t position=0;
         |size_t continuations=0;
+        |uint8_t skip_words=1;
         |while(position<length){
         |const unsigned char lead=(unsigned char)bytes[position];
-        |if(lead<=0x7f){position++;continue;}
+        |if(lead<=0x7f){
+        |position++;
+        |if(skip_words){
+        |while(length-position>=BLORP_UTF8_WORD_BYTES){
+        |uint64_t word;
+        |memcpy(&word,bytes+position,sizeof word); /* No alignment assumed. */
+        |if((word&BLORP_UTF8_HIGH_BITS)!=0){skip_words=0;break;}
+        |position+=BLORP_UTF8_WORD_BYTES;
+        |}
+        |}
+        |continue;
+        |}
         |size_t width;
         |unsigned char second_min=0x80,second_max=0xbf;
         |if(lead>=0xc2&&lead<=0xdf){width=2;}
@@ -47,6 +67,7 @@ STRING_RUNTIME: String =
         |}
         |continuations+=width-1;
         |position+=width;
+        |skip_words=1;
         |}
         |*code_points=(int64_t)(length-continuations);
         |return 1;
@@ -68,8 +89,7 @@ STRING_RUNTIME: String =
         |return ((unsigned char)byte&BLORP_UTF8_CONTINUATION_MASK)==BLORP_UTF8_CONTINUATION_TAG;
         |}
         |/* Eight bytes per step: a byte is a continuation when its bit 7 is set and its bit 6 is clear. */
-        |enum {BLORP_UTF8_WORD_BYTES=sizeof(uint64_t),BLORP_UTF8_TOP_BIT_SHIFT=7,BLORP_UTF8_BYTE_SUM_SHIFT=56};
-        |#define BLORP_UTF8_HIGH_BITS UINT64_C(0x8080808080808080)
+        |enum {BLORP_UTF8_TOP_BIT_SHIFT=7,BLORP_UTF8_BYTE_SUM_SHIFT=56};
         |#define BLORP_UTF8_LOW_BITS UINT64_C(0x0101010101010101)
         |/* The scalars in counted valid UTF-8, where every byte but a continuation starts one. */
         |static int64_t blorp_utf8_code_points(const char *bytes,size_t length) {
@@ -131,6 +151,14 @@ STRING_RUNTIME: String =
         |struct blorp_string *result=blorp_string_from_counted_bytes(bytes,length,0);
         |result->code_points=blorp_utf8_code_points(result->bytes,(size_t)length);
         |return result;
+        |}
+        |/* The String that bytes from outside spell, validated and counted in one pass;
+        | * 0 when they are not UTF-8, leaving `text` unset and nothing allocated. */
+        |uint8_t blorp_string_from_utf8(const char *bytes,size_t length,struct blorp_string **text) {
+        |int64_t code_points;
+        |if(!blorp_utf8_validate_count(bytes,length,&code_points)){return 0;}
+        |*text=blorp_string_from_counted_bytes(bytes,(int64_t)length,code_points);
+        |return 1;
         |}
         |/* Int64 decimal needs at most one sign and 19 digits. */
         |enum {BLORP_INT64_DECIMAL_CAPACITY=20};
@@ -457,14 +485,8 @@ pure func string_to_bytes_runtime(byte_list_type: String) -> String:
         .concat("result->length=text->length;\nreturn result;\n}\n")
 
 
--- The String the bytes spell, validated and counted in one pass; 0 leaves
--- `text` unset.
+-- The String the bytes spell, as blorp_string_from_utf8 makes it.
 pure func bytes_to_text_runtime(byte_list_type: String) -> String:
-    "uint8_t blorp_bytes_to_text(${byte_list_type} data,struct blorp_string **text){\n"
-        .concat("int64_t code_points;\n")
-        .concat(
-            "if(!blorp_utf8_validate_count((const char *)data->values,(size_t)data->length,&code_points)){return 0;}\n"
-        )
-        .concat(
-            "*text=blorp_string_from_counted_bytes((const char *)data->values,data->length,code_points);\nreturn 1;\n}\n"
-        )
+    "uint8_t blorp_bytes_to_text(${byte_list_type} data,struct blorp_string **text){\n".concat(
+        "return blorp_string_from_utf8((const char *)data->values,(size_t)data->length,text);\n}\n"
+    )

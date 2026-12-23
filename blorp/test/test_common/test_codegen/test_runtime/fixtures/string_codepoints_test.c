@@ -226,7 +226,36 @@ static void word_count(void) {
     }
 }
 
-/* Validate-and-count helper used by blorp_utf8_is_valid and blorp_bytes_to_text:
+struct utf8_case {
+    const char *bytes;
+    size_t length;
+};
+
+/* One scalar of each width. */
+static const struct utf8_case valid_scalars[] = {
+    {"\xc3\xa9", 2},           /* U+00E9 */
+    {"\xe2\x82\xac", 3},       /* U+20AC */
+    {"\xf0\x9f\x98\x80", 4},   /* U+1F600 */
+    {"\xf4\x8f\xbf\xbf", 4}    /* U+10FFFF */
+};
+
+static const struct utf8_case invalid_sequences[] = {
+    {"\x80", 1},               /* stray continuation */
+    {"\xff", 1},               /* never a lead byte */
+    {"\xc0\xaf", 2},           /* overlong 2-byte */
+    {"\xe0\x9f\x80", 3},       /* overlong 3-byte */
+    {"\xed\xa0\x80", 3},       /* UTF-16 surrogate U+D800 */
+    {"\xf0\x8f\xbf\xbf", 4},   /* overlong 4-byte */
+    {"\xf4\x90\x80\x80", 4},   /* above U+10FFFF */
+    {"\xc3", 1},               /* truncated 2-byte */
+    {"\xe2\x82", 2},           /* truncated 3-byte */
+    {"\xf0\x9f\x98", 3}        /* truncated 4-byte */
+};
+
+enum { VALID_SCALARS = sizeof valid_scalars / sizeof valid_scalars[0],
+       INVALID_SEQUENCES = sizeof invalid_sequences / sizeof invalid_sequences[0] };
+
+/* Validate-and-count helper used by blorp_utf8_is_valid and blorp_string_from_utf8:
  * checks 0..4-byte scalars with NUL, and rejects overlong, surrogate, >U+10FFFF
  * and truncated sequences without writing *code_points. */
 static void utf8_validate_count(void) {
@@ -238,28 +267,74 @@ static void utf8_validate_count(void) {
     assert(blorp_utf8_validate_count("a\0b", 3, &count) == 1 && count == 3);
     assert(blorp_utf8_validate_count(mixed, MIXED_BYTES, &count) == 1 && count == MIXED_CODE_POINTS);
     assert(blorp_utf8_validate_count("\xe2\x82\xac\0\xc3\xa9", 6, &count) == 1 && count == 3);
-    assert(blorp_utf8_validate_count("\xf4\x8f\xbf\xbf", 4, &count) == 1 && count == 1);
+    for (size_t i = 0; i < VALID_SCALARS; i++) {
+        assert(blorp_utf8_validate_count(valid_scalars[i].bytes, valid_scalars[i].length, &count) == 1);
+        assert(count == 1);
+    }
 
     /* Invalid sequences leave count untouched. */
-    static const struct {
-        const char *bytes;
-        size_t length;
-    } invalid[] = {
-        {"\x80", 1},               /* stray continuation */
-        {"\xc0\xaf", 2},           /* overlong 2-byte */
-        {"\xe0\x9f\x80", 3},       /* overlong 3-byte */
-        {"\xed\xa0\x80", 3},       /* UTF-16 surrogate U+D800 */
-        {"\xf0\x8f\xbf\xbf", 4},   /* overlong 4-byte */
-        {"\xf4\x90\x80\x80", 4},   /* above U+10FFFF */
-        {"\xc3", 1},               /* truncated 2-byte */
-        {"\xe2\x82", 2},           /* truncated 3-byte */
-        {"\xf0\x9f\x98", 3}        /* truncated 4-byte */
-    };
-    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+    for (size_t i = 0; i < INVALID_SEQUENCES; i++) {
         count = sentinel;
-        assert(blorp_utf8_validate_count(invalid[i].bytes, invalid[i].length, &count) == 0);
+        assert(blorp_utf8_validate_count(invalid_sequences[i].bytes, invalid_sequences[i].length, &count) == 0);
         assert(count == sentinel);
-        assert(blorp_utf8_is_valid(invalid[i].bytes, invalid[i].length) == 0);
+        assert(blorp_utf8_is_valid(invalid_sequences[i].bytes, invalid_sequences[i].length) == 0);
+    }
+}
+
+/* The validator skips whole words of ASCII, so each case is put after every count
+ * of ASCII bytes from none to two words, which starts it at each position in a
+ * word. It then ends the input, or is followed by one byte and a word of ASCII,
+ * or by two words: the first ASCII byte after a scalar is checked alone, and the
+ * skip starts again after it. A skip that stepped over a non-ASCII byte, or past
+ * the end, would accept an invalid case or miscount a valid one. */
+enum { WORD_BYTES = 8, MOST_LEADING_ASCII = 2 * WORD_BYTES, LONGEST_CASE = 4,
+       MOST_TRAILING_ASCII = 2 * WORD_BYTES };
+
+static size_t padded(char *buffer, size_t leading, const struct utf8_case *sequence, size_t trailing) {
+    memset(buffer, 'a', leading);
+    memcpy(buffer + leading, sequence->bytes, sequence->length);
+    memset(buffer + leading + sequence->length, 'b', trailing);
+    return leading + sequence->length + trailing;
+}
+
+static void utf8_validate_count_across_words(void) {
+    const size_t trailing_counts[] = {0, WORD_BYTES + 1, MOST_TRAILING_ASCII};
+    char buffer[MOST_LEADING_ASCII + LONGEST_CASE + MOST_TRAILING_ASCII];
+    for (size_t leading = 0; leading <= MOST_LEADING_ASCII; leading++) {
+        for (size_t t = 0; t < sizeof trailing_counts / sizeof trailing_counts[0]; t++) {
+            const size_t trailing = trailing_counts[t];
+            for (size_t i = 0; i < VALID_SCALARS; i++) {
+                const size_t length = padded(buffer, leading, &valid_scalars[i], trailing);
+                int64_t count = -1;
+                assert(blorp_utf8_validate_count(buffer, length, &count) == 1);
+                assert(count == (int64_t)(leading + 1 + trailing));
+            }
+            for (size_t i = 0; i < INVALID_SEQUENCES; i++) {
+                const size_t length = padded(buffer, leading, &invalid_sequences[i], trailing);
+                int64_t count = -1;
+                assert(blorp_utf8_validate_count(buffer, length, &count) == 0);
+                assert(count == -1);
+            }
+        }
+    }
+}
+
+/* A String made from bytes from outside has both counts; bytes that are not
+ * UTF-8 make none, and leave the result unset. */
+static void string_from_utf8(void) {
+    struct blorp_string *value = NULL;
+    assert(blorp_string_from_utf8(mixed, MIXED_BYTES, &value) == 1);
+    assert_text(value, mixed, MIXED_BYTES, MIXED_CODE_POINTS);
+    blorp_string_release(value);
+
+    assert(blorp_string_from_utf8("", 0, &value) == 1);
+    assert_text(value, "", 0, 0);
+    blorp_string_release(value);
+
+    struct blorp_string *untouched = NULL;
+    for (size_t i = 0; i < INVALID_SEQUENCES; i++) {
+        assert(blorp_string_from_utf8(invalid_sequences[i].bytes, invalid_sequences[i].length, &untouched) == 0);
+        assert(untouched == NULL);
     }
 }
 
@@ -281,6 +356,8 @@ int main(int argc, char **argv) {
     else if (strcmp(name, "byte_slice") == 0) byte_slice();
     else if (strcmp(name, "word_count") == 0) word_count();
     else if (strcmp(name, "utf8_validate_count") == 0) utf8_validate_count();
+    else if (strcmp(name, "utf8_validate_count_across_words") == 0) utf8_validate_count_across_words();
+    else if (strcmp(name, "string_from_utf8") == 0) string_from_utf8();
     else if (strcmp(name, "wrong_count_faults") == 0) wrong_count_faults();
     else {
         fprintf(stderr, "unknown String code point test: %s\n", name);

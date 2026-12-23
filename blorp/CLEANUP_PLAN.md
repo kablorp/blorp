@@ -9,7 +9,8 @@ the standard library. It looked for:
 
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
-L6; **nothing else here is approved.** Keith's standing rule for audits applies: "focus on
+L6, and on 2026-12-23 the one-pass UTF-8 change; **nothing else here is
+approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -439,6 +440,65 @@ XS-10, XS-6, CHK-5, XS-11, XS-7 and SYN-3, verified.
 - **Size:** about −70. **Risk:** low to medium. Add a differential test over
   the existing `url` cases first.
 - **Evidence:** XT-5, likely.
+
+### One-pass UTF-8
+
+Found after the audit: on 2026-12-23 Keith asked for runtime cleanups with a
+performance component, and picked this one ahead of L9.
+
+- **Problem.** Every runtime path that turns outside bytes into a String
+  validated them with `blorp_utf8_is_valid`, which counts their scalars and
+  drops the count, then counted them again in `blorp_string_from_bytes`. The
+  validator also took one byte at a time, though most text is ASCII.
+- **Change.**
+  - `blorp_utf8_validate_count` skips whole 8-byte words of ASCII from the
+    start of each ASCII run, until a word holds a non-ASCII byte.
+  - `blorp_string_from_utf8` validates, counts and builds in one pass. File
+    reads, argv, the current directory, environment variables and
+    `Bytes.to_text` use it. Directory entries and process output pass the
+    validator's count to the String they build.
+  - Two paths still validate apart from building, and get the skip: `lines`
+    validates every line before it allocates their list, and the `PATH`
+    search validates a directory that it then joins to the program's name.
+- **Measured** in instructions per byte to validate and count. Host Apple M4,
+  Apple clang 21.0.0, `-O2`, 20 repetitions; retired instructions from
+  `/usr/bin/time -l`, less a run that only reads the input.
+
+  | Input | Bytes | Before | After |
+  | --- | --- | --- | --- |
+  | Every non-test `.brp` under `src/` and `standard_library/` | 6,869,508 | 6.90 | 0.86 |
+  | French prose, 11.6% of bytes non-ASCII | 6,920,000 | 7.69 | 4.38 |
+  | CJK text | 9,000,000 | 12.59 | 12.71 |
+  | Latin text with an accent in every word | 4,500,000 | 9.04 | 9.16 |
+
+  - At `-O0` the source falls from 21.11 to 2.12 and French from 22.95 to
+    11.24.
+  - A simpler skip, tried at every byte, cost CJK 12% and the accented
+    Latin 8%. Trying it only from the start of an ASCII run keeps both within
+    1.3%.
+- **Tests.** The String runtime suite adds two C tests:
+  - `utf8_validate_count_across_words` puts each valid and invalid case after
+    0 to 16 ASCII bytes, then ends the input or follows it with 9 or 16
+    more, so that the skip runs both before a case and after it.
+  - `string_from_utf8` checks that both counts are set, and that bytes that
+    are not UTF-8 make nothing.
+
+  With only the skip's mask changed to miss each word's top byte, the first
+  of these fails and the suite's other 82 tests pass.
+- **Landed** 2026-12-23: +35 production lines, most of them the skip and its
+  comment, and +85 test lines.
+  - `blorp/scripts/self-compile-cost --rounds 3 --stage2`, base `365259981`,
+    candidate `cb8175e45`. That is this change before its review fixes,
+    which touched only a C comment and a test.
+  - Allocations and peak heap are identical on the fixed input and in
+    stage 2, and the stage-2 compilers emit identical C. The own source
+    differs by −0.001%.
+  - Instructions moved −0.26% on the fixed input, −0.51% on the own source
+    and +0.05% in stage 2, all within noise at load averages near 100. A
+    self-compile reads at most the 6.9 MB measured above, so the most it can
+    save is about 41 million instructions, 0.2% of stage 2, which this
+    noise hides.
+  - Raw samples are in the change's worktree, under `build/utf8/cost`.
 
 ## Decisions for Keith
 
