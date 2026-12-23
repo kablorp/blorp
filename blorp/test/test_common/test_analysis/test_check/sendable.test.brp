@@ -1,0 +1,411 @@
+---
+Check derives `Sendable` from every record's and union's members, against the
+real standard library's `channel` module. Markers delimit one exact diagnostic
+span.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/source: SourceFile, ROOT_MODULE_ID, module_source
+    ../../../../src/common/syntax/syntax:
+        Diagnostics,
+        DiagnosticNote(RecordFieldDeclaration),
+        COMPILER_SPAN,
+        diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/sendable-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private SENDABLE_HELP: String = "a Sendable type holds no function; send the data the function needs, and call it where the value is received"
+
+
+private BOUND_HELP: String = "add Sendable to t's bounds, importing it: channel: Sendable"
+
+
+private PREFIX: String =
+    |import:
+    |    channel: Sendable
+    |
+    |func hold[t: Sendable](value: t) -> t:
+    |    value
+    |
+    |
+
+
+private test func diagnose_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }].concat(extra),
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose_with(PREFIX + source, []):
+        Ok(_): Ok(void)
+        Err(diagnostics): fail("refused: ${diagnostics.first.message}")
+
+
+test "a record holding a function is not Sendable":
+    marked: String =
+        |record Job {
+        |    run: () -> Int
+        |}
+        |
+        |func main() -> Void:
+        |    job: Job = { run = pure func() -> Int: 1 }
+        |    [[hold]](job)
+        |
+
+    assert rejects(PREFIX + marked, "Job is not Sendable: Job.run is a function", SENDABLE_HELP)
+
+
+test "the note marks the member that holds the function":
+    source: String =
+        |record Inner {
+        |    run: () -> Int
+        |}
+        |
+        |record Outer {
+        |    inner: Inner
+        |}
+        |
+        |func pass(outer: Outer) -> Outer:
+        |    hold(outer)
+        |
+
+    match diagnose_with(PREFIX + source, []):
+        Ok(_):
+            assert False, "expected Outer to be refused"
+        Err(diagnostics):
+            first = diagnostics.first
+            assert first.message == "Outer is not Sendable: Outer.inner -> Inner.run is a function"
+            member = find_text(PREFIX + source, "() -> Int", 0).get_or(0)
+
+            match first.note:
+                Some(RecordFieldDeclaration(span)): assert span.start == member
+                _: assert False, "expected a note at Inner.run"
+
+
+test "a List of functions holds a function":
+    marked: String =
+        |record Job {
+        |    runs: List[() -> Int]
+        |}
+        |
+        |func pass(job: Job) -> Job:
+        |    [[hold]](job)
+        |
+
+    assert rejects(PREFIX + marked, "Job is not Sendable: Job.runs holds a function", SENDABLE_HELP)
+
+
+test "a variant's payloads are numbered when it has several":
+    marked: String =
+        |union Task:
+        |    Ready(Int)
+        |    Waiting(Int, () -> Int)
+        |
+        |func pass(task: Task) -> Task:
+        |    [[hold]](task)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "Task is not Sendable: Task.Waiting's payload 2 is a function",
+        SENDABLE_HELP
+    )
+
+
+test "a private variant holding a function makes its union not Sendable":
+    marked: String =
+        |union Deferred:
+        |    Done(Int)
+        |    private Pending(() -> Int)
+        |
+        |func pass(deferred: Deferred) -> Deferred:
+        |    [[hold]](deferred)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "Deferred is not Sendable: Deferred.Pending's payload is a function",
+        SENDABLE_HELP
+    )
+
+
+test "a phantom parameter needs no Sendable":
+    assert accepts(
+        |record Tag[t] {
+        |    id: Int
+        |}
+        |
+        |func main() -> Void:
+        |    tag: Tag[() -> Int] = { id = 1 }
+        |    hold(tag)
+        |
+    )
+
+
+test "a recursive union is Sendable":
+    assert accepts(
+        |union Tree:
+        |    Leaf(Int)
+        |    Node(List[Tree])
+        |
+        |func main() -> Void:
+        |    tree: Tree = Node([Leaf(1), Node([])])
+        |    hold(tree)
+        |
+    )
+
+
+test "Dict, Option, tuples and List are Sendable when their elements are":
+    assert accepts(
+        |func main() -> Void:
+        |    hold(({ "one" => 1 }, Some("one"), (1, 2.0), [1, 2]))
+        |
+    )
+
+
+test "Dict, Option, tuples and List of a function are not Sendable":
+    function: String = "func pass(run: () -> Int) -> Void:\n    [[hold]]("
+    message: String = "() -> Int is not Sendable: it is a function"
+
+    for argument in ["{ \"one\" => run }", "Some(run)", "(1, run)", "[run]"]:
+        assert rejects(PREFIX + function + argument + ")\n", message, SENDABLE_HELP)
+
+
+-- Only a Sendable bound gets Sendable's messages.
+test "a function's other missing bound keeps its own message":
+    source: String =
+        |pure func same[t: Equatable](left: t, right: t) -> Bool:
+        |    left == right
+        |
+        |func pass(run: () -> Int) -> Bool:
+        |    same(run, run)
+        |
+
+    match diagnose_with(PREFIX + source, []):
+        Ok(_):
+            assert False, "expected the function to be refused"
+        Err(diagnostics):
+            assert diagnostics.first.message == "type does not satisfy the required trait bound"
+
+
+test "a declaration's own bounds stay off its Sendable row":
+    declaration: String =
+        |record Sorted[t: Orderable] {
+        |    items: List[t]
+        |}
+        |
+
+    assert accepts(
+        (
+            declaration
+            + "func main() -> Void:\n    sorted: Sorted[Int] = { items = [1] }\n    hold(sorted)\n"
+        )
+    )
+
+    marked: String = "func pass[t: Orderable](sorted: Sorted[t]) -> Sorted[t]:\n    [[hold]](sorted)\n"
+    assert rejects(PREFIX + declaration + marked, "hold requires t: Sendable", BOUND_HELP)
+
+
+test "a call's missing bound names the function":
+    marked: String = "func relay(value: t) -> t:\n    [[hold]](value)\n"
+    assert rejects(PREFIX + marked, "hold requires t: Sendable", BOUND_HELP)
+
+
+test "a type application's missing bound names the type":
+    source: String =
+        |record Parcel[t: Sendable] {
+        |    value: t
+        |}
+        |
+        |func wrap(parcel: Parcel[t]) -> Int:
+        |    0
+        |
+
+    -- The span is the argument the bound rejects, as for any declared bound.
+    argument = find_text(PREFIX + source, "t])", 0).get_or(0)
+
+    match diagnose_with(PREFIX + source, []):
+        Ok(_):
+            assert False, "expected Parcel[t] to be refused"
+        Err(diagnostics):
+            first = diagnostics.first
+            assert first.message == "Parcel[t] requires t: Sendable"
+            assert first.help == BOUND_HELP
+            assert (first.span.start == argument).and(first.span.end == argument + 1)
+
+
+test "Sendable cannot be implemented":
+    marked: String =
+        |record Job {
+        |    id: Int
+        |}
+        |
+        |[[implements Sendable for Job]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "Sendable is derived from a type's fields, so it cannot be implemented",
+        "remove this implementation; a type is Sendable when it holds no function"
+    )
+
+
+test "only the channel module declares a builtin trait":
+    assert rejects(
+        "trait [[Mine]] = builtin\n\nfunc main() -> Void:\n    void\n",
+        "Mine cannot be builtin: the only builtin trait is the channel module's Sendable",
+        "write trait Mine: followed by indented method signatures, or import the builtin one: channel: Sendable"
+    )
+
+
+-- The second builtin trait is in the channel home, not the root, so its span is
+-- found there.
+test "the channel module declares one builtin trait":
+    contents: String = "trait Sendable = builtin\n\ntrait Second = builtin\n"
+    second = find_text(contents, "Second", 0).get_or(0)
+    home: SourceFile = { path = LIBRARY + "/channel.brp", contents = contents }
+
+    match diagnose_with(PREFIX + "func main() -> Void:\n    void\n", [home]):
+        Ok(_):
+            assert False, "expected the second builtin trait to be refused"
+        Err(diagnostics):
+            first = diagnostics.first
+
+            assert (
+                first.message
+                == "Second cannot be builtin: the only builtin trait is the channel module's Sendable"
+            )
+
+            assert (
+                first.help
+                == "write trait Second: followed by indented method signatures, or import the builtin one: channel: Sendable"
+            )
+
+            assert (first.span.start == second).and(first.span.end == second + 6)
+            assert first.span.source != module_source(ROOT_MODULE_ID)
+
+
+-- A Sendable supertrait is proved by the derivation, so its failure names the
+-- function, whether the implementation's receiver holds it or an argument does.
+test "a Sendable supertrait names the function":
+    declarations: String =
+        |trait Wire: Sendable:
+        |    pure func label(value: Self) -> String
+        |
+        |record Box[t] {
+        |    value: t
+        |}
+        |
+        |record Job {
+        |    run: () -> Int
+        |}
+        |
+        |
+
+    message: String = "Job is not Sendable: Job.run is a function"
+
+    for receiver in ["Job", "Box[Job]"]:
+        marked = "implements [[Wire]] for ${receiver}:\n    pure func label(value: ${receiver}) -> String:\n        \"wire\"\n"
+        assert rejects(PREFIX + declarations + marked, message, SENDABLE_HELP)
+
+
+-- Sendable is derived first, so an authored equality bounded by Sendable, and
+-- the equality derived through it, read Sendable's rows.
+test "equality derived through a Sendable bound sees Sendable's rows":
+    assert accepts(
+        |record Box[t] {
+        |    value: t
+        |}
+        |
+        |implements Equatable for [t: Sendable]Box[t]:
+        |    pure func equals(left: Box[t], right: Box[t]) -> Bool:
+        |        True
+        |
+        |record Outer {
+        |    inner: Box[Int]
+        |}
+        |
+        |pure func same(left: Outer, right: Outer) -> Bool:
+        |    left == right
+        |
+        |func main() -> Void:
+        |    void
+        |
+    )
+
+
+test "a module that does not import channel may declare its own Sendable":
+    own: SourceFile = {
+        path = "build/sendable-check/own.brp",
+        contents =
+            |trait Sendable:
+            |    pure func label(value: Self) -> String
+            |
+            |record Job {
+            |    run: () -> Int
+            |}
+            |
+            |implements Sendable for Job:
+            |    pure func label(value: Job) -> String:
+            |        "job"
+            |
+            |pure func described[t: Sendable](value: t) -> String:
+            |    value.label()
+            |
+            |func job_label() -> String:
+            |    job: Job = { run = pure func() -> Int: 1 }
+            |    described(job)
+            |
+    }
+
+    root: String =
+        |import:
+        |    channel: Sendable
+        |    ./own: job_label
+        |
+        |func hold[t: Sendable](value: t) -> t:
+        |    value
+        |
+        |func main() -> Void:
+        |    hold(job_label())
+        |
+
+    match diagnose_with(root, [own]):
+        Ok(_): assert True
+        Err(diagnostics): assert False, "refused: ${diagnostics.first.message}"

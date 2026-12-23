@@ -43,7 +43,7 @@ import:
         builtin_authority_permissions,
         scope_keyword,
         Span,
-        TypeSyntax,
+        TypeSyntax(CallableTypeSyntax),
         NoteLine,
         Visibility(Public),
         WrittenName,
@@ -52,7 +52,8 @@ import:
         audio_operation_label,
         parsed_runtime_operation_label,
         ParsedBinder(NamedBinder, DiscardBinder),
-        ParsedReceiverHead(ReceiverName, QualifiedReceiverName)
+        ParsedReceiverHead(ReceiverName, QualifiedReceiverName),
+        trait_methods
     ../../utils/results: translated_list
     ../../utils/text as text_utils: concat
     ../assemble: ModuleImport, ParsedProgram
@@ -1594,7 +1595,10 @@ private pure func missing_implementation(
 
     name ?= owner.type_name.id.parsed_spelling(context.parsed.names, span)
     held ?= receiver.resource_name(context, span)
-    pure_method ?= owner.methods.first_pure_method(context, span)
+
+    pure_method ?= owner.body
+        .trait_methods()
+        .first_pure_method(context, span)
 
     help = match (held, pure_method):
         (Some(spelled), Some(label)):
@@ -5030,9 +5034,42 @@ private pure func render_trait_error(
             match unsatisfied_bound_diagnostic(span, applied, argument, required, context):
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
+        errors.NotSendable(failure):
+            match failure.unsendable_diagnostic(span, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
+        errors.FunctionNotSendable(function):
+            match function.type_spelling(context, span):
+                Ok(spelled):
+                    rendered(span, "${spelled} is not Sendable: it is a function", SENDABLE_HELP)
+                Err(fault):
+                    fault
+        errors.SendableBoundMissing(requirer, parameter):
+            match requirer.missing_sendable_diagnostic(parameter, span, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
+        errors.SendableImplemented:
+            rendered(
+                span,
+                "Sendable is derived from a type's fields, so it cannot be implemented",
+                "remove this implementation; a type is Sendable when it holds no function"
+            )
+        errors.UnhomedBuiltinTrait(trait_id):
+            match trait_id.trait_spelling(context, span):
+                Ok(name):
+                    rendered(
+                        span,
+                        "${name} cannot be builtin: the only builtin trait is the channel module's Sendable",
+                        "write trait ${name}: followed by indented method signatures, or import the builtin one: channel: Sendable"
+                    )
+                Err(fault):
+                    fault
 
 
 private EQUALITY_MEMBER_HELP: String = "provide the member's required trait implementation, or write an Equatable implementation for the containing type"
+
+
+private SENDABLE_HELP: String = "a Sendable type holds no function; send the data the function needs, and call it where the value is received"
 
 
 private FIXED_STORAGE_HELP: String = "use Int, Float, a fixed record or a fixed union, or remove fixed"
@@ -5230,57 +5267,152 @@ private pure func equality_member_diagnostic(
     member: check.EqualityMember,
     context: RenderContext
 ) -> Diagnostic:
+    match member.written_member(context, span):
+        Ok(declared): noted(span, message, help, member.member_note(declared.written))
+        Err(fault): fault
+
+
+-- A record field or variant payload as its declaration writes it: its label,
+-- `Owner.member`, as a Sendable path names it, and its type.
+private record WrittenMember {
+    label: String,
+    written: TypeSyntax
+}
+
+
+private pure func written_member(
+    member: check.EqualityMember,
+    context: RenderContext,
+    span: Span
+) -> Result[WrittenMember, Diagnostic]:
     match member:
-        check.EqualityField(field):
-            match (
-                context.parsed.declarations
-                    .inventory_records()
-                    .get(
-                        field
-                            .field_owner()
-                            .record_number()
-                    )
-            ):
-                Some(record_row):
-                    match record_row.declaration.fields.get(field.field_number()):
-                        Some(declaration):
-                            noted(
-                                span,
-                                message,
-                                help,
-                                RecordFieldDeclaration(declaration.type_name.type_span())
-                            )
-                        None:
-                            render_fault(span, errors.InvalidFunctionContract)
-                None:
-                    render_fault(span, errors.InvalidFunctionContract)
-        check.EqualityPayload(variant, position):
-            match (
-                context.parsed.declarations
-                    .inventory_unions()
-                    .get(
-                        variant
-                            .variant_owner()
-                            .union_number()
-                    )
-            ):
-                Some(union_row):
-                    match union_row.variants.get(variant.variant_number()):
-                        Some(row):
-                            match row.declaration.fields.get(position):
-                                Some(declaration):
-                                    noted(
-                                        span,
-                                        message,
-                                        help,
-                                        UnionPayloadDeclaration(declaration.type_span())
-                                    )
-                                None:
-                                    render_fault(span, errors.InvalidFunctionContract)
-                        None:
-                            render_fault(span, errors.InvalidResolvedVariant(variant))
-                None:
-                    render_fault(span, errors.InvalidResolvedUnion(variant.variant_owner()))
+        check.EqualityField(field): field.field_step(context, span)
+        check.EqualityPayload(variant, position): variant.payload_step(position, context, span)
+
+
+-- The note at a member's declaration, on its written type.
+private pure func member_note(member: check.EqualityMember, written: TypeSyntax) -> DiagnosticNote:
+    match member:
+        check.EqualityField(_): RecordFieldDeclaration(written.type_span())
+        check.EqualityPayload(_, _): UnionPayloadDeclaration(written.type_span())
+
+
+private pure func field_step(
+    field: check.FieldId,
+    context: RenderContext,
+    span: Span
+) -> Result[WrittenMember, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_records()
+        .get(
+            field
+                .field_owner()
+                .record_number()
+        )
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    declared ?= row.declaration.fields
+        .get(field.field_number())
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    record_name ?= row.declaration.type_name.id.parsed_spelling(context.parsed.names, span)
+    field_name ?= declared.name.id.parsed_spelling(context.parsed.names, span)
+    Ok({ label = "${record_name}.${field_name}", written = declared.type_name })
+
+
+private pure func payload_step(
+    variant: VariantId,
+    position: Int,
+    context: RenderContext,
+    span: Span
+) -> Result[WrittenMember, Diagnostic]:
+    spelled ?= variant.variant_spelling(context, span)
+
+    row ?= context.parsed.declarations
+        .inventory_unions()
+        .get(
+            variant
+                .variant_owner()
+                .union_number()
+        )
+        .or_render_fault(span, errors.InvalidResolvedUnion(variant.variant_owner()))
+
+    declared ?= row.variants
+        .get(variant.variant_number())
+        .or_render_fault(span, errors.InvalidResolvedVariant(variant))
+
+    payloads = declared.declaration.fields
+
+    written ?= payloads
+        .get(position)
+        .or_render_fault(span, errors.InvalidResolvedVariant(variant))
+
+    -- A variant with several payloads numbers them from 1.
+    payload = if payloads.length() == 1:
+        "payload"
+    else:
+        "payload ${position + 1}"
+
+    Ok({ label = "${spelled.owner.name}.${spelled.name}'s ${payload}", written = written })
+
+
+-- `Outer is not Sendable: Outer.inner -> Inner.run is a function`. A List or
+-- tuple element is no step, so a member of either type holds the function, and
+-- the note marks the member that does.
+private pure func unsendable_diagnostic(
+    failure: check.SendableUnavailable,
+    span: Span,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    owner ?= check.NominalType(failure.owner, []).type_spelling(context, span)
+
+    steps ?= failure.path.translated_list(
+        pure func(member) -> Result[WrittenMember, Diagnostic]: member.written_member(
+            context,
+            span
+        )
+    )
+
+    holder ?= failure.path
+        .last()
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    last ?= steps
+        .last()
+        .or_render_fault(span, errors.InvalidFunctionContract)
+
+    holds = match last.written:
+        CallableTypeSyntax(_, _, _, _): "is a function"
+        _: "holds a function"
+
+    path = steps
+        .map(pure func(step) -> String: step.label)
+        .join(" -> ")
+
+    message = "${owner} is not Sendable: ${path} ${holds}"
+    Ok(noted(span, message, SENDABLE_HELP, holder.member_note(last.written)))
+
+
+-- `ChannelReceiver[t] requires t: Sendable`, or `hold requires t: Sendable`.
+private pure func missing_sendable_diagnostic(
+    requirer: errors.SendableRequirer,
+    parameter: check.TypeParameterId,
+    span: Span,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    required_by ?= match requirer:
+        errors.AppliedRequirer(applied): applied.type_spelling(context, span)
+        errors.CalledRequirer(function): function.function_spelling(context, span)
+
+    name ?= parameter.parameter_spelling(context, span)
+
+    Ok(
+        rendered(
+            span,
+            "${required_by} requires ${name}: Sendable",
+            "add Sendable to ${name}'s bounds, importing it: channel: Sendable"
+        )
+    )
 
 
 private ASCII_UPPER_A: UInt8 = 65

@@ -2353,6 +2353,49 @@ and gets none.
 hash equally, so implementing it needs an `Equatable` implementation, written or
 automatic. It is never derived; Int, UInt8, Int32, String, Bool and List of Hashable implement it.
 
+#### Sendable
+
+`Sendable`, imported from the `channel` module, is the trait of a type that
+holds no function, at any depth. Check derives it as it derives automatic
+equality: Int, UInt8, Int32, Float, Float32, String and Void are Sendable; a
+List or tuple is when its elements are; and a record or union is when every
+field and payload is, private variants included, so `Option`, `Result` and
+`Dict` are when their elements are. A function is never Sendable, and neither
+is a resource. A phantom parameter needs no bound, and a declaration's own
+bounds are no part of the condition.
+
+```blorp
+import:
+    channel: Sendable
+
+record Job {
+    run: () -> Int
+}
+
+func hold[t: Sendable](value: t) -> t:
+    value
+
+func main() -> Void:
+    job: Job = { run = pure func() -> Int: 1 }
+    hold(job)
+```
+
+A type that holds a function is refused where Sendable is required, with the
+path to the function; each step is `Owner.member`, a variant's payload is
+`Owner.Variant's payload` (`payload 2` when it has several), and a List or
+tuple element adds no step:
+
+```text
+error: Job is not Sendable: Job.run is a function
+help: a Sendable type holds no function; send the data the function needs, and call it where the value is received
+```
+
+An unbounded parameter is refused with `hold requires t: Sendable` and the help
+`add Sendable to t's bounds, importing it: channel: Sendable`. Sendable is never
+implemented: `implements Sendable for Job` is refused. The channel module
+declares it as `trait Sendable = builtin`, a form no other module may use. A
+module that does not import `channel` may declare its own `Sendable`.
+
 ### Modules, imports and the prelude
 
 ```blorp

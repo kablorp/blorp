@@ -263,7 +263,7 @@ Check derives it from a type's fields, as automatic equality is derived.
 | --- | --- |
 | `func relay(values: ChannelReceiver[t], out: ChannelSender[t]) -> Void`, `t` unbounded | `ChannelReceiver[t] requires t: Sendable` / `add Sendable to t's bounds, importing it: channel: Sendable` |
 | `jobs: Channel[Job](4)` in a header, where `Job` holds `run: () -> Int` | `Job is not Sendable: Job.run is a function` / `a Sendable type holds no function; send the data the function needs, and call it where the value is received` |
-| `implements Sendable for Job:` | `Sendable is derived from a type's fields, so it cannot be implemented` / `remove this implementation; a type is Sendable when it holds no function` |
+| `implements Sendable for Job` | `Sendable is derived from a type's fields, so it cannot be implemented` / `remove this implementation; a type is Sendable when it holds no function` |
 
 **R2. Ends are lent.** A `ChannelSender` or `ChannelReceiver` is lent as a
 declared resource is, through the same classification (`LentType`, "Check"),
@@ -1333,16 +1333,18 @@ with the task-capture rules of a `concurrent:` task:
   refused: `a concurrently callback runs as a task, so it cannot be the
   callable parameter action` / `pass a lambda that calls it`.
 
-**The `Sendable` derivation** follows automatic equality
-(`complete_equality_availability` in `check/traits.brp`). Candidates are
-every record and every union that is not a resource; check makes base rows
-for `Int`, `UInt8`, `Int32`, `Float`, `Float32`, `String` and `Void`, and
-`List[t]` and each tuple arity requiring `Sendable` of their elements;
-callables get none. Equality's member summaries infer each candidate's
-requirements, private variants included, and a phantom parameter gets no
-requirement. The result is memberless `Sendable` rows in the implementation
-table, so every later proof is the ordinary bound proof. A failure records
-the path to the function:
+**The `Sendable` derivation** follows automatic equality, and shares its
+round loop (`derive_rounds` in `check/traits.brp`); it runs first, since an
+authored `implements Equatable for [t: Sendable]Box[t]` needs its rows.
+Candidates are every record and every union that is not a resource; the base
+rows come from the library's builtin types, matched exhaustively: the seven
+primitives, and `List[t]` and tuples of 2 to 4 elements requiring `Sendable`
+of their elements; callables get none. Equality's member summaries infer
+each candidate's requirements, private variants included, and a phantom
+parameter gets no requirement. The result is memberless `Sendable` rows in
+the implementation table, so every later proof is the ordinary bound proof.
+As equality does, the derivation keeps its failures, and the path to the
+function is worked out only when an error is reported:
 
 ```blorp
 -- Why a type is not Sendable: the path to the function it holds.
@@ -1689,14 +1691,14 @@ without a later one's.
 | 6a. The spike: what detection costs | 0 | 0 |
 | 6b. The unknown applied type, with an import hint | 210 | 190 |
 | 6c. The channel core, in C | 600 | 1,000 |
-| 6d. `Sendable` | 550 | 620 |
+| 6d. `Sendable` | 620 | 620 |
 | 6e. Stream blocks, end to end | 1,990 | 3,430 |
 | 6f. `for item in receiver:` | 330 | 500 |
 | 6g. Commits in `first:` | 820 | 1,040 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
 | 6j. TU-F | 0 | 80 |
-| **Total** | **6,030** | **8,930** |
+| **Total** | **6,100** | **8,930** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -1808,6 +1810,26 @@ the derivation, its base rows, the refused implementation and the messages.
   passes); require phantom parameters; drop the import from the help.
 - **Ceilings:** production 550 (raw 380 × 1.45), tests 620 (raw 500 × 1.24).
   Fixtures without `channel` keep identical C and compile cost.
+- **Results:** production 612 lines net, over its 550, which the
+  coordinator corrected to 620 after a growth audit: about 65 lines are the
+  requirer plumbing that gives a call's and a type application's failed
+  bound Sendable's own messages, decided after the sketch, and about 25 are
+  trait-body call chains the formatter wraps. Tests 604. Every fixture
+  keeps identical status, output and C; self-compile allocations are
+  unchanged and instructions −0.02%. Review added two messages R1
+  lacks, `() -> Int is not Sendable: it is a function` and a builtin trait
+  outside the channel home, and a supertrait's unmet Sendable now gives the
+  path rather than "add implements Sendable". The home's one builtin trait
+  is Sendable by structure: `= builtin`, the home path, and a refusal of a
+  second.
+- **Follow-ups:** a Sendable bound reached through a trait method or a
+  constructor keeps the generic bound message, whose help is right for a
+  parameter; an error inside a matched row names the innermost type
+  (`hold([run])` names `() -> Int`); and `test-target-components` does not
+  rebuild the embedded library, so a new library module needs
+  `make -C blorp build/generated/embedded_library.brp` first. 6e measures
+  compile cost for a program that imports `channel`, where every record and
+  union gets a row.
 
 **6e. Stream blocks, end to end.** Before it starts, the typed header, which
 Keith chose after both reviews, gets the parser and ergonomics check that

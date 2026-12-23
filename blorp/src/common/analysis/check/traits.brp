@@ -18,7 +18,12 @@ import:
         Span,
         COMPILER_SPAN,
         TUPLE_MINIMUM_ELEMENTS,
-        TUPLE_MAXIMUM_ELEMENTS
+        TUPLE_MAXIMUM_ELEMENTS,
+        ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
+        TraitBody(DeclaredTraitBody, BuiltinTraitBody),
+        trait_methods,
+        trait_supertraits
+    ../../utils/results: translated_list
     ../assemble: ParsedContents
     ../ids:
         DeclarationInventory,
@@ -41,7 +46,8 @@ import:
         FunctionSource(DeclaredHere),
         NamedValue(NamedFunction),
         TraitReference,
-        TypeHead(PrimitiveHead, ListHead, RecordHead, UnionHead)
+        TypeHead(PrimitiveHead, ListHead, RecordHead, UnionHead),
+        builtin_head
     ./declarations:
         CheckedDeclarations,
         ResolvedType(ResolvedTypeTerm),
@@ -55,6 +61,7 @@ import:
     ./equality: equality_template
     ./errors as errors:
         CheckError,
+        CheckErrorKind(TraitRejection),
         checker_invariant,
         or_checker_invariant,
         type_term_error,
@@ -78,8 +85,14 @@ import:
             DuplicateImplementationMethod,
             ImplementationSignatureMismatch,
             MalformedCanonicalTrait,
-            MalformedCanonicalMember
+            MalformedCanonicalMember,
+            NotSendable,
+            FunctionNotSendable,
+            SendableBoundMissing,
+            SendableImplemented,
+            UnhomedBuiltinTrait
         ),
+        SendableRequirer(CalledRequirer),
         ArithmeticTrait(
             AddableTrait,
             SubtractableTrait,
@@ -125,8 +138,23 @@ import:
         ImplementationHeader,
         FunctionSignature,
         TypeUse,
-        TypeRef(ParameterType, NominalType, StringType, TupleType),
-        TypeParameterOwner(TraitDeclaration, TupleDeclaration),
+        TypeRef(
+            ParameterType,
+            NominalType,
+            StringType,
+            TupleType,
+            ListType,
+            IntegerType,
+            FloatType,
+            VoidType,
+            CallableType
+        ),
+        TypeParameterOwner(
+            TraitDeclaration,
+            TupleDeclaration,
+            BuiltinDeclaration,
+            FunctionDeclaration
+        ),
         type_parameter_id,
         direct_supertraits,
         entails
@@ -273,7 +301,7 @@ private pure func accept_trait(
     var uses: List[NameUse] = []
     var failure: Option[CheckError] = None
 
-    for written in row.supertraits:
+    for written in row.body.trait_supertraits():
         span = written.type_span()
 
         match namespace.resolve_trait(row.module, written):
@@ -315,7 +343,7 @@ private pure func accept_trait(
     var methods: List[AcceptedTraitMethod] = []
 
     if failure.is_none():
-        for method in row.methods:
+        for method in row.body.trait_methods():
             match method.requirement(scope, row.id, parsed):
                 Ok(accepted):
                     methods = methods.append(accepted.method)
@@ -375,7 +403,8 @@ private pure func canonical_header(
     method: TraitMethodId,
     parsed: ParsedContents
 ) -> Result[FunctionHeader, CheckError]:
-    written ?= row.methods
+    written ?= row.body
+        .trait_methods()
         .get(method.trait_method_number())
         .or_checker_invariant(row.type_name.span, InvalidFunctionContract)
 
@@ -654,11 +683,17 @@ private pure func accept_implementation(
     traits: List[AcceptedTrait],
     functions: List[AcceptedFunction],
     previous: List[AcceptedImplementation],
-    canonical: Option[TraitId]
+    canonical: Option[TraitId],
+    sendable: Option[TraitId]
 ) -> Result[AcceptedImplementation, CheckError]:
     owner ?= namespace
         .implementation_trait(row.header.module, row.id)
         .or_checker_invariant(row.header.span, InvalidFunctionContract)
+
+    _: Void ?= if sendable == Some(owner):
+        Err(trait_error(row.header.span, SendableImplemented))
+    else:
+        Ok(void)
 
     written ?= parsed.declarations
         .inventory_traits()
@@ -739,7 +774,11 @@ private pure func accept_implementation(
                 var method: Option[AcceptedTraitMethod] = None
 
                 for required in declaration.methods:
-                    match written.methods.get(required.id.trait_method_number()):
+                    match (
+                        written.body
+                            .trait_methods()
+                            .get(required.id.trait_method_number())
+                    ):
                         Some(source):
                             match source.trait_method_header(parsed.declarations):
                                 Some(source_header):
@@ -865,11 +904,13 @@ private pure func supertrait_declaring(
     inventory
         .inventory_traits()
         .find(pure func(row) -> Bool:
-            declares = row.methods.any(pure func(method) -> Bool:
-                match method.trait_method_header(inventory):
-                    Some(header): header.function_name.id == name
-                    None: False
-            )
+            declares = row.body
+                .trait_methods()
+                .any(pure func(method) -> Bool:
+                    match method.trait_method_header(inventory):
+                        Some(header): header.function_name.id == name
+                        None: False
+                )
 
             declares.and(traits.entails(owner, row.id))
         )
@@ -1022,8 +1063,9 @@ record AcceptedContractNames {
 }
 
 
--- Each designated trait is admitted by its own contract. Once every trait is
--- accepted, supertrait cycles are rejected, before any proof walks them.
+-- Each designated trait is admitted by its own contract, and the channel
+-- module's builtin trait is Sendable. Once every trait is accepted, supertrait
+-- cycles are rejected, before any proof walks them.
 pure func accept_trait_contracts(
     parsed: ParsedContents,
     namespace: Namespace,
@@ -1083,7 +1125,8 @@ pure func accept_trait_contracts(
         negation = None,
         exponentiation = None,
         stringable = None,
-        dict = parsed.designated_dict(namespace)
+        dict = parsed.designated_dict(namespace),
+        sendable = None
     }
 
     var declarations: List[AcceptedTrait] = []
@@ -1157,6 +1200,24 @@ pure func accept_trait_contracts(
                             }
                         Err(error):
                             failure = Some(error)
+
+                -- The channel home may declare one builtin trait, and no other
+                -- module may declare any, so by structure that trait is Sendable:
+                -- which is why Sendable's messages may name it without looking
+                -- up its spelling.
+                if failure.is_none():
+                    match row.body:
+                        DeclaredTraitBody(_, _):
+                            void
+                        BuiltinTraitBody:
+                            if (parsed.channel_home == Some(row.module)).and(
+                                canonical.sendable.is_none()
+                            ):
+                                canonical = { canonical | sendable = Some(row.id) }
+                            else:
+                                failure = Some(
+                                    trait_error(row.type_name.span, UnhomedBuiltinTrait(row.id))
+                                )
             Err(error):
                 failure = Some(error)
 
@@ -1215,7 +1276,8 @@ pure func validate_implementations(
                     contracts.declarations,
                     functions,
                     implementations,
-                    canonical
+                    canonical,
+                    contracts.canonical.sendable
                 ):
                     Ok(accepted): implementations = implementations.append(accepted)
                     Err(error): failure = Some(error)
@@ -1314,8 +1376,12 @@ private pure func prove_family(
     match traits.match_implementation(required, receiver):
         NoImplementationMatch:
             match availability.equality_error(required, receiver, span):
-                Some(error): Err(error)
-                None: Err(trait_error(span, MissingTraitBound(required, receiver)))
+                Some(error):
+                    Err(error)
+                None:
+                    match availability.sendable_error(required, receiver, span):
+                        Some(error): Err(error)
+                        None: Err(trait_error(span, MissingTraitBound(required, receiver)))
         MatchedImplementation(accepted, arguments):
             var position = 0
             var failure: Option[CheckError] = None
@@ -1375,8 +1441,20 @@ pure func prove_requirements(
                     assumptions,
                     span
                 ):
-                    Ok(_): void
-                    Err(error): failure = Some(error)
+                    Ok(_):
+                        void
+                    Err(error):
+                        -- Name the called function when its own parameter's Sendable bound fails.
+                        failure = match required.parameter.parameter_owner():
+                            FunctionDeclaration(function):
+                                Some(
+                                    availability.with_sendable_requirer(
+                                        error,
+                                        CalledRequirer(function)
+                                    )
+                                )
+                            _:
+                                Some(error)
 
         if failure.is_some():
             break
@@ -1386,9 +1464,74 @@ pure func prove_requirements(
         None: Ok(void)
 
 
+-- A type parameter's missing Sendable bound, named with what requires it; any
+-- other rejection as it is.
+pure func with_sendable_requirer(
+    availability: TraitAvailability,
+    error: CheckError,
+    requirer: SendableRequirer
+) -> CheckError:
+    match error.kind:
+        TraitRejection(MissingTraitBound(required, ParameterType(parameter))):
+            if availability.accepted_traits().canonical.sendable == Some(required):
+                trait_error(error.span, SendableBoundMissing(requirer, parameter))
+            else:
+                error
+        _:
+            error
+
+
+-- Why `receiver` is not Sendable, when `required` is: it is a function, or a
+-- record or union whose failures lead to one. Each failure's member reaches a
+-- function, or a record or union that lost its row in an earlier round, so the
+-- walk meets each failure at most once.
+pure func sendable_error(
+    availability: TraitAvailability,
+    required: TraitId,
+    receiver: TypeRef,
+    span: Span
+) -> Option[CheckError]:
+    contents = match availability:
+        TraitAvailability.Underlying(contents): contents
+
+    sendable = contents.accepted.canonical.sendable == Some(required)
+    failures = contents.sendable_failures
+    var path: List[DerivationFailure] = []
+    var reached = receiver
+    var walking = sendable
+
+    while walking.and(path.length() <= failures.length()):
+        head = reached.type_head()
+
+        match failures.find(
+            pure func(failure) -> Bool: head == Some(failure.owner.aggregate_head())
+        ):
+            Some(failure):
+                path = path.append(failure)
+                reached = failure.receiver
+            None:
+                walking = False
+
+    -- A walk that has not ended, or ends anywhere but at a function, broke the
+    -- invariant above.
+    match (sendable, walking, reached, path):
+        (False, _, _, _):
+            None
+        (True, False, CallableType(_, _, _), []):
+            Some(trait_error(span, FunctionNotSendable(receiver)))
+        (True, False, CallableType(_, _, _), [first, ..._]):
+            members = path.map(pure func(failure) -> EqualityMember: failure.member)
+            Some(trait_error(span, NotSendable({ owner = first.owner, path = members })))
+        (True, False, _, []):
+            None
+        _:
+            Some(checker_invariant(span, InvalidFunctionContract))
+
+
+-- Why a candidate lost its derived row: the member whose requirement failed.
 -- Negative causes are checker-local. Successful publication keeps only the
 -- same accepted view; no partially supported body or proof cache escapes.
-private record EqualityUnavailable {
+private record DerivationFailure {
     owner: AggregateId,
     member: EqualityMember,
     required_trait: TraitId,
@@ -1401,7 +1544,10 @@ private record EqualityUnavailable {
 -- here because proving those bounds is trait proof.
 private record AvailabilityContents {
     accepted: AcceptedTraits,
-    unavailable: List[EqualityUnavailable],
+    unavailable: List[DerivationFailure],
+    -- Why each record and union that is not Sendable lost its row, in a
+    -- program that loads Sendable.
+    sendable_failures: List[DerivationFailure],
     declarations: CheckedDeclarations
 }
 
@@ -1451,15 +1597,22 @@ pure func unavailable_equality_member(
 -- Each candidate owns only its actual member requirements. Recursive goals
 -- read the preceding round's summary, substituting real ordered arguments;
 -- they never recursively reopen another declaration's fields.
-private record EqualityCandidate {
+private record DerivationCandidate {
     owner: AggregateId,
     requirements: List[TraitRequirement]
 }
 
 
-private record EqualitySummary {
+-- One round of deriving `derived`: the candidates that still hold it, by head.
+private record DerivationRound {
+    derived: TraitId,
+    by_head: Dict[TypeHead, DerivationCandidate]
+}
+
+
+private record DerivationSummary {
     requirements: List[TraitRequirement],
-    failure: Option[EqualityUnavailable]
+    failure: Option[DerivationFailure]
 }
 
 
@@ -1467,12 +1620,12 @@ private pure func summarize_goal(
     traits: AcceptedTraits,
     required: TraitId,
     receiver: TypeRef,
-    by_head: Dict[TypeHead, EqualityCandidate],
+    round: DerivationRound,
     owner: AggregateId,
     member: EqualityMember,
-    summary: EqualitySummary,
+    summary: DerivationSummary,
     span: Span
-) -> Result[EqualitySummary, CheckError]:
+) -> Result[DerivationSummary, CheckError]:
     match receiver:
         ParameterType(parameter):
             if parameter.parameter_owner() == owner.aggregate_owner():
@@ -1506,26 +1659,23 @@ private pure func summarize_goal(
             else:
                 Err(checker_invariant(span, InvalidFunctionContract))
         _:
-            traits.summarize_family(required, receiver, by_head, owner, member, summary, span)
+            traits.summarize_family(required, receiver, round, owner, member, summary, span)
 
 
 private pure func summarize_family(
     traits: AcceptedTraits,
     required: TraitId,
     receiver: TypeRef,
-    by_head: Dict[TypeHead, EqualityCandidate],
+    round: DerivationRound,
     owner: AggregateId,
     member: EqualityMember,
-    summary: EqualitySummary,
+    summary: DerivationSummary,
     span: Span
-) -> Result[EqualitySummary, CheckError]:
+) -> Result[DerivationSummary, CheckError]:
     var result = summary
     var invalid: Option[CheckError] = None
     arguments = receiver.receiver_arguments()
-
-    canonical: Bool = match traits.canonical.equality:
-        Some(contract): contract.canonical_owner() == required
-        None: False
+    canonical = required == round.derived
 
     -- A tuple's row is added with the derived ones, after this round, so its
     -- condition is read from the same bounds that row will carry.
@@ -1539,7 +1689,7 @@ private pure func summarize_family(
             match receiver:
                 TupleType(elements):
                     if canonical:
-                        Some((tuple_element_bounds(elements.length(), required), elements))
+                        Some((element_bounds(elements.length(), required), elements))
                     else:
                         None
                 _:
@@ -1556,7 +1706,7 @@ private pure func summarize_family(
                             match traits.summarize_goal(
                                 bound.required_trait,
                                 argument,
-                                by_head,
+                                round,
                                 owner,
                                 member,
                                 result,
@@ -1594,8 +1744,8 @@ private pure func summarize_family(
                         })
                     }
                 Some(head):
-                    provisional: Option[EqualityCandidate] = if canonical:
-                        by_head.get(head)
+                    provisional: Option[DerivationCandidate] = if canonical:
+                        round.by_head.get(head)
                     else:
                         None
 
@@ -1627,7 +1777,7 @@ private pure func summarize_family(
                                         match traits.summarize_goal(
                                             bound.required_trait,
                                             argument,
-                                            by_head,
+                                            round,
                                             owner,
                                             member,
                                             result,
@@ -1648,24 +1798,23 @@ private pure func summarize_family(
         None: Ok(result)
 
 
-private pure func equality_candidate(
+private pure func derivation_candidate(
     owner: AggregateId,
     requirements: List[TraitRequirement]
-) -> EqualityCandidate:
+) -> DerivationCandidate:
     { owner = owner, requirements = requirements }
 
 
 private pure func summarize_members(
     traits: AcceptedTraits,
-    required: TraitId,
-    candidate: EqualityCandidate,
+    round: DerivationRound,
+    candidate: DerivationCandidate,
     records: List[CheckedRecord],
-    unions: List[CheckedUnion],
-    by_head: Dict[TypeHead, EqualityCandidate]
-) -> Result[EqualitySummary, CheckError]:
+    unions: List[CheckedUnion]
+) -> Result[DerivationSummary, CheckError]:
     -- Atom order is first-established and never oscillates through recursive
     -- summaries. The written member walk can refine an atom's earlier span.
-    var summary: EqualitySummary = { requirements = candidate.requirements, failure = None }
+    var summary: DerivationSummary = { requirements = candidate.requirements, failure = None }
     var invalid: Option[CheckError] = None
 
     match candidate.owner:
@@ -1674,9 +1823,9 @@ private pure func summarize_members(
                 Some(row):
                     for field in row.fields:
                         match traits.summarize_goal(
-                            required,
+                            round.derived,
                             field.value_type.value_type,
-                            by_head,
+                            round,
                             candidate.owner,
                             EqualityField(field.id),
                             summary,
@@ -1701,9 +1850,9 @@ private pure func summarize_members(
 
                         for field in variant.fields:
                             match traits.summarize_goal(
-                                required,
+                                round.derived,
                                 field.value_type,
-                                by_head,
+                                round,
                                 candidate.owner,
                                 EqualityPayload(variant.id, position),
                                 summary,
@@ -1735,96 +1884,136 @@ private pure func summarize_members(
         None: Ok(summary)
 
 
-pure func prepare_equality_availability(
+-- A derivation's implementation table, and why each record or union it gives no
+-- row lacks one.
+private record Derivation {
+    traits: AcceptedTraits,
+    failures: List[DerivationFailure]
+}
+
+
+-- Sendable is derived before equality, so that an authored implementation whose
+-- bound is Sendable, and equality derived through one, read Sendable's rows.
+pure func prepare_trait_availability(
     parsed: ParsedContents,
     traits: AcceptedTraits,
     declarations: CheckedDeclarations,
     boolean: DesignatedBoolean[VariantId]
 ) -> Result[TraitAvailability, CheckError]:
-    match traits.canonical.equality:
+    sendable: Derivation ?= match traits.canonical.sendable:
+        None: Ok({ traits = traits, failures = [] })
+        Some(trait_id): parsed.derive_sendable(traits, declarations, trait_id)
+
+    equality: Derivation ?= match traits.canonical.equality:
         None:
-            Ok(
-                TraitAvailability.Underlying({
-                    accepted = traits,
-                    unavailable = [],
-                    declarations = declarations
-                })
-            )
+            Ok({ traits = sendable.traits, failures = [] })
         Some(canonical):
-            parsed.complete_equality_availability(
-                traits,
+            parsed.derive_equality(
+                sendable.traits,
                 declarations,
                 boolean,
                 canonical.canonical_owner()
             )
 
+    Ok(
+        TraitAvailability.Underlying({
+            accepted = equality.traits,
+            unavailable = equality.failures,
+            sendable_failures = sendable.failures,
+            declarations = declarations
+        })
+    )
 
--- A candidate starts from its declaration's written bounds, which its derived
--- equality keeps, and adds what its members require.
-private pure func complete_equality_availability(
+
+-- Every record, and every union but a resource, that has no implementation of
+-- `derived` yet, each starting from its declaration's written bounds. A
+-- resource is never copied, so it has no value equality, and is lent, so it is
+-- never sent.
+private pure func derivation_candidates(
     parsed: ParsedContents,
     traits: AcceptedTraits,
-    declarations: CheckedDeclarations,
-    boolean: DesignatedBoolean[VariantId],
-    canonical: TraitId
-) -> Result[TraitAvailability, CheckError]:
-    records = declarations.records
-    unions = declarations.unions
-    var possible: List[EqualityCandidate] = []
+    derived: TraitId,
+    declarations: CheckedDeclarations
+) -> Result[List[DerivationCandidate], CheckError]:
+    var possible: List[DerivationCandidate] = []
 
-    for record_row in records:
+    for record_row in declarations.records:
         if (
             traits
-                .has_family_for(canonical, RecordHead(record_row.id))
+                .has_family_for(derived, RecordHead(record_row.id))
                 .not()
         ):
             possible = possible.append(
-                equality_candidate(RecordAggregate(record_row.id), record_row.requirements)
+                derivation_candidate(RecordAggregate(record_row.id), record_row.requirements)
             )
 
-    -- A resource is never copied, so its handle has no value equality.
     var derivation_fault: Option[CheckError] = None
 
-    for union_row in unions:
+    for union_row in declarations.unions:
         lent = UnionAggregate(union_row.id).declared_resource(parsed.declarations, COMPILER_SPAN)
 
         match lent:
             Ok(None):
                 if (
                     traits
-                        .has_family_for(canonical, UnionHead(union_row.id))
+                        .has_family_for(derived, UnionHead(union_row.id))
                         .not()
                 ):
                     possible = possible.append(
-                        equality_candidate(UnionAggregate(union_row.id), union_row.requirements)
+                        derivation_candidate(UnionAggregate(union_row.id), union_row.requirements)
                     )
             Ok(Some(_)):
                 void
             Err(error):
                 derivation_fault = Some(error)
 
-    _: Void ?= match derivation_fault:
+    match derivation_fault:
         Some(error): Err(error)
-        None: Ok(void)
+        None: Ok(possible)
 
-    var unavailable: List[EqualityUnavailable] = []
+
+-- The candidates that keep their row, each with the bounds its members need,
+-- and why each other lost it.
+private record DerivedCandidates {
+    supported: List[DerivationCandidate],
+    failures: List[DerivationFailure]
+}
+
+
+-- Each round summarizes every remaining candidate against the previous round's
+-- candidates, until a round removes none and adds no bound.
+private pure func derive_rounds(
+    traits: AcceptedTraits,
+    derived: TraitId,
+    candidates: List[DerivationCandidate],
+    declarations: CheckedDeclarations
+) -> Result[DerivedCandidates, CheckError]:
+    var possible = candidates
+    var unavailable: List[DerivationFailure] = []
     var invalid: Option[CheckError] = None
     var changed: Bool = True
 
     while changed.and(invalid.is_none()):
         changed = False
-        var retained: List[EqualityCandidate] = []
+        var retained: List[DerivationCandidate] = []
 
         -- `possible` holds one candidate per aggregate: it gets one per record and union
         -- row above, and each round only filters it, so every head is unique. Goals look
         -- candidates up by head: a scan of `possible` per goal made this loop quadratic.
-        var by_head: Dict[TypeHead, EqualityCandidate] = {}
+        var by_head: Dict[TypeHead, DerivationCandidate] = {}
 
         for candidate in possible:
             by_head = by_head.set(candidate.owner.aggregate_head(), candidate)
 
+        round: DerivationRound = { derived = derived, by_head = by_head }
+
         for candidate in possible:
-            match traits.summarize_members(canonical, candidate, records, unions, by_head):
+            match traits.summarize_members(
+                round,
+                candidate,
+                declarations.records,
+                declarations.unions
+            ):
                 Ok(summary):
                     match summary.failure:
                         Some(failure):
@@ -1843,9 +2032,110 @@ private pure func complete_equality_availability(
 
         possible = retained
 
-    _: Void ?= match invalid:
+    match invalid:
         Some(error): Err(error)
-        None: Ok(void)
+        None: Ok({ supported = possible, failures = unavailable })
+
+
+-- Check derives Sendable as it derives equality, from every record's and
+-- union's members, over rows for the builtin types: a primitive holds no
+-- function, and a List or tuple is Sendable when its elements are. A function
+-- gets no row. Every row is memberless, so every later proof of Sendable is the
+-- ordinary bound proof.
+private pure func derive_sendable(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    declarations: CheckedDeclarations,
+    sendable: TraitId
+) -> Result[Derivation, CheckError]:
+    element: TypeRef = ParameterType(type_parameter_id(BuiltinDeclaration, 0))
+    no_bounds: List[List[LocatedTrait]] = []
+    var rows = traits.implementations.implementation_rows()
+
+    for declared in parsed.builtin_types:
+        shape: (TypeRef, List[List[LocatedTrait]]) = match declared.declaration:
+            IntegerBuiltin(_, format): (IntegerType(format), no_bounds)
+            FloatBuiltin(_, format): (FloatType(format), no_bounds)
+            StringBuiltin(_): (StringType, no_bounds)
+            VoidBuiltin(_): (VoidType, no_bounds)
+            ListBuiltin(_, _): (ListType(element), element_bounds(1, sendable))
+
+        (pattern, bounds) = shape
+        head: ImplementationHead = NamedHead(declared.declaration.builtin_head())
+        rows = rows.append(sendable.memberless_row(head, BuiltinDeclaration, pattern, bounds))
+
+    for arity in TUPLE_MINIMUM_ELEMENTS..(TUPLE_MAXIMUM_ELEMENTS + 1):
+        rows = rows.append(
+            sendable.memberless_row(
+                TupleHead(arity),
+                TupleDeclaration(arity),
+                TupleType(tuple_elements(arity)),
+                element_bounds(arity, sendable)
+            )
+        )
+
+    builtins ?= rows.checked_implementation_table()
+    with_builtins = { traits | implementations = builtins }
+    written ?= parsed.derivation_candidates(with_builtins, sendable, declarations)
+
+    -- A Sendable row requires only what its members need, never the bounds the
+    -- declaration writes for other reasons.
+    candidates = written.map(
+        pure func(candidate) -> DerivationCandidate: { candidate | requirements = [] }
+    )
+
+    rounds ?= with_builtins.derive_rounds(sendable, candidates, declarations)
+
+    derived ?= rounds.supported.translated_list(
+        pure func(candidate) -> Result[AcceptedImplementation, CheckError]: declarations
+            .aggregate_parameters(candidate.owner)
+            .map(
+                pure func(parameters) -> AcceptedImplementation: sendable.memberless_row(
+                    NamedHead(candidate.owner.aggregate_head()),
+                    candidate.owner.aggregate_owner(),
+                    candidate.owner.aggregate_pattern(parameters),
+                    inferred_bounds(parameters, candidate.requirements)
+                )
+            )
+    )
+
+    table ?= rows
+        .concat(derived)
+        .checked_implementation_table()
+
+    Ok({ traits = { traits | implementations = table }, failures = rounds.failures })
+
+
+private pure func memberless_row(
+    trait_id: TraitId,
+    head: ImplementationHead,
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    bounds: List[List[LocatedTrait]]
+) -> AcceptedImplementation:
+    {
+        span = COMPILER_SPAN,
+        trait_id = trait_id,
+        receiver_head = head,
+        pattern_owner = owner,
+        receiver_pattern = pattern,
+        parameter_bounds = bounds,
+        methods = [],
+        method_provider = None
+    }
+
+
+-- A candidate starts from its declaration's written bounds, which its derived
+-- equality keeps, and adds what its members require.
+private pure func derive_equality(
+    parsed: ParsedContents,
+    traits: AcceptedTraits,
+    declarations: CheckedDeclarations,
+    boolean: DesignatedBoolean[VariantId],
+    canonical: TraitId
+) -> Result[Derivation, CheckError]:
+    candidates ?= parsed.derivation_candidates(traits, canonical, declarations)
+    rounds ?= traits.derive_rounds(canonical, candidates, declarations)
 
     contract ?= traits.declarations
         .get(canonical.trait_number())
@@ -1853,33 +2143,24 @@ private pure func complete_equality_availability(
 
     written_records = parsed.declarations.inventory_records()
     written_unions = parsed.declarations.inventory_unions()
-    var implementations = traits.implementations.implementation_rows()
-    var error: Option[CheckError] = None
 
-    for candidate in possible:
-        built = supported_implementation(
+    derived ?= rounds.supported.translated_list(
+        pure func(candidate) -> Result[AcceptedImplementation, CheckError]: supported_implementation(
             parsed.names,
             written_records,
             written_unions,
             candidate.owner,
             candidate.requirements,
-            records,
-            unions,
+            declarations,
             contract,
             boolean,
             canonical
         )
+    )
 
-        match built:
-            Ok(implementation):
-                implementations = implementations.append(implementation)
-            Err(failure):
-                error = Some(failure)
-                break
-
-    _: Void ?= match error:
-        Some(failure): Err(failure)
-        None: Ok(void)
+    var implementations = traits.implementations
+        .implementation_rows()
+        .concat(derived)
 
     for arity in TUPLE_MINIMUM_ELEMENTS..(TUPLE_MAXIMUM_ELEMENTS + 1):
         implementations = implementations.append(
@@ -1887,13 +2168,35 @@ private pure func complete_equality_availability(
         )
 
     table ?= implementations.checked_implementation_table()
+    Ok({ traits = { traits | implementations = table }, failures = rounds.failures })
 
-    Ok(
-        TraitAvailability.Underlying({
-            accepted = { traits | implementations = table },
-            unavailable = unavailable,
-            declarations = declarations
-        })
+
+-- The type parameters a record or union declares, in order.
+private pure func aggregate_parameters(
+    declarations: CheckedDeclarations,
+    aggregate: AggregateId
+) -> Result[List[TypeParameterId], CheckError]:
+    declared: Option[List[TypeParameterId]] = match aggregate:
+        RecordAggregate(record_row):
+            declarations.records
+                .get(record_row.record_number())
+                .map(pure func(row): row.type_parameters)
+        UnionAggregate(union_row):
+            declarations.unions
+                .get(union_row.union_number())
+                .map(pure func(row): row.type_parameters)
+
+    declared.or_checker_invariant(COMPILER_SPAN, InvalidFunctionContract)
+
+
+-- A derived row's receiver: the record or union applied to its own parameters.
+private pure func aggregate_pattern(
+    aggregate: AggregateId,
+    parameters: List[TypeParameterId]
+) -> TypeRef:
+    NominalType(
+        aggregate,
+        parameters.map(pure func(parameter) -> TypeRef: ParameterType(parameter))
     )
 
 
@@ -1903,8 +2206,7 @@ private pure func supported_implementation(
     written_unions: List[UnionRow],
     aggregate: AggregateId,
     requirements: List[TraitRequirement],
-    records: List[CheckedRecord],
-    unions: List[CheckedUnion],
+    declarations: CheckedDeclarations,
     contract: AcceptedTrait,
     boolean: DesignatedBoolean[VariantId],
     canonical: TraitId
@@ -1916,17 +2218,7 @@ private pure func supported_implementation(
         .name_spelling(name.id)
         .or_checker_invariant(span, InvalidFunctionContract)
 
-    declared_parameters: Option[List[TypeParameterId]] = match aggregate:
-        RecordAggregate(record_row):
-            records
-                .get(record_row.record_number())
-                .map(pure func(row): row.type_parameters)
-        UnionAggregate(union_row):
-            unions
-                .get(union_row.union_number())
-                .map(pure func(row): row.type_parameters)
-
-    parameters ?= declared_parameters.or_checker_invariant(span, InvalidFunctionContract)
+    parameters ?= declarations.aggregate_parameters(aggregate)
     var methods: List[ImplementedMethod] = []
     var error: Option[CheckError] = None
 
@@ -1939,8 +2231,8 @@ private pure func supported_implementation(
                     equality_label(spelling),
                     parameters,
                     requirements,
-                    records,
-                    unions,
+                    declarations.records,
+                    declarations.unions,
                     method,
                     boolean,
                     span
@@ -1961,10 +2253,7 @@ private pure func supported_implementation(
         trait_id = canonical,
         receiver_head = NamedHead(aggregate.aggregate_head()),
         pattern_owner = aggregate.aggregate_owner(),
-        receiver_pattern = NominalType(
-            aggregate,
-            parameters.map(pure func(parameter): ParameterType(parameter))
-        ),
+        receiver_pattern = aggregate.aggregate_pattern(parameters),
         parameter_bounds = inferred_bounds(parameters, requirements),
         methods = methods,
         method_provider = None,
@@ -1972,14 +2261,26 @@ private pure func supported_implementation(
     })
 
 
--- Every element of a tuple must implement the trait.
-private pure func tuple_element_bounds(arity: Int, required: TraitId) -> List[List[LocatedTrait]]:
+-- Every element of a tuple or List must implement the trait.
+private pure func element_bounds(arity: Int, required: TraitId) -> List[List[LocatedTrait]]:
     var bounds: List[List[LocatedTrait]] = []
 
     for position in 0..arity:
         bounds = bounds.append([{ required_trait = required, span = COMPILER_SPAN }])
 
     bounds
+
+
+-- The elements of a tuple of `arity`, each its own parameter.
+private pure func tuple_elements(arity: Int) -> List[TypeRef]:
+    var elements: List[TypeRef] = []
+
+    for position in 0..arity:
+        elements = elements.append(
+            ParameterType(type_parameter_id(TupleDeclaration(arity), position))
+        )
+
+    elements
 
 
 -- A tuple has no declaration to derive from: its implementation of the
@@ -2003,19 +2304,12 @@ private pure func tuple_implementation(
                     body = TupleEquality(arity, { method = method, boolean = boolean })
                 })
 
-    var tuple_elements: List[TypeRef] = []
-
-    for position in 0..arity:
-        tuple_elements = tuple_elements.append(
-            ParameterType(type_parameter_id(TupleDeclaration(arity), position))
-        )
-
     {
         trait_id = canonical,
         receiver_head = TupleHead(arity),
         pattern_owner = TupleDeclaration(arity),
-        receiver_pattern = TupleType(tuple_elements),
-        parameter_bounds = tuple_element_bounds(arity, canonical),
+        receiver_pattern = TupleType(tuple_elements(arity)),
+        parameter_bounds = element_bounds(arity, canonical),
         methods = methods,
         method_provider = None,
         span = span
@@ -2076,7 +2370,7 @@ pure func equality_error(
         Some(owner): owner.canonical_owner() == required
         None: False
 
-    var terminal: Option[EqualityUnavailable] = None
+    var terminal: Option[DerivationFailure] = None
     var current = receiver
     var current_trait = required
     var searching = canonical

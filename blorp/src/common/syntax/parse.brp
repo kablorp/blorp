@@ -165,6 +165,7 @@ import:
         ParsedConstant,
         ParsedFunction,
         ParsedTrait,
+        TraitBody(DeclaredTraitBody, BuiltinTraitBody),
         ParsedTemplate,
         InterpolationPart(TextPart, HolePart),
         ParsedTraitMethod(AbstractTraitMethod, DefaultTraitMethod),
@@ -7995,8 +7996,16 @@ private pure func consume_bundle_end(state: ParserState) -> Result[ParsedTraitMe
             Err(error): Err(error)
 
 
--- `trait Name:` opens a method block. Supertraits after the colon are read as
--- bounds are, then a second colon opens the methods or the line ends a bundle.
+private record TraitBodyResult {
+    body: TraitBody[ParsedTraitMethod],
+    hole_owner: Option[WrittenName],
+    next: ParserState
+}
+
+
+-- `trait Name:` opens a method block, and `trait Name = builtin` ends its line,
+-- or the file. Check accepts the builtin form only in the standard library's
+-- channel module.
 private pure func consume_trait(
     start: ParserState,
     declaration_start: Span,
@@ -8018,8 +8027,75 @@ private pure func consume_trait(
     else:
         Ok(void)
 
-    colon ?= name.next.expect(
-        name.next.at_colon(),
+    body ?= if name.next.at_equals():
+        name.next.consume_builtin_trait(name.name)
+    else:
+        name.next.consume_declared_trait(module, visibility)
+
+    Ok({
+        declaration = {
+            start = declaration_start,
+            module = module,
+            visibility = visibility,
+            type_name = name.name,
+            body = body.body,
+            span = { start.parser_span() | end = name.next.parser_span().end }
+        },
+        hole_owner = body.hole_owner,
+        next = body.next
+    })
+
+
+-- `equals` is at the `=` after the trait's name.
+private pure func consume_builtin_trait(
+    equals: ParserState,
+    trait_name: WrittenName
+) -> Result[TraitBodyResult, Diagnostic]:
+    word = equals.shifted(1)
+
+    after_word: ParserState ?= if word.at_builtin():
+        Ok(word.shifted(1))
+    else:
+        Err(unexpected(word, "expected 'builtin' after '='", word.builtin_trait_help(trait_name)))
+
+    next: ParserState ?= if after_word.at_end():
+        Ok(after_word)
+    else:
+        after_word.consume_line_end(
+            "expected a newline after builtin",
+            "end the line after trait Name = builtin"
+        )
+
+    Ok({ body = BuiltinTraitBody, hole_owner = None, next = next })
+
+
+-- A name after `trait Printable =` was most likely meant as a supertrait, so the
+-- help spells the bundle it would declare, beside the trait with methods.
+private pure func builtin_trait_help(word: ParserState, trait_name: WrittenName) -> String:
+    names = word.input.lexed.names
+    spelled = names.spelling_of(trait_name.id)
+    with_methods = "trait ${spelled}: followed by indented method signatures"
+
+    written: Option[TokenKind] = word
+        .current_token()
+        .map(pure func(token) -> TokenKind: token.kind)
+
+    match written:
+        Some(IdentifierToken(id, _)):
+            "write trait ${spelled}: ${names.spelling_of(id)} for a bundle, or ${with_methods}"
+        _:
+            "write ${with_methods}"
+
+
+-- Supertraits after the colon are read as bounds are, then a second colon opens
+-- the methods or the line ends a bundle. `after_name` is at the first colon.
+private pure func consume_declared_trait(
+    after_name: ParserState,
+    module: ModuleId,
+    visibility: Visibility
+) -> Result[TraitBodyResult, Diagnostic]:
+    colon ?= after_name.expect(
+        after_name.at_colon(),
         "expected ':' after the trait name",
         "write trait Equatable: followed by indented method signatures"
     )
@@ -8045,15 +8121,7 @@ private pure func consume_trait(
         after_supertraits.consume_bundle_end()
 
     Ok({
-        declaration = {
-            start = declaration_start,
-            module = module,
-            visibility = visibility,
-            type_name = name.name,
-            supertraits = supertraits.types,
-            methods = methods.methods,
-            span = { start.parser_span() | end = name.next.parser_span().end }
-        },
+        body = DeclaredTraitBody(supertraits.types, methods.methods),
         hole_owner = methods.hole_owner,
         next = methods.next
     })

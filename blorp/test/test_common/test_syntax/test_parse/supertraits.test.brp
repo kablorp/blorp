@@ -9,7 +9,10 @@ import:
         Span,
         ParsedTrait,
         TypeSyntax(AtomicType, QualifiedType),
-        type_span
+        TraitBody(BuiltinTraitBody),
+        type_span,
+        trait_methods,
+        trait_supertraits
 
 
 private METHOD: String = "    pure func less_than(left: Self, right: Self) -> Bool\n"
@@ -43,10 +46,16 @@ private pure func only_trait(source: String) -> Option[ParsedTrait]:
 
 -- Each supertrait is a bare name at the given start and end.
 private pure func bare_supertraits(declaration: ParsedTrait, expected: List[(Int, Int)]) -> Bool:
-    var matched = declaration.supertraits.length() == expected.length()
+    var matched = (
+        declaration.body
+            .trait_supertraits()
+            .length()
+        == expected.length()
+    )
+
     var position = 0
 
-    for supertrait in declaration.supertraits:
+    for supertrait in declaration.body.trait_supertraits():
         matched = match (supertrait, expected.get(position)):
             (AtomicType(name), Some((start, end))): matched.and(spans(name.span, start, end))
             _: False
@@ -78,7 +87,14 @@ pure test func a_supertrait_precedes_the_method_block() -> Result[Void, TestFail
     declaration ?= only_trait("trait Ordered: Equatable:\n" + METHOD)
 
     assert bare_supertraits(declaration, [(15, 24)])
-    assert declaration.methods.length() == 1
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
     assert spans(declaration.span, 0, 14)
     Ok(void)
 
@@ -87,7 +103,14 @@ pure test func supertraits_are_joined_with_plus() -> Result[Void, TestFailure]:
     declaration ?= only_trait("trait Ring: Addable + Multipliable:\n" + METHOD)
 
     assert bare_supertraits(declaration, [(12, 19), (22, 34)])
-    assert declaration.methods.length() == 1
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
     assert spans(declaration.span, 0, 11)
     Ok(void)
 
@@ -95,8 +118,17 @@ pure test func supertraits_are_joined_with_plus() -> Result[Void, TestFailure]:
 pure test func a_plain_trait_has_no_supertraits() -> Result[Void, TestFailure]:
     declaration ?= only_trait("trait Ordered:\n" + METHOD)
 
-    assert declaration.supertraits.is_empty()
-    assert declaration.methods.length() == 1
+    assert declaration.body
+        .trait_supertraits()
+        .is_empty()
+
+    assert (
+        declaration.body
+            .trait_methods()
+            .length()
+        == 1
+    )
+
     assert spans(declaration.span, 0, 14)
     Ok(void)
 
@@ -110,7 +142,11 @@ pure test func a_bundle_ends_its_line() -> Result[Void, TestFailure]:
     match traits:
         [declaration]:
             assert bare_supertraits(declaration, [(12, 19), (22, 34)])
-            assert declaration.methods.is_empty()
+
+            assert declaration.body
+                .trait_methods()
+                .is_empty()
+
             assert contents.functions.length() == 1
         _:
             assert False, "expected 1 trait, not ${traits.length()}"
@@ -122,13 +158,17 @@ pure test func a_bundle_may_be_the_last_line() -> Result[Void, TestFailure]:
     declaration ?= only_trait("trait Ring: Addable + Multipliable")
 
     assert bare_supertraits(declaration, [(12, 19), (22, 34)])
-    assert declaration.methods.is_empty()
+
+    assert declaration.body
+        .trait_methods()
+        .is_empty()
+
     Ok(void)
 
 
 pure test func a_qualified_supertrait_keeps_its_span() -> Result[Void, TestFailure]:
     declaration ?= only_trait("trait Ordered: base.Equatable:\n" + METHOD)
-    supertraits = declaration.supertraits
+    supertraits = declaration.body.trait_supertraits()
 
     match supertraits:
         [QualifiedType(name, [], span)]:
@@ -211,3 +251,64 @@ pure test "supertraits end at a colon or the line":
             "use an ASCII identifier starting with a letter; keywords and lone '_' are reserved"
         )
     )
+
+
+-- A builtin trait has no methods to hold; its header ends at the `=`.
+pure test func a_builtin_trait_ends_its_line() -> Result[Void, TestFailure]:
+    parsed ?= parse_source("trait Sendable = builtin\n" + ENTRY)
+    contents = module_contents(parsed)
+
+    match contents.traits:
+        [declaration]:
+            assert spans(declaration.span, 0, 16)
+
+            match declaration.body:
+                BuiltinTraitBody: assert contents.functions.length() == 1
+                _: assert False, "expected a builtin trait"
+        _:
+            assert False, "expected 1 trait"
+
+    Ok(void)
+
+
+pure test "a builtin trait ends its line":
+    assert a_builtin_trait_ends_its_line()
+
+
+pure test "a builtin trait may be the last line":
+    match only_trait("trait Sendable = builtin"):
+        Some(declaration):
+            match declaration.body:
+                BuiltinTraitBody: assert True
+                _: assert False, "expected a builtin trait"
+        None:
+            assert False, "expected the trait to parse"
+
+
+-- A name after `=` was most likely meant as a supertrait.
+pure test "only builtin follows a trait's =":
+    assert rejects(
+        "trait Printable = Stringable\n",
+        18,
+        28,
+        "expected 'builtin' after '='",
+        "write trait Printable: Stringable for a bundle, or trait Printable: followed by indented method signatures"
+    )
+        .and(
+            rejects(
+                "trait Printable = 5\n",
+                18,
+                19,
+                "expected 'builtin' after '='",
+                "write trait Printable: followed by indented method signatures"
+            )
+        )
+        .and(
+            rejects(
+                "trait Sendable = builtin derived\n",
+                25,
+                32,
+                "expected a newline after builtin",
+                "end the line after trait Name = builtin"
+            )
+        )

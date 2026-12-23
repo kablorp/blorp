@@ -123,9 +123,9 @@ done.
     that returns a deadlock as a value. Keith approved it on 2026-12-22
     ("B1, E1, land it"). Spike 6a met every ceiling once its review found
     the forward exit (2026-12-23); 6b, the import hint for a library type
-    used without its import, and 6c, the channel core in C, have landed.
-    Next is 6d, `Sendable`; the typed header gets a parser and ergonomics
-    check before 6e.
+    used without its import, 6c, the channel core in C, and 6d, `Sendable`,
+    have landed. Next is 6e, stream blocks, once the typed header has had a
+    parser and ergonomics check.
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
