@@ -9,12 +9,12 @@ the standard library. It looked for:
 
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
-L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items and the
-fixed-union markers; **nothing else here is approved.** Keith's standing
-rule for audits applies: "focus on correctness and long-term
-maintainability. Only high ROI changes should be considered." Each landing
-below is one change, gets its own brief and review, and lands only when
-Keith picks it.
+L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items, the
+fixed-union markers and the membership change; **nothing else here is
+approved.** Keith's standing rule for audits applies: "focus on correctness
+and long-term maintainability. Only high ROI changes should be considered."
+Each landing below is one change, gets its own brief and review, and lands
+only when Keith picks it.
 
 ## Summary
 
@@ -579,6 +579,89 @@ fixed unions.
   - Own source: allocations +112 (+0.0005%, the library text it embeds),
     instructions -0.20%, within noise at this load.
   - Raw samples are in `build/fixed-unions/cost`.
+
+### Sub-linear membership checks
+
+Asked for by Keith on 2026-12-23: find the membership checks that are not
+sub-linear.
+
+- **Problem.** `List.contains` and `index_of` scan the list. Where the list
+  grows with the program and is checked once per item of something else that
+  grows, the phase is quadratic. The compiler never used `Set`.
+- **Method.** With `contains` and `index_of` renamed in `list.brp`, the
+  checker named every call on a List: 92 sites in 31 files, one of them in
+  the library (`path.brp`, a literal). Hand-written scans (`.any`, `.find`, a
+  `for` loop looking for an equal element) were found by a native sample of a
+  self-compile and of a 4,000-test program, charging each `equality for T`
+  frame to its caller.
+- **Change.** Five scans now use a hash:
+  - `traits.summarize_family` scanned the equality candidates for each goal;
+    each round now builds a `Dict[TypeHead, EqualityCandidate]` once.
+  - `declarations.contains_itself` keeps its expanded occurrences in a
+    `Set[StoredOccurrence]` and `first_reentry` its visited types in a
+    `Set[TypeRef]`, with new `Hashable` implementations for both.
+  - `source_walk.with_file` scanned every file found so far; the walk now
+    carries a private `PendingWalk` with a `Set[Path]`.
+  - `emit.with_entry` deduplicated callable entries with `.any`; they are now
+    a `Set[CallableEntry]`.
+- **Sites left alone.** 47 are bounded (a literal or closed list, a
+  variant's fields, a capped list). 36 grow but are checked a bounded number
+  of times per compile, body or request. 7 have the quadratic shape but no
+  measured cost: `check/recursion.brp:848`, `check/bodies.brp:8250, 8815`,
+  `check/signatures.brp:474` (`tests.functions`) and
+  `check/permission/solve.brp:406, 963, 1009`. A `Set` for `tests.functions`
+  moved a 4,000-test compile by 0.8%, within noise, and was reverted.
+- **Evidence.** Samples of one self-compile, before and after:
+  `summarize_family` 49 to 0, `contains_itself` 48 to 0, `first_reentry` 13
+  to 0. The other two show on larger inputs:
+  - `blorp format --check`, instructions per file at 1,000, 4,000 and 16,000
+    files: 475 K, 529 K, 813 K before; 412 K, 390 K, 383 K after.
+  - `blorp test` of one file of 250, 1,000 and 4,000 tests, without the C
+    compile: 0.83 G, 2.77 G, 15.47 G before; 0.79 G, 2.69 G, 13.94 G after.
+- **Landed** 2026-12-23: production +136 −80 (net +56, ceiling +80), test
+  lines 0.
+  - `blorp/scripts/self-compile-cost c9e10aeaa acbda1400 --rounds 3` (the
+    candidate is this change's code before its record was added):
+    fixed-input C and peak heap identical, allocations 20,458,495 to
+    20,471,365 (+0.063%), instructions −1.56% (median of 3); own source
+    allocations +0.40%, instructions −1.33%.
+  - Ceiling correction, made by the coordinator under the standing
+    delegation: fixed-input allocations +0.05% to +0.07%. The 12,870 new
+    allocations are the hash tables themselves, one Set per declaration
+    walked and one Dict per round; +0.05% was set before any measurement,
+    and they buy −1.56% instructions.
+  - Raw samples are in `build/membership/`.
+- **Not fixed, for later.** Each needs a design, not a swap:
+  - `names.same_name_table` compares a module's whole name table for each
+    module appended, about 1% of a self-compile.
+  - `specialize.find_instance` compares every instance in a digest bucket,
+    and every instance of a generic record shares one bucket, about 2%.
+
+### Purity markers
+
+Asked for by Keith on 2026-12-23: find the pure functions that are not
+marked `pure`.
+
+- **Problem.** Outside `*.test.brp`, `blorp/src` has 114 plain `func`
+  declarations and `blorp/standard_library` 199. A plain function that calls
+  nothing impure would look the same as one that does I/O.
+- **Method.** Mark all 313 `pure func`, compile, remove the marker from each
+  function the checker names, and repeat until the compile passes. A compile
+  checks a library body only when the program reaches it, so the loop ran
+  over the compiler, every library test suite and a whole-library check like
+  `test_standard_library/whole_library.test.brp`; without that last one, 19
+  functions that do I/O, such as `create_directory`, stayed `pure`.
+- **Result.** None is newly pure: the checker rejects all 313, so no code
+  changes.
+
+  | | Plain `func` | `builtin` gateway | Calls an impure function | Takes a resource type | Uses `check_permission` | Calls an impure callable |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `blorp/src` | 114 | 0 | 114 | 0 | 0 | 0 |
+  | `blorp/standard_library` | 199 | 74 | 62 | 37 | 23 | 3 |
+
+- **Test files.** 6 of the 582 plain `func` in test files could be `pure`
+  (`matches`, `expect`, `expected_tables`, `greeting`); they are left as they
+  are.
 
 ## Decisions for Keith
 

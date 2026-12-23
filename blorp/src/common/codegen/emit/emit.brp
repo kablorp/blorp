@@ -1,6 +1,8 @@
 import:
+    dict: combine_hash
     int64: INT_MIN
     list: repeat
+    set as set_ops: Set, insert, merge, to_list
     ../../analysis/check/model:
         FrameBindings(MockBindings, GuardBindings),
         MatchArmId,
@@ -1038,12 +1040,20 @@ private pure func callable_ops(
 
 -- A callable's code entry, which its pair's ops name: the instance it runs at
 -- one concrete callable type, passing the environment when it captures one.
--- Entries are disposable emission rows, keyed by instance and type.
+-- Entries are disposable emission rows, keyed by instance and type: an instance
+-- is defined one way, so its `captures` follows from it and the whole entry is
+-- the key.
 private record CallableEntry {
     body: specialized.FunctionInstanceId,
     value_type: TypeRef,
     captures: Bool
 }
+
+
+-- Equal entries hash equally: `captures` follows from `body`, so the hash leaves it out.
+implements Hashable for CallableEntry:
+    pure func hash(value: Self) -> Int:
+        combine_hash(value.body.function_number(), value.value_type.hash())
 
 
 -- Verification proved every callable definition's type a callable type.
@@ -5687,7 +5697,7 @@ private record ProgramInventory {
     callable_types: List[TypeRef],
     runtime_calls: List[RuntimeOperation[VariantInstanceId, TypeRef]],
     list_updates: List[ListUpdateHelper],
-    callable_entries: List[CallableEntry],
+    callable_entries: Set[CallableEntry],
     -- Each job the pool runs, once, in the walk's order: one list, since the
     -- walk's loop dups and drops every list it carries once per operation.
     pool_jobs: List[PoolJob],
@@ -5721,21 +5731,6 @@ private union FiberJob:
     AcceptEachJob(MapCallback)
 
 
--- `entries` with `entry`, unless one already runs its instance at its type.
-private pure func with_entry(
-    entries: List[CallableEntry],
-    entry: CallableEntry
-) -> List[CallableEntry]:
-    duplicate = entries.any(pure func(previous):
-        (previous.body == entry.body).and(previous.value_type == entry.value_type)
-    )
-
-    if duplicate:
-        entries
-    else:
-        entries.append(entry)
-
-
 private pure func program_inventory(program: OwnershipProgram) -> ProgramInventory:
     var initializers: List[Bool] = repeat(False, program.functions.length())
 
@@ -5746,7 +5741,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var types: List[TypeRef] = []
     var runtime_calls: List[RuntimeOperation[VariantInstanceId, TypeRef]] = []
     var list_updates: List[ListUpdateHelper] = []
-    var callable_entries: List[CallableEntry] = []
+    var callable_entries: Set[CallableEntry] = set_ops.empty()
     var pool_jobs: List[PoolJob] = []
     var fiber_jobs: List[FiberJob] = []
     var race_jobs: List[TaskRace] = []
@@ -5802,7 +5797,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                 None
 
                         match entry:
-                            Some(found): callable_entries = callable_entries.with_entry(found)
+                            Some(found): callable_entries = callable_entries.insert(found)
                             None: void
 
                         match definition.operation:
@@ -6442,7 +6437,7 @@ private pure func aggregate_runtime_contents(
 -- entries their functions need.
 private record StaticData {
     objects: List[String],
-    entries: List[CallableEntry],
+    entries: Set[CallableEntry],
     -- The position of the current constant's first object.
     first: Int
 }
@@ -6628,7 +6623,7 @@ private pure func static_initializer(
                         built = object.data
                         initializer = Some(object.initializer)
                     Ok(StaticCallable(entry, text)):
-                        built = { built | entries = built.entries.with_entry(entry) }
+                        built = { built | entries = built.entries.insert(entry) }
                         initializer = Some(text)
                     -- A record value short of a field would leave it zero in
                     -- C, so the lengths must agree. Children are pushed last
@@ -6846,7 +6841,7 @@ private pure func constant_statics(
     read: List[Bool]
 ) -> Result[StaticData, Diagnostic]:
     values = table.constant_values()
-    var data: StaticData = { objects = [], entries = [], first = 0 }
+    var data: StaticData = { objects = [], entries = set_ops.empty(), first = 0 }
     var failure: Option[Diagnostic] = None
     var position = 0
 
@@ -7318,12 +7313,9 @@ pure func emit_program(
                 Ok(code): fragments = fragments.append(code)
                 Err(error): failure = Some(error)
 
-        var entries = inventory.callable_entries
+        entries = inventory.callable_entries.merge(statics.entries)
 
-        for entry in statics.entries:
-            entries = entries.with_entry(entry)
-
-        for entry in entries:
+        for entry in entries.to_list():
             match entry.append_callable_entry(checked):
                 Ok(adapter):
                     fragments = fragments.append(adapter)

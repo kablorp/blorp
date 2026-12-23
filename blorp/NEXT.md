@@ -840,8 +840,8 @@ done.
     - the one-pass UTF-8 runtime change and two of L7's six items landed
       on 2026-12-23; L7's other four were already done or dropped.
     - on 2026-12-23 Keith asked for three audits: 34 plain-data unions
-      are now marked `fixed`; the membership and purity audits are under
-      way.
+      are now marked `fixed`, five quadratic scans use a hash, and no
+      plain function can be `pure`.
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups

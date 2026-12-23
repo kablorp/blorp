@@ -8,6 +8,7 @@ import:
     files/entry: EntryError, EntryKind(File, Directory, Symlink, Other), entry_kind
     files/list: ListError, list_directory
     path: Path, join, normalize, is_within, to_path
+    set: Set, empty, insert, to_list
     ../utils/results: first_error, translated_list
     ./usage: EXIT_PATH, error_message, path_argument, source_stem
 
@@ -43,6 +44,15 @@ record SourceWalk {
 }
 
 
+-- A walk still visiting: the same facts, with the files in a Set, so that
+-- noticing a file reached twice costs one lookup, not a scan of every file so far.
+-- `walk_sources` turns it into a SourceWalk when the visit ends.
+private record PendingWalk {
+    files: Set[Path],
+    unreadable: List[UnreadablePath]
+}
+
+
 CURRENT_DIRECTORY: String = "."
 
 
@@ -71,15 +81,12 @@ private pure func is_excluded(path: Path, excluded: List[Path]) -> Bool:
     excluded.any(pure func(prefix: Path): path.is_within(prefix))
 
 
-private pure func with_unreadable(walk: SourceWalk, path: Path, reason: Unreadable) -> SourceWalk:
+private pure func with_unreadable(walk: PendingWalk, path: Path, reason: Unreadable) -> PendingWalk:
     { walk | unreadable = walk.unreadable.append({ path = path, reason = reason }) }
 
 
-private pure func with_file(walk: SourceWalk, path: Path) -> SourceWalk:
-    if walk.files.contains(path):
-        walk
-    else:
-        { walk | files = walk.files.append(path) }
+private pure func with_file(walk: PendingWalk, path: Path) -> PendingWalk:
+    { walk | files = walk.files.insert(path) }
 
 
 -- An excluded path must lie below a root, or it would exclude nothing.
@@ -98,8 +105,8 @@ private pure func below_a_root(excluded_path: Path, roots: List[Path]) -> Result
 -- An excluded path that does not exist is a misspelling.
 private func existing_exclusions(
     excluded: List[Path],
-    walk: SourceWalk
-) -> Result[SourceWalk, String]:
+    walk: PendingWalk
+) -> Result[PendingWalk, String]:
     match excluded:
         []:
             Ok(walk)
@@ -126,8 +133,8 @@ private func visit_directory(
     directory: Path,
     excluded: List[Path],
     wanted: pure (Path) -> Bool,
-    walk: SourceWalk
-) -> SourceWalk:
+    walk: PendingWalk
+) -> PendingWalk:
     match list_directory(directory):
         Err(error):
             walk.with_unreadable(directory, ListFailed(error))
@@ -172,7 +179,7 @@ private pure func not_a_source(path: Path) -> String:
     )
 
 
-private pure func file_root(root: Path, walk: SourceWalk) -> Result[SourceWalk, String]:
+private pure func file_root(root: Path, walk: PendingWalk) -> Result[PendingWalk, String]:
     if (
         root
             .source_stem()
@@ -191,8 +198,8 @@ private func visit_root(
     root: Path,
     excluded: List[Path],
     wanted: pure (Path) -> Bool,
-    walk: SourceWalk
-) -> Result[SourceWalk, String]:
+    walk: PendingWalk
+) -> Result[PendingWalk, String]:
     if root.is_excluded(excluded):
         Ok(walk)
     else:
@@ -218,8 +225,8 @@ private func visit_roots(
     roots: List[Path],
     excluded: List[Path],
     wanted: pure (Path) -> Bool,
-    walk: SourceWalk
-) -> Result[SourceWalk, String]:
+    walk: PendingWalk
+) -> Result[PendingWalk, String]:
     match roots:
         []:
             Ok(walk)
@@ -233,7 +240,7 @@ private func visit_roots(
 -- disk) so multi-target walks reject misspelled exclusions before running any target.
 func validate_exclusions(roots: List[Path], excluded: List[Path]) -> Result[Void, String]:
     _: Void ?= excluded.first_error(pure func(path: Path): path.below_a_root(roots))
-    start: SourceWalk = { files = [], unreadable = [] }
+    start: PendingWalk = { files = empty(), unreadable = [] }
     _ ?= excluded.existing_exclusions(start)
     Ok(void)
 
@@ -248,9 +255,10 @@ func walk_sources(
     wanted: pure (Path) -> Bool
 ) -> Result[SourceWalk, String]:
     _: Void ?= excluded.first_error(pure func(path: Path): path.below_a_root(roots))
-    start: SourceWalk = { files = [], unreadable = [] }
+    start: PendingWalk = { files = empty(), unreadable = [] }
     checked ?= excluded.existing_exclusions(start)
-    roots.visit_roots(excluded, wanted, checked)
+    visited ?= roots.visit_roots(excluded, wanted, checked)
+    Ok({ files = visited.files.to_list(), unreadable = visited.unreadable })
 
 
 -- Names each path that could not be read, and returns the status they give.
