@@ -128,8 +128,7 @@ blorp test [--cc PATH] [--library-root DIR] SUITE.brp [SUITE.brp ...]
 2. `test` compiles exactly as `compile --test-suite` does: the first suite
    owns the entry, later suites follow in order, a suite listed twice is
    Load's error. `compile --test-suite` stays, as the build-only form Make
-   and the driver use; it is removed once they move onto `blorp test` (a
-   later change), which completes Decision 5's "replaces".
+   and the driver use (`TEST_RUNNER_PLAN.md`, "Test files").
 3. Both compile to C and link inside `fs.with_temporary_directory` under a
    named parent, `/tmp` (there is no environment read for `TMPDIR`). The
    directory is removed when `blorp` returns, including when the program is
@@ -139,8 +138,8 @@ blorp test [--cc PATH] [--library-root DIR] SUITE.brp [SUITE.brp ...]
 
 ## Scope and non-goals
 
-In scope: `run` and `test` in the CLI, help, README, AGENTS.md, and
-retiring the `compile --test-suite` mode that `test` replaces. The process API work R0(a) needs
+In scope: `run` and `test` in the CLI, help, README and AGENTS.md;
+`compile --test-suite` stays. The process API work R0(a) needs
 is planned in `PROCESS_DECISIONS.md` (its L0, L1 and a new amendment for
 `run`), not here. Not in scope: build caching, parallel suites, moving the
 e2e driver onto `blorp test`, watch modes, `--link`, Windows.

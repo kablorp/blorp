@@ -459,8 +459,8 @@ func mocked() -> Bool:
             False
 ```
 
-**`MANIFEST_PERMISSIONS_PLAN.md` needs four corrections,** whichever lands
-second:
+**`MANIFEST_PERMISSIONS_PLAN.md` needed four corrections,** which its L4
+made on 2026-12-21:
 1. The manifest path is `network/http_client.send`, not `network/http.send`.
 2. `send` is written in Blorp, so it uses `check_permission(Network, request,
    HttpError.PermissionDenied)`, not a `builtin` with `deny =`. `lookup` is a

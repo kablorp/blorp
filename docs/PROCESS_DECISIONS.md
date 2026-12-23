@@ -27,7 +27,7 @@ Earlier, Keith had approved the direction:
 - streaming later;
 - `Exit` as a `fixed union`.
 
-L0, L1 and L2 are implemented. L2 (2026-11-11) moved every caller to
+L0 to L4 have landed. L2 (2026-11-11) moved every caller to
 `capture` and `output` and deleted `run_to_files`, and Keith decided then that
 `Command.program` is a `Path`. The Problem below describes the state before
 L2. The feasibility review had prototyped the C core on macOS 26 and
@@ -290,9 +290,9 @@ Removed during review:
 
 ## Landings
 
-The process API itself needs no seed rotation, since the compiler does not
-import `process` yet. `blorp run` and `blorp test` (`RUN_AND_TEST_PLAN.md`)
-will make it import `process`, and that needs a rotation first.
+The process API itself needed no seed rotation, since the compiler did not
+import `process` then. `blorp run` and `blorp test` (`RUN_AND_TEST_PLAN.md`)
+have since landed.
 
 1. **L0, the shared code table** (P4). Move fs's codes and `decode_error` into
    `_io_errors`, with shared public error types/formatting owned by `io` and

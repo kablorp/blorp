@@ -22,7 +22,9 @@ in `GAMES_PLAN.md`'s W0 "Landed".
   `gravity/prototype` at `daddbed48`.
 - **The spike and the reviewer's probes:** `build/games/w0-terminal/spike/`
   and `build/games/w0-terminal/review-probe/`, in the main checkout.
-  `jobctl.c` is round 1, and `jobctl2.c` and `facts.c` are round 2.
+  `jobctl.c` is round 1, and `jobctl2.c` and `facts.c` are round 2. The
+  ignored `build/` no longer keeps these files or the brief, so the commands
+  below record how the spike ran.
 
 ## Summary
 

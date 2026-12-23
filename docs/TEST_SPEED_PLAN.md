@@ -250,9 +250,10 @@ CI.
 
 Set `TEST_COMPILER_FLAGS := -O2`, and reset the 701 instruction ceilings at
 `-O2` in the same landing. Follow the rule in
-[`LIBRARY_METHODS_PROPOSAL.md`](LIBRARY_METHODS_PROPOSAL.md)'s "The e2e
-instruction ceiling reset", as c3866538b did: each ceiling is the largest of
-three serial readings plus 15%, rounded up.
+`LIBRARY_METHODS_PROPOSAL.md`'s "The e2e
+instruction ceiling reset" (deleted; `git show
+8b8b97631:blorp/LIBRARY_METHODS_PROPOSAL.md`), as c3866538b did: each
+ceiling is the largest of three serial readings plus 15%, rounded up.
 
 - **Saves:** about 70 s of component compiles and about 38 s of e2e compiles.
 - **Costs:** 29 s more for each relink of the test compiler.

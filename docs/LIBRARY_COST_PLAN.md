@@ -11,7 +11,7 @@ in the number of bounded generic functions.
 **Status:** option (a) landed as `081fa6570` and `01f27c350`, removing both
 superlinear algorithms (see "Option (a) results"). Keith approved option (b),
 elaborating library bodies only when they are reached, on 2026-11-16 with
-all four recommendations (see "Decisions"); its landing is in review (see
+all four recommendations (see "Decisions"); it landed as `14d5d8053` (see
 "Option (b) results"). Options (c), (d) and (e) are not recommended.
 Method-family admission stopped probing every trait method in every module
 on 2026-12-01 (`2c5c39450`; see "Method-family admission").

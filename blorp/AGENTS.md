@@ -211,8 +211,8 @@ ThreadSanitizer suites at the given paths. Like `test-target-components`, both u
 the already-built test compiler. Make runs
 `prepare-e2e` once per group before starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
 validate the fixture binary cache and pre-build the group's
-`--test-suite` binaries once ([TEST_SPEED_PLAN.md](../docs/TEST_SPEED_PLAN.md), T4a;
-[E2E_TEST_MIGRATION_PLAN.md](../docs/E2E_TEST_MIGRATION_PLAN.md)). Each shard then
+`--test-suite` binaries once ([TEST_SPEED_PLAN.md](../docs/TEST_SPEED_PLAN.md), T4a).
+Each shard then
 runs its slice of the pre-built `--test-suite` binaries with explicit
 `BLORP_E2E_*` environment variables.
 The shards share the binary cache, so a program's name must be unique in its run,

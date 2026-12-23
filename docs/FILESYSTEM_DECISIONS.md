@@ -1584,7 +1584,7 @@ samples.
 Keith, 2026-11-16: "A trait does not need to implement pure methods. But if
 `pure` is specified on a trait, it needs to be respected. I think we should
 probably have defaults re-checked for each resource receiver."
-[`IMPURE_TRAIT_METHODS_PLAN.md`](IMPURE_TRAIT_METHODS_PLAN.md), which Keith
+`IMPURE_TRAIT_METHODS_PLAN.md`, which Keith
 approved the same day, carries this out: its landing 1 lets trait methods be
 impure, and its landing 2 adds the rule below.
 

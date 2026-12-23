@@ -63,7 +63,7 @@ not apply rather than filling it.
    output, a measurement with a threshold, a gate verdict. "Works correctly"
    is not a criterion.
 10. **Release strategy.** *Include when* landing is more than one squashed
-    commit after the premerge gate: increments that must each be green, an
+    commit through `scripts/land`: increments that must each be green, an
     order relative to other work, a bootstrap rotation, or a breaking change.
     Blorp keeps no compatibility shims (`AGENTS.md`, rule 14), so a breaking
     change updates every call site, test, example and document in the same
@@ -82,7 +82,8 @@ not apply rather than filling it.
 
 A literate example quotes the current code with its location, shows the
 change, and explains it. This one is from the List runtime's copying append
-in `blorp/src/runtime/list.brp`, as it stood at `20e530021`. The strings
+in `blorp/src/common/codegen/runtime/list.brp` (then
+`blorp_2/src/runtime/list.brp`), as it stood at `20e530021`. The strings
 are fragments of the C that the compiler emits.
 
 Current code (`list_update_runtime`, the borrowed append, line 329):
@@ -104,7 +105,7 @@ After the change (commit `66adb09af`):
 ```blorp
 -- A copying append or concat's root, sized by `blorp_list_copy_capacity`.
 private pure func allocate_growing_root(type_name: String, required: String, maximum: String) -> String:
-	"const size_t capacity=blorp_list_copy_capacity(${required},${maximum});${list_root_allocation(type_name, "result", "capacity")}"
+    "const size_t capacity=blorp_list_copy_capacity(${required},${maximum});${list_root_allocation(type_name, "result", "capacity")}"
 ```
 
 The new runtime function floors the copy at the first-growth capacity, four

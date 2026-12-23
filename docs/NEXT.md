@@ -1,6 +1,6 @@
 # What's next
 
-An index of open work, as of 2026-11-11. Each entry says where the work
+An index of open work. Each entry says where the work
 stands, its next step, any decision it waits on, and the document that owns
 it. The owning document is the authority; this file only points to it.
 Update the entry when a workstream moves, and delete it when the work is
@@ -235,18 +235,6 @@ done.
     roundings and the conversion to Int), landed on 2026-12-21.
     The sizes half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
-- **UInt8 and Bytes:** [`UINT8_BYTES_PLAN.md`](UINT8_BYTES_PLAN.md).
-  - **Status:** U1 to U9 and B1 to B3 are decided. L0, the
-    `IntegerType(Int64Format)` refactor, and L1, the compiler's `UInt8` with
-    deferred integer literals and the byte natives (`0bb93894d`), have
-    landed. L2 pins the seed built from L1 (`blorp-seed-0bb93894dcf2`).
-  - **Landed:** L3, the library: `_base`, `uint8.brp`, `bytes.brp`, and
-    `read_bytes`/`write_bytes` in `files/`. `LSP_PLAN.md`'s landing 6 needs
-    only L1; its console labels ride a later rotation. Its landing 8 can
-    now proceed.
-  - **Landed:** L4b. `String.byte_at` returns `Option[UInt8]` through
-    `string.byte_at_uint8`; the callers are updated and the old label is
-    deleted. See the plan's L4.
 - **Process API:** [`PROCESS_DECISIONS.md`](PROCESS_DECISIONS.md).
   - **Status:** L0 is implemented and independently reviewed; final combined
     landing gates and four-platform CI pass; L0 is published. Shared
@@ -275,14 +263,11 @@ done.
     test files, 13b, converting Blorp's own suites to test files, 13c, letting
     only tests `mock`, and 13d, removing `TESTS` suites, are done. What remains is
     in the plan's Later list.
-  - **Landed:** moving the remaining `TestSuite` suites (e2e, CLI, C-runtime
-    probe and TSan) to test files, and deleting the legacy runner:
-    [`E2E_TEST_MIGRATION_PLAN.md`](E2E_TEST_MIGRATION_PLAN.md). Landings 1 to 7c
-    are done.
   - **In progress:** unit tests that do no IO, loading through the mock file
     system: [`IO_FREE_TESTS_PLAN.md`](IO_FREE_TESTS_PLAN.md). Keith chose the
     route on 2026-12-22; the `blorp.toml` target shape is still open.
-  - **Later:** binary capture after `Bytes`, and `run` with streaming.
+  - **Later:** binary capture, which `Bytes` now allows, and `run` with
+    streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses
     keyed by the compiler's identities; each analysis records the files it
@@ -370,7 +355,7 @@ done.
   - **Status:** option (a) landed: bounded generic functions no longer cost
     time quadratic in their number. Keith approved option (b) on 2026-11-16:
     checking elaborates a library body only when the program reaches it, and
-    `make test` checks the whole library. Its landing is in review.
+    `make test` checks the whole library. It landed as `14d5d8053`.
   - **Landed:** method-family admission probes only the imports that can
     offer a family (`2c5c39450`, 2026-12-01): hello −7.3% and a 64-module chain
     −22.5% instructions, C identical.
@@ -386,12 +371,6 @@ done.
     `argparse`, read through typed handles and checked once by `build()`.
   - **Next:** pydead's migrated `cli.brp`, which passes its CLI suite, waits
     on its lambdas getting return types. Follow-ups are in the plan.
-- **Cost quirks:** [`COST_QUIRKS_PLAN.md`](COST_QUIRKS_PLAN.md).
-  - **Status:** Keith approved four stacked landings on 2026-11-12: L1,
-    interpolation as one left-nested chain; L2, loop iterations ending the
-    owners they inherit at their last read; L3, stale workaround notes; and
-    Q2, emit's failure-flag loops carrying a `Result`.
-  - **Next:** land them in order. Records by value has its own plan below.
 - **Ready for games:** [`GAMES_PLAN.md`](GAMES_PLAN.md).
   - **Status:** planned on 2026-11-27, and reframed in revision 7 to be
     game-agnostic.
@@ -411,7 +390,7 @@ done.
       landing B, the alternate screen, followed on Keith's go of 2026-12-02
       (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32:
-      [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), **complete** on
+      `INT32_FLOAT32_PLAN.md`, **complete** on
       2026-12-05: L0 (`b686a1d5e`), L1a (`3d2fb0d41`), L1b + L1c (`5f58c6a59`),
       L2 seed rotation (`b13f4f0e5`, pinning `blorp-seed-5f58c6a59213`), and
       L3 + L4 (standard library `Int32`/`Float32`, `UInt8` native `Bitwise`
@@ -520,7 +499,7 @@ done.
       files' builtins into test library roots;
     - the pure ports and foundations of the plan's step 2, each a small
       landing with its own brief: the web foundations, in
-      [`WEB_FOUNDATIONS_PLAN.md`](WEB_FOUNDATIONS_PLAN.md), five landings
+      `WEB_FOUNDATIONS_PLAN.md`, five landings
       (base64 and hex, then SHA-1, SHA-256 and HMAC-SHA256, landed on
       2026-12-02; URLs and media types landed on 2026-12-08, then the
       HTTP request reader (landing 5a), and the response writer (landing 5b,
@@ -646,12 +625,12 @@ done.
     Blorp as the judge on Linux.
     Landing 6 (2026-12-18): a head or trailers past the client's limits is
     `ResponseHeadersTooLarge`, not an `InvalidResponse` that asked for a larger limit.
-    Stage 3, AES-128-GCM and P-256 ([`AES_AND_P256_PLAN.md`](AES_AND_P256_PLAN.md)), is
+    Stage 3, AES-128-GCM and P-256 (`AES_AND_P256_PLAN.md`), is
     done: AES-128-GCM and P-256 key exchange landed on 2026-12-18, and the protocol on
     2026-12-21, so the client offers both suites and both groups, answers a retry for
     P-256, and fetches Microsoft's sites, which accept nothing else.
-  - **Next:** left from landing 4:
-    `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second.
+  - **Next:** none. `MANIFEST_PERMISSIONS_PLAN.md`'s L4 made the four
+    corrections landing 4 left (2026-12-21).
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.
@@ -745,8 +724,9 @@ done.
   - **Landed:** T7, the CI test compiler cache: the test lanes and `tsan`
     reuse a test compiler or driver built from the same C (the plan's
     "T7 design").
-  - **Next:** T4b, `concurrently` in the driver in place of the shards,
-    once concurrency landing 5 brings it. Keith skipped T1b, the
+  - **Next:** T4b, `concurrently` in the driver in place of the shards;
+    concurrency landing 5 brought `concurrently` (`35c2f4f6f`), so it is
+    unblocked. Keith skipped T1b, the
     Seed workflow's diagnostic compiler at `-O2`, on T1's CI numbers
     (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
@@ -894,6 +874,42 @@ None of these is planned yet. Each wants its own short design or brief.
     as a large record would want a boxing rule, as Rust's
     `large_enum_variant` lint suggests.
 
+- **From plans deleted on 2026-12-23** (read them with
+  `git show 8b8b97631:blorp/<NAME>.md`):
+  - **UInt8 and Bytes** (`UINT8_BYTES_PLAN.md`, L0 to L4b landed): a
+    `to_text` and `to_bytes` that do not copy; a streaming decode that
+    returns the longest prefix of whole characters and the bytes it carries.
+  - **Int32 and Float32** (`INT32_FLOAT32_PLAN.md`, complete on 2026-12-05):
+    Float32 and Float mixing errors that name the operator; `parse_float32`
+    as a native `strtof` once a program needs it; and a constant-evaluation
+    diagnostic of its own for the float-bit functions.
+  - **Cost quirks** (`COST_QUIRKS_PLAN.md`, L1 to L3 and Q2 landed on
+    2026-11-13): a loop iteration could drop the owners it inherits and
+    never reads on entry (a `while` condition's `bag.items.append` still
+    copies); `loop_uses` carries only held headers, and lowering never
+    makes one; a `while` condition's owners last until each arm's exit; and
+    two of emit's loops still keep a failure flag.
+  - **AES-128-GCM and P-256** (`AES_AND_P256_PLAN.md`): `Direction` in
+    `network/_tls_records.brp` is a plain record, so a key and an iv from
+    different secrets can be paired; and `_p256.brp` doubles its way to
+    `R_SQUARED` and `ONE` at compile time (82,076 allocations), which
+    literal limbs would save.
+  - **Web foundations** (`WEB_FOUNDATIONS_PLAN.md`): `sha1` and `sha256`
+    narrow with `to_uint8` and a dead `None` arm; the language server's own
+    `percent_encoded` could use `url`'s; a `Field` made from a literal is an
+    `Option`, which costs a `match`; and reading an HTTP date.
+  - **Stack frames** (`STACK_FRAMES_PLAN.md`, step 1 landed as
+    `c119244f5`): join forwarding, sharing slots across sibling arms and
+    records by pointer were measured and not proposed.
+  - **Record and union reuse** (`RECORD_REUSE_PLAN.md`,
+    `UNION_REUSE_PLAN.md`) and **for-loop elements**
+    (`FOR_LOOP_ELEMENTS_PLAN.md`): their follow-ups are below.
+  - No follow-ups: `DEBUG_PLAN.md`, `INTEGER_LITERALS_PLAN.md`,
+    `LOWERCASE_GENERICS_PLAN.md`, `IMPLEMENTATION_BOUNDS_PLAN.md`,
+    `IMPURE_TRAIT_METHODS_PLAN.md`, `LIBRARY_METHODS_PROPOSAL.md`,
+    `JOIN_YIELD_MOVES_PLAN.md`, `E2E_TEST_MIGRATION_PLAN.md`,
+    `MOCKING_PLAN.md`, `MOCKING_D2_PLAN.md` and `FIRST_LANGUAGE_HANDOFF.md`.
+
 - **Patterns.**
   - Guards, such as `Exited(status) if status != 0`.
   - Whole-value binding while destructuring.
@@ -971,19 +987,22 @@ None of these is planned yet. Each wants its own short design or brief.
   - **Namespace `ResolvedName` rows are heap records,** about 8.6k allocations
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.
-- **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
-  "Not in this plan"): union cells, on the same cell identity (its Q1), are
-  done in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md): U1 refills a boxed
-  union's node in a function that owns it, and U2 owns a parameter whose
-  node or cell its function rebuilds, update bases included. U2 adds 0.92%
-  of allocations and about 0.8% of instructions to a self-compile, two
-  thirds of it the extra insertions label solving makes (S1). Label
-  solving's cost is measured in
+- **Record reuse follow-ups** (`RECORD_REUSE_PLAN.md`, "Not in this plan"):
+  union cells, on the same cell identity (its Q1), are done in
+  `UNION_REUSE_PLAN.md`: U1 refills a boxed union's node in a function that
+  owns it, and U2 owns a parameter whose node or cell its function rebuilds,
+  update bases included. Left from both plans: moving fields or payloads out
+  of a unique cell or node instead of acquiring and releasing them; pairing a
+  drop with a construction across lists or functions; and reusing kernel
+  cells (`LockedValue`) and inline unions. A tree insert under `if` or
+  `match` stays a known limit, since Keith declined drop sinking (Q3). U2
+  adds 0.92% of allocations and about 0.8% of instructions to a
+  self-compile, two thirds of it the extra insertions label solving makes
+  (S1). Label solving's cost is measured in
   [`LABEL_SOLVING_PLAN.md`](LABEL_SOLVING_PLAN.md): visiting callees first
   saves 2% to 2.5% of instructions and 3.16% of allocations, and a pre-check
   before each analysis waits on Keith (its Q1).
-- **For-loop element follow-ups**
-  ([`FOR_LOOP_ELEMENTS_PLAN.md`](FOR_LOOP_ELEMENTS_PLAN.md), "Scope and
+- **For-loop element follow-ups** (`FOR_LOOP_ELEMENTS_PLAN.md`, "Scope and
   non-goals"):
   - An explicit `.get` match still pays four count operations per read:
     12.8% of a self-compile's 433 M. That is scope (c) of the unlanded
@@ -993,8 +1012,8 @@ None of these is planned yet. Each wants its own short design or brief.
     extents. The compiler's own source has no such loop.
 - **SIMD, measured 2026-12-01; no plan yet.** Clang vectorizes from `-O2`,
   which every build uses.
-  - **`for x in xs` vectorizes** since
-    [`FOR_LOOP_ELEMENTS_PLAN.md`](FOR_LOOP_ELEMENTS_PLAN.md): the loop counts
+  - **`for x in xs` vectorizes** since `FOR_LOOP_ELEMENTS_PLAN.md`
+    (`01c8de157`): the loop counts
     to the length and reads each element in place, and clang vectorizes an
     Int sum (2 lanes, interleaved 4).
   - **It gained nothing measurable** on this Mac: 1 million Ints, 192–231 µs
@@ -1004,7 +1023,7 @@ None of these is planned yet. Each wants its own short design or brief.
   - **The wins need larger changes:**
     - element-wise writes, where each `set` checks for sharing atomically, so
       the check must leave the loop;
-    - Float32 ([`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md)), for twice
+    - Float32 (`INT32_FLOAT32_PLAN.md`), for twice
       the lanes;
     - a Float `sum` and `dot` with a defined lane order, the opt-in for
       vectorized Float reductions. That is an API decision for Keith: a
@@ -1046,13 +1065,7 @@ None of these is planned yet. Each wants its own short design or brief.
 - **A subagent's commands move to the background after about 180 s.** Start
   long scripts in the background and wait for their exit notification rather
   than polling.
-- **Landing.** Squash onto origin/main in a landing branch and run the gates
-  there once:
-  - the gates `blorp/AGENTS.md` ("Which gates a change runs") names for the
-    change, and `git diff --check`;
-  - branch CI for platform-sensitive changes:
-    `gh workflow run blorp.yml --ref <branch>`.
-
-  Confirm origin/main is an ancestor, then push `HEAD:main` as a separate
-  step. If main moves while the gates run, replay, and re-gate only as that
-  rule says.
+- **Landing.** Run the gates `blorp/AGENTS.md` ("Which gates a change runs")
+  names for the change, then land the reviewed, squashed commit with
+  `scripts/land` from its worktree (root `AGENTS.md`, "Commands, Validation
+  And Repository Boundaries"; `scripts/land --help`).

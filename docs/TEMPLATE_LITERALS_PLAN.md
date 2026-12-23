@@ -1,8 +1,10 @@
 # Template literals for SQL and HTML
 
 **Status:** revision 2, 2026-12-22; landing 1 landed (see "Landing 1
-results"), and landing 2, the multi-line form, is implemented (see "Landing 2
-results"). Revision 1 recorded a design conversation. Keith
+results"), landing 2, the multi-line form, landed as `8b8b97631` (see
+"Landing 2 results"), and landing 3, `raw` under the deeper rule, landed as
+`3098f619d` (see "Landing 3 results"). Revision 1 recorded a design
+conversation. Keith
 chose per-language prefixes, `html"..."` and `sql"..."`, over a single
 `t"..."`, and asked that they work with multi-line pipe Strings. Revision 2
 fixes the findings of a soundness review and an ergonomics review (see

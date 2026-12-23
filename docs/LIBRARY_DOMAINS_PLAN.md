@@ -1,6 +1,7 @@
 # Rounding out the library: web services, games, terminal UIs and audio
 
-Status: approved, 2026-12-02. Direction only: no landings yet.
+Status: approved, 2026-12-02. A direction: each step lands through its own
+plan, and `NEXT.md` says which have landed.
 - **Revision 1,** 2026-12-01: the map of today's library and plans, an
   order, and decisions LD1 to LD6.
 - **Revision 2,** 2026-12-02, at Keith's word ("we had something for all

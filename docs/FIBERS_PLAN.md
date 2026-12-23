@@ -10,8 +10,10 @@ runtime C and his fourteen decisions on the design, and splits the landing
 into thirteen sub-landings (5k, LD4's `first:` rule, was added on
 2026-12-02, and 5s, the capture switch, on 2026-12-07). It is named for
 the fiber, the unit every part of the landing starts and waits for.
-Probes are in the main checkout's ignored `build/concurrency/landing5/probes/`,
-and the 2026-12-07 refresh's in `refresh-probes/` beside it.
+Probes were in the main checkout's ignored `build/concurrency/landing5/probes/`,
+and the 2026-12-07 refresh's in `refresh-probes/` beside it; a cleanup
+removed `build/concurrency/` on 2026-12-23, so the paths below name where
+each piece was.
 
 **Revision, 2026-12-07,** against main at `df4450270`, on Keith's go. It
 keeps the ten decisions and "A: runtime C", adds decisions 11 to 14, and
@@ -1696,11 +1698,8 @@ committed on their branches; neither has landed or been pushed.
 Work on `codex/first-language` originally started from runtime candidate
 `68249a821`, after the permission prerequisite `a773c6b60`. The branch now
 has finalized runtime prerequisite `39f7807de` as its parent, including its
-two reviewed fixture corrections. The checkpoint preserves the implementation
-with known failing gates; it is not ready to land. See
-[`FIRST_LANGUAGE_HANDOFF.md`](FIRST_LANGUAGE_HANDOFF.md) for current evidence,
-reproduction commands and the order of remaining work. Keith explicitly
-authorized this checkpoint commit and deferred review on 2026-12-13.
+two reviewed fixture corrections. 5e2 landed as `83a8a38e8`, and 5f as
+`cda2fc96a`, on 2026-12-13.
 
 The loader publishes the exact configured `first.brp` home's `ModuleId`;
 assembly admits only its library-module identity. Foundation checking

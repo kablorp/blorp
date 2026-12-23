@@ -26,7 +26,7 @@ the comment above one line in the caller instead.
 ```
 -- before
 private pure func in_loop_body(context: LoopContext) -> Bool:
-	context == InLoopBody
+    context == InLoopBody
 ...
 if in_loop_body(context):
 

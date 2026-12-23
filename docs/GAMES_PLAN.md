@@ -1783,8 +1783,8 @@ These are the risks of any FFI, and none can be removed by design.
   - lowering, emission, the prototypes header and the copies;
   - `binary`'s encoders, and `blorp_cbor_writer.h` if G24 (a) is taken;
   - the e2e fixture, built through the one publication.
-- **F3:** the CLI (G11), after `RUN_AND_TEST_PLAN.md`'s CLI landing brings
-  `blorp run` and `blorp test`. Neither exists yet.
+- **F3:** the CLI (G11), on `blorp run` and `blorp test`, which
+  `RUN_AND_TEST_PLAN.md`'s CLI landing brought.
 - **README and grammar updates** in each landing, per root `AGENTS.md` rule
   13.
 

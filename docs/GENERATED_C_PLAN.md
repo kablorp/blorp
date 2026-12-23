@@ -9,7 +9,7 @@ one warning pragma around the function bodies) landed as `4c435761c`. Landing
 Landing 2c (a decision node that only enters an arm is not written) landed as
 `5161ed29f`. Landing 2d (a loop falls into its labels) landed as `5cf942213`.
 Landing 3 (a line for each operation) landed as `ff3b321df`. Landing 2b (no
-parameter copies) is this commit. `static` on every function is held for Keith.
+parameter copies) landed as `c592ec7ed`. `static` on every function is held for Keith.
 Landing 5 is not started. Six questions wait for Keith.
 
 ## Problem
@@ -280,7 +280,7 @@ changes; the loss is the C compiler's check on an emitter bug that would. Adding
 removed copies, 0.1 MB of the 0.72 MB saved (a prototype needs no top-level
 `const`); it is a question for Keith, under question 5 below. Estimate: -1.0 MB (2.2%), and a
 smaller frame at `-O0`, where each C local has its own stack slot
-([STACK_FRAMES_PLAN.md](STACK_FRAMES_PLAN.md)). Ceiling: production lines at
+(`STACK_FRAMES_PLAN.md`). Ceiling: production lines at
 most +40, raised to +49 (see below). Result: -1.79% of the C in +49 lines.
 Measured results are under Records.
 

@@ -1,7 +1,7 @@
 # Label solving: what `own.solve_labels` costs, and what it can save
 
-**Status:** spiked and measured on 2026-12-23 at `535d04a5a`. Landing 1 is
-this commit: it visits instances callee first, reads an instance's rows
+**Status:** spiked and measured on 2026-12-23 at `535d04a5a`. Landing 1
+landed as `15ec8e5c2`: it visits instances callee first, reads an instance's rows
 only once it is queued, and appends to the callers lists in place, for 2%
 to 2.5% fewer instructions and 3.16% fewer allocations in a self-compile,
 with the same C. The brief asked for 3% fewer instructions; it was accepted
@@ -18,7 +18,7 @@ samples, `blorp/scripts/attribution/run --stage build --stage profile
 --stage report`) puts `own.insert_ownership` at 37.3% of samples inclusive
 and `own.solve_labels` at 17.2%. NEXT.md ("Record reuse follow-ups") already
 named label solving a candidate: U2 of
-[`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) added about 0.8% of
+`UNION_REUSE_PLAN.md` added about 0.8% of
 instructions, two thirds of it extra label-solving insertions.
 
 `solve_labels` (`src/common/codegen/own/own.brp`) queues every unpinned

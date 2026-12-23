@@ -2742,9 +2742,10 @@ also run TSan.
   reach today's aborts. The ceiling's reserve and the README are the
   mitigation, and landing 8 shrinks the problem.
 - **One carrier.** A CPU-heavy `answer` stalls every connection (§7).
+  Landing 7 removed this on 2026-12-21 (`29206aa56`).
 - **macOS `select`** costs grow with the largest descriptor: 3.6 to
   7.5 µs a wait at the helper model's limit ("SN1 results"). Landing 8
-  removes it.
+  removed it on 2026-12-21 (`29206aa56`).
 - **One signal handler for two owners.** The terminal's restore and N4's
   record must compose (§4). Both run in signal context, so N4 gets its own
   soundness review.

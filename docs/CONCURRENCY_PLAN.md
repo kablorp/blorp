@@ -1,7 +1,10 @@
 # Concurrency plan
 
 **Status: plan, 2026-11-24.** Keith started landing 1 after Spike P. It was
-revised after two rounds of review.
+revised after two rounds of review. Landings 1 to 5, 7 and 8 have landed,
+and landing 6 is in progress (`NEXT.md`, "Concurrency"). Its evidence was in
+the main checkout's ignored `build/concurrency/`, which a cleanup removed on
+2026-12-23; the paths below name where each piece was.
 - **Round 1:** four reviews of the API, strategy, ergonomics and
   implementation plan.
 - **Round 2:** three reviews of soundness, safety and ergonomics.
@@ -5633,7 +5636,8 @@ compiled code.
    selection holds several cells at once, so `update`'s argument, a pure
    step with no early exit, no longer covers every take.
 
-**Only for a named workload that needs them:**
+**Only for a named workload that needs them** (both landed on 2026-12-21,
+in `29206aa56`, `POLLER_AND_CARRIERS_PLAN.md`):
 
 7. **Several carriers.** M:N scheduling and work stealing, for impure CPU
    work that pure tasks do not cover. It keeps every foreign call on
