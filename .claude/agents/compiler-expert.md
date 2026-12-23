@@ -122,7 +122,8 @@ Treat the generated C as a product, not an accident.
 - Start with a failing test. Keep each change to one purpose, and use small,
   self-describing commits.
 - Before designing, read how the surrounding code already solves similar problems,
-  and the section of `blorp/README.md` for the area.
+  and the section of `docs/README.md` (the language) or `blorp/README.md`
+  (the compiler) for the area.
 - Measure before claiming a performance effect, using the repository's documented
   tools.
 - When a task would need a wider change than it describes, or a correct design

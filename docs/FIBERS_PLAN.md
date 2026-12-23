@@ -2031,7 +2031,7 @@ Implemented in two independently multi-reviewed code commits over 5e2
   `test_bootstrap.sh`) and all test suites to `first:` deadlines while keeping
   every direct-C probe's inner `alarm()`; updated `blorp/README.md` (cancelling-
   natives table), `blorp/standard_library/README.md`, and
-  `blorp/PROCESS_DECISIONS.md`.
+  `docs/PROCESS_DECISIONS.md`.
 
 **Official self-compile cost (`dae1327fe` -> `f14a50942`, `--rounds 3 --stage2`).**
 Measured on macOS arm64 (`Darwin 25.6.0`, Apple clang `21.0.0`, `-O2`, pinned seed

@@ -377,7 +377,7 @@ wait-callback pattern `blorp_tcp_receive_with` (`tcp.brp:282`) already uses:
     ~65,401 to ~130,900.
 - Update `blorp/standard_library/network/tcp.brp` (`OutOfResources.to_string()`
   and `connection_ceiling()` doc), `blorp/standard_library/README.md`,
-  `blorp/NETWORKING_PLAN.md`, `tcp_accept_suite.brp`/`tcp_accept_test.c`, and
+  `docs/NETWORKING_PLAN.md`, `tcp_accept_suite.brp`/`tcp_accept_test.c`, and
   `system_job_suite.brp`/`system_job_test.c` (which also feeds `exit_suite.brp`:
   include `POLLER_RUNTIME`, adapt `CASE(tcp)` / `start_failures` /
   `withdrawn_*` / `cancelled_*` to test poller paths with 0 blocking helpers).

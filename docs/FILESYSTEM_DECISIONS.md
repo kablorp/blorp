@@ -9,7 +9,7 @@ changed. `IOError`, `IOErrorKind` and `default_if_not_found` no longer exist.
 This file records the decisions behind the `fs` library and the lent-resource
 design that would follow it, so they outlive the plan they were made in. The
 contract of each operation lives in the
-[standard library README](standard_library/README.md#the-file-modules); this
+[standard library README](../blorp/standard_library/README.md#the-file-modules); this
 file says why it is that way and what is still open. Every decision below was
 approved by Keith on the date given, except those marked open or deferred.
 `io.describe` below is history: `IOError` and `IOErrorKind` implement

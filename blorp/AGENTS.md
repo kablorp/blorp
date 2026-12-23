@@ -1,8 +1,10 @@
 # Blorp
 
 Read the repository's parent [AGENTS.md](../AGENTS.md) in full, then this
-file; both apply. [README.md](README.md) defines the supported language and
-owns runnable commands; [grammar.ebnf](grammar.ebnf) is its grammar.
+file; both apply. [docs/README.md](../docs/README.md) defines the supported
+language and owns runnable commands; [grammar.ebnf](grammar.ebnf) is its
+grammar, and [README.md](README.md) describes the compiler's architecture,
+measurement tools and bootstrap.
 
 ## Scope
 
@@ -16,7 +18,7 @@ reviewed task. A compiler module may declare a `builtin(...)` body to call a
 primitive no library function exposes, as `evaluate` does to delegate each
 operation: checking verifies its label and signature, so a renamed primitive
 fails loudly, but the seed must host the label, so a new primitive reaches
-compiler source only after a seed rotation (`CTFE_PLAN.md`, "Changing a
+compiler source only after a seed rotation (`docs/CTFE_PLAN.md`, "Changing a
 primitive"). Compiler source writes arithmetic, ordering and equality with
 their operators; String `+` calls Addable. Other operations use concrete
 functions such as `concat`, and pattern matching. Boolean logic calls the
@@ -162,7 +164,7 @@ by production code). Code that is not a test lives in a folder without the
 [test/support/](test/support/) holds the helper modules several test folders
 share. A helper used by one folder lives in that folder.
 A component suite is a test file, `NAME.test.brp` with `test` and `assert`
-([README](README.md#tests)), listed in `COMPONENT_SOURCES`. The driver runs each program with
+([README](../docs/README.md#tests)), listed in `COMPONENT_SOURCES`. The driver runs each program with
 `--blorp-test REPORT 0 verbose`, so a crash or timeout names the test that was
 running.
 `make -C blorp test` builds the test compiler, `blorp/build/blorp-test`
@@ -209,8 +211,8 @@ ThreadSanitizer suites at the given paths. Like `test-target-components`, both u
 the already-built test compiler. Make runs
 `prepare-e2e` once per group before starting `TEST_SHARDS` drivers (4 by default; `TEST_SHARDS=1` runs one) to
 validate the fixture binary cache and pre-build the group's
-`--test-suite` binaries once ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a;
-[E2E_TEST_MIGRATION_PLAN.md](E2E_TEST_MIGRATION_PLAN.md)). Each shard then
+`--test-suite` binaries once ([TEST_SPEED_PLAN.md](../docs/TEST_SPEED_PLAN.md), T4a;
+[E2E_TEST_MIGRATION_PLAN.md](../docs/E2E_TEST_MIGRATION_PLAN.md)). Each shard then
 runs its slice of the pre-built `--test-suite` binaries with explicit
 `BLORP_E2E_*` environment variables.
 The shards share the binary cache, so a program's name must be unique in its run,
@@ -299,7 +301,7 @@ other documents point here.
   run the format check, the components and the platform e2e here, and the
   language fixtures run only on Linux, after landing, so a fixture that
   fails only on macOS is not caught before landing.
-- `scripts/land` runs the CI jobs around every landing (`CI_PLAN.md`, C3 to
+- `scripts/land` runs the CI jobs around every landing (`docs/CI_PLAN.md`, C3 to
   C5). Before it lands a commit, it runs the before-landing jobs: natively
   here, the format check, the components and the platform e2e; and
   `scripts/ci --host mac-studio`, the two arm64 lanes without the language
@@ -323,7 +325,7 @@ other documents point here.
   `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
   rotation changes `bootstrap.env`, so it runs all of these gates, and it
   qualifies this machine's target natively with `scripts/blorp-seed-qualify`
-  (`CI_PLAN.md`, C4).
+  (`docs/CI_PLAN.md`, C4).
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
   `blorp/bootstrap.env`. `bash blorp/test/test_scripts/test_ci_status.sh` runs

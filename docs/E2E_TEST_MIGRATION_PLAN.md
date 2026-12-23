@@ -65,10 +65,10 @@ migrated suites into its own `main()`. Four concrete gaps block migrating these
     planned `environment` variable lookup.
   - [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md) — T2 (`binary_cache.brp`), T4a
     (`TEST_SHARDS=4`), T7 (`scripts/cached-link`).
-  - [`blorp/Makefile`](Makefile) — `build-test-driver` links without ASan
+  - [`blorp/Makefile`](../blorp/Makefile) — `build-test-driver` links without ASan
     (UBSan + `BLORP_MEMORY_DIAGNOSTICS=1` + `BLORP_LEAK_CHECK=strict`) due to
     the macOS ASan+fork SIGKILL bug when spawning many subprocesses.
-  - [`blorp/test/test_bootstrap/test_bootstrap.sh`](test/test_bootstrap/test_bootstrap.sh)
+  - [`blorp/test/test_bootstrap/test_bootstrap.sh`](../blorp/test/test_bootstrap/test_bootstrap.sh)
     — pins the `Makefile` -> `driver` invocation sequence.
 
 ## Decisions

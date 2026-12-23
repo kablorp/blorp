@@ -73,7 +73,7 @@ The compiler enforces case: types, variants and traits are
 `CapitalizedCamelCase`; module constants are `UPPER_SNAKE_CASE`; functions,
 methods, type parameters, parameters, locals, captures, fields and import
 aliases are `lower_snake_case`. The rules and their diagnostics are in the
-"Naming" section of [`blorp/README.md`](../blorp/README.md).
+"Naming" section of [`docs/README.md`](README.md).
 
 ## Where these rules do not apply
 

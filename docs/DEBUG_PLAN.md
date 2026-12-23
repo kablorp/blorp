@@ -129,7 +129,7 @@ would fail unless we pick one of:
 - **`blorp run`**:
   - Add `--release` option (`release: Bool` on `RunRequest`, default `False`; rejects `--release` given twice).
   - Passes `request.release` to `generate_c` and links with `-O2` when `request.release` is `True` (`-O0` when `False`, completing R3 of `RUN_AND_TEST_PLAN.md`).
-- Update `COMPILE_HELP`, `RUN_HELP`, `blorp/README.md`, `blorp/RUN_AND_TEST_PLAN.md`, and `blorp/grammar.ebnf`.
+- Update `COMPILE_HELP`, `RUN_HELP`, `blorp/README.md`, `docs/RUN_AND_TEST_PLAN.md`, and `blorp/grammar.ebnf`.
 
 ### 5. Standard library (`standard_library/debug.brp`, `standard_library/prelude.brp`) — Landing D2 (after seed rotation)
 

@@ -233,7 +233,7 @@ Bare unions already compile to C enums. Nonrecursive payload unions already
 store their tag and active payload by value; `fixed` checks that their payloads
 are unmanaged, nongeneric and nonrecursive. It also supplies the declared
 promise required to inline a record containing a union:
-[`inline_record_field`](src/common/codegen/specialize/specialize.brp)
+[`inline_record_field`](../blorp/src/common/codegen/specialize/specialize.brp)
 checks the child's declaration flag, even if an ordinary union happens to be
 unmanaged. Consequently this annotation pass changes some containing records.
 

@@ -460,7 +460,7 @@ pure func wave_format(data: Bytes, at: Int) -> Result[WaveFormat, WaveError]:
 ## Scope and non-goals
 
 - **Touches:** `standard_library/bytes.brp`, a new
-  `standard_library/binary.brp`, their tests, `blorp/README.md`'s Bytes
+  `standard_library/binary.brp`, their tests, `docs/README.md`'s Bytes
   section, and `standard_library/README.md`'s index.
 - **Not here:** `cbor` (F0, the FFI plan), HTTP's text helpers, hex and
   base64, WAV and image formats, and a native List slice.

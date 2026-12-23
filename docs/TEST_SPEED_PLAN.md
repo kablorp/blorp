@@ -15,7 +15,7 @@ The landings:
 - **T1:** the test compiler at `-O2`. It needed no new mechanism, and it has
   landed: see [T1 results](#t1-results).
 - **T2:** the binary cache, a mechanism Keith approved under
-  [`AGENTS.md`](AGENTS.md)'s rule. It has landed: see
+  [`AGENTS.md`](../blorp/AGENTS.md)'s rule. It has landed: see
   [T2 results](#t2-results).
 - **T4:** parallel cases, approved the same way. Route (a), shards, came
   first (Keith, 2026-12-09; see [T4a](#t4a-shards-now-keith-2026-12-09)),
@@ -187,10 +187,10 @@ eighth) emit byte-identical C from the `-O0` and `-O2` test compilers.
 
 ## Background
 
-- **The driver.** [`test/driver/driver.brp`](test/driver/driver.brp)
+- **The driver.** [`test/driver/driver.brp`](../blorp/test/driver/driver.brp)
   `run_native_suites` (line 372) runs 34 suites one after another. Each
   accepted program goes through
-  [`test/driver/harness.brp`](test/driver/harness.brp) `build_program`
+  [`test/driver/harness.brp`](../blorp/test/driver/harness.brp) `build_program`
   (line 379):
   - one compile;
   - two links in `link_fixture` (line 156), a normal binary with
@@ -203,7 +203,7 @@ eighth) emit byte-identical C from the `-O0` and `-O2` test compilers.
   their own C programs with `c_compiler` too, and `console.brp` and
   `streaming_files.brp` name binary paths themselves.
 - **The test compiler's flags.** `TEST_COMPILER_FLAGS := -O0`
-  ([`Makefile`](Makefile) line 20) has been the setting since 2026-10-08, and
+  ([`Makefile`](../blorp/Makefile) line 20) has been the setting since 2026-10-08, and
   no record gives a reason. The same variable sets the flags of `make
   compiler`, which links `build/blorp`. `make test` relinks the test compiler
   on every run (`test-compiler`, line 156).
@@ -812,7 +812,7 @@ worthwhile ones to be added here as measured candidates:
 The measurements below weigh them, along with three more levers the numbers
 point to. Each candidate was a decision for Keith (D6 to D9); he took them
 on 2026-12-10 (see "Decisions for Keith"). T7's cache is a mechanism, which
-he approved under [`AGENTS.md`](AGENTS.md)'s rule. The raw measurements are
+he approved under [`AGENTS.md`](../blorp/AGENTS.md)'s rule. The raw measurements are
 in the main checkout's `build/candidates-2026-12-10/`.
 
 ### Where the time goes
@@ -2398,7 +2398,7 @@ image, and pruning covers all of it.
 
 ### T1
 
-The current code, at [`Makefile`](Makefile) line 20:
+The current code, at [`Makefile`](../blorp/Makefile) line 20:
 
 ```make
 TEST_COMPILER_FLAGS := -O0
@@ -2420,7 +2420,7 @@ changed them.
 ### T2
 
 The current code: `build_program`, at
-[`test/driver/harness.brp`](test/driver/harness.brp) line 379, links both
+[`test/driver/harness.brp`](../blorp/test/driver/harness.brp) line 379, links both
 binaries next to the program's C in the run's temporary work directory, and
 `run_normal` (line 259) and `run_strict` (line 266) run them from there.
 

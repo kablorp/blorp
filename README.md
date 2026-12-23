@@ -12,10 +12,11 @@ status, start here:
 ## Where Blorp lives
 
 The compiler, its standard library, tests and tooling live in
-[`blorp/`](blorp/):
+[`blorp/`](blorp/), and the project's documentation in [`docs/`](docs/):
 
-- [`blorp/README.md`](blorp/README.md) defines the supported language and
-  the compiler's design.
+- [`docs/README.md`](docs/README.md) defines the supported language and
+  its commands.
+- [`blorp/README.md`](blorp/README.md) describes the compiler's design.
 - [`blorp/grammar.ebnf`](blorp/grammar.ebnf) is the formal grammar.
 - [`blorp/AGENTS.md`](blorp/AGENTS.md) holds the build, test and review
   rules for contributors.

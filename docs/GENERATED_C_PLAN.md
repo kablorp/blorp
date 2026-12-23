@@ -104,7 +104,7 @@ a new pipeline layer, which needs Keith's approval and renumbers the phases,
 and would build a second program for emit to read.
 
 One authority names a call's targets: `call_target_instances` in
-[specialize.brp](src/common/codegen/specialize/specialize.brp), which
+[specialize.brp](../blorp/src/common/codegen/specialize/specialize.brp), which
 `expression_steps` already walked to expand instances and which emit's
 reachability now calls. A new call target is therefore added in one place.
 
@@ -129,7 +129,7 @@ measurements, is under Records.
 Items 5 (the instance part) and 6.
 
 **Owning code.**
-[emit.brp](src/common/codegen/emit/emit.brp): `reach` and `reached_program`
+[emit.brp](../blorp/src/common/codegen/emit/emit.brp): `reach` and `reached_program`
 (`ProgramInventory.reached`), `program_inventory` and `emit_program`
 (both function loops). The shared call-target authority is
 `call_target_instances` in specialize.brp.
@@ -413,7 +413,7 @@ The attribution tool's emit patcher replaces `append_ownership_operations` and
 `(output, operation(s), ...)` parameters kept, so a landing that touches them
 says so. `blorp/scripts/attribution/run --stage build --stage markers` runs
 after each landing. Landing 2a is done; the others name the functions from the
-owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unless named.
+owning code above. All are in [emit.brp](../blorp/src/common/codegen/emit/emit.brp) unless named.
 
 | Landing | Rewritten or new |
 |---|---|
@@ -462,7 +462,7 @@ Recommendation: not now; revisit after Landing 2c, when a node is one
 statement and the choice is visible.
 
 **4. `Bool`'s encoding.** `Bool` is `fixed union Bool: True False`
-([_base.brp](standard_library/_base.brp)), so `True` is variant 0, which is C
+([_base.brp](../blorp/standard_library/_base.brp)), so `True` is variant 0, which is C
 `0`, while the runtime's own flags use 1 for true (`blorp_list_get` returns 1
 for found). A reader of the C, or a future `foreign func`, sees `0` for `True`.
 

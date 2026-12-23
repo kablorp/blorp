@@ -182,7 +182,7 @@ Int implements `Orderable` with one signed64 `less_than` builtin and the trait's
 defaults. `not_equals` uses the canonical
 trait default. Imported `INT_MIN`
 and `INT_MAX` are closed scalar literals, with no runtime global storage.
-The [imports design](../README.md#modules-imports-and-the-prelude) defines the full rules.
+The [imports design](../../docs/README.md#modules-imports-and-the-prelude) defines the full rules.
 
 `environment/current_directory.brp`'s explicit `get_current_directory()` import returns
 `Result[Path, CurrentDirectoryError]`: a `Path`, or `NotFound`, `PermissionDenied`,
@@ -253,7 +253,7 @@ their importer.
 `float64.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
 `log` and the constants `PI` and `E`, and the saturating conversions to Int `floor`,
 `ceiling`, `round` and `truncate`; `int64.brp` has the nearest `to_float(Int)`; see
-[Numbers and operators](../README.md#numbers-and-operators).
+[Numbers and operators](../../docs/README.md#numbers-and-operators).
 
 `_base.brp` declares the `Bitwise` trait, which `int64.brp` implements on an
 Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
@@ -283,7 +283,7 @@ lend a `Terminal`, which `read_input(terminal, timeout)` takes and answers with 
 `first:` branch), and `terminal_size()` reads the window as a `TerminalSize`;
 entry's failure is a `TerminalError`. `ScreenModes` (`PLAIN_SCREEN_MODES`)
 selects `MouseMode` (`Off`, `Clicks`, `Drags`, `Motion`), `bracketed_paste` and
-`focus`. See [Terminal input](../README.md#terminal-input). Its entry and query
+`focus`. See [Terminal input](../../docs/README.md#terminal-input). Its entry and query
 natives declare `Terminal` authority (`terminal.enter_raw_mode`,
 `terminal.enter_alternate_screen`, `terminal.enter_screen_modes`, `terminal.size`),
 while `terminal.leave` and `terminal.read_input` declare `resource` authority
@@ -316,7 +316,7 @@ fixed record of a `MouseButton`, a `MouseAction`, a zero-based `column` and `row
 and `Modifiers`. The decoder is a byte-level state machine over the pending bytes
 plus the new ones, so a sequence split anywhere decodes as it would whole.
 `ESCAPE_WAIT` (25 ms), `SEQUENCE_LIMIT` (32) and `PASTE_PIECE_LIMIT` (16,384) are
-public. See [Terminal keys](../README.md#terminal-keys) and `TUI_PLAN.md`.
+public. See [Terminal keys](../../docs/README.md#terminal-keys) and `TUI_PLAN.md`.
 
 `console/` has one module per error type, and reads and writes `Bytes`:
 
@@ -743,7 +743,7 @@ pure func wave_format(data: Bytes) -> Result[WaveFormat, WaveError]:
         _: Err(WaveError.TooShort)
 ```
 
-Floats in bytes come with Float32 (`BYTES_PLAN.md`, B2).
+Floats in bytes come with Float32 (`docs/BYTES_PLAN.md`, B2).
 
 ### Largest and smallest
 
@@ -848,10 +848,10 @@ indices clamped into `0..length`, so it cannot fail and `start >= end` gives
 UTF-8 byte offsets: invalid bounds or an endpoint inside a scalar return None.
 A valid empty or full byte slice returns Some with an independently owned
 String, preserving NUL bytes and source aliases. See the
-[String contracts](../README.md#string-operations).
+[String contracts](../../docs/README.md#string-operations).
 
-The current [calculator](../README.md#command-line-input) and
-[Float contracts](../README.md#numbers-and-operators) define deliberate conversion and arithmetic
+The current [calculator](../../docs/README.md#command-line-input) and
+[Float contracts](../../docs/README.md#numbers-and-operators) define deliberate conversion and arithmetic
 adaptations. The legacy library, preserved at
 [`standard_library/src/`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/), has reference implementations for these adaptations.
 
@@ -997,7 +997,7 @@ does not promise that cleanup is finished at that instant. A branch may capture
 a lent `Terminal` or `Listener` for at most one direct call to
 `terminal.read_input`, `keys.read_events` or `tcp.serve`, outside any loop, with
 pure surrounding evaluation. The main
-[language reference](../README.md#waiting-for-the-first-result) owns the
+[language reference](../../docs/README.md#waiting-for-the-first-result) owns the
 block's syntax, capture rules and permissions.
 
 `cancelled() -> Bool` is impure and needs no permission. It returns True once
@@ -1011,7 +1011,7 @@ scheduler of their own, using a virtual clock and seeded choices between
 ready tasks. It is impure and needs the body's permissions at the call.
 Repeat a seed to replay a run; use different seeds to explore ties between
 a deadline and a branch. See
-[running concurrent work reproducibly](../README.md#running-concurrent-work-reproducibly).
+[running concurrent work reproducibly](../../docs/README.md#running-concurrent-work-reproducibly).
 
 ### Time
 
@@ -2425,9 +2425,9 @@ platform's errno, which differs between macOS and Linux, and every decoder
 turns a code its union does not name into `OtherOs` of the code negated, so a
 disagreement between the runtime and the library is visible and never a crash.
 The native codes are named in `src/common/codegen/runtime/fs.brp`. The language
-README's [I/O overview](../README.md#effects-and-io) shows where the library
+README's [I/O overview](../../docs/README.md#effects-and-io) shows where the library
 fits beside `print` and the other effects, and
-[FILESYSTEM_DECISIONS.md](../FILESYSTEM_DECISIONS.md) records why it is shaped
+[FILESYSTEM_DECISIONS.md](../../docs/FILESYSTEM_DECISIONS.md) records why it is shaped
 this way. The text of a variant is fixed (`"no such file"`, `"permission
 denied"`), never `strerror` text.
 
@@ -2822,7 +2822,7 @@ pure test "a third":
   the current test as skipped, reported as `[SKIP]` under `--verbose` and
   counted separately from passed and failed tests.
 
-A [`test func`](../README.md#test-functions-test-func) that makes checks of its own
+A [`test func`](../../docs/README.md#test-functions-test-func) that makes checks of its own
 returns `Result[Void, TestFailure]` (or `Result[Void, TestStop]` if it may skip),
 and a test asserts its result. It can use `?=`, which a test cannot, as in
 `error ?= testing.expect_err(parsed)`:
@@ -2853,7 +2853,7 @@ is the lines below the message. `assert` and `?=` add their `where:` line to
 `process` runs a program, waits for it and keeps what it printed. A program
 that should share this terminal instead, as a shell does, is `run` in `terminal`
 (below). Neither is in the prelude (`src/common/launch/launch.brp`, under
-`blorp run` and `blorp test`, imports both). [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
+`blorp run` and `blorp test`, imports both). [PROCESS_DECISIONS.md](../../docs/PROCESS_DECISIONS.md)
 records the design and its decisions.
 
 ```blorp

@@ -609,7 +609,7 @@ the base library tree (`git archive`) or the candidate's as `--library-root`, un
   generated C is byte-identical on both libraries, so nothing new is emitted;
   the imports `time` gained (`string`, `uint8`, `order`) add 52 allocations,
   since programs load them already. The rest is the front end loading and
-  checking the calendar's declarations, which `blorp/README.md` documents
+  checking the calendar's declarations, which `docs/README.md` documents
   ("every declaration of every loaded module is checked, used or not").
   The design keeps the calendar in `time` (C2); the compiler follow-up that
   would remove the cost is `NEXT.md`'s "Checking cost follows the library,

@@ -50,7 +50,7 @@ Expected output: in `--test-suite` builds, `mock send = fake_send:` intercepts e
 
 ## Background
 
-- **Reference documents:** `AGENTS.md`, `blorp/AGENTS.md`, `blorp/MANIFEST_PERMISSIONS_PLAN.md` (`main` at `f9d295abc`; Phase 3 `check_permission` has not landed yet).
+- **Reference documents:** `AGENTS.md`, `blorp/AGENTS.md`, `docs/MANIFEST_PERMISSIONS_PLAN.md` (`main` at `f9d295abc`; Phase 3 `check_permission` has not landed yet).
 - **Owning source (`f9d295abc`):**
   - `blorp/src/common/syntax/{syntax,lex,parse}.brp`, `blorp/src/format/{flat,layout}.brp`, `blorp/{grammar.ebnf,README.md}`
   - `blorp/src/common/analysis/{load/load,assemble}.brp`, `blorp/src/lsp/{server,completion,tokens}.brp`
@@ -369,7 +369,7 @@ blorp/scripts/self-compile-cost --rounds 3 --stage2 e0e83cb9c HEAD
 
 ## Acceptance criteria
 
-- [x] `blorp/MOCKING_PLAN.md` approved by `plan-reviewer-soundness` and `plan-reviewer-ergonomics` (0 blockers).
+- [x] `docs/MOCKING_PLAN.md` approved by `plan-reviewer-soundness` and `plan-reviewer-ergonomics` (0 blockers).
 - [x] `mock` lexes, parses, and formats canonically; `grammar.ebnf` and `README.md` updated; `make -C blorp format-check` passes.
 - [x] All invalid placements/targets/replacements fail with exact tested message/help/span; LSP supports public & `private TESTS`, tokens, definition, hover, references, and scoped completion.
 - [x] Transitive permission discharge passes all positive, negative, `internal_allows`, `ScopedTo`, generic-trait, and escape tests.

@@ -40,7 +40,7 @@ The test lanes and the ThreadSanitizer job also mount that machine's
 `~/blorp-link-cache` read-write, where `cached-link` keeps the test
 compilers and drivers they build: a later job that builds one from the same
 C with the same command and image copies it instead
-([`TEST_SPEED_PLAN.md`](../blorp/TEST_SPEED_PLAN.md), T7). The image's
+([`TEST_SPEED_PLAN.md`](../docs/TEST_SPEED_PLAN.md), T7). The image's
 user, uid 1001, must be able to write it, as Docker Desktop on macOS allows.
 Deleting the folder is always safe; it costs one rebuild per lane.
 `--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
@@ -68,7 +68,7 @@ again.
 
 The two GitHub CI workflows (`.github/workflows/blorp.yml` and
 `.github/workflows/blorp-seed.yml`) are what `scripts/ci` and `scripts/land`
-replace ([`CI_PLAN.md`](../blorp/CI_PLAN.md)). Automatic `push`,
+replace ([`CI_PLAN.md`](../docs/CI_PLAN.md)). Automatic `push`,
 `pull_request`, and `schedule` triggers are disabled across `blorp.yml` and
 `.github/workflows/benchmarks.yml` so hosted runs start only on manual
 `workflow_dispatch`. A manual run of `blorp.yml` runs the four test lanes,
@@ -108,7 +108,7 @@ both link the test compiler and the test targets run compiled programs.
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
 last changed. The two Linux digests come from `mac-studio`'s seed release
 (`scripts/land release`, published in `~/blorp-releases/blorp-seed-<commit12>/`,
-linked in `ci-image` per [`CI_PLAN.md`](../blorp/CI_PLAN.md), C4) and the
+linked in `ci-image` per [`CI_PLAN.md`](../docs/CI_PLAN.md), C4) and the
 macOS digest is qualified natively with `scripts/blorp-seed-qualify`; all three
 emit identical compiler C. The seed store, `~/blorp-seeds` on this project's
 machines, holds all three seeds and their provenance in the resolver's cache

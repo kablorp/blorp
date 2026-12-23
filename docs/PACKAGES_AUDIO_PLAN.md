@@ -859,7 +859,7 @@ branch CI including 3-platform Seed fixpoint proof.
 
 **Line counts**
 - Production: `blorp/standard_library/wav.brp` `+400` net (ceiling `<= +400`); `blorp/src/` `+0`
-- Documentation: `blorp/standard_library/README.md` `+38`; `blorp/PACKAGES_AUDIO_PLAN.md` W0 results update
+- Documentation: `blorp/standard_library/README.md` `+38`; `docs/PACKAGES_AUDIO_PLAN.md` W0 results update
 - Tests (`+966 / -2`): `test_standard_library/test_wav.brp` `+818`, `test_compile/fixtures/wav/round_trip.brp` `+101`, `test_compile/wav.brp` `+38`, `test/driver/driver.brp` `+7`, `test_standard_library/test_permissions_audit.brp` `+2 / -2`
 
 **Mutation oracles (both verified failing before restoring)**
@@ -1019,7 +1019,7 @@ branch CI including 3-platform Seed fixpoint proof.
 - C compiler: `Apple clang version 21.0.0 (clang-2100.3.34.2)`
 - Pinned seed: `blorp-seed-f77c1758cadd` (`f77c1758caddf98d8d3e09c86dac4e3e04f8b9ee`)
 - Base revision: `ce6291b31` (`ce6291b3154eb7869f4ff1291bb130f7557fa3f5`, P2a on `57fd748a6`)
-- Measured code revision: `914e13022` (`914e130222cce2da0519a95d50bb31a33b5e953c`; subsequent commit amendment updates only `blorp/PACKAGES_AUDIO_PLAN.md` and `blorp/NEXT.md`; `blorp/src/`, `blorp/standard_library/`, `blorp/packages/`, `blorp/Makefile`, and `blorp/test/` are byte-identical to `914e13022`)
+- Measured code revision: `914e13022` (`914e130222cce2da0519a95d50bb31a33b5e953c`; subsequent commit amendment updates only `docs/PACKAGES_AUDIO_PLAN.md` and `docs/NEXT.md`; `blorp/src/`, `blorp/standard_library/`, `blorp/packages/`, `blorp/Makefile`, and `blorp/test/` are byte-identical to `914e13022`)
 - Self-compile command: `blorp/scripts/self-compile-cost ce6291b31 HEAD --rounds 3 --stage2 --output blorp/build/p2b-self-compile-cost`
 - Raw samples directory: `blorp/build/p2b-self-compile-cost`
 
@@ -1065,7 +1065,7 @@ branch CI including 3-platform Seed fixpoint proof.
 - Manual demos (`blorp/packages/audio/examples/*.brp`): **`+278 / -0`**: `tone.brp` `+62`, `streaming_arpeggio.brp` `+117`, `play_wav.brp` `+99`.
 - Build (`blorp/Makefile`): **`+3 / -3` (`+0` net)**.
 - Tests (`blorp/test/`): **`+1,069 / -8` (`+1,061` net)**: `test_packages/test_audio_package.brp` `+538`, `test_compile/audio.brp` `+397`, `test_compile/fixtures/audio/invalid_config.brp` `+93`, `test_bootstrap/test_bootstrap.sh` `+21 / -4`, `driver/selection.brp` `+9 / -2`, `driver/driver.brp` `+7`, `test_driver/test_selection.brp` `+3 / -1`, `test_compile/concurrency.brp` `+1 / -1`.
-- Documentation: `blorp/packages/README.md` `+46`, `blorp/packages/audio/README.md` `+100`, `blorp/NEXT.md` `+19 / -17`, and this plan results update.
+- Documentation: `blorp/packages/README.md` `+46`, `blorp/packages/audio/README.md` `+100`, `docs/NEXT.md` `+19 / -17`, and this plan results update.
 
 **Mutation oracles (both verified failing before restoring)**
 1. Replaced split whole-seconds/sub-second math in `frames_for_duration` (`audio.brp`) with naive `ns * rate / NANOSECONDS_PER_SECOND`: `test_audio_package.brp` failed `frames_for_duration handles normal, zero, negative, and overflow-safe durations` (and embedded-package freshness). Restored cleanly.

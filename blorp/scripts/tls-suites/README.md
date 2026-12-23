@@ -1,8 +1,8 @@
 # Public test suites for TLS
 
 Our own tests would repeat our own misreadings of the specifications, so other
-people's judge the client too ([`TLS_PLAN.md`](../../TLS_PLAN.md), "Test suites", and
-[`CERTIFICATES_PLAN.md`](../../CERTIFICATES_PLAN.md), "Public test suites"). Run them
+people's judge the client too ([`TLS_PLAN.md`](../../../docs/TLS_PLAN.md), "Test suites", and
+[`CERTIFICATES_PLAN.md`](../../../docs/CERTIFICATES_PLAN.md), "Public test suites"). Run them
 before a release, and after a change to the client's TLS:
 
 ```bash

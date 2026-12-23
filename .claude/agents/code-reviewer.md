@@ -27,7 +27,8 @@ Start from the repository's own standards, not from memory:
 - `AGENTS.md`: the language principles, the tie-break rules "For Agents", the naming
   rules and the development rules.
 - `blorp/AGENTS.md` for its design principles and validation rules, and
-  `blorp/README.md` for the language and compiler design the change touches.
+  `docs/README.md` for the language and `blorp/README.md` for the compiler
+  design the change touches.
 - `docs/CODE_STYLE.md` for function, parameter and binding shape.
 - Existing precedent in the surrounding code for naming, error style and structure.
 

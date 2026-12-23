@@ -62,7 +62,7 @@ Expected output: in `--test-suite` builds, `mock load_typed[Int] = ...` and `moc
 
 ## Background
 
-- **Reference document:** [`blorp/MOCKING_PLAN.md`](MOCKING_PLAN.md) (v1 decisions D1–D4; D2 deferred generic functions and trait methods).
+- **Reference document:** [`docs/MOCKING_PLAN.md`](MOCKING_PLAN.md) (v1 decisions D1–D4; D2 deferred generic functions and trait methods).
 - **Owning source (`main` at `76464a6e0`):**
   - `blorp/src/common/syntax/{syntax,parse}.brp`, `blorp/src/format/{flat,layout}.brp`, `blorp/{grammar.ebnf,README.md}`
   - `blorp/src/common/analysis/check/{check,model,callables,declarations,errors,render,expressions,bodies,recursion,permissions,completion_facts}.brp`
@@ -395,7 +395,7 @@ blorp/scripts/self-compile-cost --rounds 3 --stage2 76464a6e0 HEAD
 
 ## Acceptance criteria
 
-- [x] `blorp/MOCKING_D2_PLAN.md` approved by `plan-reviewer-soundness` and `plan-reviewer-ergonomics` (0 blockers).
+- [x] `docs/MOCKING_D2_PLAN.md` approved by `plan-reviewer-soundness` and `plan-reviewer-ergonomics` (0 blockers).
 - [x] `mock target[Type, ...] = replacement:` lexes, parses, and formats canonically; `grammar.ebnf` and `README.md` updated; `make -C blorp format-check` passes.
 - [x] All generic and trait target rejections, bound checks, pruned-`Equatable` rejections, and first-time-user ergonomics hints pass with exact tested message/help/span.
 - [x] Instantiation-aware permission discharge passes all positive, negative, generic-forwarding, ambient/returned/value-call callback, `mock`-in-generic, `ScopedTo`, nested escape, `mock_cache` order, and S4 trace tests.

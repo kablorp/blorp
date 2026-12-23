@@ -61,7 +61,7 @@ the error, and the next change of the setting tries again.
 
 ## Known limits
 
-The server's limits, which `blorp/README.md` describes under "The language
+The server's limits, which `docs/README.md` describes under "The language
 server", apply:
 
 - definitions inside a library file go nowhere, since a library file gets

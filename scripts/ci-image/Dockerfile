@@ -1,5 +1,5 @@
 # The one environment for every Linux CI job: here, on mac-studio, or on a
-# hosted runner (blorp/CI_PLAN.md, C1). Built per platform (linux/arm64,
+# hosted runner (docs/CI_PLAN.md, C1). Built per platform (linux/arm64,
 # linux/amd64) on whichever Docker daemon runs the job. The pinned Linux seeds
 # in blorp/bootstrap.env were linked in this image, so a rebuild that changes
 # its clang can change what a seed link produces.

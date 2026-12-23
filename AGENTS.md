@@ -7,14 +7,17 @@ A compiler for a functional programming language with pure/impure function track
 The compiler, standard library, tests and tooling live in [`blorp/`](blorp/).
 Read [`blorp/AGENTS.md`](blorp/AGENTS.md) next: it owns the build, test and
 validation commands, the test layout and the compiler's design principles.
-[`blorp/README.md`](blorp/README.md) defines the supported language and
-[`blorp/grammar.ebnf`](blorp/grammar.ebnf) its grammar. The rest of this
+[`docs/README.md`](docs/README.md) defines the supported language and
+[`blorp/grammar.ebnf`](blorp/grammar.ebnf) its grammar, and
+[`blorp/README.md`](blorp/README.md) describes the compiler's architecture,
+measurement tools and bootstrap. The rest of this
 file holds the language principles and development rules that apply to every
 change. [`docs/CODE_STYLE.md`](docs/CODE_STYLE.md) owns code style and
 [`docs/HANDOFF_SPEC.md`](docs/HANDOFF_SPEC.md) owns the shape of a brief.
 `scripts/README.md` describes the remaining repository scripts.
-[`blorp/NEXT.md`](blorp/NEXT.md) indexes the open workstreams, each with its
-status, next step and owning plan.
+[`docs/NEXT.md`](docs/NEXT.md) indexes the open workstreams, each with its
+status, next step and owning plan. Plans, results and decision records live
+in [`docs/`](docs/) beside it.
 
 ## Language Principles
 
@@ -26,7 +29,7 @@ All work on the compiler, standard library, and documentation should uphold thes
 These principles describe the language Blorp is growing into. Some of them name features the
 current compiler does not have yet: channels and structured concurrency (3, 15), SIMD (13),
 tensor dimensions and range types (14) and `foreign func` (13, 16). The lexer already reserves
-two of their keywords, `detach` and `foreign`. [`blorp/README.md`](blorp/README.md) defines the
+two of their keywords, `detach` and `foreign`. [`docs/README.md`](docs/README.md) defines the
 language as it is supported today.
 
 ### Safety
@@ -279,7 +282,7 @@ the final commit ([`blorp/AGENTS.md`](blorp/AGENTS.md), "Which gates a change ru
 exceptions for "trivial" changes — trivial changes have trivial reviews.
 
 **13. Update docs with the code.** If your change is user-facing (syntax, API, error message),
-update `blorp/README.md` and `blorp/grammar.ebnf` in the same commit. Documentation drift is a bug.
+update `docs/README.md` and `blorp/grammar.ebnf` in the same commit. Documentation drift is a bug.
 The formal grammar must stay in sync with the parser.
 
 **14. Prefer coherent pre-0.1 behavior over backwards compatibility.** Blorp is pre-0.1.0, so
@@ -316,7 +319,7 @@ commit. It runs the before-landing jobs, pushes the commit to `main` on mac-stud
 and then on `origin`, fast-forwards `main` in the main checkout, and starts
 the after-landing jobs on mac-studio. Seed qualification and releases run on
 demand via `scripts/land release`. A failed after-landing run stops every later
-landing until its fix lands with `--fixes` ([`blorp/CI_PLAN.md`](blorp/CI_PLAN.md),
+landing until its fix lands with `--fixes` ([`docs/CI_PLAN.md`](docs/CI_PLAN.md),
 C5; `scripts/land --help`).
 
 ## Agent Coordination

@@ -66,7 +66,7 @@ implements[t: Equatable] SameCheck for Pair[t, t]:
 
 ## Background
 
-- **Reference:** [`blorp/README.md`](README.md) (Naming, Generics, Traits) and [`blorp/grammar.ebnf`](grammar.ebnf). Calls never pass explicit type arguments (`README.md:1287`), so function type-parameter order is never observable at call sites.
+- **Reference:** [`docs/README.md`](README.md) (Naming, Generics, Traits) and [`blorp/grammar.ebnf`](../blorp/grammar.ebnf). Calls never pass explicit type arguments (`README.md:1287`), so function type-parameter order is never observable at call sites.
 - **Owning passes:** `src/common/syntax/` (`naming.brp`, `syntax.brp`, `parse.brp`), `src/common/analysis/namespace/builtins.brp`, `src/common/analysis/check/` (`check.brp`, `declarations.brp`, `signatures.brp`, `callables.brp`, `model.brp`, `traits.brp`, `supertraits.brp`, `well_formed.brp`, `recursion.brp`, `name_uses.brp`, `constructors.brp`, `errors.brp`, `render.brp`), `src/format/` (`format.brp`, `flat.brp`), and `src/lsp/` (`tokens.brp`, `server.brp`).
 - **Bootstrap seed:** `blorp/bootstrap.env` pins `blorp-seed-5f88b74f6b3a`, which requires `CapitalizedCamelCase` for `DeclaredTypeParameter` (`naming.brp:58`) and explicit `[T]` on generic functions. A transition compiler + seed rotation must precede migrating `blorp/src/` and `blorp/standard_library/`.
 - **Migration census (`f7c919d6c`):** `blorp/src/` (58 files, 513 headers), `blorp/standard_library/` (41 files, 273 headers), `blorp/test/` (648 files, 1,792 headers, plus inline source strings in compiler tests).

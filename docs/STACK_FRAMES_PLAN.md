@@ -47,7 +47,7 @@ const struct blorp_u_18 blorp_owner_10=blorp_vl_27;(void)blorp_owner_10;
 ```
 
 Neither name was assigned again, and
-[`verify.brp`](src/common/codegen/verify/verify.brp) already proved that a
+[`verify.brp`](../blorp/src/common/codegen/verify/verify.brp) already proved that a
 borrow, a stored payload, a return and a yield each name the value their owner
 holds. An optimized build removes the copy.
 
@@ -78,7 +78,7 @@ variable is never assigned while an owner of that value is live.** Join
 results, arm inputs and loop results are assigned on a yield or edge, before
 any owner of them exists, and a recur assigns `blorp_h_*`, not the
 per-iteration `blorp_vl_*`, which are `const`. The rule is recorded above
-`append_local_name` in [`emit.brp`](src/common/codegen/emit/emit.brp), and
+`append_local_name` in [`emit.brp`](../blorp/src/common/codegen/emit/emit.brp), and
 any later slot reuse must keep it.
 
 ### Measured effect
