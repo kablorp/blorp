@@ -492,6 +492,11 @@ CASE(console_read_exact) {
  * plain sockets, and blocking. */
 static const int64_t SECOND = 1000000000;
 static const int64_t QUIET_NANOSECONDS = 10000000;
+/* The deadline of a call that another task is to cancel. It bounds a hang, as the probe's own run limit does, and is
+ * not part of any case: a call whose own deadline ran out first would return before the cancel that it is there to
+ * meet, and on a machine so loaded that the canceller waited a second for a turn, it did. Ten seconds is a margin, and
+ * no more: the canceller only has to run before it ends. */
+static const int64_t CANCEL_WAIT_DEADLINE = 10 * SECOND;
 static int64_t tcp_listener(struct blorp_string *loopback, int64_t *port) {
     int64_t listener = -1, error = 0;
     assert(blorp_tcp_listen(loopback, 0, &listener, &error) && blorp_tcp_local_port(listener, port, &error));
@@ -718,7 +723,7 @@ struct poller_cancel_state {
 static void parked_connect_branch(void *argument) {
     struct poller_cancel_state *const state = argument;
     int64_t connection = -1;
-    state->ok = blorp_tcp_connect_call(state->loopback, state->port, 10 * SECOND, &connection, &state->error);
+    state->ok = blorp_tcp_connect_call(state->loopback, state->port, CANCEL_WAIT_DEADLINE, &connection, &state->error);
 }
 static void withdrawn_connect(void *argument) {
     (void)argument;
@@ -759,7 +764,7 @@ static void cancelled_connect_and_receive(void *argument) {
 static void parked_receive_branch(void *argument) {
     struct poller_cancel_state *const state = argument;
     probe_bytes reply = NULL;
-    state->ok = blorp_tcp_receive_call(state->connection, 10 * SECOND, &reply, &state->error);
+    state->ok = blorp_tcp_receive_call(state->connection, CANCEL_WAIT_DEADLINE, &reply, &state->error);
 }
 /* The peer sends nothing, so cancelling the parked poller receive reports Cancelled with zero helpers. */
 static void withdrawn_receive(void *argument) {
@@ -971,7 +976,7 @@ struct cancelled_send_state {
 };
 static void cancelled_send_branch(void *argument) {
     struct cancelled_send_state *const state = argument;
-    state->ok = blorp_tcp_send_call(state->connection, state->ping, SECOND, &state->error);
+    state->ok = blorp_tcp_send_call(state->connection, state->ping, CANCEL_WAIT_DEADLINE, &state->error);
     assert(blorp_task_cancelled() == 1);
 }
 static void cancelled_send_canceller(void *argument) {
@@ -1027,7 +1032,7 @@ struct cancelled_discard_state {
 };
 static void cancelled_discard_branch(void *argument) {
     struct cancelled_discard_state *const state = argument;
-    state->ok = blorp_tcp_discard_input_call(state->connection, SECOND, &state->error);
+    state->ok = blorp_tcp_discard_input_call(state->connection, CANCEL_WAIT_DEADLINE, &state->error);
     assert(blorp_task_cancelled() == 1);
 }
 static void cancelled_discard_canceller(void *argument) {

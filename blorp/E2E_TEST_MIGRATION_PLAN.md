@@ -432,9 +432,9 @@ protocol only; `blorp test` CLI is unchanged):
      - Args: `["--blorp-test", "${work_directory}/${name}.report", "0", "verbose", "--shard" | "--shard-files", "${k}/${N}"]`
      - Env: `strict_leak_check()` + `BLORP_E2E_COMPILER`, `BLORP_E2E_CC`,
        `BLORP_E2E_STACK_PROBE`, `BLORP_E2E_WORK_DIR`.
-     - Prints captured output, checks `Exited(0)`, and uses `with_running_test`
+     - Prints captured output, checks `Exited(0)`, and uses `named_ending`
        against `${work_directory}/${name}.report` on non-zero exit or timeout so
-       CI names the exact crashing/hanging test.
+       CI names the exact crashing/hanging test and each test that failed.
   3. Runs any remaining unmigrated `TestSuite` entries for that shard (exact
      same behavior as today), skipping empty partitions during coexistence.
 - `driver runtime-tsan` prepares `blorp/build/self-hosted-tests/runtime-tsan`

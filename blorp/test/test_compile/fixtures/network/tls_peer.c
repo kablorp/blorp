@@ -24,7 +24,7 @@ enum { PEER_FAILED = 99, ALARM_SECONDS = 110, READ_STEP = 1 << 16, MOST_CONNECTI
 /* A server that keeps its client waiting does so for this long, far past the timeout of the client that must leave it. Then
  * a drip's rest is sent at once, a flood closes, and an upload is read and answered, so that a client which starts its
  * timeout again as it gets on ends otherwise than the case expects, and soon. */
-enum { WAITING_MILLISECONDS = 3000 };
+enum { WAITING_MILLISECONDS = 8000 };
 /* A drip sends a byte this often. */
 enum { DRIP_MILLISECONDS = 10 };
 /* Enough that the client always has more to read than it has read: the one alert that says nothing is over (RFC 8446, section

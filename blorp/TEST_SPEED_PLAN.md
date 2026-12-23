@@ -705,7 +705,11 @@ Measured on 2026-12-10 at the landing's tree. The raw logs and scripts are in
     passed every job at four shards (`linux-amd64-gcc` 789 and 765 s).
     Keith's rule for a native timeout under load (2026-11-16) is to rerun
     once, and to raise `NATIVE_TIMEOUT_MS` if it recurs, rather than add
-    controls on concurrency; those two runs count as the rerun.
+    controls on concurrency; those two runs count as the rerun. It recurred
+    on 2026-12-22 in the native job (`tls` and `certificates` timed out at a
+    load average of 50 to 150, the slowest check needing 2.4 s of CPU), so
+    `NATIVE_TIMEOUT_MS` is now 120 s, as the other loaded-machine fixtures
+    already have.
 - **Review:**
   - the design review found one blocker (the runtime suites' work at build
     time) and four majors (repeated probe builds, unique program names,

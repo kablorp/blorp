@@ -5591,3 +5591,65 @@ a race: one in the runtime and two in the tests. The logs are under
 The runtime change is one condition in `blocking.brp`'s runtime text,
 which no compiler phase runs, so it adds no compile cost. Lines:
 production +3 net, tests +58 net.
+
+## Native-job failures under load (2026-12-23)
+
+The native `test-e2e-platform` job failed three times on 2026-12-22 and 23,
+at a load average of 50 to 150, with output that named no cause. The logs
+(three attempts, a fourth, and the runs below) are under
+`build/native-job-flakes/`.
+- **`tls` and `certificates` timed out at 10 s** (`NATIVE_TIMEOUT_MS`).
+  The checks are CPU-bound: the slowest, `tls_protocol`'s "OpenSSL's retry
+  for P-256, cut and changed", needs 2.35 s of CPU and took 14.4 s of wall
+  time at a load average of 33. The bound is now 120 s, as the rule in
+  `TEST_SPEED_PLAN.md` says, since it only has to catch a hang.
+- **`cancelled_send` failed once** (`system_job_test.c`, "killed by signal 6"
+  at `assert(blorp_task_cancelled() == 1)`; its `[FAIL]` line was 77 lines
+  above the program's "exited 1"). `cancelled_discard_input` has the same
+  shape and got the same fix. The parked branch's own call deadline was 1 s.
+  When the canceller did not get a turn for a second, the call timed out
+  before the cancel it exists to meet. A copy of the probe with a 1.5 s stall
+  in the canceller fails at that assertion every time (exit 134), and passes
+  at 0 and 0.5 s; with the deadline now one named 10 s `CANCEL_WAIT_DEADLINE`
+  it passes with the stall. A buffer that reopened after a pause was ruled
+  out: with `TCP_NODELAY`, as this runtime's sockets have, a blocked send
+  stayed blocked. 60 plain runs and 150 beside CPU burners never failed,
+  which is why only the stall shows it.
+- **Two shards exited 98 and a third exited 1, with no output**
+  (`e2e_platform_runtime`, once). 98 is `UNREPORTED_STATUS`: `test.record`
+  could not open or write the report, and nothing said why. The exit 1 has no
+  `[FAIL]` anywhere in its log and is not explained. Neither trigger is
+  known. 5 rounds of the four runtime shards at once, a whole `make` run and
+  five more beside 24 busy loops (load averages of 26 to 300) did not repeat
+  them, and the disk had room. `test.record` now prints the cause on the
+  error stream (`could not write the test report PATH: No such file or
+  directory`), and the driver's line for a failed program names each test
+  its report records as failed, so a `[FAIL]` that is far from the "exited 1"
+  is named there too. If it happens again the log names what it can.
+- **Probe cases timed out at 60 s** (`fiber_suite`'s `wake_race` in a
+  five-run job beside 24 busy loops and the other three shards, and
+  `console_suite`'s `whole_lines` in the landing gate at a load average of
+  113). `wake_race` hands work from thread to thread 100,000 times: 1.5 s on
+  a quiet machine, 14 s beside the busy loops (10 CPUs). Every 60 s bound of
+  the runtime suites is now 300 s, as `threaded_probes.brp` and `tls_suite`
+  already had, so each only catches a hang.
+- **`https.test.brp`'s "on time" check said "late" once in 5 runs** at load
+  averages of 100 to 300 (10 CPUs; `five-runs-run2-https.log`).
+  `report_timed` in `fixtures/network/https.brp` ends a fetch that has a
+  400 ms deadline as "late" after `LATEST`, which must stay under
+  `trusting.h`'s 6 s judging and `tls_peer.c`'s wait. `LATEST` is now 4 s,
+  not 2.5 s, and the wait 8 s, not 3 s; nothing on the success path waits for it.
+- **Left alone:** at least these fixed deadlines of 10 s and 30 s, in suites
+  that ran without a failure: `RUN_TIMEOUT_MS` in `jobs.test.brp`,
+  `console.test.brp` and `audio.test.brp`, `COMPARISON_TIMEOUT_MS` in
+  `files.test.brp`, `SHELL_TIMEOUT_MS` in `current_directory.test.brp`,
+  `CHILD_TIMEOUT_MS` in `peak_heap_suite`, `process_suite`, `static_probes`
+  and `allocation_sites_suite`, `PROBE_TIMEOUT_MS` in `recursive_union_suite`
+  and `list_reuse_suite`, `CASE_TIMEOUT_MS` in `fs_suite` and `string_suite`,
+  and the terminal-read deadlines of `system_job_test.c`. They are the same
+  kind of bound. Each is to be raised when it fails, as the rule says.
+- **Cost:** `test.record`'s message is C in the runtime text, which no
+  compiler phase runs: compiling a one-test suite takes 169,505 allocations
+  before and 169,506 after, and no more instructions. Importing the decoder
+  from `files/write` into the test runner instead cost 14% more allocations
+  (169,505 to 193,564) for every test program, so the native prints.

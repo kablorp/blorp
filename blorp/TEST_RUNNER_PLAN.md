@@ -531,7 +531,8 @@ before the result it stands for is shown, and standard output keeps no whole lin
 even in a pipe, and is flushed before a test
 starts, so a later crash cannot take earlier results with it. If a line cannot be
 written, the program ends with a status of its own, so that a full disk is not blamed
-on a test. The builtin needs `FileWrite`, as any other that writes a file does. The
+on a test, and the builtin says on the error stream why it could not write, since the
+status does not. The builtin needs `FileWrite`, as any other that writes a file does. The
 entry allows it, with `Console`, to the function that shows and records a result, and
 to nothing else: a test that uses either without its own `allow` is refused.
 Neither `test.record` nor the runner needs a seed rotation: the compiler holds the
