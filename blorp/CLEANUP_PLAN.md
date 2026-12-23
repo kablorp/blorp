@@ -9,11 +9,12 @@ the standard library. It looked for:
 
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
-L6, and on 2026-12-23 the one-pass UTF-8 change and two of L7's items;
-**nothing else here is approved.** Keith's standing rule for audits applies: "focus on
-correctness and long-term maintainability. Only high ROI changes should be
-considered." Each landing below is one change, gets its own brief and review,
-and lands only when Keith picks it.
+L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items and the
+fixed-union markers; **nothing else here is approved.** Keith's standing
+rule for audits applies: "focus on correctness and long-term
+maintainability. Only high ROI changes should be considered." Each landing
+below is one change, gets its own brief and review, and lands only when
+Keith picks it.
 
 ## Summary
 
@@ -527,6 +528,57 @@ performance component, and picked this one ahead of L9.
     save is about 41 million instructions, 0.2% of stage 2, which this
     noise hides.
   - Raw samples are in `build/cleanup/utf8/cost`.
+
+### Fixed unions
+
+Asked for by Keith on 2026-12-23: find the ordinary unions that should be
+fixed unions.
+
+- **Problem.** `fixed union` is a checked promise that a union stays plain
+  data. Without it, adding a String or List payload silently turns an inline
+  union into an owning one. 387 non-generic ordinary unions in production
+  code (`blorp/src` and `blorp/standard_library`, no `*.test.brp`) carried no
+  marker, and most never needed to be ordinary.
+- **Method.** Mark all 387 `fixed`, compile with the base compiler, remove
+  the marker from each union a "fixed union payload must be stored inline"
+  error names, and repeat until the compile succeeds. This ran on the
+  compiler (`src/main.brp`), then on a program importing each public library
+  module (which loads their private modules), then on every library
+  `*.test.brp` as a test suite. The last step found `_test_runner`'s three
+  unions, which the first two never load. Generic unions were not touched.
+  The two scripts that did this lived in the ignored `build/` and are not
+  kept.
+- **Counts.**
+  - Newly fixed: 24 in the compiler, 10 in the library.
+  - Still ordinary because the checker rejects them: 353, each holding a
+    String, List, other managed payload or an ordinary record.
+  - Kept ordinary by choice: none. No comment on a qualifying union says it is
+    to carry managed data later.
+  - Blocked by an ordinary record: 48 non-generic ordinary records hold only
+    plain data (of 846), and fixing them lets 5 more unions qualify:
+    `BindingError`, `ExpectedTypeSite`, `Next`, `OwnedArgument` and
+    `PureTaskCall`. Measured on a scratch copy; it also fixes 48 records, so
+    whether records follow is Keith's decision.
+  - `*.test.brp`: 19 ordinary unions in 15 files, and about 11 of them would
+    qualify (`debug.test.brp` holds a union that contains itself, so it stops
+    the compile there). Not changed.
+- **Identity.** The marker changes no layout. With one compiler (the base
+  build), the C of the compiler's source at `c9e10aeaa` and at this change
+  have the same number of lines, and differ in 7 lines, which are the
+  embedded library's source text: each `BLORP_STATIC_STRING` holds a library
+  file, longer by 6 bytes for each `fixed ` added. With those strings masked
+  the two files are identical. The `media_type`, `http` and `http_client`
+  test suites, compiled by one compiler against both library trees, give
+  byte-identical C.
+- **Landed** 2026-12-23: +0 production lines, +0 test lines (34 lines
+  changed, none pushed past width 100).
+  - `blorp/scripts/self-compile-cost c9e10aeaa HEAD --rounds 3`, candidate
+    `c2c1b7b4d` before this record was added.
+  - Fixed input: C identical, allocations and peak heap identical,
+    instructions 22,901,534,967 to 22,889,291,384 (-0.05%).
+  - Own source: allocations +112 (+0.0005%, the library text it embeds),
+    instructions -0.20%, within noise at this load.
+  - Raw samples are in `build/fixed-unions/cost`.
 
 ## Decisions for Keith
 
