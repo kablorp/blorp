@@ -1102,28 +1102,30 @@ implements Hashable for RecordKey:
         tagged_hash(value.origin.hash(), value.arguments.hash())
 
 
--- Indexes a union slot by its declaration number and the head of each
--- argument, which tells `Option[Int]` from `Option[String]` and `Option[A]`
--- from `Option[B]`. It reads only a head, not the whole argument, because a slot
--- is indexed once, while an argument may still be a pending reference to a
--- layout on the path. `resolve_partial` later replaces that reference with the
--- completed layout's instance number, unknown until then, and the index does not
--- move. A pending reference and the layout it resolves to agree on the
--- declaration they instantiate, so that is the head of a union or record
--- argument, read from the argument's own slot once it is an instance. A slot
--- digest and a `TypeRef` hash of a union argument start from UNION_TYPE_HASH, but
--- one is of a declaration number and indexes the slots, the other is of an
--- instance number; the two are never compared.
-private pure func slot_union_digest(
-    key: PartialUnionKey,
+-- Indexes a union or record slot by what it instantiates (`instantiated`: a
+-- union's declaration number, or a record's `record_digest`) and the head of
+-- each argument, which tells `Option[Int]` from `Option[String]` and
+-- `Option[A]` from `Option[B]`. It reads only a head, not the whole argument,
+-- because a slot is indexed once, while an argument may still be a pending
+-- reference to a layout on the path. `resolve_partial` later replaces that
+-- reference with the completed layout's instance number, unknown until then,
+-- and the index does not move. A pending reference and the layout it resolves
+-- to agree on the declaration they instantiate, so that is the head of a union
+-- or record argument, read from the argument's own slot once it is an
+-- instance. A slot digest and a `TypeRef` hash of a union argument start from
+-- UNION_TYPE_HASH, but one is of a declaration number and indexes the slots,
+-- the other is of an instance number; the two are never compared.
+private pure func slot_digest(
+    instantiated: Int,
+    arguments: List[PartialType],
     unions: IndexedList[UnionSlot],
     records: IndexedList[RecordSlot],
     span: Span
 ) -> Result[Int, Diagnostic]:
-    var digest = dict_ops.combine_hash(0, key.declaration.union_number())
+    var digest = dict_ops.combine_hash(0, instantiated)
     var failure: Option[Diagnostic] = None
 
-    for argument in key.arguments:
+    for argument in arguments:
         match argument.partial_head_digest(unions, records, span):
             Ok(head):
                 digest = dict_ops.combine_hash(digest, head)
@@ -1472,9 +1474,8 @@ private pure func same_elements(left: List[t], right: List[u], same: pure (t, u)
         matches
 
 
--- Indexes a function instance by the number of the body it instantiates, which
--- body equality compares. Numbers of different kinds may coincide: the full key
--- then decides.
+-- The number of the body a function instance instantiates, which body equality
+-- compares. Numbers of different kinds may coincide: the full key then decides.
 private pure func body_digest(body: model.BodyOwner) -> Int:
     match body:
         model.DeclaredBody(id):
@@ -1500,13 +1501,22 @@ private pure func body_digest(body: model.BodyOwner) -> Int:
             )
 
 
+-- Indexes a function instance by its body and type arguments, which instance
+-- equality compares, so each instance of a generic function gets its own bucket.
+-- The arguments are concrete, so the whole of them can be hashed when the
+-- instance is indexed. Callables are left out: `find_runtime_instance` looks an
+-- instance up without them.
+private pure func instance_digest(body: model.BodyOwner, arguments: List[model.TypeRef]) -> Int:
+    dict_ops.combine_hash(body.body_digest(), arguments.hash())
+
+
 private pure func find_instance(
     keys: IndexedList[FunctionRequest],
     key: InstanceKey,
     span: Span
 ) -> Result[Option[FunctionInstanceId], Diagnostic]:
     found ?= keys.indexed_position(
-        key.body.body_digest(),
+        key.body.instance_digest(key.arguments),
         span,
         pure func(known: FunctionRequest) -> Bool:
             (known.key.body == key.body).and(
@@ -1871,7 +1881,7 @@ private pure func find_union_slot(
     key: PartialUnionKey,
     span: Span
 ) -> Result[Option[UnionInstanceId], Diagnostic]:
-    digest ?= key.slot_union_digest(slots, records, span)
+    digest ?= key.union_slot_digest(slots, records, span)
 
     found ?= slots.indexed_position(
         digest,
@@ -1882,13 +1892,41 @@ private pure func find_union_slot(
     Ok(found.map(pure func(position: Int) -> UnionInstanceId: UnionInstanceId.Underlying(position)))
 
 
+-- A union slot's digest: its declaration number and each argument's head.
+private pure func union_slot_digest(
+    key: PartialUnionKey,
+    unions: IndexedList[UnionSlot],
+    records: IndexedList[RecordSlot],
+    span: Span
+) -> Result[Int, Diagnostic]:
+    key.declaration
+        .union_number()
+        .slot_digest(key.arguments, unions, records, span)
+
+
+-- A record slot's digest: its origin with its arity (`record_digest`, which tells
+-- tuples of different lengths apart) and each argument's head.
+private pure func record_slot_digest(
+    key: PartialRecordKey,
+    unions: IndexedList[UnionSlot],
+    records: IndexedList[RecordSlot],
+    span: Span
+) -> Result[Int, Diagnostic]:
+    key.origin
+        .record_digest(key.arguments.length())
+        .slot_digest(key.arguments, unions, records, span)
+
+
 private pure func find_record_slot(
     slots: IndexedList[RecordSlot],
+    unions: IndexedList[UnionSlot],
     key: PartialRecordKey,
     span: Span
 ) -> Result[Option[RecordInstanceId], Diagnostic]:
+    digest ?= key.record_slot_digest(unions, slots, span)
+
     found ?= slots.indexed_position(
-        key.origin.record_digest(key.arguments.length()),
+        digest,
         span,
         pure func(slot: RecordSlot) -> Bool: slot.slot_has_record_key(key)
     )
@@ -2568,7 +2606,7 @@ private pure func prepare_union(
         span
     )
 
-    digest ?= key.slot_union_digest(dependencies, record_dependencies, span)
+    digest ?= key.union_slot_digest(dependencies, record_dependencies, span)
     published = dependencies.append_entry(slot, digest)
     left ?= layouts.leave_layout(span)
 
@@ -2876,7 +2914,7 @@ private pure func ensure_record(
     records: IndexedList[RecordSlot],
     in_progress: List[InProgressLayout]
 ) -> Result[PreparedType, Diagnostic]:
-    existing ?= records.find_record_slot(key, span)
+    existing ?= records.find_record_slot(unions, key, span)
 
     match existing:
         Some(instance):
@@ -3101,10 +3139,8 @@ private pure func publish_record(
     instance: RecordInstanceId = RecordInstanceId.Underlying(record_dependencies.entries.length())
     slot ?= settle_record({ key = key, fields = fields, representation = representation }, span)
 
-    published = record_dependencies.append_entry(
-        slot,
-        key.origin.record_digest(key.arguments.length())
-    )
+    digest ?= key.record_slot_digest(dependencies, record_dependencies, span)
+    published = record_dependencies.append_entry(slot, digest)
 
     left ?= layouts.leave_layout(span)
 
@@ -3358,7 +3394,7 @@ private pure func prepare_tuple_type(
 -- keeps its slot's position, so instance numbers do not change. Its key is
 -- indexed afresh by the full key: a slot may be indexed before its pending
 -- references resolve, when only a coarser digest is known (see
--- `slot_union_digest`), whereas a sealed key holds instance numbers throughout.
+-- `slot_digest`), whereas a sealed key holds instance numbers throughout.
 -- Complete slots have distinct keys: the slot lookups return an existing slot for
 -- an equal key, so two equal keys would mean resolution made distinct keys equal.
 -- The Dict would then be shorter than `layouts` and every later id would shift,
@@ -4339,7 +4375,7 @@ private pure func find_runtime_instance(
     span: Span
 ) -> Result[Option[FunctionInstanceId], Diagnostic]:
     found ?= keys.indexed_position(
-        body.body_digest(),
+        body.instance_digest(arguments),
         span,
         pure func(request: FunctionRequest) -> Bool:
             if (request.key.body == body).and(request.key.arguments == arguments):
@@ -4388,7 +4424,7 @@ private pure func request_instance(
                 { prepared |
                     functions = prepared.functions.append_entry(
                         { key = key, source = source },
-                        key.body.body_digest()
+                        key.body.instance_digest(key.arguments)
                     )
                 }
             )
@@ -8822,7 +8858,7 @@ pure func specialize_program(
     var initial: Result[PreparedInstances, Diagnostic] = Ok({
         functions = empty_indexed_list().append_entry(
             { key = entry_key, source = EntrypointRoot },
-            entry_key.body.body_digest()
+            entry_key.body.instance_digest(entry_key.arguments)
         ),
         unions = empty_indexed_list(),
         records = empty_indexed_list(),

@@ -10,11 +10,11 @@ the standard library. It looked for:
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
 L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items, the
-fixed-union markers and the membership change; **nothing else here is
-approved.** Keith's standing rule for audits applies: "focus on correctness
-and long-term maintainability. Only high ROI changes should be considered."
-Each landing below is one change, gets its own brief and review, and lands
-only when Keith picks it.
+fixed-union markers, the membership change and specialize's instance
+buckets; **nothing else here is approved.** Keith's standing rule for audits
+applies: "focus on correctness and long-term maintainability. Only high ROI
+changes should be considered." Each landing below is one change, gets its own
+brief and review, and lands only when Keith picks it.
 
 ## Summary
 
@@ -635,7 +635,8 @@ sub-linear.
   - `names.same_name_table` compares a module's whole name table for each
     module appended, about 1% of a self-compile.
   - `specialize.find_instance` compares every instance in a digest bucket,
-    and every instance of a generic record shares one bucket, about 2%.
+    and every instance of a generic record shares one bucket, about 2%;
+    fixed in "Specialize's instance buckets" below.
 
 ### Purity markers
 
@@ -662,6 +663,43 @@ marked `pure`.
 - **Test files.** 6 of the 582 plain `func` in test files could be `pure`
   (`matches`, `expect`, `expected_tables`, `greeting`); they are left as they
   are.
+
+### Specialize's instance buckets
+
+Keith picked this from the membership audit's adjacent findings on
+2026-12-23.
+
+- **Problem.** Specialize indexes its function and record instances by a
+  digest that only narrows a full-key comparison. A function's digest was
+  its body alone, so every instance of a generic function shared one bucket;
+  a record's was its origin and argument count, so every 2-tuple did. Each
+  lookup compared the key with the whole bucket.
+- **Change.** A function instance is indexed by its body and its type
+  arguments, which are concrete when it is indexed and hash with the
+  checker's `TypeRef` hash. Callables stay out, since `find_runtime_instance`
+  looks up without them. A record slot is indexed like a union slot, by what
+  it instantiates and each argument's head, which a pending argument and the
+  instance it resolves to share; one `slot_digest` now serves both.
+- **Tests.** `instance_digest.test.brp` gains a record bucket shared by
+  arguments with one head, a record slot indexed while its argument was
+  pending, and a function bucket shared by `same[Int]` and `same[UInt8]`.
+  They count instances, so a digest that disagreed with equality would show as
+  a duplicate; they pass before the change too, whose coarser digests could
+  not disagree.
+- **Landed** 2026-12-23: production +68 −32 (net +36, ceiling +40), test
+  +68 −3. Ceilings set before measuring: C identical, allocations within
+  +0.1%, instructions down.
+  - `c707d3f7a`, measured below, is this change's code before its tests,
+    record and two docstrings were added.
+  - `blorp/scripts/instruction-profile 7cf43e792 c707d3f7a` (cachegrind,
+    exact): −1.28% retired instructions, emitted C identical.
+    `slot_has_record_key` 30.2 M to 9.1 M, the function key comparison
+    11.3 M to 2.0 M, `list.equals` 152.6 M to 102.7 M.
+  - `blorp/scripts/self-compile-cost 7cf43e792 c707d3f7a --rounds 5`, load
+    average about 23: fixed-input C and peak heap identical, allocations
+    +0.0035%, instructions −0.29%; own source allocations +0.019%,
+    instructions −1.11%.
+  - Raw samples are in `build/buckets/`.
 
 ## Decisions for Keith
 

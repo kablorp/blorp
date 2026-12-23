@@ -843,7 +843,8 @@ done.
       on 2026-12-23; L7's other four were already done or dropped.
     - on 2026-12-23 Keith asked for three audits: 34 plain-data unions
       are now marked `fixed`, five quadratic scans use a hash, and no
-      plain function can be `pure`.
+      plain function can be `pure`; specialize's instance buckets now
+      split by argument.
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups
