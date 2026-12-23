@@ -4,10 +4,11 @@
 (a function only constant initializers reach is not emitted) was rejected by
 the coordinator on its numbers and is not landed; it stays on branch
 `claude/generated-c-bloat-db6a12` (`41d2d1ac5`). Landing 2a (no `(void)x;`,
-one warning pragma around the function bodies) is this commit. `static` on
-every function is held for Keith. Landings 2b to 2d, 4 and 3 follow, in the
-order their gain favours; Landing 5 is not started. Six questions wait for
-Keith.
+one warning pragma around the function bodies) landed as `4c435761c`. Landing
+4 (a String literal's bytes as a C string literal) is this commit. `static`
+on every function is held for Keith. Landings 2c with 2d, 2b and 3 follow, in
+the order their gain favours; Landing 5 is not started. Six questions wait
+for Keith.
 
 ## Problem
 
@@ -295,15 +296,46 @@ landing. Ceiling: production lines at most +30.
 
 ### Landing 4: text as string literals
 
-Item 4. Owning code: `append_string_literal` and `BLORP_STATIC_STRING` in
-[runtime/string.brp](src/common/codegen/runtime/string.brp) (the macro already
-takes the initializer as `__VA_ARGS__`, so a literal fits). A string of at most
-`C11_STRING_LITERAL_LIMIT` (4,095) bytes is written as an escaped literal;
-a longer one stays a byte array. A named constant carries the limit and its
-source. `?`, `"` and `\` are escaped, and non-printable bytes are written as
-three-digit octal.
+Item 4. Owning code in emit.brp: `append_static_string` (a String literal's
+`BLORP_STATIC_STRING`), `append_byte_array` (an exact-bytes pattern's array) and
+their shared `append_byte_initializer`, which writes `append_string_literal`
+for at most `C11_STRING_LITERAL_LIMIT` (4,095) bytes and the old
+`append_byte_list` beyond it. The macro already takes the initializer as
+`__VA_ARGS__`, so a literal fits it unchanged, and an `unsigned char` array
+can be initialized by a string literal.
 
-Estimate: -1.0 MB (-2.1%) and `-O0` compile -4.5%. Ceiling: production lines at most +40.
+The limit is C11's minimum for a literal, 4,095 characters: both `gcc` and
+`clang` warn past it under `-pedantic` (`-Woverlength-strings`), measured with
+4,095 and 4,096 bytes and with two adjacent literals that together pass it,
+which warns as well. A longer text therefore stays a list.
+
+The bytes: a printable ASCII byte is itself, a quote, a backslash and a
+question mark have a backslash before them, and every other byte is a
+three-digit octal escape. The question mark is the one that is not obvious:
+strict `-std=c11` replaces a trigraph even inside a literal, so `"??/"` ends
+the literal early (measured with clang, and the `??=` case is in the byte
+test below). A three-digit octal cannot be extended by a digit that follows
+it. A run of plain bytes is appended as one `byte_slice`, as
+`debug_quote_constant` in evaluate.brp does, not byte by byte; an empty run is
+skipped, because it can start inside a multi-byte character, where a slice is
+None, and a non-empty one is all ASCII.
+
+*The 90 long strings.* Of the compiler's own 8,321 String literals only 90 are
+over the limit: the standard library's sources and the runtime's C text, which
+the compiler embeds. They hold 5.0 MB of the 6.8 MB the decimal lists took, so
+they stay the biggest single thing in the C (12%): Landing 4 touches the 1.8 MB
+of the other 8,231. The runtime could take them as a literal if
+`-Woverlength-strings` were ignored for the file; that is design question 5, and
+it would save a further 3.5 MB (-8.5%) of C, estimated from the escaped
+length and not measured.
+
+Estimate: -1.0 MB (-2.1%) and `-O0` compile -4.5%, from the sketch. From the
+compiled spike: -1.0 MB (-2.4%), `-O0` compile -4.3%, `-O2` -1.0%.
+Ceiling: production lines at most +90, set from the compiled spike (the sketch
+said +40 and left out the escape rules and their reasons: the correction is
+the implementer's, from the spike, and is flagged to the coordinator),
+self-compile allocations +0.5%. Result: +84 lines (emit.brp +99 -16,
+runtime/string.brp +5 -4), about 40 of them comments.
 
 ### Landing 5: exact per-type helpers, then `static` on every helper
 
@@ -337,7 +369,7 @@ owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unles
 | 2c | `append_selection`, `c_selection_branch`, `append_selection_node` |
 | 2d | `append_loop` |
 | 3 | every emitter that writes `;` or a brace, with `append_function` joining them |
-| 4 | `append_static_string`, and `BLORP_STATIC_STRING` in runtime/string.brp |
+| 4 (done) | `append_static_string`, `append_byte_array`; new `append_byte_initializer`, `append_string_literal`, `append_plain_run`, `literal_escape` and the byte constants; `append_byte_list` now writes its own braces. The macro in runtime/string.brp is unchanged |
 | 5 | the record, union, list and callable helper generators |
 
 ## Design questions for Keith
@@ -387,10 +419,20 @@ for found). A reader of the C, or a future `foreign func`, sees `0` for `True`.
 
 Recommendation: B if the probe finds no dependence on variant order, else A.
 
-**5. Whether a pragma may silence unused-variable warnings in generated
-code (Landing 2a).** Recommended above; it trades a diagnostic for 8% of the
-C. This is the only question here that is more mechanical than design, and is
-listed so Keith sees it.
+**5. Whether a pragma may silence warnings in generated code (Landings 2a and
+4).** Landing 2a's pragma, around the function bodies, trades the
+unused-variable diagnostics for 8% of the C. Landing 4 leaves 90 String
+literals as decimal lists because they pass C's 4,095-character limit, 5.0 MB
+of the C (12%). Adding `-Woverlength-strings` to the pragma would let them be
+literals too, saving an estimated 3.5 MB (8.5%) more, and both compilers
+accept a literal of any length; the limit is C11's minimum for a compiler to
+support, as the 127 macro arguments the old list already passed were. The 90
+are embedded library sources and runtime text; most are constants' statics,
+which are outside the function bodies, so it would also need a pragma pair
+around them. Recommended: the pragma for unused variables yes; the overlength
+one yes, if Keith accepts relying on compilers' limits as the runtime already
+does. This question is more mechanical than design, and is listed so Keith
+sees it.
 
 **6. `static` on every function (Landing 1b).** It shrinks the binary 7.4%
 and costs the `-O2` compile of the compiler's C about 10%, as measured under
@@ -530,3 +572,52 @@ passes: the marked C, stripped, is byte-identical to the normal C.
 driver list; and six should-fixes: a `(void)` left after the race switch, a
 test that would not catch a partial wrap, a sentinel in the test helper,
 the unexplained leading newline, a README bullet, nits). All fixed.
+
+**Landing 4 (2026-12-23)**, `4c435761c` to the landing commit. Host: Apple M4,
+macOS 26.7.1, Apple clang 21; the machine's load average was 20 to 350
+throughout, from other sessions, so wall-clock times are not recorded and
+retired instructions are the signal, with their own noise of about 1%. The C is
+the compiler's own source compiled by the base compiler and by the candidate.
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 42,251,657 | 41,240,858 | -1,010,799 (-2.4%) |
+| lines | 23,391 | 23,392 | +1 |
+| longest line | 3,864,900 | 3,675,319 | -4.9% |
+| `-O0` compile of the C, instructions | 104.97 G | 100.58 G | -4.2% |
+| `-O2` compile, instructions | 496.69 G | 488.41 G | -1.7% |
+| object size, `-O0` and `-O2` | 14,376,632 and 13,284,848 | +232 and +240 | none that matters |
+| self-compile allocations, fixed input | 21,010,965 | 21,030,246 | +0.09% |
+| self-compile allocations, own source | 21,010,965 | 21,040,092 | +0.14% |
+| self-compile peak heap, fixed input | 287,040,444 | 287,040,444 | 0 |
+| self-compile instructions, fixed input, median of 3 | 23,574 M | 23,448 M | -0.54% |
+| self-compile instructions, own source, median of 3 | 23,351 M | 23,585 M | +1.0% |
+| stage 2 instructions, median of 3 | 21,585 M | 21,574 M | -0.05% |
+
+The own-source instruction row is noise: its samples are 23,326 to 23,781 M for
+the base and 23,397 to 23,802 M for the candidate, which overlap. The fixed
+input is the same work for both compilers, apart from the emitter, and is the
+row to read. The allocations are exact: about 1.8 more per literal, from the
+`byte_slice` of each run; they are not a regression worth a rewrite, and the
+change is under its +0.5% ceiling. Production lines +84 (ceiling +90). Tests:
+`string_literals` +37 -4, a new fixture `string_literal/bytes.brp` +46 and its
+case +15, the C fixture `string_literal_test.c` +19 -3, three pinned
+expectations changed.
+
+*Gates.* Fixpoint: stage 2 and stage 3 are byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`. GCC
+13.3 compiles the stage-2 C at `-O0` and `-O2` under `-Werror -pedantic` with no
+output. Emit suites 180 pass; the strings e2e, `string_literal_suite` and
+`static_object_suite` pass. The attribution tool's markers stage fails on `main`
+since the permission-guards landing renamed `PushMocks` and `PopMocks` to
+`PushFrame` and `PopFrame` (its patcher writes the old names); with that
+rename applied locally, which is not in this commit, the stage passes: the
+marked C, stripped, is byte-identical to the normal C.
+
+*Review.* code-reviewer: approve after three should-fixes. The slice comment was
+false for an empty run (a slice that starts inside a multi-byte character is
+None); the run is now skipped when empty and the comment says why, as
+`debug_quote_constant` does. Nothing tested exact-bytes patterns; the byte
+fixture now matches on them, including the empty text and a prefix. The plan
+was not current. All fixed; the reviewer's nits on a single `Option[String]`
+escape and README wrapping are done as well.

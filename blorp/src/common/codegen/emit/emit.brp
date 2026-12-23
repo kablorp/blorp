@@ -570,9 +570,9 @@ private pure func append_integer(output: String, value: Int) -> String:
 
 
 -- A String literal is a function-local writable static String at the literal
--- base (BLORP_STATIC_STRING in runtime/string.brp), whose bytes are an
--- initializer list: C limits a string token's length, not a list's. A read is
--- its address. Its name is its value's: an identity belongs to one function.
+-- base (BLORP_STATIC_STRING in runtime/string.brp), whose bytes are the
+-- initializer of its byte array (see `append_byte_initializer`). A read is its
+-- address. Its name is its value's: an identity belongs to one function.
 private pure func c_literal_name(id: ValueId) -> String:
     "blorp_literal_".append_int(id.value_number())
 
@@ -585,15 +585,101 @@ private pure func append_static_string(output: String, name: String, bytes: Stri
         .append_int(bytes.byte_length())
         .concat(",")
         .append_int(bytes.length())
-        .concat(",{")
-        .append_byte_list(bytes)
-        .concat("});")
+        .concat(",")
+        .append_byte_initializer(bytes)
+        .concat(");")
 
 
--- The bytes as C integers. ISO C forbids an empty initializer, so an empty
--- String is `0`, and its logical length remains zero.
+-- The longest string literal ISO C requires a compiler to accept. `-pedantic`
+-- warns of a longer one (`-Woverlength-strings`), however it is spelled, so a
+-- longer text is written as a list of its bytes instead.
+private C11_STRING_LITERAL_LIMIT: Int = 4095
+
+-- A literal writes a printable ASCII byte as itself, with a backslash before a
+-- quote, which would end the literal, a backslash, which would escape the next
+-- byte, and a question mark, since `??` and a punctuation byte are a trigraph
+-- that strict `-std=c11` replaces inside a literal. Every other byte is a
+-- three-digit octal escape, which a digit after it cannot extend.
+private FIRST_PRINTABLE_BYTE: Int = 32
+private LAST_PRINTABLE_BYTE: Int = 126
+private QUOTE_BYTE: Int = 34
+private QUESTION_BYTE: Int = 63
+private BACKSLASH_BYTE: Int = 92
+private OCTAL_BASE: Int = 8
+
+
+-- A byte array's initializer: the text as a string literal, whose zero
+-- terminator the array has room for and which stays valid when empty; or, for a
+-- text too long for a literal, a braced list of its bytes as decimal integers.
+private pure func append_byte_initializer(output: String, bytes: String) -> String:
+    if bytes.byte_length() > C11_STRING_LITERAL_LIMIT:
+        output.append_byte_list(bytes)
+    else:
+        output.append_string_literal(bytes)
+
+
+private pure func append_string_literal(output: String, bytes: String) -> String:
+    var literal = "${output}\""
+    var run_start = 0
+    var position = 0
+
+    while True:
+        match bytes.byte_at(position):
+            Some(byte):
+                replacement = literal_escape(byte.to_int())
+
+                match replacement:
+                    Some(escape):
+                        literal = literal
+                            .append_plain_run(bytes, run_start, position)
+                            .concat(escape)
+
+                        run_start = position + 1
+                    None:
+                        void
+
+                position = position + 1
+            None:
+                break
+
+    "${literal.append_plain_run(bytes, run_start, position)}\""
+
+
+-- The bytes from `start` up to `end`, which are all printable ASCII, so both
+-- ends are scalar boundaries and the slice is never None. An empty run is
+-- skipped: it can start inside a multi-byte character, where a slice is None.
+private pure func append_plain_run(output: String, bytes: String, start: Int, end: Int) -> String:
+    if end > start:
+        output.concat(
+            bytes
+                .byte_slice(start, end)
+                .get_or("")
+        )
+    else:
+        output
+
+
+-- What a literal writes in place of the byte `value`, or None if it writes the
+-- byte itself.
+private pure func literal_escape(value: Int) -> Option[String]:
+    if value == QUOTE_BYTE:
+        Some("\\\"")
+    else if value == BACKSLASH_BYTE:
+        Some("\\\\")
+    else if value == QUESTION_BYTE:
+        Some("\\?")
+    else if (value < FIRST_PRINTABLE_BYTE).or(value > LAST_PRINTABLE_BYTE):
+        Some(
+            "\\${value / (OCTAL_BASE * OCTAL_BASE)}${(value / OCTAL_BASE) % OCTAL_BASE}${value % OCTAL_BASE}"
+        )
+    else:
+        None
+
+
+-- The bytes as C integers in braces: the initializer of a text too long for a
+-- string literal, so it is never empty, which ISO C forbids.
 private pure func append_byte_list(output: String, bytes: String) -> String:
-    var projected = output
+    var projected = "${output}{"
     var position = 0
 
     while True:
@@ -607,16 +693,13 @@ private pure func append_byte_list(output: String, bytes: String) -> String:
             None:
                 break
 
-    if position == 0:
-        projected = "${projected}0"
-
-    projected
+    "${projected}}"
 
 
 private pure func append_byte_array(output: String, name: String, bytes: String) -> String:
-    "${output}static const unsigned char ${name}[]={"
-        .append_byte_list(bytes)
-        .concat("};")
+    "${output}static const unsigned char ${name}[]="
+        .append_byte_initializer(bytes)
+        .concat(";")
 
 
 private pure func has_payload(declaration: ConcreteUnion) -> Bool:

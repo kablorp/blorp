@@ -5,13 +5,16 @@
 #include "string_runtime.c"
 #include "string_concat.c"
 
-/* Stand-ins for emitted literals: the emitter writes the same declarations. */
-BLORP_STATIC_STRING(shared, 6, 6, {'s', 'h', 'a', 'r', 'e', 'd', 0});
-BLORP_STATIC_STRING(other, 5, 5, {'o', 't', 'h', 'e', 'r', 0});
+/* Stand-ins for emitted literals: the emitter writes a string literal, or a
+ * braced list of bytes for a text longer than C's 4,095-character literal. */
+BLORP_STATIC_STRING(shared, 6, 6, "shared");
+BLORP_STATIC_STRING(other, 5, 5, "other");
 
 /* "é" is two bytes, both above 127, and one code point: a signed char image
  * would overflow here under GCC's -Werror. */
 BLORP_STATIC_STRING(accented, 2, 1, {0xc3, 0xa9});
+BLORP_STATIC_STRING(accented_literal, 2, 1, "\303\251");
+BLORP_STATIC_STRING(empty, 0, 0, "");
 
 static size_t reference_count(const struct blorp_string *value) {
     return atomic_load(&value->references);
@@ -26,6 +29,18 @@ static void read_accented(void) {
     blorp_string_release(value);
 }
 
+/* The same bytes as a string literal, and a literal of no bytes, are Strings of
+ * the same layout. */
+static void read_literal_forms(void) {
+    struct blorp_string *value = blorp_string_literal_acquire(&accented_literal.value);
+    assert(value->length == 2 && value->code_points == 1);
+    assert(memcmp(value->bytes, accented.value.bytes, 3) == 0);
+    blorp_string_release(value);
+    value = blorp_string_literal_acquire(&empty.value);
+    assert(value->length == 0 && value->code_points == 0 && value->bytes[0] == 0);
+    blorp_string_release(value);
+}
+
 /* An append to a literal copies it: the result is another String, and the
  * literal keeps its bytes and its count. */
 static int copies_on_append(void) {
@@ -36,6 +51,7 @@ static int copies_on_append(void) {
     assert(reference_count(&shared.value) == BLORP_STATIC_REFERENCES);
     blorp_string_release(grown);
     read_accented();
+    read_literal_forms();
     return blorp_memory_finish(0);
 }
 

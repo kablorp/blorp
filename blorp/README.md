@@ -3941,12 +3941,15 @@ the output may already be new.
   variant with fields. Inline and by-value records are structs passed by
   value; counted records, Lists and Strings are counted heap objects.
 - A String literal is a function-local writable static String
-  (`BLORP_STATIC_STRING`, bytes as an `unsigned char` initializer list), read
-  as its address. Its count starts at a base with the top bit set; without
-  memory diagnostics nothing writes it again, since retain and release skip a
-  String whose count is at or above it. With them, a read retains, and a
-  counter of static objects off their bases lets a strict leak check require
-  each to be back at its base at exit.
+  (`BLORP_STATIC_STRING`), read as its address. Its bytes are a C string
+  literal, in which a quote, a backslash and a question mark are escaped, the
+  last so that no trigraph forms, and any byte outside printable ASCII is a
+  three-digit octal escape. A text over C's 4,095-character limit for a literal
+  is a list of decimal bytes instead. Its count starts at a base with the top
+  bit set; without memory diagnostics nothing writes it again, since retain
+  and release skip a String whose count is at or above it. With them, a read
+  retains, and a counter of static objects off their bases lets a strict leak
+  check require each to be back at its base at exit.
 - A constant is a `static const` C value named `blorp_k_N`, which a read
   copies. A String, a nonempty List (`BLORP_STATIC_LIST`), a counted record or
   a boxed union in it is a writable static object at a base count, linked by
