@@ -2,13 +2,15 @@ import:
     bool: or
     list: find, repeat
     path: to_path
+    ../syntax/lex: lex, lex_with_completion_hole
     ../syntax/names: NameId, NameTable, PROGRAM_NAMES
     ../syntax/parse:
         ImportSelection,
         ImportOrigin(LibraryImport),
         ModulePath,
         ParsedModule,
-        ParsedModuleContents
+        ParsedModuleContents,
+        parse_module
     ../syntax/permissions:
         EMPTY_PERMISSIONS,
         Permission(Console, FileWrite),
@@ -40,8 +42,10 @@ import:
         is_dependency_module,
         is_package_module,
         is_user_code,
+        module_source,
         ROOT_MODULE_ID
     ../syntax/syntax:
+        CompletionHole,
         Diagnostic,
         DiagnosticNote(PreviousDeclaration),
         ExpressionBase(
@@ -1086,46 +1090,64 @@ private pure func linked_imports(
                     )
 
 
-pure func append_module(
+-- A parsed module with the assembly whose name table lexed it. Only
+-- `parse_next_module` builds one, and `append_module` adds the module to that
+-- same assembly, so its name IDs keep the spellings lexing gave them without
+-- comparing tables.
+private_create record PendingModule {
     assembly: ParsedAssembly,
-    parsed: ParsedModule,
+    parsed: ParsedModule
+}
+
+
+-- Lexes and parses `module` against the names `assembly` holds, for
+-- `append_module` to add to that assembly. Only the root of an editor's
+-- completion probe passes a `hole`.
+pure func parse_next_module(
+    assembly: ParsedAssembly,
+    module: ModuleId,
+    source: String,
+    hole: Option[CompletionHole]
+) -> Result[PendingModule, Diagnostic]:
+    origin = module.module_source()
+    names = assembly.assembly_names()
+
+    lexed ?= match hole:
+        Some(present): lex_with_completion_hole(origin, source, names, present)
+        None: lex(origin, source, names).map_err(pure func(rejected): rejected.error)
+
+    parsed ?= lexed.parse_module(module)
+    Ok({ assembly = assembly, parsed = parsed })
+
+
+pure func append_module(
+    pending: PendingModule,
     targets: List[ModuleId],
     role: ModuleKind,
     package_name: Option[String],
     path: String
 ) -> Result[ParsedAssembly, Diagnostic]:
-    append_module_with_canonical_path(assembly, parsed, targets, role, package_name, path, None)
+    append_module_with_canonical_path(pending, targets, role, package_name, path, None)
 
 
 pure func append_module_with_canonical_path(
-    assembly: ParsedAssembly,
-    parsed: ParsedModule,
+    pending: PendingModule,
     targets: List[ModuleId],
     role: ModuleKind,
     package_name: Option[String],
     path: String,
     canonical_path: Option[String]
 ) -> Result[ParsedAssembly, Diagnostic]:
-    builder = match assembly:
+    builder = match pending.assembly:
         ParsedAssembly.Underlying(builder): builder
 
-    contents = parsed.module_contents()
+    contents = pending.parsed.module_contents()
 
     needs_package_name = role
         .is_package_module()
         .or(role.is_dependency_module())
 
-    _: Void ?= if (
-        builder.names
-            .same_name_table(contents.base_names)
-            .not()
-    ):
-        Err(
-            source_bundle_error(
-                "parsed module does not extend this source bundle's name authority"
-            )
-        )
-    else if contents.module.module_number() != builder.modules.length():
+    _: Void ?= if contents.module.module_number() != builder.modules.length():
         Err(source_bundle_error("parsed module does not have the next source bundle identity"))
     else if needs_package_name != package_name.is_some():
         Err(

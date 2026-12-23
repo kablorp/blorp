@@ -844,7 +844,8 @@ done.
     - on 2026-12-23 Keith asked for three audits: 34 plain-data unions
       are now marked `fixed`, five quadratic scans use a hash, and no
       plain function can be `pure`; specialize's instance buckets now
-      split by argument.
+      split by argument, and appending a module no longer compares name
+      tables.
     - the `restrict_to` ceiling walk moved from `verify.brp` to
       `verify/policy.brp` on 2026-12-23.
     - the seven Option-returning primitives became one family,

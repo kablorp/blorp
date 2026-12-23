@@ -10,11 +10,12 @@ the standard library. It looked for:
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
 L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items, the
-fixed-union markers, the membership change and specialize's instance
-buckets; **nothing else here is approved.** Keith's standing rule for audits
-applies: "focus on correctness and long-term maintainability. Only high ROI
-changes should be considered." Each landing below is one change, gets its own
-brief and review, and lands only when Keith picks it.
+fixed-union markers, the membership change, specialize's instance buckets
+and the name table identity on append; **nothing else here is approved.**
+Keith's standing rule for audits applies: "focus on correctness and long-term
+maintainability. Only high ROI changes should be considered." Each landing
+below is one change, gets its own brief and review, and lands only when Keith
+picks it.
 
 ## Summary
 
@@ -633,7 +634,8 @@ sub-linear.
   - Raw samples are in `build/membership/`.
 - **Not fixed, for later.** Each needs a design, not a swap:
   - `names.same_name_table` compares a module's whole name table for each
-    module appended, about 1% of a self-compile.
+    module appended, about 1% of a self-compile; fixed in "Name table
+    identity on append" below.
   - `specialize.find_instance` compares every instance in a digest bucket,
     and every instance of a generic record shares one bucket, about 2%;
     fixed in "Specialize's instance buckets" below.
@@ -748,6 +750,57 @@ repeated seven arms that differed only in the name.
 - **Not done.** The same pattern for the 25 value-in, value-out primitives
   (about −120 lines) waits for a shared invariant worth naming and an exact
   `instruction-profile` measurement.
+
+### Name table identity on append
+
+The other hot spot the membership audit left, beside specialize's instance
+buckets.
+
+- **Problem.** `append_module` checked that a parsed module was lexed against
+  the assembly's own name table by comparing the two tables' whole key lists,
+  quadratic in modules times names. Deleting the check moves a self-compile
+  from 33,350,899,518 to 33,038,546,503 instructions (−0.94%, cachegrind,
+  `blorp/scripts/instruction-profile`, Linux `-O2 -fno-inline`, emitted C
+  identical), the most any replacement can save.
+- **Why not an identity or generation number.** Blorp values have no
+  reference identity, and two extensions of one table that add different
+  spellings have the same length, parent and generation. A constant-time
+  stamp either confuses those siblings or is a hash, which can collide. The
+  defect was a fact stored twice: the lexed and parsed module carried its
+  base table beside the assembly's.
+- **Change.** `parse_next_module(assembly, module, source, hole)` lexes and
+  parses against the assembly's names and returns a `PendingModule`, a
+  `private_create` record of the module and that assembly. `append_module`
+  takes it and appends to the assembly it holds, so the tables cannot differ
+  and nothing compares them. `LexedProgram` and `ParsedModuleContents` lose
+  `base_names`, and `names.same_name_table` is gone. The 15 test helpers that
+  lexed, parsed and appended by hand call `parse_next_module`, and the shared
+  `parse` helper takes source text. `test_analysis/assemble.test.brp` checks
+  the identity rejection's exact diagnostic and that a module keeps its
+  assembly's IDs; breaking either behavior fails only its test.
+- **Cost the compiler imposes.** The ownership pass makes a parameter owned
+  only when its function rebuilds that parameter's own type
+  (`own.call_facts`). `append_module` rebuilds the assembly, not the
+  `PendingModule`, so it borrows the pending module and the assembly inside
+  stays shared. In a self-compile that costs one allocation per module, the
+  `PendingModule` record itself. In `lookup_errors/append_modules`, whose
+  assembly was unique, each append also builds a new assembly record and
+  template list: its runtime pin moves 1,155 to 1,345.
+- **Ceiling correction, made by the coordinator under the standing
+  delegation: fixed-input allocations from 'not up' to +0.001%.** The 167 new
+  allocations are one `PendingModule` per module. The ownership pass borrows
+  it, and that compiler cost is recorded, not designed around. In exchange
+  the change removes the duplicated base table and the comparison, for
+  −0.94% instructions and −4 production lines.
+- **Landed** 2026-12-23: production +53 −57 (net −4, ceiling +25), test
+  +206 −362.
+  - `blorp/scripts/self-compile-cost 7cf43e792 4b9869944 --rounds 5`; the
+    candidate's production code is this change's.
+  - Fixed input: C and peak heap identical, allocations 20,714,542 to
+    20,714,709 (+167, +0.0008%, one `PendingModule` per module),
+    instructions 23,621,484,745 to 23,399,466,423 (−0.94%, median of 5).
+  - Own source: allocations +164, peak heap −0.002%, instructions −0.55%.
+  - Raw samples are in `build/name-table/`.
 
 ## Decisions for Keith
 
