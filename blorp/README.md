@@ -4063,10 +4063,10 @@ the output may already be new.
 - Floating-point contraction is off (`#pragma STDC FP_CONTRACT OFF` for Clang,
   GCC's `fp-contract=off` pragma), so each operation rounds separately.
 - The function bodies, and only they, sit between `#pragma GCC diagnostic`
-  lines that turn off the C compiler's unused-variable and unused-label
-  warnings, since a body leaves some locals unread and a loop leaves a label
-  unused when nothing recurs or breaks, so a label no jump reaches is not an
-  error there either. The runtime, the constants and the wrapper stay checked.
+  lines that turn off the C compiler's unused-variable, unused-parameter and
+  unused-label warnings, since a body leaves some locals and parameters unread
+  and a loop leaves a label unused when nothing recurs or breaks, so a label no
+  jump reaches is not an error there either. The runtime, the constants and the wrapper stay checked.
 - A wrapper calls the entrypoint as `int main(void)` or
   `int main(int argc,char **argv)` and exits through `blorp_program_finish`.
 - Runtime helpers are emitted only when used, and the C has no indentation. A

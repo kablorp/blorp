@@ -321,12 +321,15 @@ import:
             InvalidSimulateBody,
             ConstantValueMismatch,
             NonCallableEntry,
-            MisusedReuseCell
+            MisusedReuseCell,
+            MissingParameterName
         ),
         render
     ./float_literal: c_float_literal, c_float32_literal
 
 
+-- `blorp_p_N`, the parameter of a guard walker or a callable adapter, which has
+-- no value to be named after; a function's parameters take their values' names.
 private pure func append_parameter_name(output: String, index: Int) -> String:
     output
         .concat("blorp_p_")
@@ -1175,21 +1178,23 @@ private pure func append_variant_name(output: String, id: VariantInstanceId) -> 
 -- `(T0 p0,T1 p1,...)`, or `(void)` for no parameters.
 private pure func c_parameters(
     parameters: List[TypeRef],
+    names: List[String],
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     if parameters.is_empty():
         Ok("(void)")
     else:
-        match "(".append_parameter_list(parameters, unions):
+        match "(".append_parameter_list(parameters, names, unions):
             Ok(written): Ok("${written})")
             Err(error): Err(error)
 
 
--- `output` then `T0 p0,T1 p1,...`: each parameter's C type and its name by
+-- `output` then `T0 p0,T1 p1,...`: each parameter's C type and its name, by
 -- position, appended in place, since every function's signature is written so.
 private pure func append_parameter_list(
     output: String,
     parameters: List[TypeRef],
+    names: List[String],
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     var listed: Result[String, Diagnostic] = Ok(output)
@@ -1203,15 +1208,20 @@ private pure func append_parameter_list(
                 else:
                     written
 
-                match separated.append_type_name(parameter, unions, COMPILER_SPAN):
-                    Ok(typed):
+                match (
+                    separated.append_type_name(parameter, unions, COMPILER_SPAN),
+                    names.get(index)
+                ):
+                    (Ok(typed), Some(name)):
                         Ok(
                             typed
                                 .concat(" ")
-                                .append_parameter_name(index)
+                                .concat(name)
                         )
-                    Err(error):
+                    (Err(error), _):
                         Err(error)
+                    (Ok(_), None):
+                        Err(render(COMPILER_SPAN, MissingParameterName(index)))
             Err(error):
                 Err(error)
 
@@ -1731,8 +1741,9 @@ private pure func append_operation(
                                     )
                 None:
                     Err(render(span, MissingRecordLayout(field.field_owner())))
-        ParameterDefinition(index):
-            Ok(output.append_parameter_name(index))
+        -- A parameter is named by its value in the signature, and has no statement.
+        ParameterDefinition(_):
+            Err(render(span, InvalidOperationShape(id)))
         VoidDefinition:
             Ok("${output}((uint8_t)0)")
         IntegerDefinition(Int64Format, value):
@@ -5024,6 +5035,31 @@ private pure func append_join(
     Ok("${selected}${done}:;")
 
 
+-- The value a top-level operation defines as a parameter, if it does.
+private pure func defined_parameter(operation: OwnershipOperation) -> Option[ValueId]:
+    match operation:
+        DefineValue(definition):
+            match definition.operation:
+                ParameterDefinition(_): Some(definition.id)
+                _: None
+        _:
+            None
+
+
+-- The C name of each parameter, by position: the name of the value that
+-- defines it, so a function never copies a parameter to a local. Verification
+-- proves that every parameter is defined at the top level, once and in order.
+private pure func parameter_names(operations: List[OwnershipOperation]) -> List[String]:
+    var names: List[String] = []
+
+    for operation in operations:
+        match operation.defined_parameter():
+            Some(id): names = names.append("".append_local_name(id))
+            None: void
+
+    names
+
+
 private pure func append_signature(
     output: String,
     function: OwnedFunction,
@@ -5034,7 +5070,7 @@ private pure func append_signature(
 
     parameters ?= function.parameters
         .map(parameter_type)
-        .c_parameters(unions)
+        .c_parameters(function.operations.parameter_names(), unions)
 
     Ok(
         typed
@@ -5072,13 +5108,18 @@ private pure func append_guard_walker(
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     name = "".append_guard_walker_name(query.gateway)
-    parameters ?= "".append_parameter_list(query.targets, unions)
+    var names: List[String] = []
     var arguments = ""
 
     for (ordinal, _) in query.targets.enumerate():
+        parameter = "".append_parameter_name(ordinal)
+        names = names.append(parameter)
+
         arguments = arguments
             .concat(",")
-            .append_parameter_name(ordinal)
+            .concat(parameter)
+
+    parameters ?= "".append_parameter_list(query.targets, names, unions)
 
     -- The frame comes first, then the targets.
     targets = if query.targets.is_empty():
@@ -5104,14 +5145,11 @@ private pure func append_mock_trampoline(function: OwnedFunction, index: Int) ->
     suffix = param_types.callable_suffix(function.return_type)
 
     var invocation = "((const struct blorp_co_${suffix}*)blorp_mf->ops)->invoke(blorp_mf->environment"
-    var ordinal = 0
 
-    for _ in param_types:
+    for name in function.operations.parameter_names():
         invocation = invocation
             .concat(",")
-            .append_parameter_name(ordinal)
-
-        ordinal = ordinal + 1
+            .concat(name)
 
     -- A mock replaces the whole function, so a mocked gateway's guard test,
     -- in the body below, never runs.
@@ -5129,7 +5167,12 @@ private pure func append_function(
     header ?= "".append_signature(function, index, unions)
 
     body ?= "".append_ownership_operations(
-        function.operations,
+        -- The signature names the parameters, so their definitions write nothing.
+        function.operations.filter(
+            pure func(operation: OwnershipOperation) -> Bool: operation
+                .defined_parameter()
+                .is_none()
+        ),
         unions,
         function.owners,
         records,
@@ -6866,8 +6909,9 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
 
 
 -- A function's body leaves some locals unread, a Void result or a branch's
--- unused output, and some labels unused, a loop's header when nothing recurs
--- and its break when nothing breaks. Warning about them is the C compiler's job
+-- unused output, some parameters unread, and some labels unused, a loop's header
+-- when nothing recurs and its break when nothing breaks. Warning about them is
+-- the C compiler's job
 -- in hand-written C; here the generated code is the source of truth, so the
 -- bodies, and only the bodies, are compiled with those warnings off instead of
 -- guarding each local with a `(void)` statement or each label with a jump. The
@@ -6881,6 +6925,7 @@ FUNCTION_BODIES_BEGIN: String = (
     + "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n"
     + "#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n"
     + "#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
+    + "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
 )
 
 

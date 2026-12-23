@@ -39,10 +39,10 @@ done.
     more of the C, and Landing 2d (a loop falls into its labels) 0.3%.
     Landing 3 (a line for each operation) makes the C 0.9% bigger and 16 times
     as many lines, and GCC's `-O0` compile of it about three times faster.
-    `static` on every function is held for Keith: the `-O2` compile of the
-    compiler's C is about 10% dearer for a 7% smaller binary.
-  - **Next:** 2b (no parameter copies); then
-    exact helpers if Keith wants them. Six design questions
+    Landing 2b (no parameter copies) removes 1.8% of the C. `static` on every
+    function is held for Keith: the `-O2` compile of the compiler's C is about
+    10% dearer for a 7% smaller binary.
+  - **Next:** exact helpers (Landing 5), if Keith wants them. Six design questions
     wait for Keith: names in the C, `#line`, `switch`, `Bool`'s encoding, the
     unused-variable pragma, which could also take `-Woverlength-strings` and
     save 8.5% more C, and `static`.

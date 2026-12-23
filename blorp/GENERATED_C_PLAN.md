@@ -7,10 +7,10 @@ the coordinator on its numbers and is not landed; it stays on branch
 one warning pragma around the function bodies) landed as `4c435761c`. Landing
 4 (a String literal's bytes as a C string literal) landed as `0b04068fb`.
 Landing 2c (a decision node that only enters an arm is not written) landed as
-`5161ed29f`. Landing 2d (a loop falls into its labels) landed as `5cf942213`. Landing 3
-(a line for each operation) is this commit. `static` on every function is held
-for Keith. Landing 2b follows; Landing 5 is not started. Six questions wait for
-Keith.
+`5161ed29f`. Landing 2d (a loop falls into its labels) landed as `5cf942213`.
+Landing 3 (a line for each operation) landed as `ff3b321df`. Landing 2b (no
+parameter copies) is this commit. `static` on every function is held for Keith.
+Landing 5 is not started. Six questions wait for Keith.
 
 ## Problem
 
@@ -259,14 +259,37 @@ expected C and now take out the guards and wrap the bodies in the constants.
 Ceiling: production lines at most +30. Result: -18. Measured results are
 under Records.
 
-**2b: no parameter copies.** `ParameterDefinition(index)` (emit.brp,
-the match in the definition emitter) emits `const T blorp_vl_N=blorp_p_<index>;`.
-The parameter can take the value's name in the definition instead, so
-nothing copies it. `blorp_p_` is also read by the callable adapters and the
-mock trampoline, which must change together. Estimate: -1.0 MB (2.2%), and
-a smaller frame at `-O0`, where each C local has its own stack slot
+**2b: no parameter copies. Landed in this commit.** `ParameterDefinition(index)`
+emitted `const T blorp_vl_N=blorp_p_<index>;`, a copy of every parameter into the
+local its value is read by. The signature now names each parameter by the value
+that defines it, so nothing copies it: `parameter_names` reads the names from the
+function's top-level `ParameterDefinition`s (`defined_parameter`), which `verify`
+proves are all there, defined once and in position order, and `append_function`
+writes the operations without them (the `ParameterDefinition` arm of
+`append_operation` is now an `InvalidOperationShape` error). The mock
+trampoline passes the same names. `append_parameter_list` takes the names, so a
+list shorter than the parameters is a `MissingParameterName` error, not a silent
+default. `blorp_p_` stays in the guard walkers and the callable adapters, which
+have no value to name their parameters after. The pragma gains
+`-Wunused-parameter`, since a parameter nothing reads is now a parameter.
+
+*Cost.* A parameter is no longer `const`: the copy was `const T`, and a
+parameter is `T`. Nothing in the IR writes to a defined value, so no program
+changes; the loss is the C compiler's check on an emitter bug that would. Adding
+`const` to the definition's parameters costs 6 bytes on each of the 17,525
+removed copies, 0.1 MB of the 0.72 MB saved (a prototype needs no top-level
+`const`); it is a question for Keith, under question 5 below. Estimate: -1.0 MB (2.2%), and a
+smaller frame at `-O0`, where each C local has its own stack slot
 ([STACK_FRAMES_PLAN.md](STACK_FRAMES_PLAN.md)). Ceiling: production lines at
-most +40.
+most +40, raised to +49 (see below). Result: -1.79% of the C in +49 lines.
+Measured results are under Records.
+
+*Budget correction.* Production-line ceiling: old +40, new +49. The +40 came
+from an uncompiled sketch that did not count the `MissingParameterName`
+diagnostic, its message and the `names` argument, and 13 of the 49 lines are
+comments and blanks; the change cuts the C by 1.8% with self-compile
+allocations inside their +0.5% ceiling. A routine correction under the standing
+budget delegation, approved by the coordinator 2026-12-23.
 
 **2c: decision nodes jump straight to their target. Landed as `5161ed29f`.**
 A node that is `own.EnterArm(edge)` with no edge operations and no arm inputs
@@ -292,7 +315,7 @@ All four: self-compile allocations and instructions within +0.5%; the
 fixpoint holds; the C compiler's warnings under the CI flags (`-std=c11 -Wall
 -Wextra -Werror -pedantic`) stay at zero.
 
-### Landing 3: a line for each operation. Landed in this commit.
+### Landing 3: a line for each operation. Landed as `ff3b321df`.
 
 Item 1. The first sketch put a newline after every `;` and brace, at the 165
 emitters that write a string ending in one, and measured +1.2 MB (+2.5%) and
@@ -397,7 +420,7 @@ owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unles
 | 1 (rejected) | on `claude/generated-c-bloat-db6a12`: new `reach`, `reached_program`, `function_references`; changed `program_inventory` and `emit_program` |
 | 1b (held) | `append_signature` |
 | 2a (done) | `append_regular_value`, `append_boolean`, `append_optional_value`, `append_result_call`, `append_task_join`, `append_fiber_start`, `append_list_construction`, `append_loop` (snapshots), `append_selection_body` and `append_join` (the removed `append_input_uses` call), the race switch in `append_race_start`, and `emit_program`, which writes `FUNCTION_BODIES_BEGIN` and `FUNCTION_BODIES_END` around the function loop. `append_ownership_operation(s)` are untouched. |
-| 2b | `append_operation` (the `ParameterDefinition` arm), the callable adapters and the mock trampoline that read `blorp_p_` |
+| 2b (done) | `append_operation` (the `ParameterDefinition` arm), `append_signature`, `c_parameters`, `append_parameter_list`, `append_guard_walker`, `append_mock_trampoline` and `append_function`; new `defined_parameter`, `parameter_names` and the `MissingParameterName` diagnostic |
 | 2c (done) | `append_selection`, `c_selection_branch`, `append_selection_node`; new `SelectionEmissionContext`, `direct_arm`, `append_jump_target` |
 | 2d (done) | `append_loop`, `FUNCTION_BODIES_BEGIN` |
 | 3 (done) | `append_ownership_operations` (new `append_operation_lines`), `append_selection`, `append_selection_body`, `append_loop`, `append_function`, the mock trampoline and the prototype loop in `emit_program`; the attribution marker patcher |
@@ -464,7 +487,9 @@ which are outside the function bodies, so it would also need a pragma pair
 around them. Recommended: the pragma for unused variables yes; the overlength
 one yes, if Keith accepts relying on compilers' limits as the runtime already
 does. This question is more mechanical than design, and is listed so Keith
-sees it.
+sees it. Landing 2b adds a related choice: a parameter is no longer `const`
+(the copy was). Keeping `const` costs 0.1 MB; recommended: leave it off, since
+no value is written after its definition.
 
 **6. `static` on every function (Landing 1b).** It shrinks the binary 7.4%
 and costs the `-O2` compile of the compiler's C about 10%, as measured under
@@ -817,4 +842,46 @@ stay one line); `function_lines.test.brp` kept a hand-counted bound and had no
 loop (replaced by a count of definition lines and a loop, with messages); and the
 attribution patcher copied the newline instead of calling the one emitter's
 helper (it calls `append_operation_lines`).
+
+**Landing 2b (2026-12-23)**, `ff3b321df` (Landing 3) to the landing commit. Host:
+Apple M4, macOS 26.7.1, load average 3 to 16. The C is the compiler's own source
+compiled by the base compiler and by the candidate (`own-source-base.c`,
+`own-source-candidate.c` of the cost run).
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 40,356,358 | 39,634,880 | -721,478 (-1.79%) |
+| lines | 388,863 | 371,338 | -17,525 |
+| lines naming `blorp_p_` | 32,973 | 61 | the guard walkers and adapters |
+| clang `-O0` compile of the C, instructions, two runs | 94.80 G and 94.99 G | 93.10 G and 92.64 G | -2.1% |
+| clang `-O2` compile, instructions, one run | 481.74 G | 482.74 G | +0.2% |
+| object size, `-O0` | 14,433,648 | 14,268,072 | -1.1% |
+| object size, `-O2` | 13,454,032 | 13,492,488 | +0.3% |
+| self-compile allocations, fixed input | 20,462,295 | 20,534,433 | +0.35% |
+| self-compile allocations, own source | 20,462,295 | 20,541,866 | +0.39% |
+| self-compile peak heap, own source | 289,693,529 | 289,797,125 | +0.04% |
+| self-compile instructions, fixed input, median of 5 | 22,871 M | 22,891 M | +0.09% |
+| self-compile instructions, own source, median of 5 | 22,858 M | 22,904 M | +0.20% |
+| stage 2 instructions, median of 5 (the same program in both) | 20,971 M | 20,882 M | -0.43% |
+
+The saving is 0.72 MB against an estimate of 1.0 MB; the difference is not
+traced. The `-O0` compile gains 2.1% and the `-O0` object 1.1%, as the frames
+shrink; `-O2` does not move beyond its spread (+0.2% instructions, +0.3% object
+size). The self-compile allocations are the lists `parameter_names` and the
+filter in `append_function` build for every function; the instruction rows
+move by less than their spread. Production lines:
+`emit.brp` +65 -20 and `diagnostics.brp` +4, net +49, against a ceiling of +40
+set from an uncompiled sketch that did not count the diagnostic and its
+message; the 13 comment and blank lines among them say why a parameter has two
+naming schemes and why the pragma now ignores unused parameters. The ceiling is
+now +49 (budget correction under 2b above). Tests: `managed_union.test.brp` +16 -28.
+
+*Gates.* Fixpoint: stage 2 and stage 3 byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`. GCC
+13.3 compiles the stage-2 C at `-O0` and `-O2` under `-Werror -pedantic` with
+no output. Emit suites with `direct_builtin_calls` (192) and the `mock_e2e`,
+`permission_guards_e2e`, `calls`, `jobs`, `control` and `concurrency` e2e suites
+(138) pass; the mock trampoline, the callable adapters and a guard walker are
+among what they run. The attribution tool's `--stage build --stage markers`
+passes. `make -C blorp test` runs in `scripts/land`'s before-landing jobs.
 
