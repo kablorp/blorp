@@ -1,0 +1,57 @@
+import:
+    testing: TestFailure
+    ../../../../src/common/codegen/emit/emit: FUNCTION_BODIES_BEGIN, FUNCTION_BODIES_END
+    ../../../support/compilation: compile
+    ../../../support/text_search: find_text, has_text, occurrences
+
+
+-- `main` binds a value it never reads, which is an unused local in its C. The
+-- constant writes a static object, and `apply` and the lambda are more
+-- functions, so the C has things both before and between the function bodies.
+private SOURCE: String =
+    |pure func apply(callback: pure (Int) -> Int, value: Int) -> Int:
+    |    callback(value)
+    |GREETING: String = "hi"
+    |func main() -> Int:
+    |    unused = 5
+    |    greeting = GREETING
+    |    apply(pure func(value: Int) -> Int: value, 4)
+    |
+
+
+-- Where `pattern` first begins in `code`.
+private pure func position_of(code: String, pattern: String) -> Result[Int, TestFailure]:
+    match find_text(code, pattern, 0):
+        Some(position): Ok(position)
+        None: Err({ message = "the C has no ${pattern}", detail = None, location = None })
+
+
+-- The C compiler is told to accept unread locals in the function bodies, which
+-- the emitter does not guard one by one. It must not be told so for the runtime
+-- or the constants before them, or for the entrypoint after them, whose own
+-- locals stay checked.
+pure test func unused_local_warnings_are_off_for_the_function_bodies_only() -> Result[Void, TestFailure]:
+    code ?= compile(SOURCE)
+
+    -- The premise: the C has an unread local for the pragma to cover.
+    assert code.has_text("INT64_C(5);")
+    assert occurrences(code, FUNCTION_BODIES_BEGIN) == 1
+    assert occurrences(code, FUNCTION_BODIES_END) == 1
+
+    runtime ?= code.position_of("blorp_memory_start")
+    constant ?= code.position_of("blorp_k_0=")
+    begin ?= code.position_of(FUNCTION_BODIES_BEGIN)
+    main ?= code.position_of("/* module_0.main */")
+    end ?= code.position_of(FUNCTION_BODIES_END)
+    finish ?= code.position_of("static int blorp_program_finish")
+
+    assert runtime < begin
+    assert constant < begin
+    assert main == begin + (FUNCTION_BODIES_BEGIN.byte_length())
+    assert end + (FUNCTION_BODIES_END.byte_length()) == finish
+
+    Ok(void)
+
+
+pure test "unused-local warnings are off for the function bodies only":
+    assert unused_local_warnings_are_off_for_the_function_bodies_only()

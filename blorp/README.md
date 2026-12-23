@@ -3954,6 +3954,10 @@ the output may already be new.
   value, so nothing counts it until an owning use acquires it.
 - Floating-point contraction is off (`#pragma STDC FP_CONTRACT OFF` for Clang,
   GCC's `fp-contract=off` pragma), so each operation rounds separately.
+- The function bodies, and only they, sit between `#pragma GCC diagnostic`
+  lines that turn off the C compiler's unused-variable warnings, since a body
+  leaves some locals unread. The runtime, the constants and the wrapper stay
+  checked.
 - A wrapper calls the entrypoint as `int main(void)` or
   `int main(int argc,char **argv)` and exits through `blorp_program_finish`.
 - Runtime helpers are emitted only when used, and the C has no indentation.

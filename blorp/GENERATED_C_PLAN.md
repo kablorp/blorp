@@ -1,0 +1,532 @@
+# Generated C: bloat and readability in `emit`
+
+**Status:** planned and measured on 2026-12-22 at `098049cec`. Landing 1
+(a function only constant initializers reach is not emitted) was rejected by
+the coordinator on its numbers and is not landed; it stays on branch
+`claude/generated-c-bloat-db6a12` (`41d2d1ac5`). Landing 2a (no `(void)x;`,
+one warning pragma around the function bodies) is this commit. `static` on
+every function is held for Keith. Landings 2b to 2d, 4 and 3 follow, in the
+order their gain favours; Landing 5 is not started. Six questions wait for
+Keith.
+
+## Problem
+
+`emit` writes the C of the compiler's own build, and the C is larger and
+harder to read than it needs to be. The compiler compiled by itself
+(`blorp compile blorp/src/main.brp`, a stage-2 file) is 46,896,222 bytes in
+23,026 lines. The longest line is 3,868,533 bytes: every function is one
+line. It holds 7,386 functions.
+
+To reproduce, from a worktree:
+
+```bash
+make -C blorp compiler
+blorp/build/blorp compile blorp/src/main.brp --library-root blorp/standard_library -o /tmp/self.c
+```
+
+Seven things in that C were read by hand and then counted:
+
+| # | What | Count in the baseline C | Bytes |
+|---|---|---|---|
+| 1 | One line per function | 23,026 lines | longest line 3.9 MB |
+| 2 | `(void)x;` after every binding | 213,142 | 3,814,257 (8.1%) |
+| 3 | Decision nodes that only `goto` an arm | 23,896 | 1,376,611 (2.9%) |
+| 3 | A parameter copied to a first local | 17,147 | 1,021,204 (2.2%) |
+| 3 | A trailing `goto break;` before `break:;` | 2,379 | 107,286 (0.2%) |
+| 4 | Text as decimal byte arrays | 8,232 strings of at most 4,095 bytes | 1.78 MB of C for 394 KB of text |
+| 5 | Helpers nothing calls | 2,751 functions | see Landing 5 |
+| 6 | A function only a folded constant's initializer calls | 18 in this source | 0.1% |
+
+The loop snapshots (6,268 sites, 254 KB), transfer locals (15,680) and join
+`done` labels (14,360) are smaller or needed, and are not proposed for removal.
+
+## What decides the order
+
+Each candidate was measured as a what-if on the baseline C before any code
+was written. The measure is the instructions the C compiler retires compiling
+the file (`clang -cc1`, found with `clang -### ...` and run under
+`/usr/bin/time -l`), because user seconds on a machine at load 7 to 50 are
+not evidence: an earlier round of this plan read `static` as a 12 to 15%
+`-O2` compile-time gain from seconds, and the instruction counts say the
+opposite. Even instructions drift with load: the same baseline file measured
+538.95, 541.72, 549.69 and 551.71 G at `-O2` in four runs, so a difference
+under 2% between runs is noise, and the rows that matter were rerun side by
+side. Apple clang 21, arm64, `-std=c11 -Wall -Wextra -pedantic
+-fstack-check`; the rows marked `-w` add `-w`, because a what-if that
+removes `(void)x;` otherwise spends its time printing warnings.
+
+| What-if | C bytes | `-O0` compile (G instr.) | `-O2` compile (G instr.) | Binary `-O2` |
+|---|---|---|---|---|
+| baseline | 46.90 MB | 113.33 | 538.95 to 551.71 (four runs) | 10,848,728 |
+| reach only (Landing 1) | 46.86 MB | 113.61 (+0.2%) | 549.65, base 551.71 beside it (-0.4%) | 10,828,168 (-0.2%) |
+| `blorp_f_N` `static` | 47.0 MB | 104.03, base 103.80 (`-w`) | 607.42, base 549.69 beside it (+10.5%) | 10,040,976 (-7.5%) |
+| reach and `blorp_f_N` `static` | 46.96 MB | 112.79 (-0.5%) | 606.24, same batch (+10.3%) | 10,041,224 (-7.4%) |
+| every function `static` (`-w`) | 47.15 MB | 100.67 (-3.0%) | 585.33, base 541.72 (+8.1%) | 8,360,704 (-23%) |
+| no `(void)x;` (`-w`) | 43.08 MB (-8.1%) | 100.17 (-3.5%) | 532.26, base 541.72 (noise) | same |
+| a newline per statement (`-w`) | 48.09 MB (+2.5%), 1,217,508 lines | 103.15 (-0.6%) | not measured | same |
+| strings of at most 4,095 bytes as literals (`-w`) | 45.90 MB (-2.1%) | 99.08 (-4.5%) | not measured | same |
+
+The `-w` rows' baseline is 103.80 G at `-O0` and 541.72 G at `-O2`.
+
+Reading the table:
+
+- `static` on `blorp_f_N` gives a smaller binary and costs `-O2` compile
+  time: the C compiler inlines every single-caller function it can now see
+  is internal, and the inlined functions are large. It changes nothing at
+  `-O0`. The compiler's own run time is unchanged by it: 23.6 and 24.0
+  billion instructions for the base's `-O2` build against 23.7 and 23.3 for the
+  `static` one (a repeat spread of 1.7%). So `static` is a trade of compile
+  time for binary size, not a win, and it is Landing 1b below.
+- Voids and string literals save C bytes and `-O0` time; voids do almost
+  nothing for `-O2`.
+- A newline per statement costs 2.5% of bytes and no compile time.
+- A 4,095-byte limit applies: `-Woverlength-strings` under `-pedantic` is an
+  error in CI for a longer literal (C11's minimum for an implementation), so
+  only the 8,232 shorter strings can become literals. The 90 longer strings
+  hold 1.44 MB of text and 5.03 MB of C, mostly embedded library files, and
+  stay decimal arrays.
+
+## Reachability belongs to `emit`, not `specialize` (rule 8)
+
+*Landing 1 was rejected (see its section), so none of this is in the code. It
+is kept for a later landing that needs the reachability walk.*
+
+A function is dead only after `evaluate`: it exists because specialization
+reached an instance a constant's initializer calls, and evaluation then ran
+that initializer. Specialization cannot know it, since the evaluator runs
+after it and needs its output. Emit already owns what the emitted program
+needs (`program_inventory`, which skipped initializers and read constants
+before this change), so the rule stays there. A separate prune phase would be
+a new pipeline layer, which needs Keith's approval and renumbers the phases,
+and would build a second program for emit to read.
+
+One authority names a call's targets: `call_target_instances` in
+[specialize.brp](src/common/codegen/specialize/specialize.brp), which
+`expression_steps` already walked to expand instances and which emit's
+reachability now calls. A new call target is therefore added in one place.
+
+Function numbers (`blorp_f_N`) are instance numbers. Dropping a function
+leaves a gap; it does not renumber, so the labels of the C that is left do
+not change.
+
+## Landings
+
+### Landing 1: functions only initializers reach are not emitted (rejected)
+
+**Rejected on 2026-12-22 by the coordinator, not corrected.** Its gain is
+negligible: -65,983 bytes of C (-0.14%), -0.2% binary and an `-O2` compile
+change that is noise (under 2%). Its costs are permanent, paid on every
+self-compile: +167 production lines over the +150 ceiling, +0.20% allocations
+and +0.26% to +0.64% instructions. Nothing later depends on it: Landing 1b is
+held and the 2,718 dead helpers of Landing 5 are a different set. The code
+is kept on `claude/generated-c-bloat-db6a12` (`41d2d1ac5`), with its tests, so
+the walk is there if Landing 5 or 1b ever needs it. The record, with the
+measurements, is under Records.
+
+Items 5 (the instance part) and 6.
+
+**Owning code.**
+[emit.brp](src/common/codegen/emit/emit.brp): `reach` and `reached_program`
+(`ProgramInventory.reached`), `program_inventory` and `emit_program`
+(both function loops). The shared call-target authority is
+`call_target_instances` in specialize.brp.
+
+**Behaviour.** An instance is emitted unless some initializer reaches it and
+no instance that is emitted does. An initializer reaches what it calls,
+starts, or holds as a callable, and what a constant it reads holds. A
+constant no emitted instance reads writes no static data (as before).
+
+Why "reached only by initializers" and not "not reached from the entrypoint":
+specialization roots the program at the entrypoint and every module
+constant, so in a real program the two sets are equal; the compiler's own C
+loses the same instances either way. The narrower rule keeps the synthetic
+programs of the emit tests valid without a call from `main` to each helper
+(a reach from the entrypoint alone fails 23 of them), and a function no
+initializer reaches is always emitted. An edge the walk misses can still
+drop a function an initializer also reaches, so `function_references` lists
+every operation, and the walk's edges are the ones specialization itself
+expands (`call_target_instances`). The entrypoint is a root of the second
+pass because the C's `main` names it, and an initializer may call it.
+
+**Before and after.** `ex.brp` (below) reads `LIMIT`, whose initializer calls
+`seven`.
+
+```blorp
+pure func seven() -> Int:
+    7
+
+LIMIT: Int = seven()
+```
+
+```c
+-- before
+int64_t blorp_f_3(void);
+/* ex.seven */ int64_t blorp_f_3(void){const int64_t blorp_vl_0=INT64_C(7);(void)blorp_vl_0;return blorp_vl_0;}
+
+-- after: neither line exists, and the other functions keep their numbers
+```
+
+**Tests.** In constant_statics: a function only an initializer reaches is not
+emitted; one an initializer and emitted code both reach is; the entrypoint an
+initializer also calls is; a function an initializer calls and `main` holds as
+a callable is; a function a read constant holds is, and one an unread constant
+holds is not. `direct_builtin_calls` now uses its builtin from `main` as well,
+since evaluation alone ran its constant's call. The direct C runtime suites
+(seven) take `aggregates_without_constants` because `aggregate_runtime` now
+needs the evaluated constants to know what is reached. The job arms of
+`call_target_instances` (join, fibers, race, map, filter, simulate) share
+specialization's own list, and the reviewer probed them by hand with
+concurrent, parallel and mock programs; no new end-to-end fixture was added.
+
+**Cost.** The walk reads every function's blocks. A first version built them
+again in `reach`, a third time after own's pairing walk and the inventory's:
++166,886 allocations (+0.80%) on the fixed input, 100,442 of them in
+`own.append_block`, 41,707 in `function_references` and 26,303 in
+`call_target_instances`. The blocks are now built once, in `program_inventory`,
+and `reach` and the inventory both read them; `reach` appends numbers
+directly instead of mapping a list per call. That is +41,394 (+0.20%) and the
+peak heap does not grow.
+
+**Ceilings** (set from the compiled spike): production lines at most +150
+(`emit.brp` and `specialize.brp` together); self-compile allocations and
+retired instructions each within +0.5% of the base's; the compiler's `-O2`
+and `-O0` compile instructions no more than the base's.
+
+### Landing 1b: `static` on every function (held for Keith)
+
+Item 5, second half. Every generated `blorp_f_N`, prototype and definition,
+gets internal linkage in `append_signature`; each is called from the
+emitted C, so `-Wunused-function` stays quiet, and the runtime's `main` and
+named helpers are not instances. Spiked and measured, not landed:
+
+| | base | with `blorp_f_N` `static` |
+|---|---|---|
+| binary at `-O2` | 10,848,728 | 10,041,224 (-7.4%) |
+| `-O2` compile of the compiler's C, run side by side | 549.69 G instr. | 607.42 G (+10.5%); 606.24 G (+10.3%) with Landing 1 |
+| `-O0` compile | 113.33 G | no change (112.79 G with Landing 1) |
+| compiler self-compile at `-O2` | 23.6, 24.0 G instr. | 23.7, 23.3 G (within noise) |
+
+`make test-compiler` and every release build link the compiler at `-O2`
+(`TEST_COMPILER_FLAGS`), so the extra 10% is paid on each; the compiler runs no
+faster. **Recommendation:** do not land it by itself. It pays for itself only
+together with exact helpers (Landing 5), which `-Wunused-function` already
+forces, and only if a 7% smaller binary matters more than the build time.
+It is Keith's call.
+
+### Landing 2: drop the scaffolding
+
+Item 3. Three independent changes, each landed alone.
+
+**2a: no `(void)x;`. Landed in this commit.** Owning code, all in emit.brp:
+`append_regular_value`, `append_boolean`, `append_optional_value`,
+`append_result_call`, `append_task_join`, `append_fiber_start`,
+`append_list_construction` and `append_loop` (the snapshots) wrote
+`(void)blorp_vl_N;` after a binding, and `append_input_uses` wrote one for
+every join output and arm input. Of the 213,142 voids only 12,347 (5.8%)
+guard a local nothing else reads, so the statement is almost always dead
+weight. Two forms need no per-binding statement; the choice was made here:
+
+- one `#pragma GCC diagnostic` pair around the generated function bodies,
+  ignoring `-Wunused-variable` and `-Wunused-but-set-variable`; 2b adds
+  `-Wunused-parameter` and 2d `-Wunused-label`. The runtime, the constants,
+  the jobs and adapters and the wrapper stay checked. Clang 13 and later and
+  GCC honour it (CI uses clang 18 or 21 and GCC 15).
+- compute which locals nothing reads and keep a `(void)` for those. That needs
+  a use set over about forty operation kinds in `emit`; a miss is an
+  `-Werror` failure in CI, never a wrong program. It is the larger change for
+  the same bytes.
+
+**Chosen: the pragma.** The generated C is not read for warnings; the
+diagnostics the pragma hides are the ones its own scaffolding was written to
+silence. It is `FUNCTION_BODIES_BEGIN` and `FUNCTION_BODIES_END`, public
+constants of emit.brp that `emit_program` writes around the function loop and
+the tests name instead of repeating. The 7,236 `(void)` casts that remain in
+the compiler's C are runtime helpers' unused parameters (`depth`, `value`) and
+the results of calls whose value is dropped.
+
+**Test.** `function_warnings.test.brp` checks that the pragma encloses the
+function bodies and nothing else: the runtime and a constant's static object
+come before it, the first body follows it at once, and the entrypoint follows
+its end. That the warnings stay quiet is checked by every e2e program, which
+the driver compiles under `-std=c11 -Wall -Wextra -Werror -pedantic` at
+`-O0` to `-O3`; the compiler's own C was also compiled by GCC 13.3 at `-O0`
+and `-O2` with `-Werror`. `managed_union` and `builtin_functions` pinned whole
+expected C and now take out the guards and wrap the bodies in the constants.
+
+Ceiling: production lines at most +30. Result: -18. Measured results are
+under Records.
+
+**2b: no parameter copies.** `ParameterDefinition(index)` (emit.brp,
+the match in the definition emitter) emits `const T blorp_vl_N=blorp_p_<index>;`.
+The parameter can take the value's name in the definition instead, so
+nothing copies it. `blorp_p_` is also read by the callable adapters and the
+mock trampoline, which must change together. Estimate: -1.0 MB (2.2%), and
+a smaller frame at `-O0`, where each C local has its own stack slot
+([STACK_FRAMES_PLAN.md](STACK_FRAMES_PLAN.md)). Ceiling: production lines at
+most +40.
+
+**2c: decision nodes jump straight to their target.** A node that is
+`own.EnterArm(edge)` with no edge operations and no arm inputs only does
+`goto arm`. `append_selection` and `c_selection_branch` resolve such a target
+to the arm's label and skip the node's block. Estimate: -1.4 MB (2.9%).
+Ceiling: production lines at most +60.
+
+**2d: no trailing `goto break;`.** `append_loop` writes `goto break;` before
+`break:;` so the label always has a lexical use. With 2a's pragma the label
+needs none, so the line goes and no "has a Break exit" fact is needed.
+Estimate: -107 KB. Ceiling: net -4 production lines.
+
+All four: self-compile allocations and instructions within +0.5%; the
+fixpoint holds; the C compiler's warnings under the CI flags (`-std=c11 -Wall
+-Wextra -Werror -pedantic`) stay at zero.
+
+### Landing 3: a newline per statement or block
+
+Item 1. Owning code: every `.concat(";")` and brace in the emitters;
+the function emitter joins them into one string.
+
+Estimate: +1.2 MB (+2.5%), 1,217,508 lines, longest line 332,814 bytes. No
+compile-time cost (`-O0` 103.15 G instructions against 103.80 G). Several tests find a function
+by the line it starts (`output.lines()` and `line.starts_with(label)`, as in
+`straight_line_arms.test.brp`); they change to search for the label, and
+`blorp/scripts/allocation-sites` and `blorp/scripts/attribution/*.py` read
+`/* label */ ... blorp_f_N(` from the same line, so each is checked in this
+landing. Ceiling: production lines at most +30.
+
+### Landing 4: text as string literals
+
+Item 4. Owning code: `append_string_literal` and `BLORP_STATIC_STRING` in
+[runtime/string.brp](src/common/codegen/runtime/string.brp) (the macro already
+takes the initializer as `__VA_ARGS__`, so a literal fits). A string of at most
+`C11_STRING_LITERAL_LIMIT` (4,095) bytes is written as an escaped literal;
+a longer one stays a byte array. A named constant carries the limit and its
+source. `?`, `"` and `\` are escaped, and non-printable bytes are written as
+three-digit octal.
+
+Estimate: -1.0 MB (-2.1%) and `-O0` compile -4.5%. Ceiling: production lines at most +40.
+
+### Landing 5: exact per-type helpers, then `static` on every helper
+
+Item 5 (the helpers). 2,751 helpers nothing calls: 1,153 `blorp_union_dup_`,
+748 `blorp_record_dup_`, 410 `blorp_list_repeat_`, 208 `blorp_list_length_`,
+51 union drops, 43 list dups, 42 record drops, 37 `drop_at`, and callable and
+runtime fragments. Making every function `static` gave a 23% smaller binary
+(8,360,704 bytes) and `-O0` 3.0% cheaper to compile, and `-O2` costs more,
+as in Landing 1b. The helpers must be emitted exactly (by what the program
+calls) before they can be `static` under `-Werror`, because
+`-Wunused-function` rejects an unused `static`. The record, union, list and
+callable generators each emit a fixed set today, and the seven direct C
+runtime suites call helpers by name. That is a refactor of the layout
+generators, so it is a separate plan if Keith wants it. Not started.
+
+## Emit functions each landing rewrites
+
+The attribution tool's emit patcher replaces `append_ownership_operations` and
+`append_ownership_operation` whole and needs their names and their
+`(output, operation(s), ...)` parameters kept, so a landing that touches them
+says so. `blorp/scripts/attribution/run --stage build --stage markers` runs
+after each landing. Landing 2a is done; the others name the functions from the
+owning code above. All are in [emit.brp](src/common/codegen/emit/emit.brp) unless named.
+
+| Landing | Rewritten or new |
+|---|---|
+| 1 (rejected) | on `claude/generated-c-bloat-db6a12`: new `reach`, `reached_program`, `function_references`; changed `program_inventory` and `emit_program` |
+| 1b (held) | `append_signature` |
+| 2a (done) | `append_regular_value`, `append_boolean`, `append_optional_value`, `append_result_call`, `append_task_join`, `append_fiber_start`, `append_list_construction`, `append_loop` (snapshots), `append_selection_body` and `append_join` (the removed `append_input_uses` call), the race switch in `append_race_start`, and `emit_program`, which writes `FUNCTION_BODIES_BEGIN` and `FUNCTION_BODIES_END` around the function loop. `append_ownership_operation(s)` are untouched. |
+| 2b | `append_operation` (the `ParameterDefinition` arm), the callable adapters and the mock trampoline that read `blorp_p_` |
+| 2c | `append_selection`, `c_selection_branch`, `append_selection_node` |
+| 2d | `append_loop` |
+| 3 | every emitter that writes `;` or a brace, with `append_function` joining them |
+| 4 | `append_static_string`, and `BLORP_STATIC_STRING` in runtime/string.brp |
+| 5 | the record, union, list and callable helper generators |
+
+## Design questions for Keith
+
+Each is a decision about the language's C, not a mechanical change. None
+is started.
+
+**1. Names in the C.** Types are `struct blorp_u_7`, variants `blorp_v_7_3`, the
+baseline C has 1,887 unions (5,547 variants) and 1,750 records, and nothing
+says which is `Option[Int]`.
+
+| Option | Cost | Effect |
+|---|---|---|
+| A. A comment on each type and variant definition, as functions have `/* module.function */` | +0.15 MB (about 3,600 comments of 40 bytes); no change to a name | the reader sees the type next to each `struct` |
+| B. Readable suffixes (`blorp_u_7_Option_Int`) | every identifier grows; a generic like `Result[List[Dict[...]]]` needs a length cap and a collision rule; `allocation-sites` and attribution read names | readable in every use, not only at the definition |
+| C. Nothing | 0 | as now |
+
+Recommendation: A. It reuses the device functions already have and cannot
+collide.
+
+**2. `#line` back to the `.brp`.** Debuggers and profilers could then
+show Blorp source. A `#line N "file"` per function is about 7,400 lines
+(+0.3 MB); per statement is about 8 times that. Emit needs each definition's
+span resolved to a path and line, which it has in `module_source` but does not
+use today. Recommendation: per function if wanted at all; it does nothing for
+a reader of the C.
+
+**3. `switch` for multi-way tag tests.** A match on a union now tests
+`if(tag==X)goto node;` in a chain (14,191 such tests in the baseline).
+At `-O1` the C compiler rebuilds a jump table from the chain, and at `-O0`
+nothing does, so the gain is for `-O0` run time and for the reader. A
+`switch` changes the shape of the decision nodes (Landing 2c's threading
+also touches it); a match on a String stays a linear `memcmp`.
+Recommendation: not now; revisit after Landing 2c, when a node is one
+statement and the choice is visible.
+
+**4. `Bool`'s encoding.** `Bool` is `fixed union Bool: True False`
+([_base.brp](standard_library/_base.brp)), so `True` is variant 0, which is C
+`0`, while the runtime's own flags use 1 for true (`blorp_list_get` returns 1
+for found). A reader of the C, or a future `foreign func`, sees `0` for `True`.
+
+| Option | Cost |
+|---|---|
+| A. Leave it, document it in the README's C conventions | none |
+| B. Declare `Bool: False True` so `True` is 1 | one line in `_base.brp` and `builtins.brp:1849`, if nothing depends on the order of the variants in the declaration: needs a probe |
+| C. Emit `Bool` as `uint8_t` with its own tags, whatever its declaration | a special case in the C types, the exception rule 14 says to avoid |
+
+Recommendation: B if the probe finds no dependence on variant order, else A.
+
+**5. Whether a pragma may silence unused-variable warnings in generated
+code (Landing 2a).** Recommended above; it trades a diagnostic for 8% of the
+C. This is the only question here that is more mechanical than design, and is
+listed so Keith sees it.
+
+**6. `static` on every function (Landing 1b).** It shrinks the binary 7.4%
+and costs the `-O2` compile of the compiler's C about 10%, as measured under
+Landing 1b. Recommendation: not by itself; decide it with Landing 5, where
+`-Wunused-function` makes exact helpers necessary anyway.
+
+## Found, not done
+
+- A `static` single-caller function that `-O2` inlines loses its own profile
+  attribution; its callers carry the cost.
+- The brief's `emit.brp:1089` `Ok("(void)")` is the empty parameter list of a
+  C function, not the scaffolding; the scaffolding sites are listed under 2a.
+- The `own.ownership_blocks` allocation cost and the copy-pasted helpers in the
+  compiler (`byte_is`, `within`, `rendered`, `loop_exit_reads`) go to Keith as
+  follow-ups from the coordinator, not to this plan.
+- Items 7 to 10 of the review (names, `#line`, `switch`, `Bool`) are the design
+  questions above.
+
+## Records
+
+**Landing 1 (2026-12-22), rejected, `41d2d1ac5`**, from base `098049cec`. Host: Apple
+M4, macOS 26.7.1, Apple clang 21, load 14 to 50 throughout. Raw samples:
+`blorp/build/self-compile-cost` runs, not kept; the numbers below are copied
+from the tool's reports.
+
+*What it removes.* On the base compiler's own source, the new compiler writes
+7,368 functions where the old one wrote 7,386: the 18 that only initializers
+reach (`dict.empty` 2, `list.map` 6, `parse.BUILTIN_LABELS` lambda 3,
+`tokens.TOKEN_LEGEND` lambda 2, `dict.dict`, `names.seeded_program_names`,
+`names.seed_word`, `tokens.type_name`, `hex.byte_spellings`). The C goes from
+46,896,222 to 46,830,239 bytes (-65,983, -0.14%) and 23,025 to 23,005 lines;
+the longest line is unchanged at 3,868,533 bytes. The compiler's own new
+source adds 7 functions, so compiling the landed source gives 7,375 functions
+and 46,878,031 bytes. (The first draft counted 19; that was a different source
+revision.)
+
+*Cost*, base `098049cec` against the candidate, `self-compile-cost --rounds 3
+--stage2` on `326b0521b`. That commit differs from the landed one in a pairing
+of each function with its blocks (+8,238 allocations, counted below) and
+comments:
+
+| row | base | candidate | change |
+|---|---|---|---|
+| fixed input allocations | 20,912,396 | 20,953,790 | +0.198% |
+| own source allocations | 20,912,396 | 20,978,137 | +0.314% |
+| peak heap, fixed input | 332,586,391 | 332,475,345 | -0.03% |
+| fixed input instructions, median of 3 | 23,227 M | 23,376 M | +0.64% |
+| own source instructions, median of 3 | 23,230 M | 23,294 M | +0.27% |
+| stage 2 (the same program in both) | 23,362 M | 23,328 M | -0.15% |
+
+The landed source counts 20,962,027 allocations on the fixed input (+0.237%,
+a diagnostics build at `-O0`; the tool's own figure for that commit was not
+rerun). The instruction row is noisy: the three samples of one side differ by
+up to 2%, and the stage 2 row, a program compared with itself, moves by 0.15%
+in either direction between runs. A first version, which built the blocks a
+third time, measured +0.80% allocations and +0.54% instructions, so the
+instruction row did not move with the 0.6% allocations the fix removed. The
+paired measure is steadier: the two compilers built at `-O1` and run in
+alternation five times on the same input give +0.21% to +0.32%
+(sum +0.26%) retired instructions; built at `-O2`, five pairs give -0.60% to
++1.29% (sum +0.11%). The tool's median row (+0.64%) is above the +0.5%
+ceiling and its minimum-of-3 (+0.50%) is on it; both paired measures are
+under it. The coordinator rejected the landing on these numbers together.
+
+*Compile cost and size of the compiler's C* (the first version's C, which is
+0.04% smaller than the landed one; CI flags, `-w` off): `-O0`
+113.33 G instructions against 113.61 G (+0.2%); `-O2` 551.71 G against
+549.65 G run side by side (-0.4%, noise). The `-O2` binary is 10,848,728
+bytes against 10,829,272 (-0.2%). Zero warnings and errors at `-O1` with
+`-std=c11 -Wall -Wextra -pedantic`.
+
+*Fixpoint.* The seed-built compiler compiles the source to stage 1; stage 1
+(`-O1`) compiles it to stage 2; stage 2 (`-O1`) compiles it to stage 3; stage 2
+and stage 3 are byte-identical, on the landed source.
+
+*Lines.* Production `emit.brp` +190 -28 and `specialize.brp` +25 -20: net
++167, over the +150 ceiling. Net code is +105 and comments and blank lines
++63. The reachability machinery is 150 lines of it (`ReachedProgram` 12,
+`constant_functions` 31, `FunctionReferences` 7, `function_references` 27,
+`reach` 44, `reached_program` 29, of which 30 are comments); the rest is the
+inventory's use of it and `call_target_instances`. Growth came from the
+review: the explicit variant list in `function_references` (a missed edge is an
+undeclared function), the iterative `constant_functions`, and the second pass
+that keeps the entrypoint and uncalled helpers. The coordinator rejected the landing on
+these numbers together. Tests: +121 -25 (`constant_statics` +84 -10, `aggregates.brp`
++20, seven suites +-2 each, `direct_builtin_calls` +3 -1).
+
+*Tests.* `make -C blorp test`: components, format-check and `test-e2e` (platform
+and language, 1,377 passed, 0 failed) pass on the reviewed commit; one
+`tcp_suite` case failed once (`blorp_tcp_connect` to a listener-less IPv6
+port, a runtime-C test no emit change reaches) and passed in two reruns and in
+the full e2e rerun. The emit suites (188) and the seven direct C runtime
+suites (60) pass on the landed source. A first `make test` also timed out in
+`test_check` (`mock.test.brp`) under load 50; it passed on rerun.
+
+*Review.* code-reviewer: first round approve after six should-fixes, all fixed;
+delta round approve after two plan-record should-fixes (this section) and three
+nits, all applied.
+
+*Attribution.* The markers stage failed on `main` at the time and was not part
+of this gate; it was repaired afterwards (`66800e073`).
+
+**Landing 2a (2026-12-22)**, base `01c8de157`, Apple M4, macOS 26.7.1, Apple
+clang 21, load 7 to 10. The C is the compiler's own source compiled by the base
+compiler and by the candidate.
+
+| What | base | candidate | change |
+|---|---|---|---|
+| C bytes | 45,534,814 | 41,784,356 | -3,750,458 (-8.2%) |
+| lines | 22,957 | 22,962 | +5 (the four pragma lines and a newline) |
+| longest line | 3,868,533 | 3,864,900 | -0.1% |
+| functions | 7,409 | 7,409 | 0 |
+| `(void)x;` statements | 209,672 | 0 | -3,750,624 bytes |
+| `-O0` compile of the C, instructions | 106.65 G | 101.93 G | -4.4% |
+| `-O2` compile, two runs each | 476.03 G, 474.53 G | 471.24 G, 471.13 G | -1.0%, -0.7% |
+| `-O2` binary | 10,292,848 | 10,292,848 | 0 (same machine code) |
+| self-compile allocations, fixed input | 20,773,164 | 20,773,164 | 0 |
+| self-compile peak heap, fixed input | 281,418,332 | 277,888,132 | -1.25% |
+| self-compile instructions, fixed input, median of 3 | 22,944 M | 22,826 M | -0.51% |
+| self-compile instructions, own source, median of 3 | 22,954 M | 22,835 M | -0.52% |
+
+The tool's stage 2 row (the same program in both) moves by +0.03%, the noise
+floor. The compile-cost rows add `-Wall -Wextra -pedantic -fstack-check` to
+`clang -cc1`. Production lines: `emit.brp` +37 -55, net -18, against a ceiling
+of +30. Tests: `function_warnings` +57, `managed_union` +37 -58,
+`builtin_functions` +9 -2, the driver list +1; the README gains a bullet.
+
+*Gates.* Fixpoint: stage 2 and stage 3 are byte-identical, and stage 2 built at
+`-O1` has 0 warnings and 0 errors under `-std=c11 -Wall -Wextra -pedantic`.
+GCC 13.3 in the Linux arm64 image compiles the stage-2 C at `-O0` and `-O2`
+under `-Werror -pedantic` with no output; GCC 15 is the CI lane's. `make -C
+blorp test` (components, format check, platform and language e2e): 5,587
+passed, 0 failed. The attribution tool's `--stage build --stage markers`
+passes: the marked C, stripped, is byte-identical to the normal C.
+
+*Review.* code-reviewer: changes requested (one blocker: the new test was in no
+driver list; and six should-fixes: a `(void)` left after the race switch, a
+test that would not catch a partial wrap, a sentinel in the test helper,
+the unexplained leading newline, a README bullet, nits). All fixed.

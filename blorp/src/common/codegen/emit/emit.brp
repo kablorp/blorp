@@ -1973,12 +1973,7 @@ private pure func append_optional_value(
         .concat(":")
         .append_union_value(option.none, [], unions, span)
 
-    Ok(
-        with_none
-            .concat(";(void)")
-            .append_local_name(id)
-            .concat(";")
-    )
+    Ok(with_none.concat(";"))
 
 
 -- The error is built only when the argument is missing: callers sit on the success path.
@@ -2176,12 +2171,7 @@ private pure func append_result_call(
         .concat(":")
         .append_union_value(result.err, [failure.value], unions, span)
 
-    Ok(
-        with_error
-            .concat(";(void)")
-            .append_local_name(id)
-            .concat(";")
-    )
+    Ok(with_error.concat(";"))
 
 
 private pure func append_list_get(
@@ -2405,9 +2395,7 @@ private pure func append_task_join(
     Ok(
         declared
             .append_local_name(id)
-            .concat("=${made};(void)")
-            .append_local_name(id)
-            .concat(";")
+            .concat("=${made};")
     )
 
 
@@ -2659,7 +2647,7 @@ private pure func append_race_start(
 
     selected.map(
         pure func(written): written.concat(
-            "default:blorp_scheduler_broken(\"invalid race winner\");}(void)${local};"
+            "default:blorp_scheduler_broken(\"invalid race winner\");}"
         )
     )
 
@@ -2747,9 +2735,7 @@ private pure func append_fiber_start(
     Ok(
         declared
             .append_local_name(id)
-            .concat("=${made};(void)")
-            .append_local_name(id)
-            .concat(";")
+            .concat("=${made};")
     )
 
 
@@ -3488,7 +3474,7 @@ private pure func append_list_construction(
 
         slot = slot + 1
 
-    Ok("${result}(void)${name};")
+    Ok(result)
 
 
 private fixed union Comparison:
@@ -3563,12 +3549,7 @@ private pure func append_boolean(
         .concat(":")
         .append_union_value(boolean.false_variant, [], unions, span)
 
-    Ok(
-        with_false
-            .concat(";(void)")
-            .append_local_name(id)
-            .concat(";")
-    )
+    Ok(with_false.concat(";"))
 
 
 private pure func append_regular_value(
@@ -3592,12 +3573,7 @@ private pure func append_regular_value(
         .concat("=")
         .append_operation(id, value_type, operation, unions, records, span, fiber_blocks)
 
-    Ok(
-        value
-            .concat(";(void)")
-            .append_local_name(id)
-            .concat(";")
-    )
+    Ok(value.concat(";"))
 
 
 private pure func append_owned_definition(
@@ -4273,19 +4249,6 @@ private pure func append_input_declarations(
         None: Ok(result)
 
 
--- Every output and arm input is named, Void and unused ones included.
-private pure func append_input_uses(output: String, inputs: List[own.OwnedJoinParameter]) -> String:
-    var result = output
-
-    for input in inputs:
-        result = result
-            .concat("(void)")
-            .append_local_name(input.join_parameter().id)
-            .concat(";")
-
-    result
-
-
 private pure func append_selection_edge(
     output: String,
     scope: SelectionEmissionScope,
@@ -4536,9 +4499,7 @@ private pure func append_selection_body(
         .append_selection_arm_name(scope, arm.id)
         .concat(":{")
 
-    inputs = opening.append_input_uses(arm.inputs)
-
-    body ?= inputs.append_ownership_operations(
+    body ?= opening.append_ownership_operations(
         arm.operations,
         unions,
         owners,
@@ -4752,8 +4713,6 @@ private pure func append_loop(
                             .append_local_name(fact.id)
                             .concat("=")
                             .concat(fact.id.c_header())
-                            .concat(";(void)")
-                            .append_local_name(fact.id)
                             .concat(";")
 
     _: Void ?= match failure:
@@ -4804,11 +4763,11 @@ private pure func append_loop(
 
     -- Both labels have lexical uses even for a loop with only one exit kind.
     -- A sealed body always transfers before the final, unreachable goto.
-    completed = "${declared}goto ${context.target.c_loop_header()};${context.target.c_loop_header()}:{${body}}".concat(
-        "goto ${context.target.c_loop_break()};${context.target.c_loop_break()}:;"
+    Ok(
+        "${declared}goto ${context.target.c_loop_header()};${context.target.c_loop_header()}:{${body}}".concat(
+            "goto ${context.target.c_loop_break()};${context.target.c_loop_break()}:;"
+        )
     )
-
-    Ok(completed.append_input_uses(parameters))
 
 
 -- Verified ordinary joins have a yielding continuation. Abrupt arms transfer
@@ -4929,7 +4888,7 @@ private pure func append_join(
         fiber_blocks
     )
 
-    Ok("${selected}${done}:;".append_input_uses(parameters))
+    Ok("${selected}${done}:;")
 
 
 private pure func append_signature(
@@ -6773,6 +6732,26 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
         .map(pure func(emitted: EmittedProgram) -> String: emitted.c_source)
 
 
+-- A function's body leaves some locals unread: a Void result, a branch's unused
+-- output, a parameter's copy. Warning about them is the C compiler's job in
+-- hand-written C; here the generated code is the source of truth, so the
+-- bodies, and only the bodies, are compiled with those warnings off instead of
+-- guarding each local with a `(void)` statement. The runtime fragments before
+-- and after stay checked, and so do the jobs, adapters and statics, which are
+-- written before the bodies.
+--
+-- A directive starts its line. The fragments before the bodies end without a
+-- newline, so BEGIN opens with one; END follows a body, which ends its own.
+FUNCTION_BODIES_BEGIN: String = (
+    "\n#pragma GCC diagnostic push\n"
+    + "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n"
+    + "#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n"
+)
+
+
+FUNCTION_BODIES_END: String = "#pragma GCC diagnostic pop\n"
+
+
 pure func emit_program(
     program: VerifiedProgram,
     constants: ConstantTable
@@ -7197,6 +7176,7 @@ pure func emit_program(
             .not()
     ):
         index = 0
+        fragments = fragments.append(FUNCTION_BODIES_BEGIN)
 
         for function in checked.functions:
             if inventory.initializers.get(index) != Some(True):
@@ -7227,6 +7207,8 @@ pure func emit_program(
                         fragments = fragments.append("${function_code}\n")
 
             index = index + 1
+
+        fragments = fragments.append(FUNCTION_BODIES_END)
 
     match failure:
         Some(error):
