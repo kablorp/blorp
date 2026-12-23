@@ -820,7 +820,9 @@ done.
     follow-ups: storing a one-field record wider than a pointer in a cell,
     which would remove most of L5's +0.2% instructions; naming the gateway a
     thin wrapper reaches in its help; and reporting a nested `check_permission`
-    as misplaced in `signatures`.
+    as misplaced in `signatures`. Its "Help for a missing permission" names
+    three more: two helps that can still print a canonical gateway name, and
+    an "add `FileWrite`" help that overlaps an enclosing gateway.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

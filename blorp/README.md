@@ -2558,10 +2558,15 @@ reserved for future operations).
 - **`allow P1, P2:`** (or multi-line **`allow (...):`** with a space before `(`
   and optional trailing comma) grants the listed coarse domains or checkable
   operation gateways (`allow Network(tcp.with_connection):`) to its indented
-  block. It may appear as a statement, a binding or `?=` right-hand side, an
-  `if` or `match` branch, or a function body's final value. With `?=`
-  propagation, the permission applies only to the right-hand expression, not to
-  the statements that follow it.
+  block. An operation is named as the module's own imports name it:
+  `with_connection` once imported, or `tcp.with_connection` through a module
+  alias. Diagnostics and `restrict_to` in `blorp.toml` spell it with its module
+  path, `network/tcp.with_connection`, which `allow` does not accept, so a
+  diagnostic's help for a missing permission names the domain
+  (`allow Network:`). An `allow` may appear as a statement, a binding or `?=`
+  right-hand side, an `if` or `match` branch, or a function body's final
+  value. With `?=` propagation, the permission applies only to the right-hand
+  expression, not to the statements that follow it.
 - **Narrowing nested `allow` (no escalation)**: inside an enclosing `allow` or
   `disallow`, an inner `allow B:` replaces the active allowed set with `B`,
   requiring `B` to be a subset of the enclosing effective permissions and

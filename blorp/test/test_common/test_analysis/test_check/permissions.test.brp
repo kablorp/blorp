@@ -38,6 +38,8 @@ private LIBRARY_ROOT: String = "blorp/standard_library"
 
 private ROOT: String = "blorp/build/permission_tests/main.brp"
 
+private HELPER_PATH: String = "blorp/build/permission_tests/helper.brp"
+
 
 private test func check_with_overrides(
     source: String,
@@ -63,10 +65,17 @@ private test func check_with_overrides(
                 Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
 
 
-private test func accepts(source: String) -> Result[Void, TestFailure]:
-    match check_with_overrides(source, []):
+private test func accepts_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, TestFailure]:
+    match check_with_overrides(source, extra):
         Ok(_): Ok(void)
         Err(rendered): testing.fail("unexpectedly rejected:\n${rendered}")
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    accepts_with(source, [])
 
 
 private test func rejects_containing(
@@ -294,21 +303,21 @@ test "default-deny covers each active permission but AudioOutput, whose e2e suit
 
     assert rejects(read_bad, [
         "error: `entry_kind` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
-        "help: wrap this call in `allow FileRead(files/entry.entry_kind):`"
+        "help: wrap this call in `allow FileRead:`"
     ])
 
     assert accepts(read_ok)
 
     assert rejects(write_bad, [
         "error: `remove_file` requires permission `FileWrite(files/remove_file.remove_file)`, which is not allowed here",
-        "help: wrap this call in `allow FileWrite(files/remove_file.remove_file):`"
+        "help: wrap this call in `allow FileWrite:`"
     ])
 
     assert accepts(write_ok)
 
     assert rejects(proc_bad, [
         "error: `find_program` requires permission `Process(process.find_program)`, which is not allowed here",
-        "help: wrap this call in `allow Process(process.find_program):`"
+        "help: wrap this call in `allow Process:`"
     ])
 
     assert accepts(proc_ok)
@@ -336,10 +345,157 @@ test "default-deny covers each active permission but AudioOutput, whose e2e suit
 
     assert rejects(net_bad, [
         "6:15: error: `with_connection` requires permission `Network(network/tcp.with_connection)`, which is not allowed here",
-        "help: wrap this call in `allow Network(network/tcp.with_connection):`"
+        "help: wrap this call in `allow Network:`"
     ])
 
     assert accepts(net_ok)
+
+
+-- A gateway's canonical `module/path.func` name is the `blorp.toml` spelling. An
+-- `allow` item is a function name as the module's own imports give it, and a
+-- gateway reached through a helper has none in the caller, so the help names
+-- the domain, which `allow` accepts in every scope.
+test "the help for a missing gateway permission suggests the domain, which allow accepts":
+    suggestion = "allow FileWrite:"
+
+    direct_bad =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ignored = write_text(path, "hi")
+        |            0
+        |        Err(_): 1
+        |
+
+    direct_ok =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ${suggestion}
+        |                ignored = write_text(path, "hi")
+        |                0
+        |        Err(_): 1
+        |
+
+    helper_source =
+        |import:
+        |    files/write: WriteError, write_text
+        |    path: Path
+        |
+        |func save(path: Path) -> Result[Void, WriteError]:
+        |    write_text(path, "hi")
+        |
+
+    helper: SourceFile = { path = HELPER_PATH, contents = helper_source }
+
+    through_helper_bad =
+        |import:
+        |    ./helper: save
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ignored = save(path)
+        |            0
+        |        Err(_): 1
+        |
+
+    through_helper_ok =
+        |import:
+        |    ./helper: save
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            ${suggestion}
+        |                ignored = save(path)
+        |                0
+        |        Err(_): 1
+        |
+
+    -- The operation's own name is not in scope in `main`, which is why the help
+    -- cannot name it.
+    through_helper_named = through_helper_ok.replace(suggestion, "allow FileWrite(write_text):")
+
+    assert rejects(direct_bad, [
+        "8:23: error: `write_text` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: wrap this call in `${suggestion}`"
+    ])
+
+    assert accepts(direct_ok)
+
+    assert rejects_containing(through_helper_bad, [helper], [
+        "8:23: error: `save` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
+        "help: wrap this call in `${suggestion}`"
+    ])
+
+    assert accepts_with(through_helper_ok, [helper])
+
+    assert rejects_containing(through_helper_named, [helper], [
+        "error: unknown operation `write_text` in `allow`"
+    ])
+
+
+test "the help for a gateway permission an enclosing allow lacks suggests the domain":
+    escalated_helper =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_report() -> Void:
+        |    match "out.txt".to_path():
+        |        Ok(path):
+        |            allow FileWrite(write_text):
+        |                ignored = write_text(path, "hi")
+        |                void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        save_report()
+        |    0
+        |
+
+    nested =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func main() -> Int:
+        |    allow Console:
+        |        match "out.txt".to_path():
+        |            Ok(path):
+        |                allow FileWrite(write_text):
+        |                    ignored = write_text(path, "hi")
+        |                    0
+        |            Err(_): 1
+        |
+
+    widened = "allow Console, FileWrite:"
+
+    assert rejects(escalated_helper, [
+        "error: `save_report` uses `allow FileWrite(files/write.write_text)`, which is not allowed inside `allow Console`",
+        "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`"
+    ])
+
+    assert accepts(escalated_helper.replace("allow Console:", widened))
+
+    assert rejects(nested, [
+        "error: nested `allow` cannot add `FileWrite(files/write.write_text)` outside the enclosing `allow Console`",
+        "help: add `FileWrite` to the enclosing `allow` or remove it from the nested `allow`"
+    ])
+
+    assert accepts(nested.replace("allow Console:", widened))
 
 
 test "multi-permission error lists all missing permissions":
@@ -365,7 +521,7 @@ test "multi-permission error lists all missing permissions":
 
     assert rejects(source, [
         "16:5: error: `serve` requires permissions `Console`, `FileRead(files/entry.entry_kind)`, `Environment`, which is not allowed here",
-        "help: wrap this call in `allow Console, FileRead(files/entry.entry_kind), Environment:`"
+        "help: wrap this call in `allow Console, FileRead, Environment:`"
     ])
 
 
@@ -651,6 +807,8 @@ test "Option 2 non-escalation and located call-chain notes":
     assert accepts(ok_unscoped)
     assert accepts(ok_superset)
 
+    assert accepts(bad_chain.replace("allow Console:", "allow Console, FileWrite:"))
+
     assert rejects(bad_disjoint, [
         "error: `compile_request` uses `allow FileWrite`, which is not allowed inside `allow Console`",
         "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`",
@@ -660,7 +818,7 @@ test "Option 2 non-escalation and located call-chain notes":
 
     assert rejects(bad_chain, [
         "error: `save_report` requires permission `FileWrite(files/write.write_text)`, which is not allowed here",
-        "help: add `FileWrite(files/write.write_text)` to the enclosing `allow`, or move this call outside it",
+        "help: add `FileWrite` to the enclosing `allow`, or move this call outside it",
         "16:5: note: enclosing `allow Console` starts here",
         "8:23: note: `save_report` calls `write_text`"
     ])
@@ -1086,7 +1244,7 @@ test "serve_at needs its handler's permissions at the call, and Network to liste
 
     assert rejects(reading_handler_bad, [
         "17:15: error: `serve_at` requires permission `FileRead(files/entry.entry_kind)`, which is not allowed here",
-        "help: add `FileRead(files/entry.entry_kind)` to the enclosing `allow`, or move this call outside it"
+        "help: add `FileRead` to the enclosing `allow`, or move this call outside it"
     ])
 
 
