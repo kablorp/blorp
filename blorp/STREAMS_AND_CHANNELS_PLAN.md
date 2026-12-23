@@ -12,12 +12,18 @@ ends:
 Keith decided its two questions: B1 and E1 ("B1, E1, land it"). It opens
 with a spike that measures what deadlock detection costs, and splits the
 landing into sub-landings 6a to 6j.
-The evidence is in the main checkout's ignored `build/concurrency/landing6/`:
-- `plan-evidence/` holds the streams spike;
-- `syntax-review/` holds the review of this surface: parser, ergonomics and
+The evidence was in the main checkout's ignored `build/concurrency/landing6/`,
+which a cleanup removed on 2026-12-23; the paths below name where each piece
+was:
+- `plan-evidence/` held the streams spike;
+- `syntax-review/` held the review of this surface: parser, ergonomics and
   soundness, with their model checks;
-- `note-review/` holds this note's review, with a model of the runtime's
+- `note-review/` held this note's review, with a model of the runtime's
   actions on a knot.
+
+Spike 6a's evidence is on mac-studio, in `~/blorp-spikes/detector-6a/`. The
+spike met every ceiling once its review found the forward exit ("The deadlock
+detector"); Keith, shown the first pass's misses: "Measure it".
 
 **How landing 6 got here.** Keith, 2026-12-18: "Before we get into channels,
 I want to talk about whether they are truly needed, and how safe they can be.
@@ -546,8 +552,23 @@ only its own members could wake:
 
 Both steps are linear in the region's tasks and their waits: the fixed point,
 then Tarjan's algorithm over K, with intrusive fields of the records as their
-stacks, so an evaluation allocates nothing. After a park it usually ends at
-once, since the parked task's first counterpart is moving.
+stacks, so an evaluation allocates nothing.
+
+**The forward exit skips the evaluation at most parks.** Let F be the parked
+tasks the parker could wake, directly or through other parked tasks. If the
+parker has a waker outside F, other than itself, the park completes no new
+bottom component, and nothing is evaluated: a bottom component holding the
+parker would hold each of its wakers, and the parker could wake each through
+the component's parked members, so each would be in F. A moving waker is
+never in F, so the common case costs one count per wait.
+- **Why it matters:** in a ring of 1,000 relays at 4 and 8 carriers, almost
+  every park finds its writer parked, and an evaluation per hop cost 12 to 33×
+  the baseline. With the exit, F is the one relay or none between the parker
+  and the token, and a hop costs 1.13 to 1.27× (6a).
+- **Checked:** against the oracle's every record set, at every park; counting
+  a waker in F as outside it gives 4,706,636 disagreements (6a).
+- **A finish** has its own exit, argued in 6a's `RESULTS.md`; otherwise it
+  evaluates.
 
 ### When it runs, and why every record is under one lock
 
@@ -1466,9 +1487,10 @@ if(receiver!=NULL){blorp_channel_hand_over(channel,receiver,value);blorp_block_u
 if(channel->count<channel->capacity){blorp_channel_buffer(channel,value);blorp_block_unlock(channel->block);return 1;}
 return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value,site);  /* records the wait; in a region, evaluates */
 }
-/* Simplified: a send that may park takes the task lock first (blorp_task_lock(self), then
-   blorp_block_lock), so that the park writes self->wait under it; one that cannot park
-   releases it at once. 6a measures this protocol. */
+/* Simplified: a send that would park releases the block lock, takes the task lock and then
+   the block lock, and checks again, so that the park writes self->wait under the task lock.
+   6a measured taking the task lock first on every operation at 1.5x on a buffered pipeline,
+   and this order at 2 to 4% slower on a rendezvous. */
 ```
 
 - **A line's finish** (`blorp_block_line_done`) ends the channels it writes,
@@ -1515,6 +1537,12 @@ intrusive fields of the records as its worklist, so it allocates nothing.
   reads would park forever (the model's P4b). Bottom components make the
   window between unlocking and cancelling harmless: a later event finds the
   same knot, already marked.
+- **The cancel after unlock runs before the evaluating task counts itself
+  out of its scope** (`blorp_task_finish`'s decrement of `children`). That
+  task is always under the block it cancels, since a new deadlock component
+  holds the parker or has the finisher as a waker of a member, so the block
+  cannot close before the walk reaches it. 6a's review checked it on
+  5,251,805 new deadlock knots.
 - **The natural end** marks the channels a knot's receives wait on as ended
   and wakes those receivers under the lock.
 
@@ -1617,7 +1645,7 @@ implementations check derives; each is accepted only in the channel home, as
 | --- | --- | --- | --- |
 | `stream_block`, `channel_block`, `channel_decl` | syntax | parse | check, format, language server |
 | `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock` builtins; `trait ... = builtin` | syntax | parse | namespace |
-| the library's module paths | load | the loader | the compile command's import hint (6b) |
+| the library's modules, by import name | cli | `library_modules` | `blorp doc`; the compile command's import hint (6b) |
 | `channel_path`, `channel_home` | load, assembly | the loader | namespace; check's home rule |
 | `ChannelHead`, `ChannelSenderHead`, `ChannelReceiverHead`, `ChannelCall` | namespace | builtins | check (the header, R6; elsewhere, R7), specialize |
 | `ChannelSenderType`, `ChannelReceiverType` | check | type resolution | every `TypeRef` match; specialize |
@@ -1656,7 +1684,7 @@ without a later one's.
 | Sub-landing | Production | Tests |
 | --- | ---: | ---: |
 | 6a. The spike: what detection costs | 0 | 0 |
-| 6b. The unknown applied type, with an import hint | 175 | 190 |
+| 6b. The unknown applied type, with an import hint | 210 | 190 |
 | 6c. The channel core, in C | 600 | 990 |
 | 6d. `Sendable` | 550 | 620 |
 | 6e. Stream blocks, end to end | 1,990 | 3,430 |
@@ -1665,13 +1693,13 @@ without a later one's.
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
 | 6j. TU-F | 0 | 80 |
-| **Total** | **5,995** | **8,920** |
+| **Total** | **6,030** | **8,920** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
 direct-C prototype of the channel core with block locks, the region records
-and the detector, built on today's `SCHEDULER_RUNTIME` and kept as evidence
-under `build/concurrency/landing6/detector-spike/`, as Spike K was.
+and the detector, built on today's `SCHEDULER_RUNTIME`. Its evidence is
+on mac-studio under `~/blorp-spikes/detector-6a/`.
 - **Workloads,** each at `BLORP_THREADS` 1, 4 and 8, as a channel block
   and as a baseline of the same wiring without region records (for acyclic
   wiring, a stream block):
@@ -1693,17 +1721,44 @@ under `build/concurrency/landing6/detector-spike/`, as Spike K was.
   every record set.
 - **If a ceiling is missed,** the spike stops and its measurements go to
   Keith before 6c starts.
+- **Results,** 2026-12-22 and 23; `RESULTS.md`, the sources and the samples
+  are on mac-studio in `~/blorp-spikes/detector-6a/`:
+  - the detector agreed with brute force on 4,589,480 record sets,
+    ThreadSanitizer was clean in 72 runs, and every negative control failed;
+  - the first pass missed only the ring and the 100-stage pipeline, at 4 and
+    8 carriers (32.6× and 4.0× elapsed at worst), where each hop ran a full
+    evaluation. Keith: "Measure it";
+  - with the forward exit every ceiling is met. The worst ratio at 1, 4 or 8
+    carriers, instructions or elapsed: rendezvous 1.09, pipeline 1.02, pool
+    1.15, parked workers 1.09, ring 1.27, 100-stage pipeline 1.90 (1.12 at
+    capacity 64); a stream block 1.10 of the core;
+  - taking the task lock before every operation cost 1.5× on the buffered
+    pipeline, so an operation takes it only when it would park (the send
+    outline);
+  - the task lock's shard is `(task >> 6) & 63`, so 456-byte tasks in an
+    array map 100 tasks onto 20 of the 64 shards. 6i, which adds the region
+    record to the task, checks the spread.
 
 **6b. The unknown applied type, with an import hint.** The
-`NonApplicableType` fix, the loader's library paths and the hint, before the
-ends give users a library type to forget.
+`NonApplicableType` fix, a shared listing of the library and the hint, before
+the ends give users a library type to forget.
 - **Tests:** `ChannelReceiver[Int]` and `SortedList[Int]` without an import; a
   type no module declares gives no hint.
 - **Bites:** hint without parsing the module that declares it, and the
   no-hint test fails; restore `NonApplicableType`, and the unknown-type test
   fails.
-- **Ceilings:** production 175 (raw 120 × 1.45), tests 190 (raw 150 × 1.24).
-  Every fixture's status and C unchanged.
+- **Ceilings:** production 210, raised from 175 (raw 120 × 1.45), tests 190
+  (raw 150 × 1.24). Every fixture's status and C unchanged.
+- **Results:** production 210 lines net, tests 101. The first build was 233.
+  Its growth audit found 75 lines repeating `blorp doc`'s listing of the
+  library, so that listing moved to `common/cli/library_modules.brp`, which
+  both commands use, with unreadable files returned as data (doc −66). The
+  coordinator raised the ceiling to 210 as a routine correction: the estimate
+  had left out that shared listing, and the rest is the hint's own parsing.
+  The layout rules keep the listing in `cli`, since analysis may not import
+  the source walk. Self-compile on the fixed input: allocations and peak heap
+  +0.0000%, instructions −0.15%, emitted C identical; all 416 fixtures give
+  the same status, output and C. Only `blorp compile` gives the hint.
 
 **6c. The channel core, in C.** `CHANNEL_RUNTIME`'s structs and operations
 without the detector: block locks, waiters and their claims, the end and
@@ -1752,6 +1807,11 @@ and channels" section; the plan's "Channels" marked replaced.
   (R8's refusal compiles); drop R4's check (its refusal compiles); treat a
   closure that captures an end as unscoped (the file pipeline's
   `fold_lines` call is refused).
+- **From 6b:** the import hint reads a module's public unions and records,
+  but `channel.brp` declares its types `= builtin`. 6e makes the hint read
+  builtin type declarations too, which carry no visibility, so each counts,
+  and turns 6b's `ChannelReceiver[Int]` no-hint test into the hint
+  `channel: ChannelReceiver`.
 - **Ceilings:** production 1,990 (4f's 630 × 1.1 = 690 for the types through
   the phases, plus raw 895 × 1.45 = 1,300); tests 3,430 (4f's 1,899 × 1.1 =
   2,090, plus raw 1,080 × 1.24 = 1,340); self-compile instructions ±0.5%;
@@ -1819,6 +1879,11 @@ cancel of the innermost block, `Deadlock` and its text.
   records, the fixed point, bottom components, the self-cancel and the scope
   hooks; other raw 330 × 1.45 = 480), tests 1,650 (raw 1,330 × 1.24). Programs
   without a channel block emit no detector, so their C is identical to 6h's.
+- **From 6a:** the forward exit and the finish's exit, each with its argument
+  in a comment; the cancel's invariant above; the probe's oracle extended to
+  a race's join part and to nesting below one level, which 6a's did not
+  cover; and a runtime deadlock case, since no 6a workload ran the deadlock
+  action. Bite: count a waker in F as outside it (the oracle disagrees).
 
 **6j. TU-F.** Worked example 3 as a PTY fixture, the README's loops, and
 TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
@@ -1828,7 +1893,7 @@ TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
 
 | Risk or obligation | Discharged by |
 | --- | --- |
-| the detector costs too much | 6a, before any production change |
+| the detector costs too much | 6a, before any production change: met with the forward exit |
 | a waiter outliving its frame or channel | 6c: a channel lives in its block's slots, which outlive every line; ASan |
 | a value lost or doubled at the end, abandonment, a cancel or a lost race | 6c, 6g: a leak-checked mode per path |
 | readers miscounted: a worker counted, or a reader missed | 6e: readers are lines, from captures; the pool case |

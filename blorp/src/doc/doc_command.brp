@@ -19,6 +19,13 @@ import:
         chosen_sources,
         embedded_library_text,
         embedded_package_text
+    ../common/cli/library_modules:
+        LibraryModule,
+        below_root,
+        embedded_modules,
+        is_source,
+        library_import_name,
+        read_directory_modules
     ../common/cli/report: report_failure
     ../common/cli/source_walk: CURRENT_DIRECTORY, normalized_paths, report_unreadable, walk_sources
     ../common/cli/usage:
@@ -29,7 +36,6 @@ import:
         given_twice,
         path_argument,
         single_option_value,
-        source_stem,
         unknown_option
     ../common/syntax/documentation:
         ModuleDocumentation,
@@ -51,7 +57,6 @@ import:
         ROOT_MODULE_ID,
         SourceInputs,
         TEST_FILE_SUFFIX,
-        is_test_file,
         module_source
     ../common/syntax/syntax:
         Comment,
@@ -435,22 +440,6 @@ pure func folder_page(
         .join("\n\n")
 
 
--- The name an import writes for a library file at `relative` below the
--- library root, or None for an internal one (whose name starts with `_`)
--- or a sibling test file (`*.test.brp`).
-pure func library_import_name(relative: String) -> Option[String]:
-    stem ?= relative.strip_suffix(".${SOURCE_EXTENSION}")
-
-    internal = stem
-        .split("/")
-        .any(pure func(part: String) -> Bool: part.starts_with("_"))
-
-    if or(relative.ends_with(TEST_FILE_SUFFIX), internal):
-        None
-    else:
-        Some(stem)
-
-
 -- The name an import writes for a package file: `audio` for
 -- `audio/src/audio.brp` and `audio/x` for `audio/src/x.brp`. Files outside a
 -- package's `src`, such as its examples, are not modules of it.
@@ -725,54 +714,6 @@ pure func missing_module_help(
             "${modules} declare it: ${commands}"
 
 
--- A library or package module by the name an import writes.
-private record LibraryModule {
-    name: String,
-    text: String
-}
-
-
--- The embedded modules users import. The generated module gives each path it
--- lists a text, so the empty default is never taken.
-private pure func embedded_modules(
-    paths: List[String],
-    text_of: pure (String) -> Option[String],
-    import_name: pure (String) -> Option[String]
-) -> List[LibraryModule]:
-    var modules: List[LibraryModule] = []
-
-    for relative in paths:
-        match import_name(relative):
-            Some(name):
-                modules = modules.append({ name = name, text = text_of(relative).get_or("") })
-            None:
-                void
-
-    modules
-
-
--- `path`, which a walk from `root` reached, without `root` and the separator
--- after it. Once normalized, only `/` ends in a separator.
-pure func below_root(path: String, root: String) -> String:
-    start = if root.ends_with("/"):
-        root
-    else:
-        "${root}/"
-
-    path
-        .strip_prefix(start)
-        .get_or(path)
-
-
-private pure func is_source(path: Path) -> Bool:
-    and(
-        path
-            .source_stem()
-            .is_some(),
-        not(path.is_test_file())
-    )
-
-
 private func could_not_read(shown: String, error: ReadError) -> Int:
     print_error(
         error_message(
@@ -802,26 +743,19 @@ private func directory_modules(
         .map(normalize)
         .or_usage()
 
-    walk ?= walk_sources([root], [], is_source).or_usage()
+    read ?= root
+        .read_directory_modules(import_name)
+        .or_usage()
 
-    var status = walk.report_unreadable()
-    var modules: List[LibraryModule] = []
+    var status = read.walk.report_unreadable()
 
-    for path in walk.files:
-        relative = below_root("${path}", "${root}")
-
-        match (import_name(relative), path.read_text()):
-            (Some(name), Ok(text)):
-                modules = modules.append({ name = name, text = text })
-            (Some(_), Err(error)):
-                status = path
-                    .to_string()
-                    .could_not_read(error)
-            (None, _):
-                void
+    for failure in read.unreadable_files:
+        status = failure.path
+            .to_string()
+            .could_not_read(failure.error)
 
     if status == 0:
-        Ok(modules)
+        Ok(read.modules)
     else:
         Err(status)
 

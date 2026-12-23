@@ -1,0 +1,148 @@
+---
+The help for a program that names a type nothing declares: the standard library
+modules that publicly declare it, and the import that brings each in.
+
+The library is read and parsed only when a diagnostic asks for it, so a compile
+that succeeds, or fails for another reason, pays nothing. The spelling that
+selects a module serves only this help, which `blorp/AGENTS.md` principle 4
+allows.
+---
+import:
+    path: normalize, to_path
+    ../common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        EMBEDDED_LIBRARY_FILES,
+        embedded_library_text
+    ../common/cli/library_modules:
+        LibraryModule,
+        embedded_modules,
+        library_import_name,
+        read_directory_modules
+    ../common/syntax/lex: lex
+    ../common/syntax/names: PROGRAM_NAMES, name_spelling
+    ../common/syntax/parse: module_contents, parse_module
+    ../common/syntax/source: ROOT_MODULE_ID, module_source
+    ../common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(UnknownTypeProblem),
+        Diagnostics,
+        RecordVisibility(PublicRecord, PrivateCreateRecord, PrivateRecord),
+        Visibility(Public, Private)
+
+
+-- The types a module shares, by the name an import writes for it.
+private record SharedTypes {
+    name: String,
+    types: List[String]
+}
+
+
+-- `errors`, with the import named in the help of each unknown type that a
+-- library module declares.
+func with_import_hints(library: LibrarySource, errors: Diagnostics) -> Diagnostics:
+    asked = [errors.first]
+        .concat(errors.remaining)
+        .any(pure func(error: Diagnostic): error.asks_for_import())
+
+    if asked:
+        shared = library_modules(library).map(shared_types)
+
+        {
+            first = errors.first.with_import_hint(shared),
+            remaining = errors.remaining.map(
+                pure func(error: Diagnostic) -> Diagnostic: error.with_import_hint(shared)
+            )
+        }
+    else:
+        errors
+
+
+private pure func asks_for_import(error: Diagnostic) -> Bool:
+    match error.kind:
+        UnknownTypeProblem(_): True
+        _: False
+
+
+-- Several modules may declare one spelling; each import is named, in path order.
+private pure func with_import_hint(error: Diagnostic, shared: List[SharedTypes]) -> Diagnostic:
+    match error.kind:
+        UnknownTypeProblem(spelling):
+            imports = shared
+                .filter(pure func(row: SharedTypes) -> Bool: row.types.contains(spelling))
+                .map(pure func(row: SharedTypes) -> String: "${row.name}: ${spelling}")
+
+            if imports.is_empty():
+                error
+            else:
+                { error |
+                    help = "${spelling} is in the standard library; import it: ${imports.join(" or ")}"
+                }
+        _:
+            error
+
+
+-- The importable modules of the library, in path order. A library that cannot be
+-- listed or read has none: the hint is a courtesy, never a second error.
+private func library_modules(library: LibrarySource) -> List[LibraryModule]:
+    match library:
+        EmbeddedLibrary:
+            EMBEDDED_LIBRARY_FILES.embedded_modules(embedded_library_text, library_import_name)
+        LibraryDirectory(written):
+            match written.to_path():
+                Err(_):
+                    []
+                Ok(given):
+                    match (
+                        given
+                            .normalize()
+                            .read_directory_modules(library_import_name)
+                    ):
+                        Err(_): []
+                        Ok(read): read.modules
+
+
+private pure func shared_types(module: LibraryModule) -> SharedTypes:
+    { name = module.name, types = module.text.declared_types() }
+
+
+private pure func shares_union(visibility: Visibility) -> Bool:
+    match visibility:
+        Public: True
+        Private(_): False
+
+
+private pure func shares_record(visibility: RecordVisibility) -> Bool:
+    match visibility:
+        PublicRecord | PrivateCreateRecord(_): True
+        PrivateRecord(_): False
+
+
+-- The spellings of the unions and records that `text` declares for other
+-- modules to name. Text that does not parse declares none; the library's own
+-- tests own its parse errors.
+private pure func declared_types(text: String) -> List[String]:
+    var types: List[String] = []
+
+    match lex(ROOT_MODULE_ID.module_source(), text, PROGRAM_NAMES.names):
+        Err(_):
+            void
+        Ok(lexed):
+            match lexed.parse_module(ROOT_MODULE_ID):
+                Err(_):
+                    void
+                Ok(parsed):
+                    contents = parsed.module_contents()
+
+                    for declaration in contents.unions:
+                        if declaration.visibility.shares_union():
+                            match contents.names.name_spelling(declaration.type_name.id):
+                                Some(spelling): types = types.append(spelling)
+                                None: void
+
+                    for declaration in contents.records:
+                        if declaration.visibility.shares_record():
+                            match contents.names.name_spelling(declaration.type_name.id):
+                                Some(spelling): types = types.append(spelling)
+                                None: void
+
+    types

@@ -118,9 +118,10 @@ done.
     [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md),
     proposes a `stream` block that cannot deadlock and a `channel` block
     that returns a deadlock as a value. Keith approved it on 2026-12-22
-    ("B1, E1, land it"). Next is the spike of the deadlock detector's cost
-    (6a), then sub-landings 6b to 6j; the typed header gets a parser and
-    ergonomics check before 6e.
+    ("B1, E1, land it"). Spike 6a met every ceiling once its review found
+    the forward exit (2026-12-23), and 6b, the import hint for a library
+    type used without its import, has landed. Next is 6c, the channel core
+    in C; the typed header gets a parser and ergonomics check before 6e.
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
