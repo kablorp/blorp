@@ -1645,7 +1645,7 @@ implementations check derives; each is accepted only in the channel home, as
 | --- | --- | --- | --- |
 | `stream_block`, `channel_block`, `channel_decl` | syntax | parse | check, format, language server |
 | `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock` builtins; `trait ... = builtin` | syntax | parse | namespace |
-| the library's modules, by import name | cli | `library_modules` | `blorp doc`; the compile command's import hint (6b) |
+| the library's modules, by import name | cli | `library_modules` | `blorp doc`; the import hint of `compile`, `run` and `test` (6b) |
 | `channel_path`, `channel_home` | load, assembly | the loader | namespace; check's home rule |
 | `ChannelHead`, `ChannelSenderHead`, `ChannelReceiverHead`, `ChannelCall` | namespace | builtins | check (the header, R6; elsewhere, R7), specialize |
 | `ChannelSenderType`, `ChannelReceiverType` | check | type resolution | every `TypeRef` match; specialize |
@@ -1758,7 +1758,12 @@ the ends give users a library type to forget.
   The layout rules keep the listing in `cli`, since analysis may not import
   the source walk. Self-compile on the fixed input: allocations and peak heap
   +0.0000%, instructions −0.15%, emitted C identical; all 416 fixtures give
-  the same status, output and C. Only `blorp compile` gives the hint.
+  the same status, output and C. A follow-up gave `blorp run` and `blorp
+  test` the hint too (Keith, 2026-12-23): production +46 against a ceiling
+  of 30 that the coordinator raised to 46, since the layer rules force a
+  second copy of the choice between the embedded library and a directory, in
+  `launch` beside `compile`; tests +40 against 40. The language server still
+  gives the message without the hint.
 
 **6c. The channel core, in C.** `CHANNEL_RUNTIME`'s structs and operations
 without the detector: block locks, waiters and their claims, the end and
