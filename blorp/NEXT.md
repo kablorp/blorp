@@ -775,7 +775,7 @@ done.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
-  - **Status:** revision 9 (2026-12-21, aligned with `main` `5431a3946`).
+  - **Status:** revision 10 (2026-12-22, on `main` `91356b31d`).
     **L1** (`blorp.toml` manifests, SHA-256 verification, `DependencyModule`
     trust tier, `blorp compile/run --program`, `blorp test [--target]` with
     `[tests.*]` `paths = [...]`, constant and Pass-2 dependency ceiling checks,
@@ -790,10 +790,15 @@ done.
     `blorp-seed-e8fad17d6300`), and **L4** (internal `network/_dns` and
     `network/_tcp` split, all 23 target-bearing stdlib gateways across `files/*`,
     `network/*`, `process`, and `terminal.run` with 5 inheriting thin wrappers,
-    and updated `permissions_audit.test.brp`) are complete.
-  - **Next:** **L5** runtime `pure (...) -> Bool` predicate guards (`PushGuard`/
-    `PopGuard`, `specialize.brp` direct-builtin guard exemption,
-    `blorp_guard_frame`, and dead-guard elision).
+    and updated `permissions_audit.test.brp`), and **L5** (runtime
+    `pure (...) -> Bool` predicates on gateways in `allow`, targets recorded in
+    the signature, one frame scope and one runtime frame stack for mocks and
+    guards, two-set elision and the guarded `deny =` exemption) are complete.
+  - **Next:** none planned; the plan is complete. Its L5 Results name three
+    follow-ups: storing a one-field record wider than a pointer in a cell,
+    which would remove most of L5's +0.2% instructions; naming the gateway a
+    thin wrapper reaches in its help; and reporting a nested `check_permission`
+    as misplaced in `signatures`.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

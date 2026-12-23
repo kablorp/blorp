@@ -201,6 +201,8 @@ import:
         DeclaredLiteral(DeclaredInteger, DeclaredFloat),
         CheckErrorKind(CallRejection, TraitRejection, ValueRejection, ConstructorRejection),
         CallError(
+            ImpureCall,
+            ImpureCallableCall,
             ImpureMockLambda,
             ImpureMockReplacement,
             MockLambdaArityMismatch,
@@ -250,12 +252,15 @@ import:
             CheckPermissionNeedsResultReturn,
             CheckPermissionRequiresDiscardPropagation,
             CheckPermissionWrongArity,
-            DuplicateCheckPermission
+            DuplicateCheckPermission,
+            CheckPermissionNotFirst,
+            CheckPermissionInTailRecursion,
+            CheckPermissionImpureDenial
         ),
         PermissionError(
             CheckPermissionInvalid,
             NonFunctionGateway,
-            PermissionPredicateUnsupported,
+            PredicateWithoutCheck,
             UnknownGateway
         ),
         permission_error,
@@ -283,6 +288,7 @@ import:
             InferredBindingDeclaration,
             SourceAnnotation,
             ForRangeBound,
+            GuardPredicate,
             MockReplacement
         ),
         MatchError(ArmWithoutValue, InvalidMatchScrutinee),
@@ -444,7 +450,7 @@ import:
             LiteralVoid,
             Match,
             PermissionScope,
-            MockScope,
+            FrameScope,
             MakeCallable,
             ReadBinding,
             ConstructVariant,
@@ -462,8 +468,11 @@ import:
         CheckedPermissionScope,
         DeclaredGateway,
         CheckedMockBinding,
-        CheckedMockScope,
-        CheckedMockStatements,
+        GuardBinding,
+        FrameBindings(GuardBindings, MockBindings),
+        GuardedGateway,
+        CheckedFrameScope,
+        CheckedFrameStatements,
         CheckedMockTarget,
         PermissionScopeInfo,
         ResolvedScopeGateway,
@@ -472,7 +481,7 @@ import:
             InitializeBinding,
             ReassignBinding,
             ScopedStatements,
-            MockStatements,
+            FrameStatements,
             RunWhile,
             RunFor,
             BreakSourceLoop,
@@ -508,7 +517,12 @@ import:
         ),
         name_use
     ./patterns as patterns: ParsedPattern methods, TypeRef methods
-    ./recursion: BodyCalls, CheckedExecution, automatic_origin, check_execution
+    ./recursion:
+        BodyCalls,
+        CheckedExecution,
+        automatic_origin,
+        check_execution,
+        collect_scoped_frames
     ./resource_scopes:
         ResourceDefault,
         admit_resource_body,
@@ -524,7 +538,12 @@ import:
         lookup_binding,
         scoped_definition,
         CallableBinding
-    ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction
+    ./signatures:
+        AcceptedBody(BuiltinBody, MatchBody, ValueBody),
+        AcceptedFunction,
+        GatewayTarget(NoGatewayTarget, TargetParameters),
+        admitted_target,
+        bare_check_call
     ./traits: TraitAvailability
     ./well_formed: prove_well_formed
 
@@ -826,10 +845,6 @@ private pure func resolve_written_gateway(
     gw: WrittenGateway,
     context: ResolutionContext
 ) -> Result[(ResolvedScopeGateway, List[NameUse]), CheckError]:
-    _: Void ?= match gw.predicate:
-        Some(_): Err(permission_error(gw.span, PermissionPredicateUnsupported, []))
-        None: Ok(void)
-
     match gw.qualifier:
         Some(qualifier):
             match context.namespace.named_value(context.module, qualifier.id):
@@ -885,13 +900,32 @@ private pure func resolve_written_gateway(
                     Err(permission_error(gw.span, UnknownGateway(None, gw.name), []))
 
 
-private pure func resolve_permission_scope_info(
+-- An `allow` header, resolved in the scope around its block: the scope's
+-- metadata, and the predicates its guard frame pushes, with the `setup` that
+-- initializes them and the lambdas, bindings and uses that include them.
+-- Predicates are checked before the block's grant applies, so what they call
+-- is charged to the enclosing scope.
+private record ResolvedPermissionHeader {
+    info: PermissionScopeInfo,
+    guards: List[GuardBinding[BindingId]],
+    setup: List[CheckedStatement],
+    lambdas: List[LambdaRow],
+    bindings: BodyBindings,
+    uses: List[NameUse]
+}
+
+
+private pure func resolve_permission_header(
     written: ParsedPermissionBlock,
+    block: ResolvedStatements,
     context: ResolutionContext
-) -> Result[(PermissionScopeInfo, List[NameUse]), CheckError]:
+) -> Result[ResolvedPermissionHeader, CheckError]:
     var coarse: PermissionSet = EMPTY_PERMISSIONS
     var gateways: List[ResolvedScopeGateway] = []
     var uses: List[NameUse] = []
+    var guards: List[GuardBinding[BindingId]] = []
+    var setup: List[CheckedStatement] = []
+    var guarded: ResolvedStatements = { block | uses = [] }
     var failure: Option[CheckError] = None
 
     for item in written.items:
@@ -918,9 +952,24 @@ private pure func resolve_permission_scope_info(
                             break
                         Ok((resolved_gw, gw_uses)):
                             gateways = gateways.append(resolved_gw)
+                            uses = uses.concat(gw_uses)
 
-                            if context.collect_uses:
-                                uses = uses.concat(gw_uses)
+                            match gw.predicate:
+                                Some(predicate):
+                                    match guarded.resolve_guard_predicate(
+                                        resolved_gw,
+                                        predicate,
+                                        context
+                                    ):
+                                        Err(error):
+                                            failure = Some(error)
+                                            break
+                                        Ok((binding, initialization, next)):
+                                            guards = guards.append(binding)
+                                            setup = setup.append(initialization)
+                                            guarded = next
+                                None:
+                                    void
 
                 if failure.is_some():
                     break
@@ -929,18 +978,146 @@ private pure func resolve_permission_scope_info(
         Some(error):
             Err(error)
         None:
-            Ok(
-                (
-                    {
-                        kind = written.kind,
-                        coarse_domains = coarse,
-                        gateways = gateways,
-                        header_span = { written.span | end = written.header_end },
-                        span = written.span
-                    },
-                    uses
-                )
-            )
+            Ok({
+                info = {
+                    kind = written.kind,
+                    coarse_domains = coarse,
+                    gateways = gateways,
+                    header_span = { written.span | end = written.header_end },
+                    span = written.span
+                },
+                guards = guards,
+                setup = setup,
+                lambdas = guarded.lambdas,
+                bindings = guarded.bindings,
+                uses = uses.concat(guarded.uses)
+            })
+
+
+-- A predicate for `gateway`: a pure function of the parameters the gateway's
+-- check inspects, bound to a fresh local that the guard frame holds. A
+-- function that declares no check has nothing for a predicate to guard.
+private pure func resolve_guard_predicate(
+    block: ResolvedStatements,
+    gateway: ResolvedScopeGateway,
+    predicate: ValueExpression,
+    context: ResolutionContext
+) -> Result[(GuardBinding[BindingId], CheckedStatement, ResolvedStatements), CheckError]:
+    accepted ?= context.signatures
+        .get(gateway.function.function_number())
+        .or_checker_invariant(gateway.span, InvalidResolvedFunction(gateway.function))
+
+    targets: List[Int] ?= match accepted.gateway_target:
+        NoGatewayTarget:
+            Err(permission_error(gateway.span, PredicateWithoutCheck(gateway.function), []))
+        _:
+            accepted.gateway_target.admitted_target(gateway.function, gateway.span)
+
+    target_types ?= targets.translated_list(pure func(position: Int) -> Result[TypeRef, CheckError]:
+        accepted.signature.parameters
+            .get(position)
+            .map(pure func(parameter: TypeUse) -> TypeRef: parameter.value_type)
+            .or_checker_invariant(gateway.span, InvalidResolvedParameter(position))
+    )
+
+    expected: TypeRef = CallableType(
+        Pure,
+        target_types,
+        NominalType(UnionAggregate(context.designated.boolean.true_variant.variant_owner()), [])
+    )
+
+    checked ?= block.scope.check_value(
+        predicate,
+        expected,
+        GuardPredicate(gateway.function),
+        context,
+        block.lambdas,
+        resolve_lambda_block
+    )
+
+    predicate_id = block.bindings.next_binding()
+
+    definition: BindingDefinition = {
+        origin = BodyLocal,
+        mutable = False,
+        named = False,
+        value_type = expected,
+        span = predicate.span
+    }
+
+    Ok(
+        (
+            { gateway = gateway.function, predicate = predicate_id, span = predicate.span },
+            InitializeBinding(predicate_id, checked.value),
+            { block |
+                lambdas = checked.lambdas,
+                bindings = block.bindings
+                    .note_reads(checked.uses, context.caller.body)
+                    .declare(definition),
+                uses = block.uses.concat(checked.uses)
+            }
+        )
+    )
+
+
+-- The block of a permission scope whose header is `header`, after `block`.
+private pure func header_block(
+    header: ResolvedPermissionHeader,
+    block: ResolvedStatements
+) -> ResolvedStatements:
+    { block.enter_inner_block() | lambdas = header.lambdas, bindings = header.bindings }
+
+
+-- A permission scope's statements, inside its guard frame when its header
+-- gives predicates. The frame is pushed around the scope, so the predicates,
+-- initialized by `setup` before the push, run under the enclosing scope.
+private pure func guarded_statements(
+    info: PermissionScopeInfo,
+    guards: List[GuardBinding[BindingId]],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement]
+) -> CheckedStatement:
+    permission_scope: CheckedStatement = ScopedStatements({ info = info, statements = statements })
+
+    if guards.is_empty():
+        permission_scope
+    else:
+        FrameStatements({
+            bindings = GuardBindings(guards),
+            setup = setup,
+            statements = [permission_scope],
+            span = info.span
+        })
+
+
+-- A value-position permission scope, inside its guard frame as above.
+private pure func guarded_value(
+    info: PermissionScopeInfo,
+    guards: List[GuardBinding[BindingId]],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement],
+    value: CheckedExpr
+) -> CheckedExpr:
+    permission_scope: CheckedExpr = {
+        form = PermissionScope({ info = info, statements = statements, value = value }),
+        value_type = value.value_type,
+        span = info.span
+    }
+
+    if guards.is_empty():
+        permission_scope
+    else:
+        {
+            form = FrameScope({
+                bindings = GuardBindings(guards),
+                setup = setup,
+                statements = [],
+                value = permission_scope,
+                span = info.span
+            }),
+            value_type = value.value_type,
+            span = info.span
+        }
 
 
 private pure func check_permission_owner(
@@ -985,11 +1162,10 @@ private pure func resolve_permission_value(
         ConditionValue(_): Err(unsupported_form(written.span, PermissionInExpression))
         _: written.check_permission_owner(context)
 
-    resolved_scope ?= written.resolve_permission_scope_info(context)
-    (info, header_uses) = resolved_scope
+    header ?= written.resolve_permission_header(block, context)
 
     branch ?= written.body.resolve_block_branch(
-        block.enter_inner_block(),
+        header.header_block(block),
         expectation,
         True,
         PermissionBlockWithoutValue(written.kind),
@@ -998,19 +1174,16 @@ private pure func resolve_permission_value(
     )
 
     Ok({
-        value = {
-            form = PermissionScope({
-                info = info,
-                statements = branch.block.statements,
-                value = branch.value
-            }),
-            value_type = branch.value.value_type,
-            span = written.span
-        },
+        value = header.info.guarded_value(
+            header.guards,
+            header.setup,
+            branch.block.statements,
+            branch.value
+        ),
         lambdas = branch.block.lambdas,
         bindings = branch.block.bindings,
         reassigned = block.reassigned.concat(branch.block.reassigned),
-        uses = branch.block.uses.concat(header_uses),
+        uses = header.uses.concat(branch.block.uses),
         scopes = merge_scopes(branch.block.scopes, PERMISSION_ONLY_SCOPE)
     })
 
@@ -2350,8 +2523,8 @@ private pure func resolve_mock_value(
 
     Ok({
         value = {
-            form = MockScope({
-                bindings = prepared.bindings,
+            form = FrameScope({
+                bindings = MockBindings(prepared.bindings),
                 setup = prepared.setup,
                 statements = branch.block.statements,
                 value = branch.value,
@@ -2393,8 +2566,8 @@ private pure func resolve_mock_statement(
             lambdas = inner.lambdas,
             bindings = inner.bindings,
             statements = block.statements.append(
-                MockStatements({
-                    bindings = prepared.bindings,
+                FrameStatements({
+                    bindings = MockBindings(prepared.bindings),
                     setup = prepared.setup,
                     statements = inner.statements,
                     span = written.span
@@ -3055,11 +3228,10 @@ private pure func resolve_permission_statement(
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     _: Void ?= written.check_permission_owner(context)
-    resolved_scope ?= written.resolve_permission_scope_info(context)
-    (info, header_uses) = resolved_scope
+    header ?= written.resolve_permission_header(block, context)
 
     inner ?= written.body.resolve_statement_block(
-        block.enter_inner_block(),
+        header.header_block(block),
         context.with_completion_permission(written)
     )
 
@@ -3068,11 +3240,11 @@ private pure func resolve_permission_statement(
             lambdas = inner.lambdas,
             bindings = inner.bindings,
             statements = block.statements.append(
-                ScopedStatements({ info = info, statements = inner.statements })
+                header.info.guarded_statements(header.guards, header.setup, inner.statements)
             ),
             reassigned = block.reassigned.concat(inner.reassigned),
             uses = block.uses
-                .concat(header_uses)
+                .concat(header.uses)
                 .concat(inner.uses),
             scopes = merge_scopes(block.scopes, merge_scopes(inner.scopes, PERMISSION_ONLY_SCOPE))
         }
@@ -5036,8 +5208,65 @@ private pure func resolve_assignment(
 
 private record CheckedFunctionOutput {
     body: ResolvedBody,
-    declared_gateway: Option[DeclaredGateway]
+    declared_gateway: Option[GatewayDeclaration]
 }
+
+
+-- A gateway declared in its body: its catalog row, and `Err(denial)` in the
+-- body's bindings, which it returns when a predicate in `allow` refuses a call.
+private record GatewayDeclaration {
+    declared: DeclaredGateway,
+    refusal: CheckedExpr
+}
+
+
+-- A gateway's denial. A refused call returns it, and nothing charges what it
+-- calls to the caller, so it must be pure; like every erased expression, it
+-- cannot hold a permission scope or a `mock` block.
+private pure func resolve_denial(
+    block: ResolvedStatements,
+    denial: ValueExpression,
+    error_type: TypeUse,
+    context: ResolutionContext
+) -> Result[ResolvedValue, CheckError]:
+    pure_context: ResolutionContext = { context | caller = { context.caller | purity = Pure } }
+
+    resolved ?= block
+        .resolve_value(
+            denial,
+            CheckedAgainst(error_type.value_type, SourceAnnotation(error_type.span)),
+            pure_context
+        )
+        .map_err(pure func(error) -> CheckError:
+            match error.kind:
+                CallRejection(ImpureCall(_, _)) | CallRejection(ImpureCallableCall(_)):
+                    check_perm_err(denial.span, CheckPermissionImpureDenial)
+                _:
+                    error
+        )
+
+    var scopes = resolved.scopes
+
+    for position in block.lambdas.length()..resolved.lambdas.length():
+        match resolved.lambdas.get(position):
+            Some(CheckedLambdaRow(_, lambda_scopes)): scopes = merge_scopes(scopes, lambda_scopes)
+            Some(CollectingLambda(_)) | None: void
+
+    if scopes.has_permission:
+        Err(unsupported_form(denial.span, PermissionInExpression))
+    else if scopes.has_mock:
+        Err(unsupported_form(denial.span, MockInExpression))
+    else:
+        Ok(resolved)
+
+
+-- `Err(denial)` as the gateway's return value.
+private pure func refusal(
+    denial: CheckedExpr,
+    returned: TypeRef,
+    result: DesignatedResult[VariantId]
+) -> CheckedExpr:
+    { form = ConstructVariant(result.err, [denial]), value_type = returned, span = denial.span }
 
 
 private pure func resolve_body(
@@ -6090,48 +6319,6 @@ private pure func resolve_function_prefix(
                     Err(error): Err(error)
 
 
--- Retain only uses that still refer to live bindings when an L2 gateway
--- expression (`deny =`, `target`, `denial`) is type-checked and erased.
-private pure func keep_outer_uses(
-    uses: List[NameUse],
-    owner: BodyOwner,
-    existing_bindings: Int
-) -> List[NameUse]:
-    if uses.is_empty():
-        []
-    else:
-        uses.filter(pure func(use: NameUse) -> Bool:
-            match use.referent:
-                BindingReferent(binding_ref):
-                    (binding_ref.owner == owner).and(
-                        binding_ref.binding.binding_number() < existing_bindings
-                    )
-                _:
-                    True
-        )
-
-
-private pure func check_erased_scopes(
-    scopes: BodyScopes,
-    lambdas: List[LambdaRow],
-    base_lambdas: Int,
-    span: Span
-) -> Result[Void, CheckError]:
-    var total = scopes
-
-    for position in base_lambdas..lambdas.length():
-        match lambdas.get(position):
-            Some(CheckedLambdaRow(_, lam_scopes)): total = merge_scopes(total, lam_scopes)
-            Some(CollectingLambda(_)) | None: void
-
-    if total.has_permission:
-        Err(unsupported_form(span, PermissionInExpression))
-    else if total.has_mock:
-        Err(unsupported_form(span, MockInExpression))
-    else:
-        Ok(void)
-
-
 private pure func finish_body(
     accepted: AcceptedFunction,
     prefix: ResolvedStatements,
@@ -6157,43 +6344,39 @@ private pure func finish_body(
             match gateway_opt:
                 None:
                     Ok({ body = base_body, declared_gateway = None })
+                -- Only a `deny =` builtin is a gateway with a target to admit.
                 Some(contract):
-                    -- Type-check `deny = ErrExpr` against the Result error type, then
-                    -- erase it in L2 (L5 lowers it when runtime predicates land).
-                    match prefix.resolve_value(
-                        contract.deny,
-                        CheckedAgainst(
-                            contract.error_type,
-                            SourceAnnotation(signature.return_type.span)
-                        ),
-                        context
-                    ):
+                    match accepted.gateway_target.admitted_target(accepted.id, span):
                         Err(error):
                             Err(error)
-                        Ok(denied):
-                            match check_erased_scopes(
-                                denied.scopes,
-                                denied.lambdas,
-                                prefix.lambdas.length(),
-                                contract.deny.span
+                        Ok(_):
+                            match prefix.resolve_denial(
+                                contract.deny,
+                                {
+                                    value_type = contract.error_type,
+                                    span = signature.return_type.span
+                                },
+                                context
                             ):
                                 Err(error):
                                     Err(error)
-                                Ok(_):
+                                Ok(denied):
                                     Ok({
                                         body = { base_body |
-                                            uses = prefix.uses.concat(
-                                                keep_outer_uses(
-                                                    denied.uses,
-                                                    context.caller.body,
-                                                    prefix.bindings.definitions.length()
-                                                )
-                                            )
+                                            lambdas = denied.lambdas,
+                                            bindings = denied.bindings,
+                                            uses = prefix.uses.concat(denied.uses)
                                         },
                                         declared_gateway = Some({
-                                            function = accepted.id,
-                                            domain = contract.domain,
-                                            span = contract.domain_span
+                                            declared = {
+                                                function = accepted.id,
+                                                domain = contract.domain,
+                                                span = contract.domain_span
+                                            },
+                                            refusal = denied.value.refusal(
+                                                signature.return_type.value_type,
+                                                context.designated.result
+                                            )
                                         })
                                     })
         ValueBody(body):
@@ -6318,7 +6501,7 @@ private record ResolvedFunctionValue {
     uses: List[NameUse],
     scopes: BodyScopes,
     propagation_span: Option[Span],
-    declared_gateway: Option[DeclaredGateway]
+    declared_gateway: Option[GatewayDeclaration]
 }
 
 
@@ -6331,24 +6514,25 @@ private record ScopedStreamContext {
     accepted: AcceptedFunction,
     result: DesignatedResult[VariantId],
     context: ResolutionContext,
-    declared_gateway: Option[DeclaredGateway]
+    declared_gateway: Option[GatewayDeclaration]
 }
 
 
 private union OuterScopeKind:
-    PermissionFrame(PermissionScopeInfo)
+    -- A permission scope, and the predicates of its guard frame.
+    PermissionFrame(PermissionScopeInfo, List[GuardBinding[BindingId]])
     MockFrame(List[CheckedMockBinding], Span)
 
 
 private pure func outer_scope_span(kind: OuterScopeKind) -> Span:
     match kind:
-        PermissionFrame(info): info.span
+        PermissionFrame(info, _): info.span
         MockFrame(_, span): span
 
 
 private pure func outer_scope_flag(kind: OuterScopeKind) -> BodyScopes:
     match kind:
-        PermissionFrame(_): PERMISSION_ONLY_SCOPE
+        PermissionFrame(_, _): PERMISSION_ONLY_SCOPE
         MockFrame(_, _): MOCK_ONLY_SCOPE
 
 
@@ -6440,11 +6624,11 @@ private pure func wrap_scope_prefix(
                 outer = frame.outer
 
                 node: CheckedStatement = match outer.kind:
-                    PermissionFrame(info):
-                        ScopedStatements({ info = info, statements = wrapped })
+                    PermissionFrame(info, guards):
+                        info.guarded_statements(guards, [], wrapped)
                     MockFrame(bindings, span):
-                        MockStatements({
-                            bindings = bindings,
+                        FrameStatements({
+                            bindings = MockBindings(bindings),
                             setup = [],
                             statements = wrapped,
                             span = span
@@ -6565,24 +6749,6 @@ private pure func source_error(
             error
 
 
-private pure func save_outer_scope(
-    permission_block: ParsedPermissionBlock,
-    block: ResolvedStatements,
-    context: ResolutionContext
-) -> Result[OuterScopeSave, CheckError]:
-    resolved_scope ?= permission_block.resolve_permission_scope_info(context)
-    (info, header_uses) = resolved_scope
-
-    Ok({
-        kind = PermissionFrame(info),
-        scope = block.scope,
-        statements = block.statements,
-        uses = block.uses.concat(header_uses),
-        scopes = block.scopes,
-        previous_completion_scope = context.completion_scope
-    })
-
-
 private pure func restore_stream_scope(
     stream: ScopedStreamContext,
     previous: CompletionPermissionScope
@@ -6599,7 +6765,18 @@ private pure func enter_permission_frame(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    outer ?= permission_block.save_outer_scope(block, stream.context)
+    header ?= permission_block.resolve_permission_header(block, stream.context)
+
+    -- The predicates are initialized once, before the first piece of the split
+    -- block, as a mock block's handlers are.
+    outer: OuterScopeSave = {
+        kind = PermissionFrame(header.info, header.guards),
+        scope = block.scope,
+        statements = block.statements.concat(header.setup),
+        uses = block.uses.concat(header.uses),
+        scopes = block.scopes,
+        previous_completion_scope = stream.context.completion_scope
+    }
 
     inner_stream: ScopedStreamContext = match stream.context.completion_scope:
         NotCompletionProbe: stream
@@ -6610,7 +6787,7 @@ private pure func enter_permission_frame(
         0,
         permission_block.body.value,
         frames.append({ outer = outer, kind = kind }),
-        block.enter_inner_block()
+        header.header_block(block)
     )
 
 
@@ -6673,40 +6850,6 @@ private pure func continue_scoped_stream(
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
     stream.resolve_scoped_stream(next.statements, next.position, next.tail, frames, block)
-
-
-private pure func bare_check_permission_call(
-    written: ValueExpression,
-    scope: List[ScopedValue],
-    context: ResolutionContext
-) -> Option[(WrittenName, List[ValueExpression])]:
-    if (
-        written.applications
-            .is_empty()
-            .and(written.parentheses.is_empty())
-    ):
-        match written.base:
-            DirectApplication(fn_name, args):
-                if fn_name.id == context.names.contextual_words().check_permission_word:
-                    if (
-                        scope
-                            .lookup_binding(fn_name.id)
-                            .is_none()
-                            .and(
-                                context.namespace
-                                    .named_value(context.module, fn_name.id)
-                                    .is_none()
-                            )
-                    ):
-                        Some((fn_name, args))
-                    else:
-                        None
-                else:
-                    None
-            _:
-                None
-    else:
-        None
 
 
 private pure func check_perm_err(span: Span, reason: CheckPermissionRejection) -> CheckError:
@@ -6780,6 +6923,11 @@ private pure func resolve_check_permission_statement(
     else:
         Err(check_perm_err(fn_name.span, CheckPermissionInPureFunction))
 
+    -- A guard test would have to run again before every self call.
+    _: Void ?= match stream.accepted.declaration.tail_annotation:
+        Some(annotation): Err(check_perm_err(annotation, CheckPermissionInTailRecursion))
+        None: Ok(void)
+
     is_discard = match written.binder:
         DiscardBinder(_): written.annotation.is_none()
         NamedBinder(_): False
@@ -6807,26 +6955,22 @@ private pure func resolve_check_permission_statement(
         Some(_): Err(check_perm_err(fn_name.span, DuplicateCheckPermission))
         None: Ok(void)
 
+    -- The guard test takes the target's place, before anything else runs.
+    _: Void ?= if next_position == 1:
+        Ok(void)
+    else:
+        Err(check_perm_err(fn_name.span, CheckPermissionNotFirst))
+
+    -- Signatures recorded the target of every check placed here; it reads
+    -- only parameters, so it is resolved for its name uses alone.
+    _ ?= stream.accepted.gateway_target.admitted_target(stream.accepted.id, fn_name.span)
+
     target_resolved ?= block.resolve_value(target_arg, UntypedValue, stream.context)
 
-    denial_resolved ?= block.resolve_value(
+    denial_resolved ?= block.resolve_denial(
         denial_arg,
-        CheckedAgainst(payloads.error, SourceAnnotation(returned.span)),
+        { value_type = payloads.error, span = returned.span },
         stream.context
-    )
-
-    _: Void ?= check_erased_scopes(
-        target_resolved.scopes,
-        target_resolved.lambdas,
-        block.lambdas.length(),
-        target_arg.span
-    )
-
-    _: Void ?= check_erased_scopes(
-        denial_resolved.scopes,
-        denial_resolved.lambdas,
-        block.lambdas.length(),
-        denial_arg.span
     )
 
     domain_uses: List[NameUse] = if stream.context.collect_uses:
@@ -6834,22 +6978,21 @@ private pure func resolve_check_permission_statement(
     else:
         []
 
-    outer_owner = stream.context.caller.body
-    outer_bindings = block.bindings.definitions.length()
-
+    -- The statement itself leaves nothing in the body: specialization puts the
+    -- guard test there for a gateway a reached guarded `allow` names.
     next_block: ResolvedStatements = { block |
+        lambdas = denial_resolved.lambdas,
+        bindings = denial_resolved.bindings,
         uses = block.uses
             .concat(domain_uses)
-            .concat(keep_outer_uses(target_resolved.uses, outer_owner, outer_bindings))
-            .concat(keep_outer_uses(denial_resolved.uses, outer_owner, outer_bindings))
+            .concat(target_resolved.uses)
+            .concat(denial_resolved.uses)
     }
 
-    -- Erase `_ ?= check_permission(...)` completely in L2; L5 lowers it when runtime predicates land.
     next_stream: ScopedStreamContext = { stream |
         declared_gateway = Some({
-            function = stream.accepted.id,
-            domain = domain,
-            span = fn_name.span
+            declared = { function = stream.accepted.id, domain = domain, span = fn_name.span },
+            refusal = denial_resolved.value.refusal(returned.value_type, stream.result)
         })
     }
 
@@ -6865,7 +7008,18 @@ private pure func resolve_scoped_propagation(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    match written.value.bare_check_permission_call(block.scope, stream.context):
+    context = stream.context
+
+    -- A binding in scope that takes the name makes the call an ordinary one.
+    check = match written.value.bare_check_call(context.names, context.namespace, context.module):
+        Some((fn_name, args)):
+            match block.scope.lookup_binding(fn_name.id):
+                None: Some((fn_name, args))
+                Some(_): None
+        None:
+            None
+
+    match check:
         Some((fn_name, args)):
             stream.resolve_check_permission_statement(
                 written,
@@ -7087,7 +7241,7 @@ private pure func resolve_scoped_stream(
 private pure func tail_function_value(
     block: ResolvedStatements,
     resolved: ResolvedValue,
-    declared_gateway: Option[DeclaredGateway]
+    declared_gateway: Option[GatewayDeclaration]
 ) -> ResolvedFunctionValue:
     scopes = merge_scopes(block.scopes, resolved.scopes)
 
@@ -7183,7 +7337,7 @@ private pure func finish_scoped_stream(
                     match tail:
                         None:
                             match frame.outer.kind:
-                                PermissionFrame(info):
+                                PermissionFrame(info, _):
                                     Err(
                                         value_error(
                                             info.span,
@@ -7225,11 +7379,11 @@ private pure func resume_after_statement_scope(
         outer.statements
     else:
         node: CheckedStatement = match outer.kind:
-            PermissionFrame(info):
-                ScopedStatements({ info = info, statements = inner.statements })
+            PermissionFrame(info, guards):
+                info.guarded_statements(guards, [], inner.statements)
             MockFrame(bindings, span):
-                MockStatements({
-                    bindings = bindings,
+                FrameStatements({
+                    bindings = MockBindings(bindings),
                     setup = [],
                     statements = inner.statements,
                     span = span
@@ -7266,20 +7420,12 @@ private pure func complete_value_scope(
     outer_stream = stream.restore_stream_scope(outer.previous_completion_scope)
 
     scoped_expr: CheckedExpr = match outer.kind:
-        PermissionFrame(info):
-            {
-                form = PermissionScope({
-                    info = info,
-                    statements = inner.statements,
-                    value = resolved.value
-                }),
-                value_type = resolved.value.value_type,
-                span = info.span
-            }
+        PermissionFrame(info, guards):
+            info.guarded_value(guards, [], inner.statements, resolved.value)
         MockFrame(bindings, span):
             {
-                form = MockScope({
-                    bindings = bindings,
+                form = FrameScope({
+                    bindings = MockBindings(bindings),
                     setup = [],
                     statements = inner.statements,
                     value = resolved.value,
@@ -7877,7 +8023,8 @@ record CheckedBodies {
     mocked_targets: List[CheckedMockTarget],
     -- Public library/package functions that declared a flat permission gateway
     -- via `_ ?= check_permission(...)` or `builtin(..., deny = ...)`.
-    declared_gateways: List[DeclaredGateway]
+    declared_gateways: List[DeclaredGateway],
+    guarded_gateways: List[GuardedGateway]
 }
 
 
@@ -8233,7 +8380,7 @@ private pure func reach_scoped_body_gateways(
                         reached = reached.append(gw.function.function_number())
 
                     stmts = stmts.concat(scope.statements)
-                Some(MockStatements(scope)):
+                Some(FrameStatements(scope)):
                     stmts = stmts
                         .concat(scope.setup)
                         .concat(scope.statements)
@@ -8259,7 +8406,7 @@ private pure func reach_scoped_body_gateways(
 
                             stmts = stmts.concat(scope.statements)
                             exprs = exprs.append(scope.value)
-                        MockScope(scope):
+                        FrameScope(scope):
                             stmts = stmts
                                 .concat(scope.setup)
                                 .concat(scope.statements)
@@ -8433,7 +8580,7 @@ pure func resolve_functions(
     var permission_scoped_lambdas: List[LambdaId] = []
     var mock_scoped_functions: List[FunctionId] = []
     var mock_scoped_lambdas: List[LambdaId] = []
-    var declared_gateways: List[DeclaredGateway] = []
+    var declared_gateways: List[GatewayDeclaration] = []
     var uses: List[NameUse] = []
     var initializers: List[CheckedConstant] = []
     var initializer_reach: List[BodyCalls] = []
@@ -8857,22 +9004,36 @@ pure func resolve_functions(
                         mock_scoped_lambdas
                     )
 
-                    Ok({
-                        functions = checked,
-                        lambdas = rows,
-                        constants = initializers,
-                        uses = uses,
-                        calls = function_reach
-                            .concat(lambda_reach)
-                            .concat(template_reach)
-                            .concat(initializer_reach),
-                        permission_scoped_functions = permission_scoped_functions,
-                        permission_scoped_lambdas = permission_scoped_lambdas,
-                        mock_scoped_functions = mock_scoped_functions,
-                        mock_scoped_lambdas = mock_scoped_lambdas,
-                        mocked_targets = mocked_targets,
-                        declared_gateways = declared_gateways
-                    })
+                    match collect_guarded_gateways(
+                        checked,
+                        rows,
+                        permission_scoped_functions,
+                        permission_scoped_lambdas,
+                        functions,
+                        declared_gateways
+                    ):
+                        Err(error):
+                            Err(error)
+                        Ok(guarded_gateways):
+                            Ok({
+                                functions = checked,
+                                lambdas = rows,
+                                constants = initializers,
+                                uses = uses,
+                                calls = function_reach
+                                    .concat(lambda_reach)
+                                    .concat(template_reach)
+                                    .concat(initializer_reach),
+                                permission_scoped_functions = permission_scoped_functions,
+                                permission_scoped_lambdas = permission_scoped_lambdas,
+                                mock_scoped_functions = mock_scoped_functions,
+                                mock_scoped_lambdas = mock_scoped_lambdas,
+                                mocked_targets = mocked_targets,
+                                declared_gateways = declared_gateways.map(
+                                    pure func(row: GatewayDeclaration) -> DeclaredGateway: row.declared
+                                ),
+                                guarded_gateways = guarded_gateways
+                            })
                 Err(error):
                     Err(error)
 
@@ -8887,101 +9048,6 @@ private pure func append_unique_mock_target(
         targets.append(target)
 
 
-private pure func collect_expr_mock_targets(
-    expr: CheckedExpr,
-    collected: List[CheckedMockTarget]
-) -> List[CheckedMockTarget]:
-    var targets = collected
-
-    match expr.form:
-        MockScope(scope):
-            for binding in scope.bindings:
-                targets = targets.append_unique_mock_target(binding.target)
-
-            targets = collect_stmt_mock_targets(scope.setup, targets)
-            targets = collect_stmt_mock_targets(scope.statements, targets)
-            targets = collect_expr_mock_targets(scope.value, targets)
-        PermissionScope(scope):
-            targets = collect_stmt_mock_targets(scope.statements, targets)
-            targets = collect_expr_mock_targets(scope.value, targets)
-        Match(join):
-            targets = collect_expr_mock_targets(join.scrutinee, targets)
-
-            for arm in join.arms:
-                targets = collect_stmt_mock_targets(arm.statements, targets)
-                targets = collect_expr_mock_targets(arm.value, targets)
-        _:
-            void
-
-    targets
-
-
-private pure func collect_stmt_mock_targets(
-    statements: List[CheckedStatement],
-    collected: List[CheckedMockTarget]
-) -> List[CheckedMockTarget]:
-    var targets = collected
-
-    for statement in statements:
-        match statement:
-            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
-                targets = collect_expr_mock_targets(value, targets)
-            ScopedStatements(scope):
-                targets = collect_stmt_mock_targets(scope.statements, targets)
-            MockStatements(scope):
-                for binding in scope.bindings:
-                    targets = targets.append_unique_mock_target(binding.target)
-
-                targets = collect_stmt_mock_targets(scope.setup, targets)
-                targets = collect_stmt_mock_targets(scope.statements, targets)
-            RunWhile(loop):
-                targets = collect_expr_mock_targets(loop.condition, targets)
-                targets = collect_stmt_mock_targets(loop.body, targets)
-            RunFor(loop):
-                targets = match loop.iteration:
-                    ListIteration(iterable, _):
-                        collect_expr_mock_targets(iterable, targets)
-                    AscendingIntRange(start, end, _):
-                        collect_expr_mock_targets(end, collect_expr_mock_targets(start, targets))
-
-                targets = collect_stmt_mock_targets(loop.body, targets)
-            BreakSourceLoop(_) | ContinueSourceLoop(_):
-                void
-
-    targets
-
-
-private pure func collect_body_mock_targets(
-    statements: List[CheckedStatement],
-    body: CheckedBody,
-    collected: List[CheckedMockTarget]
-) -> List[CheckedMockTarget]:
-    var targets = collect_stmt_mock_targets(statements, collected)
-
-    match body:
-        CheckedValueBody(ReturnExpression(value)):
-            collect_expr_mock_targets(value, targets)
-        CheckedValueBody(RecurWith(args, _)):
-            for arg in args:
-                targets = collect_expr_mock_targets(arg, targets)
-
-            targets
-        CheckedMatchBody(matched):
-            targets = collect_expr_mock_targets(matched.scrutinee, targets)
-
-            for arm in matched.arms:
-                targets = collect_stmt_mock_targets(arm.statements, targets)
-
-                match arm.body:
-                    ReturnExpression(value):
-                        targets = collect_expr_mock_targets(value, targets)
-                    RecurWith(args, _):
-                        for arg in args:
-                            targets = collect_expr_mock_targets(arg, targets)
-
-            targets
-
-
 -- Walks only bodies flagged with `has_mock`, costing zero allocations when no
 -- `mock` block exists.
 private pure func collect_mocked_targets(
@@ -8990,34 +9056,103 @@ private pure func collect_mocked_targets(
     mock_functions: List[FunctionId],
     mock_lambdas: List[LambdaId]
 ) -> List[CheckedMockTarget]:
-    if and(mock_functions.is_empty(), mock_lambdas.is_empty()):
-        []
-    else:
-        var targets: List[CheckedMockTarget] = []
+    var targets: List[CheckedMockTarget] = []
 
-        for fn_id in mock_functions:
-            match functions.get(fn_id.function_number()):
-                Some(function):
-                    match function.elaboration:
-                        ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
-                            targets = collect_body_mock_targets(
-                                elaborated.statements,
-                                elaborated.body,
-                                targets
-                            )
-                        BodyNotReached:
-                            void
-                None:
-                    void
+    for (_, frame) in collect_scoped_frames(functions, lambdas, mock_functions, mock_lambdas):
+        match frame:
+            MockBindings(bindings):
+                for binding in bindings:
+                    targets = targets.append_unique_mock_target(binding.target)
+            GuardBindings(_):
+                void
 
-        for lam_id in mock_lambdas:
-            match lambdas.get(lam_id.lambda_number()):
-                Some(lambda):
-                    targets = collect_body_mock_targets(lambda.statements, lambda.body, targets)
-                None:
-                    void
+    targets
 
-        targets
+
+-- Every gateway a guarded `allow` names, with its target and refusal. Walks
+-- only bodies that hold permission scopes. A guarded `allow` resolves its
+-- gateways, so each one's body was reached and declared its check.
+private pure func collect_guarded_gateways(
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    scoped_functions: List[FunctionId],
+    scoped_lambdas: List[LambdaId],
+    signatures: List[AcceptedFunction],
+    declared: List[GatewayDeclaration]
+) -> Result[List[GuardedGateway], CheckError]:
+    var guarded: List[GuardedGateway] = []
+    var failure: Option[CheckError] = None
+
+    for (owner, frame) in collect_scoped_frames(
+        functions,
+        lambdas,
+        scoped_functions,
+        scoped_lambdas
+    ):
+        match frame:
+            MockBindings(_):
+                void
+            GuardBindings(bindings):
+                for binding in bindings:
+                    var known = False
+
+                    for (position, row) in guarded.enumerate():
+                        if row.gateway == binding.gateway:
+                            known = True
+
+                            if (
+                                row.named_in
+                                    .contains(owner)
+                                    .not()
+                            ):
+                                guarded = guarded.set(
+                                    position,
+                                    { row | named_in = row.named_in.append(owner) }
+                                )
+
+                    if known.not():
+                        match binding.guarded_gateway(owner, signatures, declared):
+                            Ok(row):
+                                guarded = guarded.append(row)
+                            Err(error):
+                                failure = Some(error)
+                                break
+
+                if failure.is_some():
+                    break
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(guarded)
+
+
+private pure func guarded_gateway(
+    binding: GuardBinding[BindingId],
+    owner: FunctionId,
+    signatures: List[AcceptedFunction],
+    declared: List[GatewayDeclaration]
+) -> Result[GuardedGateway, CheckError]:
+    accepted ?= signatures
+        .get(binding.gateway.function_number())
+        .or_checker_invariant(binding.span, InvalidResolvedFunction(binding.gateway))
+
+    targets ?= accepted.gateway_target.admitted_target(binding.gateway, binding.span)
+
+    declaration ?= declared
+        .find(pure func(row: GatewayDeclaration) -> Bool:
+            row.declared.function == binding.gateway
+        )
+        .or_checker_invariant(binding.span, InvalidResolvedFunction(binding.gateway))
+
+    Ok({
+        gateway = binding.gateway,
+        targets = targets,
+        refusal = declaration.refusal,
+        named_in = [owner]
+    })
 
 
 private record NormalizedVoidExit {
@@ -9063,12 +9198,12 @@ private pure func discard_tail_value(
                 ),
                 value = { form = LiteralVoid, value_type = VoidType, span = value.span }
             }
-        MockScope(scope):
+        FrameScope(scope):
             discarded = scope.statements.discard_tail_value(scope.value)
 
             {
                 statements = statements.append(
-                    MockStatements({
+                    FrameStatements({
                         bindings = scope.bindings,
                         setup = scope.setup,
                         statements = discarded.statements,
@@ -9220,7 +9355,9 @@ private pure func erase_join(join: CheckedJoin) -> Result[CheckedJoin, CheckErro
     Ok({ join | scrutinee = scrutinee, arms = arms })
 
 
-private pure func erase_mock_scope(scope: CheckedMockScope) -> Result[CheckedMockScope, CheckError]:
+private pure func erase_frame_scope(
+    scope: CheckedFrameScope
+) -> Result[CheckedFrameScope, CheckError]:
     setup ?= scope.setup.erase_statements()
     statements ?= scope.statements.erase_statements()
     flattened ?= scope.value.flatten_scoped_expr()
@@ -9234,9 +9371,9 @@ private pure func erase_mock_scope(scope: CheckedMockScope) -> Result[CheckedMoc
     })
 
 
-private pure func erase_mock_statements(
-    scope: CheckedMockStatements
-) -> Result[CheckedMockStatements, CheckError]:
+private pure func erase_frame_statements(
+    scope: CheckedFrameStatements
+) -> Result[CheckedFrameStatements, CheckError]:
     setup ?= scope.setup.erase_statements()
     statements ?= scope.statements.erase_statements()
     Ok({ bindings = scope.bindings, setup = setup, statements = statements, span = scope.span })
@@ -9250,9 +9387,9 @@ private pure func erase_expr(value: CheckedExpr) -> Result[CheckedExpr, CheckErr
                 Err(error): Err(error)
         PermissionScope(_):
             Err(checker_invariant(value.span, UnerasedPermissionScope))
-        MockScope(scope):
-            match scope.erase_mock_scope():
-                Ok(erased): Ok({ value | form = MockScope(erased) })
+        FrameScope(scope):
+            match scope.erase_frame_scope():
+                Ok(erased): Ok({ value | form = FrameScope(erased) })
                 Err(error): Err(error)
         _:
             Ok(value)
@@ -9312,9 +9449,9 @@ private pure func erase_statement(
     match statement:
         ScopedStatements(scope):
             scope.statements.erase_statements()
-        MockStatements(scope):
-            match scope.erase_mock_statements():
-                Ok(erased): Ok([MockStatements(erased)])
+        FrameStatements(scope):
+            match scope.erase_frame_statements():
+                Ok(erased): Ok([FrameStatements(erased)])
                 Err(error): Err(error)
         InitializeBinding(id, value):
             match value.flatten_scoped_expr():

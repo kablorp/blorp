@@ -1,0 +1,284 @@
+---
+Native end-to-end programs for runtime permission predicates,
+`allow Domain(gateway(predicate)):` (MANIFEST_PERMISSIONS_PLAN.md, L5). Each
+program in fixtures/permission_guards/ compiles within its ceiling and runs with
+its exact output under the strict leak check. A ceiling is the compile's
+allocations, measured when the program was added, and 15% over them.
+---
+import:
+    testing: TestFailure
+    ../driver/e2e: E2eContext, check_in_context, check_program, check_rejection
+    ../driver/file_access: read_file
+    ../driver/harness:
+        Program,
+        StrictReport(BalancedAllocations),
+        fixture_program,
+        once,
+        once_given,
+        prints,
+        suite_program,
+        verify_on_rebuilt_tree,
+        verify_program
+    ../support/text_search: find_text
+
+
+private READ_TEXT: String = "FileRead(files/read.read_text)"
+
+
+private MIXED_FRAMES: String = "blorp/test/test_compile/fixtures/permission_guards/mixed_frames.test.brp"
+
+
+-- `fixture` of fixtures/permission_guards/ as a program named for it.
+private pure func guarded(
+    fixture: String,
+    ceiling: Int,
+    stdout: String,
+    allocations: Int
+) -> Program:
+    prints(
+        "permission_guards_${fixture}",
+        "permission_guards/${fixture}",
+        { allocations = ceiling },
+        stdout,
+        allocations
+    )
+
+
+-- Runs `program`, then reads its C, which must hold no frame runtime: no guard
+-- frame, guard test or frame stack.
+private func verify_without_frames(context: E2eContext, program: Program) -> Result[Void, String]:
+    _ ?= verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+    emitted ?= read_file("${context.work_directory}/${program.name}.c")
+
+    match find_text(emitted, "blorp_frame", 0):
+        None: Ok(void)
+        Some(_): Err("${program.name}: the C holds frame runtime")
+
+
+private func check_without_frames(program: Program) -> Result[Void, TestFailure]:
+    check_in_context(func(context: E2eContext): verify_without_frames(context, program))
+
+
+-- The program given the FIFO that prepare_fifo.sh makes in `tree`.
+private pure func fifo_program(tree: String) -> Program:
+    fixture_program(
+        "permission_guards_denied_fifo_never_opens",
+        "permission_guards/denied_fifo_never_opens",
+        { allocations = 109191 },
+        once_given([tree + "/pipe"], 0, "denied\n", 3)
+    )
+
+
+private func verify_fifo(context: E2eContext) -> Result[Void, String]:
+    tree = context.work_directory + "/permission_guards_fifo"
+
+    verify_on_rebuilt_tree(
+        context.compiler,
+        context.c_compiler,
+        context.work_directory,
+        fifo_program(tree),
+        tree,
+        "blorp/test/test_compile/fixtures/permission_guards/prepare_fifo.sh"
+    )
+
+
+test "a named predicate allows reads under /etc and refuses the rest, and its frame ends with its block":
+    assert check_program(
+        guarded(
+            "named_predicate",
+            109096,
+            "/etc/hosts: read\nsecrets.txt: denied\n/nonexistent/secrets.txt: other error\n",
+            5
+        )
+    )
+
+
+test "a refused read never opens the file: a FIFO with no writer is denied at once":
+    assert check_in_context(verify_fifo)
+
+
+test "a lambda predicate captures a local":
+    assert check_program(
+        guarded("lambda_predicate", 109244, "/etc/hosts: read\n/var/secrets.txt: denied\n", 6)
+    )
+
+
+test "nested guarded blocks and a helper's guarded block run every predicate, outermost first, and any refusal denies":
+    assert check_program(
+        fixture_program(
+            "permission_guards_nested_predicates",
+            "permission_guards/nested_predicates",
+            { allocations = 116315 },
+            [
+                {
+                    label = None,
+                    arguments = [],
+                    directory = None,
+                    descriptor_limit = None,
+                    environment = {},
+                    status = 0,
+                    stdout = "/etc/hosts: read\n/etc/passwd: denied\n/var/hosts: denied\n/etc/passwd: denied\n/etc/hosts: read\n/var/group: denied\n",
+                    -- Each predicate logs the path it tests, so the order shows.
+                    stderr = "outer /etc/hosts\ninner /etc/hosts\nouter /etc/passwd\ninner /etc/passwd\nouter /var/hosts\nouter /etc/passwd\nhelper /etc/passwd\nouter /etc/hosts\nhelper /etc/hosts\nouter /var/group\n",
+                    report = BalancedAllocations(20)
+                }
+            ]
+        )
+    )
+
+
+test "an unguarded allow inside a guarded one keeps the outer guard":
+    assert check_program(
+        guarded(
+            "unguarded_inner_allow",
+            108666,
+            "/etc/hosts: read\n/nonexistent/secrets.txt: denied\n",
+            4
+        )
+    )
+
+
+test "a guarded block in a loop ends its frame on break, continue and a failing ?=":
+    assert check_program(
+        guarded(
+            "loop_exits",
+            118039,
+            "/etc/hosts: read\n/var/a: denied\n/var/b: denied\nstep failed\n/nonexistent/after: other error\n",
+            8
+        )
+    )
+
+
+test "a two-parameter target gives the predicate both arguments, in order":
+    assert check_program(
+        guarded(
+            "two_argument_gateway",
+            109453,
+            "/nonexistent/allowed/a -> /nonexistent/allowed/b: other error\n/nonexistent/allowed/a -> /nonexistent/elsewhere/b: denied\n/nonexistent/elsewhere/a -> /nonexistent/allowed/b: denied\n",
+            6
+        )
+    )
+
+
+test "a generic gateway's instances share one guard test":
+    assert check_program(
+        guarded(
+            "generic_gateway",
+            118023,
+            "/etc/hosts: opened\n/var/other: denied\n/etc/hosts: 1 line\n/var/other: error -1\n",
+            4
+        )
+    )
+
+
+test "concurrent: tasks inherit the guard frame":
+    assert check_program(
+        guarded(
+            "concurrent_tasks",
+            110896,
+            "/etc/hosts: read\n/var/one: denied\n/var/two: denied\n9\n",
+            7
+        )
+    )
+
+
+test "concurrent: tasks share one predicate closure":
+    assert check_program(
+        guarded(
+            "concurrent_lambda",
+            113829,
+            "/etc/hosts: read\n/var/one: denied\n/etc/passwd: read\n/var/two: denied\n/etc/group: read\n/var/three: denied\n",
+            17
+        )
+    )
+
+
+test "concurrently's workers inherit the guard frame":
+    assert check_program(
+        guarded(
+            "concurrently",
+            112997,
+            "/etc/hosts: read\n/var/one: denied\n/etc/passwd: read\n/var/two: denied\n",
+            11
+        )
+    )
+
+
+test "a first: branch inherits the guard frame":
+    assert check_program(guarded("first_timeout", 140939, "finished: denied\n", 1))
+
+
+test "a serve handler inherits the guard frame of the block around serve":
+    assert check_program(
+        guarded("tcp_serve", 275348, "/etc/hosts: read\n/var/secret: denied\n", 57)
+    )
+
+
+test "the threaded refusals program, which guard_tsan builds, is right at its default thread count":
+    assert check_program(
+        fixture_program(
+            "permission_guards_threaded_refusals",
+            "permission_guards/threaded_refusals",
+            { allocations = 122073 },
+            once(0, "", 108)
+        )
+    )
+
+
+test "mock frames and guard frames pass over each other on one frame stack, in either order":
+    assert check_program(
+        suite_program(
+            "permission_guards_mixed_frames",
+            "permission_guards/mixed_frames.test",
+            [],
+            { allocations = 250418 },
+            once(
+                0,
+                (
+                    "[PASS] ${MIXED_FRAMES}:42:1 \"a guard inside a mock refuses past the mock frame, and the mock is found past the guard frame\"\n"
+                    + "[PASS] ${MIXED_FRAMES}:50:1 \"a mock inside a guard is found past the guard frame, and the guard refuses past the mock frame\"\n"
+                    + "[PASS] ${MIXED_FRAMES}:58:1 \"a mock of a guarded gateway replaces the gateway, guard included, inside or outside the guard\"\n"
+                    + "3 passed, 0 failed\n"
+                ),
+                30
+            )
+        )
+    )
+
+
+test "a guard lasts for its block: a closure made inside it and called under an unguarded allow is not refused":
+    assert check_program(
+        guarded("escaped_closure_reallowed", 108717, "not denied: other error\n", 0)
+    )
+
+
+test "a closure made in a guarded block needs its permissions wherever it is called":
+    assert check_rejection({
+        name = "permission_guards_escaped_closure_outside",
+        source = "blorp/test/test_compile/fixtures/permission_guards/escaped_closure_outside.brp",
+        diagnostic = ":30:5: error: callback requires permissions `Console`, `${READ_TEXT}`, which is not allowed here\nhelp: wrap this call in `allow Console, ${READ_TEXT}:`\n"
+    })
+
+
+test "a predicate expression cannot use the permissions its block grants":
+    assert check_rejection({
+        name = "permission_guards_pred_bypass",
+        source = "blorp/test/test_compile/fixtures/permission_guards/pred_bypass.brp",
+        diagnostic = ":34:30: error: `predicate_from_dependency` requires permissions `Console`, `${READ_TEXT}`, which is not allowed here\nhelp: wrap this call in `allow Console, ${READ_TEXT}:`\nblorp/test/test_compile/fixtures/permission_guards/pred_bypass.brp:29:5: note: `predicate_from_dependency` calls builtin \"string.print\" (requires `Console`)\n"
+    })
+
+
+test "a program with no predicate emits no frame runtime":
+    assert check_without_frames(guarded("no_predicate", 102032, "read\n", 2))
+
+
+test "a guarded allow that is never reached emits no frame runtime":
+    assert check_without_frames(guarded("unreached_allow", 103583, "other error\n", 0))
+
+
+test "a guarded allow and gateway that are never reached emit no frame runtime":
+    assert check_without_frames(guarded("unreached_both", 93198, "hello\n", 0))
+
+
+test "a guarded allow whose gateway is never called emits no frame runtime":
+    assert check_without_frames(guarded("unreached_gateway", 95327, "nothing read\n", 0))

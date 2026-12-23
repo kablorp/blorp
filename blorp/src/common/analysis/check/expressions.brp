@@ -103,7 +103,13 @@ import:
         Namespace
     ./body_bindings: BodyBindings
     ./callables:
-        CallbackOwner(DeclaredCallee, UndeclaredCallee, VariantFieldCallee, MockTargetCallee),
+        CallbackOwner(
+            DeclaredCallee,
+            UndeclaredCallee,
+            VariantFieldCallee,
+            MockTargetCallee,
+            PredicateCallee
+        ),
         FunctionContract,
         method_id_contract,
         declared_id_contract,
@@ -180,13 +186,14 @@ import:
         CheckError,
         RecursionError(AnnotatedSelfCallback, GenericTailRecursionUnsupported),
         recursion_error,
-        ExpectedTypeSite(MockReplacement),
+        ExpectedTypeSite(GuardPredicate, MockReplacement),
         CheckErrorKind(ConstructorRejection, RecordRejection),
         CallError(
             ImpureLambda,
             ImpureVariantLambda,
             ImpureMockLambda,
             ImpureMockReplacement,
+            ImpurePredicate,
             ImpureVariantCallback,
             LambdaArityMismatch,
             MockLambdaArityMismatch,
@@ -1267,6 +1274,7 @@ private pure func impure_callback(callee: ImpureCallee, owner: CallbackOwner) ->
         UndeclaredCallee: ImpureCallback(callee)
         VariantFieldCallee(field): ImpureVariantCallback(field, callee)
         MockTargetCallee: ImpureMockReplacement(None, Some(callee))
+        PredicateCallee(gateway): ImpurePredicate(gateway)
 
 
 -- A lambda with side effects given to a callable parameter owned by `owner`.
@@ -1274,6 +1282,7 @@ private pure func impure_lambda(owner: CallbackOwner) -> CallError:
     match owner:
         VariantFieldCallee(field): ImpureVariantLambda(field)
         MockTargetCallee: ImpureMockLambda(None)
+        PredicateCallee(gateway): ImpurePredicate(gateway)
         _: ImpureLambda
 
 
@@ -2579,6 +2588,7 @@ private pure func elaborate_value(
         Some(expected_context):
             match expected_context.expected.site:
                 MockReplacement: EnterCallable(body, root_hint, MockTargetCallee)
+                GuardPredicate(gateway): EnterCallable(body, root_hint, PredicateCallee(gateway))
                 _: EnterExpression(body, root_hint)
         None:
             EnterExpression(body, root_hint)
@@ -5857,22 +5867,22 @@ pure func check_value(
     if value.value.value_type == expected:
         Ok(value)
     else:
-        match (site, expected, value.value.value_type):
-            (MockReplacement, CallableType(Pure, exp_params, exp_ret), CallableType(Impure, act_params, act_ret)):
-                if (exp_params == act_params).and(exp_ret == act_ret):
-                    Err(call_error(body.span, ImpureMockReplacement(None, None)))
-                else:
-                    Err(
-                        value_error(
-                            body.span,
-                            ExpressionTypeMismatch({
-                                expected = expected,
-                                actual = { value_type = value.value.value_type, span = body.span },
-                                expected_site = site
-                            })
-                        )
-                    )
+        -- A replacement or predicate that differs only in being impure says so.
+        only_impure: Bool = match (expected, value.value.value_type):
+            (CallableType(Pure, exp_params, exp_ret), CallableType(Impure, act_params, act_ret)):
+                (exp_params == act_params).and(exp_ret == act_ret)
             _:
+                False
+
+        impurity: Option[CallError] = match (only_impure, site):
+            (True, MockReplacement): Some(ImpureMockReplacement(None, None))
+            (True, GuardPredicate(gateway)): Some(ImpurePredicate(gateway))
+            _: None
+
+        match impurity:
+            Some(rejection):
+                Err(call_error(body.span, rejection))
+            None:
                 Err(
                     value_error(
                         body.span,

@@ -1,0 +1,84 @@
+-- The program guard_tsan.test.brp builds under ThreadSanitizer, from
+-- concurrent_tasks.brp and concurrent_lambda.brp: the tasks of a `concurrent:`
+-- block and the workers of `concurrently` each test their reads through the
+-- guard frame they inherit, all invoking one predicate closure that captures a
+-- heap String. It prints nothing, and exits 0 only when every read was allowed
+-- or refused as the predicate says, so a race report is its only output.
+import:
+    files/read: ReadError, read_text
+    list: List methods
+    path: Path, to_path
+
+
+private ALLOWED: List[String] = ["/etc/hosts", "/etc/passwd", "/etc/group"]
+private REFUSED: List[String] = ["/var/one", "/var/two", "/var/three"]
+
+-- Enough reads that workers on every thread test the guard at once.
+private ROUNDS: Int = 16
+
+
+func outcome(name: String) -> String:
+    match to_path(name):
+        Ok(path):
+            match read_text(path):
+                Ok(_): "read"
+                Err(ReadError.PermissionDenied): "denied"
+                Err(_): "other error"
+        Err(_):
+            "bad path"
+
+
+-- Whether each name in `names` gave `expected`.
+pure func all_gave(outcomes: List[String], expected: String) -> Bool:
+    outcomes.all(pure func(given: String) -> Bool: given == expected)
+
+
+-- Whether the pooled outcomes, ROUNDS of ALLOWED then REFUSED, are each right.
+pure func pool_right(pooled: List[String]) -> Bool:
+    allowed_count = ALLOWED.length()
+    var right = True
+
+    for (index, given) in pooled.enumerate():
+        expected = if index % (allowed_count * 2) < allowed_count:
+            "read"
+        else:
+            "denied"
+
+        right = right.and(given == expected)
+
+    right
+
+
+func main() -> Int:
+    prefix = "/" + "etc/"
+
+    allow FileRead(
+        read_text(
+            pure func(path: Path) -> Bool: path
+                .to_string()
+                .starts_with(prefix)
+        )
+    ):
+        concurrent:
+            hosts = outcome("/etc/hosts")
+            one = outcome("/var/one")
+            passwd = outcome("/etc/passwd")
+            two = outcome("/var/two")
+
+        var names: List[String] = []
+
+        for _ in 0..ROUNDS:
+            names = names
+                .concat(ALLOWED)
+                .concat(REFUSED)
+
+        pooled = names
+            .concurrently(8)
+            .map(outcome)
+
+        tasks_right = all_gave([hosts, passwd], "read").and(all_gave([one, two], "denied"))
+
+        if tasks_right.and(pool_right(pooled)):
+            0
+        else:
+            1

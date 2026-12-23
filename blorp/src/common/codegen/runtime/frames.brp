@@ -1,0 +1,155 @@
+---
+The dynamic frame runtime: one stack per task of the frames that `mock`
+blocks (`MOCKING_PLAN.md`, Section 4) and guarded `allow` blocks
+(`MANIFEST_PERMISSIONS_PLAN.md`, L5) push while they run.
+
+- Emitted ONLY when a program keeps a mock frame or a guard test after
+  specialization; every other program emits no frame code.
+- A frame's `kind` says what its `id` names: a mocked function instance, or a
+  guarded gateway declaration. A mock lookup skips guard frames, and a guard
+  walk (emitted per gateway) skips mock frames.
+- `frame_header_runtime` follows `MEMORY_RUNTIME` (which provides standard
+  headers and `BLORP_NOINLINE`) and precedes `JOIN_RUNTIME` and
+  `SCHEDULER_RUNTIME`, defining `BLORP_FRAME_RUNTIME`, `struct blorp_frame`,
+  and forward-declaring only the hooks (`blorp_frame_head`, `blorp_frame_swap`)
+  that the emitted runtime fragments call. Every way work starts on another
+  task copies the head through those hooks, so mocks and guards both follow it.
+- `frame_body_runtime` follows `SCHEDULER_RUNTIME`, defining the active frame
+  stack slot (per-fiber `blorp_task_running_get()->frames` when fibers are
+  present, falling back to `_Thread_local` `blorp_frame_root` when fibers or the
+  thread pool are present, or a plain `static` root otherwise) and
+  `BLORP_NOINLINE` push, pop (with a strict LIFO check), and head helpers so
+  `_Thread_local` addresses are never hoisted across fiber context switches.
+---
+
+
+private FRAME_HEADER_BASE: String =
+    raw
+        |
+        |#define BLORP_FRAME_RUNTIME 1
+        |enum { BLORP_FRAME_MOCK = 0, BLORP_FRAME_GUARD = 1 };
+        |struct blorp_frame {
+        |    unsigned char kind;
+        |    unsigned int id;
+        |    const void *ops;
+        |    void *environment;
+        |    const struct blorp_frame *prev;
+        |};
+        |
+
+
+private FRAME_HEAD_DECL: String = "static BLORP_NOINLINE const struct blorp_frame *blorp_frame_head(void);\n"
+
+
+private FRAME_SWAP_DECL: String = "static BLORP_NOINLINE const struct blorp_frame *blorp_frame_swap(const struct blorp_frame *next);\n"
+
+
+pure func frame_header_runtime(has_head: Bool, has_swap: Bool) -> String:
+    var parts: List[String] = [FRAME_HEADER_BASE]
+
+    if has_head:
+        parts = parts.append(FRAME_HEAD_DECL)
+
+    if has_swap:
+        parts = parts.append(FRAME_SWAP_DECL)
+
+    parts.join("")
+
+
+private FRAME_SLOT_FIBERS: String =
+    raw
+        |static const struct blorp_frame **blorp_frame_slot(void){
+        |struct blorp_task *const task=blorp_task_running_get();
+        |return task!=NULL?&task->frames:&blorp_frame_root;
+        |}
+        |
+
+
+private FRAME_SLOT_PLAIN: String =
+    raw
+        |static const struct blorp_frame **blorp_frame_slot(void){
+        |return &blorp_frame_root;
+        |}
+        |
+
+
+private FRAME_HEAD_BODY: String =
+    raw
+        |static BLORP_NOINLINE const struct blorp_frame *blorp_frame_head(void){
+        |return *blorp_frame_slot();
+        |}
+        |
+
+
+private FRAME_SWAP_BODY: String =
+    raw
+        |static BLORP_NOINLINE const struct blorp_frame *blorp_frame_swap(const struct blorp_frame *next){
+        |const struct blorp_frame **const slot=blorp_frame_slot();
+        |const struct blorp_frame *const prev=*slot;
+        |*slot=next;
+        |return prev;
+        |}
+        |
+
+
+private FRAME_CORE_BODY: String =
+    raw
+        |static BLORP_NOINLINE void blorp_frame_push(struct blorp_frame *frame){
+        |const struct blorp_frame **const slot=blorp_frame_slot();
+        |frame->prev=*slot;
+        |*slot=frame;
+        |}
+        |static BLORP_NOINLINE void blorp_frame_pop(const struct blorp_frame *frame){
+        |const struct blorp_frame **const slot=blorp_frame_slot();
+        |if(*slot!=frame){
+        |fprintf(stderr,"error: frame stack corrupted (non-LIFO pop)\n");
+        |abort();
+        |}
+        |*slot=frame->prev;
+        |}
+        |
+
+
+private MOCK_FIND_BODY: String =
+    raw
+        |static BLORP_NOINLINE const struct blorp_frame *blorp_mock_find(unsigned int target_id){
+        |for(const struct blorp_frame *cur=*blorp_frame_slot();cur!=NULL;cur=cur->prev){
+        |if(cur->kind==BLORP_FRAME_MOCK&&cur->id==target_id)return cur;
+        |}
+        |return NULL;
+        |}
+        |
+
+
+-- `mocks` and `guards` say whether mock frames and guard tests remain, so a
+-- program with only one kind emits no unused helper for the other. A guard
+-- test reads the head; a pooled or fibered program's joins read it too.
+pure func frame_body_runtime(fibers: Bool, thread_pool: Bool, mocks: Bool, guards: Bool) -> String:
+    root = if thread_pool.or(fibers):
+        "\nstatic _Thread_local const struct blorp_frame *blorp_frame_root=NULL;\n"
+    else:
+        "\nstatic const struct blorp_frame *blorp_frame_root=NULL;\n"
+
+    slot = if fibers:
+        FRAME_SLOT_FIBERS
+    else:
+        FRAME_SLOT_PLAIN
+
+    var parts: List[String] = [root, slot]
+
+    if (
+        thread_pool
+            .or(fibers)
+            .or(guards)
+    ):
+        parts = parts.append(FRAME_HEAD_BODY)
+
+    if thread_pool:
+        parts = parts.append(FRAME_SWAP_BODY)
+
+    parts = parts.append(FRAME_CORE_BODY)
+
+    if mocks:
+        parts = parts.append(MOCK_FIND_BODY)
+
+    parts.join("")

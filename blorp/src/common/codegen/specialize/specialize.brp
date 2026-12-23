@@ -109,7 +109,8 @@ import:
             DebugLog,
             DebugToString,
             DebugLogLine,
-            DebugQuoteString
+            DebugQuoteString,
+            PermissionGuardsAllow
         ),
         CallableResult(ElementCallableResult, VoidCallableResult),
         MapTypes,
@@ -564,8 +565,8 @@ record ConcreteMockBinding {
 }
 
 
-record ConcreteMockScope {
-    bindings: List[ConcreteMockBinding],
+record ConcreteFrameScope {
+    bindings: model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]],
     setup: List[ConcreteStatement],
     statements: List[ConcreteStatement],
     value: ConcreteExpr,
@@ -573,8 +574,8 @@ record ConcreteMockScope {
 }
 
 
-record ConcreteMockStatements {
-    bindings: List[ConcreteMockBinding],
+record ConcreteFrameStatements {
+    bindings: model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]],
     setup: List[ConcreteStatement],
     statements: List[ConcreteStatement],
     span: Span
@@ -593,7 +594,7 @@ union ConcreteForm:
     ConstructRecord(RecordInstanceId, List[ConcreteRecordField])
     ConstructList(List[ConcreteExpr])
     Match(ConcreteJoin)
-    MockScope(ConcreteMockScope)
+    FrameScope(ConcreteFrameScope)
     UpdateRecord(RecordInstanceId, ConcreteRecordUpdate)
     InvokeFunction(ConcreteCall, List[ConcreteExpr])
     InvokeCallable(ConcreteExpr, List[ConcreteExpr])
@@ -617,7 +618,7 @@ union ConcreteStatement:
     InitializeBinding(BindingId, ConcreteExpr)
     ReassignBinding(BindingId, ConcreteExpr)
     DiscardExpression(ConcreteExpr)
-    MockStatements(ConcreteMockStatements)
+    FrameStatements(ConcreteFrameStatements)
     RunWhile(ConcreteWhile)
     RunFor(ConcreteFor)
     BreakSourceLoop(Span)
@@ -766,6 +767,10 @@ record SpecializedContents {
     evaluation_order: List[ConstantInstanceId],
     functions: List[ConcreteFunction],
     mocked_functions: List[FunctionInstanceId],
+    -- One row per gateway whose instances test guards, derived from the reached
+    -- guarded gateways (`tested`) before translation: emit writes a walker for
+    -- each, and verify checks every guard frame against them.
+    guard_tests: List[builtins.GuardQuery[VariantInstanceId, TypeRef]],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
 
@@ -3652,7 +3657,7 @@ private pure func append_node_types(
             types = types.append_value_types(receiver)
         model.ReadRecordField(receiver, _):
             types = types.append_value_types(receiver)
-        model.MockScope(scope):
+        model.FrameScope(scope):
             types = types
                 .concat(scope.setup.statement_types())
                 .concat(scope.statements.statement_types())
@@ -3678,7 +3683,7 @@ private pure func statement_types(statements: List[model.CheckedStatement]) -> L
                 types = types
                     .concat(loop.condition.value_types())
                     .concat(loop.body.statement_types())
-            model.MockStatements(scope):
+            model.FrameStatements(scope):
                 types = types
                     .concat(scope.setup.statement_types())
                     .concat(scope.statements.statement_types())
@@ -3819,13 +3824,138 @@ private pure func debug_log_operand(
             None
 
 
+private pure func declared_body(
+    function: model.CheckedFunction,
+    elaborated: model.CheckedFunctionBody
+) -> SelectedBody:
+    {
+        base_label = function.label,
+        captures = [],
+        parameter_owner = model.FunctionDeclaration(function.id),
+        type_parameters = function.signature.type_parameters,
+        parameters = function.signature.parameters,
+        return_type = function.signature.return_type,
+        bindings = elaborated.bindings,
+        last_reads = elaborated.last_reads,
+        statements = elaborated.statements,
+        body = elaborated.body,
+        execution = elaborated.execution
+    }
+
+
+-- The query a guarded gateway's tests ask: its target parameters' types.
+private pure func checked_guard_query(
+    row: model.GuardedGateway,
+    parameters: List[model.TypeUse],
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[builtins.GuardQuery[VariantId, model.TypeRef], String]:
+    targets ?= row.targets.translated_list(
+        pure func(position: Int) -> Result[model.TypeRef, String]:
+            parameters
+                .get(position)
+                .map(pure func(parameter) -> model.TypeRef: parameter.value_type)
+                .to_result("a guarded gateway's target is not one of its parameters")
+    )
+
+    Ok({ gateway = row.gateway, targets = targets, boolean = boolean })
+
+
+-- A guarded gateway's body: where its `check_permission` stood, a test of the
+-- task's guard frames on the target; then the body when they all allow it, or
+-- the refusal. A check is the first statement and erased, so the body has
+-- nothing before the test, and a gateway returns a Result, so its body ends
+-- in one returned value.
+private pure func guarded_gateway_body(
+    function: model.CheckedFunction,
+    elaborated: model.CheckedFunctionBody,
+    row: model.GuardedGateway,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[SelectedBody, String]:
+    query ?= row.checked_guard_query(function.signature.parameters, boolean)
+    span = row.refusal.span
+    boolean_type = model.NominalType(model.UnionAggregate(boolean.true_variant.variant_owner()), [])
+
+    test: model.CheckedExpr = {
+        form = model.InvokeFunction({
+            target = model.RuntimeFunction(PermissionGuardsAllow(query)),
+            operands = row.targets
+                .zip(query.targets)
+                .map(
+                    pure func(target) -> model.CheckedCallOperand: model.ValueOperand({
+                        form = model.ReadBinding(model.binding_id(target[0])),
+                        value_type = target[1],
+                        span = span
+                    })
+                ),
+            span = span
+        }),
+        value_type = boolean_type,
+        span = span
+    }
+
+    -- The selection an `if` compiles to: arm 0 where the test is True.
+    selection: model.CheckedSelection = {
+        nodes = [
+            model.EnterArm(model.match_arm_id(0), []),
+            model.EnterArm(model.match_arm_id(1), []),
+            model.TestVariant(
+                { value_type = boolean_type, route = model.MatchRoot },
+                boolean.true_variant,
+                model.decision_node_id(0),
+                model.decision_node_id(1)
+            )
+        ],
+        entry = model.decision_node_id(2)
+    }
+
+    match elaborated.body:
+        model.CheckedValueBody(model.ReturnExpression(value)):
+            guarded: model.CheckedExpr = {
+                form = model.Match({
+                    scrutinee = test,
+                    selection = selection,
+                    arms = [
+                        {
+                            id = model.match_arm_id(0),
+                            inputs = [],
+                            statements = elaborated.statements,
+                            value = value
+                        },
+                        {
+                            id = model.match_arm_id(1),
+                            inputs = [],
+                            statements = [],
+                            value = row.refusal
+                        }
+                    ],
+                    carried = model.NOTHING_CARRIED
+                }),
+                value_type = value.value_type,
+                span = span
+            }
+
+            Ok(
+                function.declared_body(
+                    { elaborated |
+                        statements = [],
+                        body = model.CheckedValueBody(model.ReturnExpression(guarded))
+                    }
+                )
+            )
+        _:
+            Err("a guarded gateway's body does not end in one returned value")
+
+
+-- The body an instance of `owner` runs. A gateway in `guarded` runs its guard
+-- test first.
 private pure func selected_body(
     checked: model.CheckedFunctions,
     owner: model.BodyOwner,
     arguments: List[model.TypeRef],
     source: RequestSource,
     names: CheckedNames,
-    release: Bool
+    release: Bool,
+    guarded: List[model.GuardedGateway]
 ) -> Result[SelectedBody, Diagnostic]:
     match owner:
         model.DeclaredBody(id):
@@ -3866,19 +3996,22 @@ private pure func selected_body(
                                         )
                                     )
                         model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
-                            Ok({
-                                base_label = function.label,
-                                captures = [],
-                                parameter_owner = model.FunctionDeclaration(function.id),
-                                type_parameters = function.signature.type_parameters,
-                                parameters = function.signature.parameters,
-                                return_type = function.signature.return_type,
-                                bindings = elaborated.bindings,
-                                last_reads = elaborated.last_reads,
-                                statements = elaborated.statements,
-                                body = elaborated.body,
-                                execution = elaborated.execution
-                            })
+                            match guarded.find(pure func(row) -> Bool: row.gateway == id):
+                                None:
+                                    Ok(function.declared_body(elaborated))
+                                Some(row):
+                                    function
+                                        .guarded_gateway_body(
+                                            elaborated,
+                                            row,
+                                            checked.designated.boolean
+                                        )
+                                        .map_err(
+                                            pure func(message) -> Diagnostic: missing_body(
+                                                source,
+                                                message
+                                            )
+                                        )
                         -- Checking elaborates every body a checked call or created
                         -- callable can run, so specialization never reaches this.
                         model.BodyNotReached:
@@ -4335,9 +4468,13 @@ private record BuiltinMethod {
 private pure func selected_builtin(
     functions: List[model.CheckedFunction],
     mocked_targets: List[model.CheckedMockTarget],
+    guarded: List[model.GuardedGateway],
     selected: model.SelectedMethodBody
 ) -> Option[BuiltinMethod]:
     if is_mocked_target(mocked_targets, selected.body, selected.arguments):
+        None
+    -- A guarded `deny =` gateway keeps its instance, whose body tests the guards.
+    else if guarded.any(pure func(row) -> Bool: selected.body == model.DeclaredBody(row.gateway)):
         None
     else:
         functions.builtin_method(selected)
@@ -4804,7 +4941,11 @@ private pure func prepare_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    match checked.functions.selected_builtin(checked.mocked_targets, selected):
+                    match checked.functions.selected_builtin(
+                        checked.mocked_targets,
+                        checked.guarded_gateways,
+                        selected
+                    ):
                         -- The call's result is a type of this body, prepared with
                         -- the others, and the operation needs no instance.
                         Some(_):
@@ -4970,7 +5111,11 @@ private pure func prepare_direct_call(
         arguments = concrete
     }
 
-    match checked.functions.selected_builtin(checked.mocked_targets, callee):
+    match checked.functions.selected_builtin(
+        checked.mocked_targets,
+        checked.guarded_gateways,
+        callee
+    ):
         Some(_):
             Ok(prepared)
         None:
@@ -5329,7 +5474,8 @@ private pure func expand_request(
                 request.key.arguments,
                 request.source,
                 names,
-                release
+                release,
+                checked.guarded_gateways
             ):
                 Err(error): Err(error)
                 Ok(function): function.prepare_function(request, checked, prepared, release)
@@ -5402,6 +5548,10 @@ private record TranslationContext {
     -- Check's rows, which say which selected trait-method bodies are builtins.
     functions: List[model.CheckedFunction],
     mocked_targets: List[model.CheckedMockTarget],
+    -- Every gateway a guarded `allow` names, which keeps its instance; and
+    -- those whose instances test guards, because a reached `allow` names them.
+    named_guards: List[model.GuardedGateway],
+    tested_gateways: List[model.GuardedGateway],
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
@@ -5552,7 +5702,11 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    match context.functions.selected_builtin(context.mocked_targets, selected):
+                    match context.functions.selected_builtin(
+                        context.mocked_targets,
+                        context.named_guards,
+                        selected
+                    ):
                         Some(method_builtin):
                             context.builtin_target(method_builtin, result_type, call.span)
                         None:
@@ -5652,7 +5806,11 @@ private pure func translate_call(
                         arguments = concrete
                     }
 
-                    match context.functions.selected_builtin(context.mocked_targets, callee):
+                    match context.functions.selected_builtin(
+                        context.mocked_targets,
+                        context.named_guards,
+                        callee
+                    ):
                         Some(direct): context.builtin_target(direct, result_type, call.span)
                         None: context.direct_instance(declaration, concrete, call)
 
@@ -5963,6 +6121,54 @@ private pure func concrete_operation(
             Ok(builtins.DebugLogLine)
         DebugQuoteString:
             Ok(builtins.DebugQuoteString)
+        PermissionGuardsAllow(query):
+            query
+                .translate_guard_query(substitution, unions, records, span)
+                .map(pure func(translated) -> RuntimeOperation[VariantInstanceId, TypeRef]:
+                    builtins.PermissionGuardsAllow(translated)
+                )
+
+
+-- A guard predicate's callable type, from the target types to the designated
+-- Bool: verify checks each predicate against it and emit casts each to it.
+-- It lives here since `builtins`, which holds `GuardQuery`, has no concrete types.
+pure func guard_predicate_type(query: builtins.GuardQuery[VariantInstanceId, TypeRef]) -> TypeRef:
+    CallableType(query.targets, query.guard_result_type())
+
+
+pure func guard_result_type(query: builtins.GuardQuery[VariantInstanceId, TypeRef]) -> TypeRef:
+    UnionType(query.boolean.true_variant.variant_owner())
+
+
+-- A guard test's query with concrete types. A target's type mentions no type
+-- parameter, so every instance of the gateway asks the same one.
+private pure func translate_guard_query(
+    query: builtins.GuardQuery[VariantId, model.TypeRef],
+    substitution: declarations.Substitution,
+    unions: SealedUnions,
+    records: SealedRecords,
+    span: Span
+) -> Result[builtins.GuardQuery[VariantInstanceId, TypeRef], Diagnostic]:
+    targets ?= query.targets.translated_list(
+        pure func(target: model.TypeRef) -> Result[TypeRef, Diagnostic]: concrete_type(
+            target,
+            substitution,
+            unions,
+            span,
+            records
+        )
+    )
+
+    boolean_type ?= concrete_type(
+        model.NominalType(model.UnionAggregate(query.boolean.true_variant.variant_owner()), []),
+        substitution,
+        unions,
+        span,
+        records
+    )
+
+    boolean ?= query.boolean.translate_boolean(boolean_type, unions, span)
+    Ok({ gateway = query.gateway, targets = targets, boolean = boolean })
 
 
 -- The instance of a block task's lambda, which the block calls directly. The
@@ -6785,8 +6991,8 @@ private pure func translate_expr(
                 _: Err(internal_error(value.span, "a constant read has no instance"))
         model.PermissionScope(_):
             Err(internal_error(value.span, "permission scope was not erased before specialization"))
-        model.MockScope(scope):
-            match translate_mock_bindings(context, scope.bindings):
+        model.FrameScope(scope):
+            match translate_frame_bindings(context, scope.bindings):
                 Err(error):
                     Err(error)
                 Ok(bindings):
@@ -6804,7 +7010,7 @@ private pure func translate_expr(
                                         Ok(body_value):
                                             translate_leaf(
                                                 context,
-                                                MockScope({
+                                                FrameScope({
                                                     bindings = bindings,
                                                     setup = setup,
                                                     statements = statements,
@@ -6815,10 +7021,61 @@ private pure func translate_expr(
                                             )
 
 
+private pure func translate_frame_bindings(
+    context: TranslationContext,
+    bindings: model.FrameBindings[model.CheckedMockBinding, model.GuardBinding[BindingId]]
+) -> Result[model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]], Diagnostic]:
+    match bindings:
+        model.MockBindings(mocks): translate_mock_bindings(context, mocks)
+        model.GuardBindings(guards): translate_guard_bindings(context, guards)
+
+
+-- A binding whose gateway no reached instance tests is elided. Every reached
+-- `allow` was checked, so its gateways are all named; one that is not would
+-- lose its guard silently, so it is an internal error.
+private pure func translate_guard_bindings(
+    context: TranslationContext,
+    bindings: List[model.GuardBinding[BindingId]]
+) -> Result[model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]], Diagnostic]:
+    match bindings.find(
+        pure func(binding) -> Bool: context.named_guards
+            .lists_gateway(binding)
+            .not()
+    ):
+        Some(unnamed):
+            Err(
+                internal_error(
+                    unnamed.span,
+                    "a reached guard names a gateway checking did not collect"
+                )
+            )
+        None:
+            bindings
+                .filter(pure func(binding) -> Bool: context.tested_gateways.lists_gateway(binding))
+                .translated_list(
+                    pure func(binding) -> Result[model.GuardBinding[BindingId], Diagnostic]:
+                        context.callables
+                            .runtime_binding(binding.predicate, binding.span)
+                            .map(
+                                pure func(predicate) -> model.GuardBinding[BindingId]: { binding |
+                                    predicate = predicate
+                                }
+                            )
+                )
+                .map(model.GuardBindings)
+
+
+private pure func lists_gateway(
+    guards: List[model.GuardedGateway],
+    binding: model.GuardBinding[BindingId]
+) -> Bool:
+    guards.any(pure func(row) -> Bool: row.gateway == binding.gateway)
+
+
 private pure func translate_mock_bindings(
     context: TranslationContext,
     bindings: List[model.CheckedMockBinding]
-) -> Result[List[ConcreteMockBinding], Diagnostic]:
+) -> Result[model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]], Diagnostic]:
     var translated: List[ConcreteMockBinding] = []
     var failure: Option[Diagnostic] = None
 
@@ -6848,7 +7105,7 @@ private pure func translate_mock_bindings(
 
     match failure:
         Some(error): Err(error)
-        None: Ok(translated)
+        None: Ok(model.MockBindings(translated))
 
 
 private pure func mocked_callable_parameter_type(
@@ -7184,8 +7441,8 @@ private pure func translate_statements(
                             "permission scope was not erased before specialization"
                         )
                     )
-                model.MockStatements(scope):
-                    match translate_mock_bindings(context, scope.bindings):
+                model.FrameStatements(scope):
+                    match translate_frame_bindings(context, scope.bindings):
                         Err(error):
                             Err(error)
                         Ok(bindings):
@@ -7198,7 +7455,7 @@ private pure func translate_statements(
                                             Err(error)
                                         Ok(body_statements):
                                             Ok(
-                                                MockStatements({
+                                                FrameStatements({
                                                     bindings = bindings,
                                                     setup = setup,
                                                     statements = body_statements,
@@ -7590,7 +7847,7 @@ private pure func admit_scalar_value(
             receiver.admit_scalar_value(bindings, unions, records)
         Match(join):
             join.scrutinee.admit_scalar_value(bindings, unions, records)
-        MockScope(scope):
+        FrameScope(scope):
             match scope.setup.admit_scalar_statements(bindings, unions, records):
                 Err(error):
                     Err(error)
@@ -7652,7 +7909,7 @@ private pure func admit_scalar_statements(
                 value.admit_scalar_value(bindings, unions, records)
             DiscardExpression(value):
                 value.admit_scalar_value(bindings, unions, records)
-            MockStatements(scope):
+            FrameStatements(scope):
                 match scope.setup.admit_scalar_statements(bindings, unions, records):
                     Err(error): Err(error)
                     Ok(_): scope.statements.admit_scalar_statements(bindings, unions, records)
@@ -8010,6 +8267,8 @@ private pure func translate_function(
     traits: AcceptedTraits,
     functions: List[model.CheckedFunction],
     mocked_targets: List[model.CheckedMockTarget],
+    named_guards: List[model.GuardedGateway],
+    tested_gateways: List[model.GuardedGateway],
     release: Bool
 ) -> Result[ConcreteFunction, Diagnostic]:
     span = function.return_type.span
@@ -8027,6 +8286,8 @@ private pure func translate_function(
         last_reads = function.last_reads,
         functions = functions,
         mocked_targets = mocked_targets,
+        named_guards = named_guards,
+        tested_gateways = tested_gateways,
         keys = prepared.functions,
         unions = unions,
         records = records,
@@ -8155,7 +8416,7 @@ private pure func expression_steps(
                     .expression_steps(arm.value)
 
             steps
-        MockScope(scope):
+        FrameScope(scope):
             found
                 .statements_steps(scope.setup)
                 .statements_steps(scope.statements)
@@ -8174,7 +8435,7 @@ private pure func statements_steps(
         steps = match statement:
             InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
                 steps.expression_steps(value)
-            MockStatements(scope):
+            FrameStatements(scope):
                 steps
                     .statements_steps(scope.setup)
                     .statements_steps(scope.statements)
@@ -8586,6 +8847,8 @@ pure func specialize_program(
         constant_instances = expanded.constant_instances
     }
 
+    tested = checked.guarded_gateways.reached_guards(prepared.functions)
+
     functions ?= prepared.functions.entries.translated_list(
         pure func(request: FunctionRequest) -> Result[ConcreteFunction, Diagnostic]:
             match checked.selected_body(
@@ -8593,7 +8856,8 @@ pure func specialize_program(
                 request.key.arguments,
                 request.source,
                 names,
-                release
+                release,
+                tested
             ):
                 Err(error):
                     Err(error)
@@ -8605,8 +8869,15 @@ pure func specialize_program(
                         checked.traits,
                         checked.functions,
                         checked.mocked_targets,
+                        checked.guarded_gateways,
+                        tested,
                         release
                     )
+    )
+
+    guard_tests ?= tested.translated_list(
+        pure func(row) -> Result[builtins.GuardQuery[VariantInstanceId, TypeRef], Diagnostic]:
+            checked.guard_test(row, prepared.unions, prepared.records)
     )
 
     mocked_functions: List[FunctionInstanceId] = if checked.mocked_targets.is_empty():
@@ -8638,24 +8909,76 @@ pure func specialize_program(
             evaluation_order = order,
             functions = functions,
             mocked_functions = mocked_functions,
+            guard_tests = guard_tests,
             entrypoint = accepted
         })
     )
 
 
+-- The named gateways whose instances test guards: those with a reached
+-- instance that a reached guarded `allow` names. Expansion requested every
+-- instance, so translation knows them all before it starts.
+private pure func reached_guards(
+    named: List[model.GuardedGateway],
+    instances: IndexedList[FunctionRequest]
+) -> List[model.GuardedGateway]:
+    if named.is_empty():
+        []
+    else:
+        reached = pure func(function: FunctionId) -> Bool:
+            instances.entries.any(pure func(request) -> Bool:
+                request.key.body == model.DeclaredBody(function)
+            )
+
+        named.filter(pure func(row) -> Bool:
+            reached(row.gateway).and(row.named_in.any(reached))
+        )
+
+
+-- A tested gateway's guard query, as its instances' tests ask it.
+private pure func guard_test(
+    checked: model.CheckedFunctions,
+    row: model.GuardedGateway,
+    unions: SealedUnions,
+    records: SealedRecords
+) -> Result[builtins.GuardQuery[VariantInstanceId, TypeRef], Diagnostic]:
+    span = row.refusal.span
+
+    function ?= checked.functions
+        .get(row.gateway.function_number())
+        .or_internal_error(span, "unknown guarded gateway")
+
+    query ?= row
+        .checked_guard_query(function.signature.parameters, checked.designated.boolean)
+        .map_err(pure func(message) -> Diagnostic: internal_error(span, message))
+
+    -- A target's type mentions no type parameter, so no substitution applies.
+    translate_guard_query(
+        query,
+        { owner = model.FunctionDeclaration(row.gateway), values = [] },
+        unions,
+        records,
+        span
+    )
+
+
 private pure func append_mock_targets(
     found: List[FunctionInstanceId],
-    bindings: List[ConcreteMockBinding]
+    frame: model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]]
 ) -> List[FunctionInstanceId]:
     var collected = found
 
-    for binding in bindings:
-        if (
-            collected
-                .any(pure func(id): id == binding.target)
-                .not()
-        ):
-            collected = collected.append(binding.target)
+    match frame:
+        model.MockBindings(bindings):
+            for binding in bindings:
+                if (
+                    collected
+                        .any(pure func(id): id == binding.target)
+                        .not()
+                ):
+                    collected = collected.append(binding.target)
+        model.GuardBindings(_):
+            void
 
     collected
 
@@ -8665,7 +8988,7 @@ private pure func expr_mock_targets(
     value: ConcreteExpr
 ) -> List[FunctionInstanceId]:
     match value.form:
-        MockScope(scope):
+        FrameScope(scope):
             found
                 .append_mock_targets(scope.bindings)
                 .statements_mock_targets(scope.setup)
@@ -8722,7 +9045,7 @@ private pure func statements_mock_targets(
         collected = match statement:
             InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
                 collected.expr_mock_targets(value)
-            MockStatements(scope):
+            FrameStatements(scope):
                 collected
                     .append_mock_targets(scope.bindings)
                     .statements_mock_targets(scope.setup)

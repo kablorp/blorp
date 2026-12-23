@@ -1,0 +1,121 @@
+-- A `serve` handler runs in a fiber of its own for each connection, and
+-- inherits the guard frame of the block around the `serve`: the handler's
+-- reads are guarded as the block's are. The program lends itself a listener
+-- on a free port and races `serve` against a client of its own.
+import:
+    bytes: to_bytes, to_text
+    console/output: print
+    files/read: ReadError, read_text
+    first: First(Finished, Timeout)
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Listener,
+        ListenError,
+        Received(Chunk),
+        local_port,
+        receive,
+        send,
+        serve,
+        with_connection,
+        with_listener_on_any_port
+    path: Path, to_path
+    time: Duration, seconds
+
+
+private PATIENCE: Duration = seconds(5)
+private RACE_LIMIT: Duration = seconds(20)
+
+
+pure func in_etc(path: Path) -> Bool:
+    path
+        .to_string()
+        .starts_with("/etc/")
+
+
+func try_read(name: String) -> String:
+    match to_path(name):
+        Ok(path):
+            match read_text(path):
+                Ok(_): "${name}: read"
+                Err(ReadError.PermissionDenied): "${name}: denied"
+                Err(_): "${name}: other error"
+        Err(_):
+            "${name}: bad path"
+
+
+-- Reads the path the client names, and sends back what happened.
+func handle(connection: Connection) -> Void:
+    reply = match connection.receive(PATIENCE):
+        Ok(Chunk(data)):
+            try_read(
+                data
+                    .to_text()
+                    .get_or("")
+            )
+        _:
+            "nothing arrived"
+
+    -- Bound because only a Void call can stand alone.
+    sent = connection.send(reply.to_bytes(), PATIENCE)
+    void
+
+
+pure func connect_text(error: ConnectError) -> String:
+    "${error}"
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+-- What the server answers for `name`.
+func ask(port: Int, name: String) -> String:
+    outcome = with_connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        func(connection: Connection) -> Result[String, String]: connection.request(name),
+        connect_text
+    )
+
+    match outcome:
+        Ok(reply): reply
+        Err(text): "failed: ${text}"
+
+
+func request(connection: Connection, name: String) -> Result[String, String]:
+    sent = connection.send(name.to_bytes(), PATIENCE)
+
+    match connection.receive(PATIENCE):
+        Ok(Chunk(data)):
+            Ok(
+                data
+                    .to_text()
+                    .get_or("not text")
+            )
+        _:
+            Err("no reply")
+
+
+func race(listener: Listener) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve(1, handle)
+        print("${ask(port, "/etc/hosts")}\n${ask(port, "/var/secret")}")
+
+    match outcome:
+        Finished(_): Ok(void)
+        Timeout: Err("timed out")
+
+
+func main() -> Int:
+    allow FileRead(read_text(in_etc)), Network, Console, Clock:
+        match with_listener_on_any_port(LOOPBACK_IPV4, race, listen_text):
+            Ok(_): void
+            Err(text): print("failed: ${text}")
+
+    0

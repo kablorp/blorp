@@ -6,7 +6,7 @@ runtime operation. Bool and Option results are the foundation's designated
 unions, which the operation carries by constructor identity.
 ---
 import:
-    ../../syntax/names: NameTable
+    ../../syntax/names: NameId, NameTable
     ../../syntax/permissions: EMPTY_PERMISSIONS, Permission, PermissionSet, add_permission
     ../../syntax/source:
         FunctionLabel,
@@ -19,6 +19,10 @@ import:
         ROOT_MODULE_ID
     ../../syntax/syntax:
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
+        COMPILER_SPAN,
+        ExpressionBase(DirectApplication, NameExpression, TupleExpression),
+        ParsedBinder(DiscardBinder, NamedBinder),
+        ParsedStatement(BindingStatement, PropagatingBinding, TupleBinding),
         FloatFormat(Float32Format),
         IntegerFormat(Int64Format, UInt8Format),
         SystemOperation(
@@ -118,6 +122,7 @@ import:
             DebugLogBuiltin,
             DebugToStringBuiltin
         )
+    ../../utils/results: translated_list
     ../assemble: ParsedContents
     ../ids:
         DeclarationInventory,
@@ -222,7 +227,11 @@ import:
         CheckPermissionRejection(
             BuiltinDenyNeedsResultReturn,
             BuiltinDenyRequiresPublicLibrary,
-            BuiltinDenyRequiresSinglePermission
+            BuiltinDenyRequiresSinglePermission,
+            CheckPermissionGenericTarget,
+            CheckPermissionNotFirst,
+            CheckPermissionResourceTarget,
+            CheckPermissionTargetNotParameter
         ),
         PermissionError(CheckPermissionInvalid),
         permission_error
@@ -250,6 +259,7 @@ import:
         TypeUse,
         type_parameter_id,
         primitive_ref,
+        contains_parameter,
         entails
     ./name_uses: NameUse, Referent(TraitReferent, TypeReferent)
     ./resource_types: TypeRef methods, declared_resource
@@ -283,8 +293,31 @@ record AcceptedFunction {
     declaration: ParsedFunction,
     signature: FunctionSignature,
     body_types: TypeScope,
-    body: AcceptedBody
+    body: AcceptedBody,
+    gateway_target: GatewayTarget
 }
+
+
+-- What a function's leading `check_permission`, or its `deny =` builtin,
+-- inspects: the parameters a predicate in `allow` receives.
+union GatewayTarget:
+    NoGatewayTarget
+    TargetParameters(List[Int])
+    -- A target that breaks a rule. Checking bodies reports it once it accepts
+    -- the check's placement, so a misplaced check's message comes first.
+    RejectedTarget(CheckError)
+
+
+-- The target positions of a gateway whose check checking bodies accepts.
+pure func admitted_target(
+    target: GatewayTarget,
+    function: FunctionId,
+    span: Span
+) -> Result[List[Int], CheckError]:
+    match target:
+        TargetParameters(positions): Ok(positions)
+        RejectedTarget(error): Err(error)
+        NoGatewayTarget: Err(checker_invariant(span, InvalidResolvedFunction(function)))
 
 
 private pure func function_label(
@@ -462,6 +495,7 @@ private pure func resolve_signature(
     id: FunctionId,
     label: FunctionLabel,
     is_entry: Bool,
+    written_target: GatewayTarget,
     scope: TypeScope,
     parameters: List[TypeParameterId],
     requirements: List[TraitRequirement],
@@ -539,6 +573,8 @@ private pure func resolve_signature(
 
     _: Void ?= admitted
 
+    gateway_target ?= written_target.admit_gateway_target(formal_parameters.types, scope.inventory)
+
     signature: FunctionSignature = {
         type_parameters = parameters,
         requirements = requirements,
@@ -559,7 +595,8 @@ private pure func resolve_signature(
                 access = PrivateTypeUse,
                 parameter_context = OrdinaryTypePosition
             },
-            body = body
+            body = body,
+            gateway_target = gateway_target
         },
         uses = formal_parameters.uses
     })
@@ -1352,10 +1389,12 @@ private pure func resolve_implementation_function(
         })
     }
 
+    -- An implementation function has a receiver, so it is never a gateway.
     row.declaration.resolve_signature(
         row.id,
         label,
         is_entry,
+        NoGatewayTarget,
         normalized,
         identities,
         header.parameter_bounds.parameter_requirements(FunctionDeclaration(row.id)),
@@ -1420,7 +1459,9 @@ private pure func resolve_default_function(
                     referent = TraitReferent(owner.id)
                 })
             },
-            body = body
+            body = body,
+            -- A trait default has a receiver, so it is never a gateway.
+            gateway_target = NoGatewayTarget
         },
         uses = []
     })
@@ -1570,7 +1611,7 @@ private pure func resolve_function(
 
     match row.role:
         FreeFunctionBody:
-            row.resolve_free_function(label, is_entry, scope, designated)
+            row.resolve_free_function(label, is_entry, parsed, scope, designated)
         ImplementationBody(implementation_id):
             match (
                 parsed.declarations
@@ -1611,6 +1652,215 @@ private pure func resolve_function(
                     row.invalid_function()
 
 
+-- The parameters a gateway's permission check inspects, as written: every
+-- parameter of a `builtin(..., deny = ...)` gateway, whose placement is
+-- checked above, or the target of its `check_permission`.
+private pure func written_gateway_target(
+    function: ParsedFunction,
+    names: NameTable,
+    namespace: Namespace
+) -> GatewayTarget:
+    match function.body:
+        ParsedBuiltinBody(written):
+            match written.authority:
+                Some(DeclaredPermissionGateway(_)):
+                    TargetParameters(
+                        function.parameters
+                            .enumerate()
+                            .map(pure func(entry) -> Int: entry[0])
+                    )
+                _:
+                    NoGatewayTarget
+        ParsedValueBody(_) | ParsedMatchBody(_):
+            function.check_statement_target(names, namespace)
+
+
+-- The target of `_ ?= check_permission(Domain, target, denial)` written as the
+-- first statement. A later check is rejected as misplaced, so a guarded `allow`
+-- naming the function reports that, not a function with no check. Few
+-- functions have a check, so the search allocates nothing: one Bool notes when
+-- a parameter or earlier binding takes the contextual word, ending the search.
+private pure func check_statement_target(
+    function: ParsedFunction,
+    names: NameTable,
+    namespace: Namespace
+) -> GatewayTarget:
+    word = names.contextual_words().check_permission_word
+    var shadowed: Bool = False
+
+    for parameter in function.parameters:
+        shadowed = shadowed.or(parameter.binder.binds_name(word))
+
+    var target: GatewayTarget = NoGatewayTarget
+    var position: Int = 0
+
+    for statement in function.statements:
+        if shadowed:
+            break
+
+        match statement:
+            PropagatingBinding(written):
+                match written.value.bare_check_call(names, namespace, function.module):
+                    Some((name, arguments)):
+                        target = match (position, written.binder, written.annotation, arguments):
+                            (0, DiscardBinder(_), None, [_, checked, _]):
+                                checked.target_positions(function.parameters)
+                            (0, _, _, _):
+                                NoGatewayTarget
+                            _:
+                                RejectedTarget(
+                                    permission_error(
+                                        name.span,
+                                        CheckPermissionInvalid(CheckPermissionNotFirst),
+                                        []
+                                    )
+                                )
+
+                        break
+                    None:
+                        shadowed = written.binder.binds_name(word)
+            BindingStatement(binding):
+                shadowed = binding.name.id == word
+            TupleBinding(binders, _, _):
+                for binder in binders:
+                    shadowed = shadowed.or(binder.binds_name(word))
+            _:
+                void
+
+        position = position + 1
+
+    target
+
+
+-- `check_permission(...)` as a bare call under its contextual name that no
+-- module value takes, tested name first since almost no call is a check. Each
+-- caller also rules out a binding in scope that takes the name.
+pure func bare_check_call(
+    written: ValueExpression,
+    names: NameTable,
+    namespace: Namespace,
+    module: ModuleId
+) -> Option[(WrittenName, List[ValueExpression])]:
+    match written.base:
+        DirectApplication(name, arguments):
+            if name.id != names.contextual_words().check_permission_word:
+                None
+            else if written.is_bare():
+                match namespace.named_value(module, name.id):
+                    None: Some((name, arguments))
+                    Some(_): None
+            else:
+                None
+        _:
+            None
+
+
+private pure func binds_name(binder: ParsedBinder, name: NameId) -> Bool:
+    match binder:
+        NamedBinder(written): written.id == name
+        DiscardBinder(_): False
+
+
+private pure func is_bare(written: ValueExpression) -> Bool:
+    written.applications
+        .is_empty()
+        .and(written.parentheses.is_empty())
+
+
+-- The positions of the parameters `target` names: one parameter, or a tuple
+-- of distinct ones, so that a predicate can be given exactly those.
+private pure func target_positions(
+    target: ValueExpression,
+    parameters: List[ParsedParameter]
+) -> GatewayTarget:
+    elements: List[ValueExpression] = match target.base:
+        TupleExpression(values): values
+        _: [target]
+
+    var positions: List[Int] = []
+
+    for element in elements:
+        for (position, parameter) in parameters.enumerate():
+            match element.base:
+                NameExpression(name):
+                    if (
+                        element
+                            .is_bare()
+                            .and(parameter.binder.binds_name(name.id))
+                            .and(
+                                positions
+                                    .contains(position)
+                                    .not()
+                            )
+                    ):
+                        positions = positions.append(position)
+                _:
+                    void
+
+    if positions.length() == elements.length():
+        TargetParameters(positions)
+    else:
+        RejectedTarget(
+            permission_error(
+                target.span,
+                CheckPermissionInvalid(CheckPermissionTargetNotParameter),
+                []
+            )
+        )
+
+
+-- A gateway's written target, once its parameters' types are known: the first
+-- target parameter that breaks a rule rejects it. Every instance of a generic
+-- gateway checks the same frames, so one predicate type must fit them all; and
+-- a predicate is pure, so it cannot take a resource.
+private pure func admit_gateway_target(
+    written: GatewayTarget,
+    parameters: List[TypeUse],
+    inventory: DeclarationInventory
+) -> Result[GatewayTarget, CheckError]:
+    match written:
+        TargetParameters(positions): positions.admit_target_positions(parameters, inventory)
+        NoGatewayTarget | RejectedTarget(_): Ok(written)
+
+
+private pure func admit_target_positions(
+    positions: List[Int],
+    parameters: List[TypeUse],
+    inventory: DeclarationInventory
+) -> Result[GatewayTarget, CheckError]:
+    rejections ?= positions.translated_list(
+        pure func(position: Int) -> Result[Option[CheckError], CheckError]:
+            match parameters.get(position):
+                Some(parameter): parameter.target_rejection(inventory)
+                None: Err(checker_invariant(COMPILER_SPAN, InvalidResolvedParameter(position)))
+    )
+
+    match rejections.find(pure func(rejection) -> Bool: rejection.is_some()):
+        Some(Some(error)): Ok(RejectedTarget(error))
+        _: Ok(TargetParameters(positions))
+
+
+-- The rule `parameter` breaks as a gateway's target, if any.
+private pure func target_rejection(
+    parameter: TypeUse,
+    inventory: DeclarationInventory
+) -> Result[Option[CheckError], CheckError]:
+    held ?= parameter.value_type.as_resource(inventory, parameter.span)
+
+    reason: Option[CheckPermissionRejection] = if parameter.value_type.contains_parameter():
+        Some(CheckPermissionGenericTarget)
+    else if held.is_some():
+        Some(CheckPermissionResourceTarget)
+    else:
+        None
+
+    Ok(
+        reason.map(pure func(rejected) -> CheckError:
+            permission_error(parameter.span, CheckPermissionInvalid(rejected), [])
+        )
+    )
+
+
 -- Whether `id` is a function whose body is `builtin("debug.log")`.
 pure func is_debug_log_function(id: FunctionId, signatures: List[AcceptedFunction]) -> Bool:
     match signatures.get(id.function_number()):
@@ -1631,10 +1881,13 @@ private pure func resolve_free_function(
     row: FunctionRow,
     label: FunctionLabel,
     is_entry: Bool,
+    parsed: ParsedContents,
     scope: TypeScope,
     designated: DesignatedUnions
 ) -> Result[AcceptedSignature, CheckError]:
     owner: TypeParameterOwner = FunctionDeclaration(row.id)
+
+    written_target = row.declaration.written_gateway_target(parsed.names, scope.namespace)
 
     explicit ?= row.declaration.type_parameters.local_type_parameters(owner, scope)
     var gathered = explicit.parameters
@@ -1662,6 +1915,7 @@ private pure func resolve_free_function(
         row.id,
         label,
         is_entry,
+        written_target,
         parameters,
         parameters.declared_parameters(),
         bounds.bounds.parameter_requirements(owner),

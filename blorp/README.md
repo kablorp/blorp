@@ -2475,8 +2475,53 @@ reserved for future operations).
   domain seal into the gateway while cross-domain effects and callback
   requirements stay visible; a gateway may not call another distinct public
   gateway in the same domain, and thin wrappers inherit the underlying gateway
-  automatically. (Runtime predicate expressions `allow Domain(op(pred)):` parse
-  and format, and are rejected until Phase 2b.)
+  automatically. The check is the gateway's first statement, so it runs
+  before anything else. Its target names the parameters a predicate receives
+  (below): one parameter, or a tuple of distinct parameters, none of a type
+  parameter's type or a resource; a `deny =` gateway's predicate receives all
+  of its parameters. Its denial is built with pure functions, because it is
+  what a refused call returns. A gateway cannot be `@tail_recursive`, since
+  each of its calls is checked once: check in a gateway that calls a private
+  `@tail_recursive` helper instead.
+- **Runtime predicates**: `allow FileRead(read_text(in_etc)):` lets
+  `read_text` run only when `in_etc`, a `pure` function of the gateway's
+  target that returns `Bool`, returns `True`. A refused call returns the
+  gateway's denial without running its body, so a refused read never opens
+  its file:
+
+  ```blorp
+  import:
+      console/output: print
+      files/read: ReadError, read_text
+      path: Path, to_path
+  pure func in_etc(path: Path) -> Bool:
+      path.to_string().starts_with("/etc/")
+  func main() -> Int:
+      allow FileRead(read_text(in_etc)), Console:
+          match "/var/secret".to_path():
+              Ok(path):
+                  match read_text(path):
+                      Ok(_): print("read")
+                      Err(ReadError.PermissionDenied): print("denied")
+                      Err(_): print("other error")
+              Err(_):
+                  print("bad path")
+      0
+  ```
+
+  This prints `denied`. A predicate holds for the dynamic extent of its
+  block: every call of the gateway while the block runs is tested, from
+  helpers, closures, `concurrent:` tasks, `first:` branches, `concurrently`
+  workers and `serve` handlers started inside it, and a closure called after
+  the block ends is not. Nested guarded blocks, and a helper's own, test
+  every predicate in scope, outermost first, and any refusal denies; an
+  unguarded `allow` inside a guarded one keeps the outer predicates. The
+  predicate may be a named function or a lambda capturing locals, and an
+  untyped lambda's parameters take the target's types. It is evaluated
+  once, before the block starts, in the scope around the `allow`, so it
+  cannot use the permissions the block grants. Only a gateway takes a
+  predicate: give it to the gateway a wrapper calls. A `mock` of a guarded
+  gateway replaces the gateway, its test included.
 - **Placement rules**: `allow` and `disallow` are rejected in standard library,
   first-party package, and third-party dependency modules, in `pure` functions and `pure` lambdas, in
   constant initializers, and inside pure `concurrent:` tasks (an `allow` block may
@@ -2508,8 +2553,12 @@ reserved for future operations).
   every reached OS runtime primitive lies within `restrict_to` (exempting only
   the compiler-synthesized test harness event reporter so unit tests run cleanly
   with `restrict_to = []`).
-- **Zero runtime cost**: permission scopes and Phase 2a gateway annotations are
-  verified during type checking and erased before specialization and C emission.
+- **Runtime cost only where predicates are**: permission scopes and gateway
+  annotations are verified during type checking and erased before
+  specialization and C emission. A predicate costs at run time only when a
+  reached guarded `allow` names a gateway the program calls: the block pushes
+  a frame for its extent, and the gateway tests the frames on entry. A
+  program without such a predicate emits the same C as one without any.
 
 ### Effects and I/O
 

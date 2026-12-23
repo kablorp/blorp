@@ -1625,11 +1625,41 @@ record CheckedMockBinding {
 }
 
 
--- Boxed payload for `CheckedForm.MockScope` so adding `mock` does not widen
--- `CheckedForm`. `setup` holds handler initializations for non-`?=` scopes
--- (`?=` splits emit initializations once before the first piece).
-record CheckedMockScope {
-    bindings: List[CheckedMockBinding],
+-- A guarded `allow`'s predicate for one gateway, in every phase's form: a
+-- binding until lowering, then a value, then an owned argument. It names the
+-- gateway's declaration, so every instance of a generic gateway checks the
+-- same frames.
+record GuardBinding[predicate] {
+    gateway: FunctionId,
+    predicate: predicate,
+    span: Span
+}
+
+
+-- The bindings one dynamic frame pushes while its block runs: a `mock` block's
+-- replacements, or a guarded `allow`'s predicates. A frame is one or the
+-- other, and keeps its kind in every phase's form of it, down to the push.
+union FrameBindings[mock_binding, guard_binding]:
+    MockBindings(List[mock_binding])
+    GuardBindings(List[guard_binding])
+
+
+-- A frame's mock replacements. A guard frame replaces nothing, so permission
+-- checking sees its block as the enclosing scope's.
+pure func frame_mocks(
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]]
+) -> List[CheckedMockBinding]:
+    match bindings:
+        MockBindings(mocks): mocks
+        GuardBindings(_): []
+
+
+-- Boxed payload for `CheckedForm.FrameScope` so a frame does not widen
+-- `CheckedForm`. `setup` initializes the handlers or predicates in the
+-- enclosing scope for non-`?=` scopes (`?=` splits emit them once before the
+-- first piece).
+record CheckedFrameScope {
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]],
     setup: List[CheckedStatement],
     statements: List[CheckedStatement],
     value: CheckedExpr,
@@ -1637,8 +1667,8 @@ record CheckedMockScope {
 }
 
 
-record CheckedMockStatements {
-    bindings: List[CheckedMockBinding],
+record CheckedFrameStatements {
+    bindings: FrameBindings[CheckedMockBinding, GuardBinding[BindingId]],
     setup: List[CheckedStatement],
     statements: List[CheckedStatement],
     span: Span
@@ -1664,8 +1694,9 @@ union CheckedForm:
     Match(CheckedJoin)
     -- Value-position `allow`/`disallow` block; erased at the end of checking.
     PermissionScope(CheckedPermissionScope)
-    -- Value-position `mock` block; survives permission erasure into specialization.
-    MockScope(CheckedMockScope)
+    -- A value-position `mock` block, or a guarded `allow`'s predicates around
+    -- its scope; survives permission erasure into specialization.
+    FrameScope(CheckedFrameScope)
     UpdateRecord(RecordId, CheckedRecordUpdate)
     InvokeFunction(CheckedCall)
     ReadRecordField(CheckedExpr, FieldId)
@@ -1694,8 +1725,9 @@ union CheckedStatement:
     DiscardExpression(CheckedExpr)
     -- Statement-position `allow`/`disallow` block; erased at the end of checking.
     ScopedStatements(CheckedScopedStatements)
-    -- Statement-position `mock` block; survives permission erasure into specialization.
-    MockStatements(CheckedMockStatements)
+    -- A statement-position `mock` block, or a guarded `allow`'s predicates
+    -- around its scope; survives permission erasure into specialization.
+    FrameStatements(CheckedFrameStatements)
     RunWhile(CheckedWhile)
     RunFor(CheckedFor)
     BreakSourceLoop(Span)
@@ -1978,7 +2010,25 @@ record CheckedFunctions {
     entrypoint: Entrypoint[FunctionId],
     -- Deduplicated concrete targets mocked anywhere in this build.
     -- Empty in `ApplicationBuild`.
-    mocked_targets: List[CheckedMockTarget]
+    mocked_targets: List[CheckedMockTarget],
+    -- Every gateway a guarded `allow` in a checked body names, once each.
+    guarded_gateways: List[GuardedGateway]
+}
+
+
+-- A gateway some guarded `allow` names: what specialization needs to build
+-- its guard test, which runs the frames' predicates on the target and returns
+-- `refusal` when one refuses. Derived at the end of checking from the
+-- gateway's accepted target, its declared denial and the frames that name it.
+record GuardedGateway {
+    gateway: FunctionId,
+    -- The positions of the parameters the gateway checks.
+    targets: List[Int],
+    -- `Err(denial)`, in the gateway body's bindings.
+    refusal: CheckedExpr,
+    -- The functions whose bodies, or whose lambdas' bodies, hold a guarded
+    -- `allow` that names the gateway. A constant cannot hold an `allow`.
+    named_in: List[FunctionId]
 }
 
 
@@ -2088,7 +2138,7 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
             scope.statements
                 .statement_expressions()
                 .append(scope.value)
-        MockScope(scope):
+        FrameScope(scope):
             scope.setup
                 .statement_expressions()
                 .concat(scope.statements.statement_expressions())
@@ -2143,7 +2193,7 @@ pure func statement_expressions(statements: List[CheckedStatement]) -> List[Chec
                 values = values.append(value)
             ScopedStatements(scope):
                 values = values.concat(scope.statements.statement_expressions())
-            MockStatements(scope):
+            FrameStatements(scope):
                 values = values
                     .concat(scope.setup.statement_expressions())
                     .concat(scope.statements.statement_expressions())
@@ -2238,7 +2288,7 @@ private pure func child_expressions_excluding(
             scope.statements
                 .statement_expressions_excluding(skip_discard)
                 .append(scope.value)
-        MockScope(scope):
+        FrameScope(scope):
             scope.setup
                 .statement_expressions_excluding(skip_discard)
                 .concat(scope.statements.statement_expressions_excluding(skip_discard))
@@ -2264,7 +2314,7 @@ private pure func statement_expressions_excluding(
                 values = values.concat(
                     scope.statements.statement_expressions_excluding(skip_discard)
                 )
-            MockStatements(scope):
+            FrameStatements(scope):
                 values = values
                     .concat(scope.setup.statement_expressions_excluding(skip_discard))
                     .concat(scope.statements.statement_expressions_excluding(skip_discard))

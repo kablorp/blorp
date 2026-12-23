@@ -24,8 +24,9 @@ import:
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verified_contents, verify
+    ../../../../src/common/syntax/source: SourceFile
     ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
-    ../../../support/text_search: has_text
+    ../../../support/text_search: find_text, has_text
 
 
 private LIBRARY_ROOT: String = "blorp/standard_library"
@@ -42,13 +43,15 @@ private record Compiled {
 }
 
 
-private test func compiled(source: String) -> Result[Compiled, String]:
+-- `source` as the root, beside the standard library and the modules of
+-- `library` added to it.
+private test func compiled(source: String, library: List[SourceFile]) -> Result[Compiled, String]:
     loaded ?= load_program_with_sources_in_fs(
         empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
-        [{ path = ROOT, contents = source }],
+        [{ path = ROOT, contents = source }].concat(library),
         None
     ).map_err(pure func(_) -> String: "the program does not load")
 
@@ -78,7 +81,7 @@ private test func holds(
     source: String,
     check_compiled: pure (Compiled) -> Bool
 ) -> Result[Void, TestFailure]:
-    match compiled(source):
+    match compiled(source, []):
         Err(reason):
             testing.fail(reason)
         Ok(result):
@@ -263,3 +266,64 @@ test "non-Int Stringable interpolation holes do not fuse to StringAppendInt":
             .holds_text("seen tag:9:7")
             .and(not(result.code.has_text("blorp_string_append_int")))
     )
+
+
+-- A standard library module of two `deny =` gateways over one operation.
+private DENY_GATEWAYS: String =
+    |import:
+    |    _base: Int, Result, String
+    |
+    |func guarded_read(path: String) -> Result[String, Int]:
+    |    builtin("fs.read_text", FileRead, deny = 99)
+    |
+    |func plain_read(path: String) -> Result[String, Int]:
+    |    builtin("fs.read_text", FileRead, deny = 98)
+    |
+
+
+-- The C definition labelled `label`, to the end of its line.
+private pure func definition(code: String, label: String) -> String:
+    match find_text(code, "/* ${label} */", 0):
+        None:
+            ""
+        Some(start):
+            end = find_text(code, "\n", start).get_or(code.byte_length())
+
+            code
+                .byte_slice(start, end)
+                .get_or("")
+
+
+-- A guard test runs in the gateway's own body, before the operation, so a
+-- `deny =` gateway that a reached predicate guards keeps its instance, which
+-- returns its denial when refused; one that no predicate guards is still a
+-- call of the operation.
+test "a guarded deny = gateway keeps its instance, and an unguarded one calls its operation":
+    source: String =
+        |import:
+        |    test_deny_gateways: guarded_read, plain_read
+        |
+        |func main() -> Int:
+        |    allow FileRead(guarded_read(pure func(path: String) -> Bool: path == "/etc/hosts")):
+        |        first = guarded_read("/etc/hosts")
+        |
+        |    allow FileRead(plain_read):
+        |        second = plain_read("/etc/hosts")
+        |
+        |    0
+        |
+
+    library: List[SourceFile] = [
+        { path = "${LIBRARY_ROOT}/test_deny_gateways.brp", contents = DENY_GATEWAYS }
+    ]
+
+    match compiled(source, library):
+        Err(reason):
+            assert testing.fail(reason)
+        Ok(result):
+            guarded = result.code.definition("test_deny_gateways.guarded_read")
+            assert guarded.has_text("blorp_guard_allows_"), "no guard test in [${guarded}]"
+            assert guarded.has_text("blorp_fs_read_text("), "no operation in [${guarded}]"
+            -- The refused arm returns the gateway's denial, `Err(99)`.
+            assert guarded.has_text("INT64_C(99)"), "no denial in [${guarded}]"
+            assert result.code.emits_no_wrapper("test_deny_gateways.plain_read")

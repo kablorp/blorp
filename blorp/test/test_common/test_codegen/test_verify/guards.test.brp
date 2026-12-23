@@ -1,0 +1,221 @@
+---
+Ownership verification of guard frames, which a guarded `allow` pushes:
+- a guarded program verifies, and dropping a pop on any exit is rejected;
+- a guard frame whose gateway has no guard test is rejected;
+- a predicate whose type is not the guard test's is rejected;
+- mock and guard frames nested on the one stack verify, and popping them out
+  of order is rejected.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages)
+    ../../../../src/common/analysis/namespace/builtins: GuardQuery
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize:
+        specialize,
+        TypeRef(IntegerType),
+        VariantInstanceId
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../support/mock_fs:
+        add_standard_library_at,
+        empty_fs,
+        load_test_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/guard_verify_tests/guard_cases.test.brp"
+
+
+private test func owned_test_program(source: String) -> Result[own.OwnershipProgram, String]:
+    match load_test_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY_ROOT),
+        ROOT,
+        [],
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [{ path = ROOT, contents = source }]
+    ):
+        Err(_):
+            Err("load failed")
+        Ok(loaded):
+            match check(loaded.program):
+                Err(_):
+                    Err("check failed")
+                Ok(checked):
+                    match specialize(checked):
+                        Err(_):
+                            Err("specialize failed")
+                        Ok(specialized_program):
+                            match lower(specialized_program):
+                                Err(_):
+                                    Err("lower failed")
+                                Ok(lowered_program):
+                                    match own.own(lowered_program):
+                                        Err(_): Err("own failed")
+                                        Ok(owned): Ok(owned)
+
+
+private pure func function_named(
+    program: own.OwnershipProgram,
+    needle: String
+) -> Option[(Int, own.OwnedFunction)]:
+    program.functions
+        .enumerate()
+        .find(pure func(entry) -> Bool: find_text(label_text(entry[1].label), needle, 0).is_some())
+
+
+private pure func with_operations(
+    program: own.OwnershipProgram,
+    index: Int,
+    function: own.OwnedFunction,
+    operations: List[own.OwnershipOperation]
+) -> own.OwnershipProgram:
+    { program | functions = program.functions.set(index, { function | operations = operations }) }
+
+
+private pure func rejects_with(program: own.OwnershipProgram, expected_fragment: String) -> Bool:
+    match verify(program):
+        Ok(_): False
+        Err(error): find_text(error.message, expected_fragment, 0).is_some()
+
+
+private GUARDED_SOURCE: String =
+    |import:
+    |    files/read: read_text
+    |    path: Path, to_path
+    |
+    |pure func in_etc(path: Path) -> Bool:
+    |    path.to_string().starts_with("/etc/")
+    |
+    |func guarded_read(name: String) -> Bool:
+    |    allow FileRead(read_text(in_etc)):
+    |        match to_path(name):
+    |            Ok(path): read_text(path).is_ok()
+    |            Err(_): False
+    |
+    |test "guarded":
+    |    assert guarded_read("/etc/hosts")
+    |
+
+
+-- A guard frame inside a mock frame, in one function.
+private MIXED_SOURCE: String =
+    |import:
+    |    files/read: read_text
+    |    path: Path, to_path
+    |
+    |func label(name: String) -> String:
+    |    name
+    |
+    |pure func in_etc(path: Path) -> Bool:
+    |    path.to_string().starts_with("/etc/")
+    |
+    |test func mixed_frames() -> Bool:
+    |    mock label = pure func(name: String) -> String: name:
+    |        allow FileRead(read_text(in_etc)):
+    |            match to_path(label("/etc/hosts")):
+    |                Ok(path): read_text(path).is_ok()
+    |                Err(_): False
+    |
+    |test "mixed":
+    |    assert mixed_frames()
+    |
+
+
+private pure func without_pops(
+    operations: List[own.OwnershipOperation]
+) -> List[own.OwnershipOperation]:
+    var kept: List[own.OwnershipOperation] = []
+
+    for operation in operations:
+        match operation:
+            own.PopFrame(_):
+                void
+            own.ExecuteJoin(join):
+                arms = join.arms.map(pure func(arm: own.OwnedJoinArm) -> own.OwnedJoinArm:
+                    { arm | operations = without_pops(arm.operations) }
+                )
+
+                kept = kept.append(own.ExecuteJoin({ join | arms = arms }))
+            _:
+                kept = kept.append(operation)
+
+    kept
+
+
+test func verifier_checks_guard_frames() -> Result[Void, TestFailure]:
+    program ?= owned_test_program(GUARDED_SOURCE)
+    _ ?= verify(program)
+    found ?= program.function_named("guarded_read")
+    (index, function) = found
+
+    assert program
+        .with_operations(index, function, without_pops(function.operations))
+        .rejects_with("function returns with active frames")
+
+    -- Every guard frame's gateway has a guard test: elision removes a binding
+    -- whose gateway has none.
+    assert { program | guard_tests = [] }.rejects_with("guarded gateway has no guard test")
+
+    -- The walker casts the predicate to `(targets) -> Bool`.
+    wrong_targets = program.guard_tests.map(
+        pure func(query) -> GuardQuery[VariantInstanceId, TypeRef]: { query |
+            targets = [IntegerType(Int64Format)]
+        }
+    )
+
+    assert { program | guard_tests = wrong_targets }.rejects_with(
+        "call argument type does not match its contract"
+    )
+
+    Ok(void)
+
+
+test "verifier checks guard frames":
+    assert verifier_checks_guard_frames()
+
+
+-- `operations` without its first pop, which pops the innermost frame.
+private pure func without_first_pop(
+    operations: List[own.OwnershipOperation]
+) -> List[own.OwnershipOperation]:
+    var popped = False
+    var kept: List[own.OwnershipOperation] = []
+
+    for operation in operations:
+        match operation:
+            own.PopFrame(_):
+                if popped:
+                    kept = kept.append(operation)
+
+                popped = True
+            _:
+                kept = kept.append(operation)
+
+    kept
+
+
+test func verifier_checks_mixed_frames() -> Result[Void, TestFailure]:
+    program ?= owned_test_program(MIXED_SOURCE)
+    _ ?= verify(program)
+    found ?= program.function_named("mixed_frames")
+    (index, function) = found
+
+    -- The mock frame's pop finds the guard frame still on top.
+    assert program
+        .with_operations(index, function, without_first_pop(function.operations))
+        .rejects_with("PopFrame frame does not match top PushFrame frame")
+
+    Ok(void)
+
+
+test "mock and guard frames share one verified stack":
+    assert verifier_checks_mixed_frames()

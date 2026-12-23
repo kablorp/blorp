@@ -2,10 +2,13 @@ import:
     int64: INT_MIN
     list: repeat
     ../../analysis/check/model:
+        FrameBindings(MockBindings, GuardBindings),
         MatchArmId,
         DecisionNodeId,
         ListLengthTest(ExactLength, MinimumLength)
+    ../../analysis/ids as ids: FunctionId
     ../../analysis/namespace/builtins:
+        GuardQuery,
         DesignatedBoolean,
         DesignatedOption,
         DesignatedResult,
@@ -74,7 +77,8 @@ import:
             DebugLog,
             DebugToString,
             DebugLogLine,
-            DebugQuoteString
+            DebugQuoteString,
+            PermissionGuardsAllow
         ),
         SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
         system_signature
@@ -149,8 +153,8 @@ import:
             AcquireOwner,
             DropOwner,
             ReleaseForReuse,
-            PushMocks,
-            PopMocks
+            PushFrame,
+            PopFrame
         ),
         OwnershipProgram,
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
@@ -180,6 +184,7 @@ import:
         FLOAT32_TO_INT_RUNTIME,
         float_binary_c_function,
         float_unary_c_function
+    ../runtime/frames: frame_body_runtime, frame_header_runtime
     ../runtime/join: join_range_runtime, join_runtime
     ../runtime/list:
         ListElementKey,
@@ -203,7 +208,6 @@ import:
         release_kind,
         RELEASE_RUNTIME,
         top_level_drop
-    ../runtime/mocking: mock_body_runtime, mock_header_runtime
     ../runtime/native_jobs:
         CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
         NativeJob,
@@ -289,7 +293,9 @@ import:
         VariantFieldInstanceId,
         VariantInstanceId,
         constant_instance_number,
-        function_number
+        function_number,
+        guard_predicate_type,
+        guard_result_type
     ../verify/verify:
         AggregateDefinition(RecordDefinition, UnionDefinition),
         VerifiedProgram,
@@ -550,7 +556,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes these inline or via optional/result helpers rather than direct calls.
-                ConcurrencyCancelled(_) | StringEquals(_) | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | ListGet(_, _) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
+                PermissionGuardsAllow(_) | ConcurrencyCancelled(_) | StringEquals(_) | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | ListGet(_, _) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -1082,41 +1088,52 @@ private pure func append_variant_name(output: String, id: VariantInstanceId) -> 
         .append_int(id.variant_number())
 
 
+-- `(T0 p0,T1 p1,...)`, or `(void)` for no parameters.
 private pure func c_parameters(
     parameters: List[TypeRef],
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
-    if parameters.length() == 0:
+    if parameters.is_empty():
         Ok("(void)")
     else:
-        var output: Result[String, Diagnostic] = Ok("(")
-        var index: Int = 0
-
-        for parameter in parameters:
-            output = match output:
-                Ok(written):
-                    separated = if index > 0:
-                        written.concat(",")
-                    else:
-                        written
-
-                    match separated.append_type_name(parameter, unions, COMPILER_SPAN):
-                        Ok(typed):
-                            Ok(
-                                typed
-                                    .concat(" ")
-                                    .append_parameter_name(index)
-                            )
-                        Err(error):
-                            Err(error)
-                Err(error):
-                    Err(error)
-
-            index = index + 1
-
-        match output:
+        match "(".append_parameter_list(parameters, unions):
             Ok(written): Ok("${written})")
             Err(error): Err(error)
+
+
+-- `output` then `T0 p0,T1 p1,...`: each parameter's C type and its name by
+-- position, appended in place, since every function's signature is written so.
+private pure func append_parameter_list(
+    output: String,
+    parameters: List[TypeRef],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    var listed: Result[String, Diagnostic] = Ok(output)
+    var index: Int = 0
+
+    for parameter in parameters:
+        listed = match listed:
+            Ok(written):
+                separated = if index > 0:
+                    written.concat(",")
+                else:
+                    written
+
+                match separated.append_type_name(parameter, unions, COMPILER_SPAN):
+                    Ok(typed):
+                        Ok(
+                            typed
+                                .concat(" ")
+                                .append_parameter_name(index)
+                        )
+                    Err(error):
+                        Err(error)
+            Err(error):
+                Err(error)
+
+        index = index + 1
+
+    listed
 
 
 -- Inline unions are read by value; boxed unions through their node pointer.
@@ -3376,6 +3393,19 @@ private pure func append_value(
                     )
                 RuntimeFunction(StringEquals(boolean)):
                     output.append_comparison(id, boolean, arguments, unions, StringEquality, span)
+                -- A guard test walks the task's frames from the head; the
+                -- targets are borrowed, as every callable argument is.
+                RuntimeFunction(PermissionGuardsAllow(query)):
+                    var condition = ""
+                        .append_guard_walker_name(query.gateway)
+                        .concat("(blorp_frame_head()")
+
+                    for argument in arguments:
+                        condition = condition
+                            .concat(",")
+                            .append_local_name(argument.argument_value())
+
+                    output.append_boolean(id, query.boolean, condition.concat(")"), unions, span)
                 -- C compares every integer format's values exactly after promotion.
                 RuntimeFunction(IntegerEquals(_, boolean)):
                     output.append_comparison(id, boolean, arguments, unions, ScalarEquality, span)
@@ -3999,28 +4029,44 @@ private pure func append_ownership_operation(
             match owners.get(owner.owner_number()):
                 Some(held): output.append_release_for_reuse(held, cell, unions, records, span)
                 None: Err(render(span, MissingOwner(owner)))
-        PushMocks(push):
-            count = push.bindings.length()
-            var code = "${output}struct blorp_mock_frame blorp_mf_${push.frame}[${count}];"
-            var slot = 0
+        PushFrame(push):
+            -- Each slot's kind, the id its kind names, and the callable it holds.
+            slots: List[(String, Int, ValueId)] = match push.bindings:
+                MockBindings(mocks):
+                    mocks.map(
+                        pure func(binding) -> (String, Int, ValueId): (
+                            "BLORP_FRAME_MOCK",
+                            binding.target.function_number(),
+                            binding.handler.argument_value()
+                        )
+                    )
+                GuardBindings(guards):
+                    guards.map(
+                        pure func(binding) -> (String, Int, ValueId): (
+                            "BLORP_FRAME_GUARD",
+                            ids.function_number(binding.gateway),
+                            binding.predicate.argument_value()
+                        )
+                    )
 
-            for binding in push.bindings:
-                handler = "".append_local_name(binding.handler.argument_value())
-                target = binding.target.function_number()
+            frame = "blorp_mf_${push.frame}"
+            var code = "${output}struct blorp_frame ${frame}[${slots.length()}];"
+
+            for (slot, entry) in slots.enumerate():
+                (kind, target, held) = entry
+                callable = "".append_local_name(held)
 
                 code = code.concat(
-                    "blorp_mf_${push.frame}[${slot}]=(struct blorp_mock_frame){${target}u,${handler}.ops,${handler}.environment,NULL};blorp_mock_push(&blorp_mf_${push.frame}[${slot}]);"
+                    "${frame}[${slot}]=(struct blorp_frame){${kind},${target}u,${callable}.ops,${callable}.environment,NULL};blorp_frame_push(&${frame}[${slot}]);"
                 )
 
-                slot = slot + 1
-
             Ok(code)
-        PopMocks(pop):
+        PopFrame(pop):
             var code = output
             var slot = pop.handlers.length() - 1
 
             while slot >= 0:
-                code = code.concat("blorp_mock_pop(&blorp_mf_${pop.frame}[${slot}]);")
+                code = code.concat("blorp_frame_pop(&blorp_mf_${pop.frame}[${slot}]);")
                 slot = slot - 1
 
             Ok(code)
@@ -4918,6 +4964,49 @@ private pure func append_return(output: String, result: ReturnTransfer) -> Strin
         .concat(";")
 
 
+private pure func append_guard_walker_name(output: String, gateway: FunctionId) -> String:
+    output.concat("blorp_guard_allows_${ids.function_number(gateway)}")
+
+
+-- Whether every guard frame for `query.gateway` allows the borrowed targets,
+-- outer frames first: it recurses to the older frames, then asks this one,
+-- and the first refusal ends the walk. A predicate is pure, so asking the
+-- frames in this order is only observable as which refusal stops it. The
+-- recursion costs one C stack frame per frame on the task's stack during a
+-- check: in the review's probe, deep guarded recursion ran out of stack at
+-- about 32,000 levels, against 34,000 without the check.
+private pure func append_guard_walker(
+    query: GuardQuery[VariantInstanceId, TypeRef],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    name = "".append_guard_walker_name(query.gateway)
+    parameters ?= "".append_parameter_list(query.targets, unions)
+    var arguments = ""
+
+    for (ordinal, _) in query.targets.enumerate():
+        arguments = arguments
+            .concat(",")
+            .append_parameter_name(ordinal)
+
+    -- The frame comes first, then the targets.
+    targets = if query.targets.is_empty():
+        ""
+    else:
+        ",${parameters}"
+
+    Ok(
+        [
+            "static int ${name}(const struct blorp_frame *frame${targets}){",
+            "if(frame==NULL)return 1;",
+            "if(!${name}(frame->prev${arguments}))return 0;",
+            "if(frame->kind!=BLORP_FRAME_GUARD||frame->id!=${ids.function_number(query.gateway)}u)return 1;",
+            "return ((const struct blorp_co_${query.targets.callable_suffix(query.guard_result_type())}*)frame->ops)->invoke(frame->environment${arguments})==",
+            "".append_variant_name(query.boolean.true_variant),
+            ";}\n"
+        ].join("")
+    )
+
+
 private pure func append_mock_trampoline(function: OwnedFunction, index: Int) -> String:
     param_types = function.parameters.map(parameter_type)
     suffix = param_types.callable_suffix(function.return_type)
@@ -4932,7 +5021,9 @@ private pure func append_mock_trampoline(function: OwnedFunction, index: Int) ->
 
         ordinal = ordinal + 1
 
-    "/* Phase 3 (MANIFEST_PERMISSIONS_PLAN.md) hook: run check_permission before blorp_mock_find on permission gateways. */{const struct blorp_mock_frame*blorp_mf=blorp_mock_find(${index}u);if(blorp_mf!=NULL){return ${invocation});}}"
+    -- A mock replaces the whole function, so a mocked gateway's guard test,
+    -- in the body below, never runs.
+    "{const struct blorp_frame*blorp_mf=blorp_mock_find(${index}u);if(blorp_mf!=NULL){return ${invocation});}}"
 
 
 private pure func append_function(
@@ -5265,7 +5356,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | float32_to_int = True }
             StringParseFloat(_):
                 requirements = { requirements | float_parsing = True }
-            ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | ListSlice(_):
+            ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | ListSlice(_) | PermissionGuardsAllow(_):
                 void
             IntegerToString(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | StringByteLength | StringCodepointLength | StringByteAtUInt8(_) | StringCodepointAt(_) | StringFromCodepoint(_):
                 void
@@ -5352,7 +5443,7 @@ private pure func called_native(
         DebugLogLine | ConcurrencyCancelled(_):
             None
         -- Pure computations, which never wait.
-        IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | ListSlice(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString:
+        IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | ListSlice(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString | PermissionGuardsAllow(_):
             None
         -- Specialization lowers these away, so emission never sees them.
         ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
@@ -5691,7 +5782,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                         void
                             None:
                                 void
-                    AcquireOwner(_, _, _) | DropOwner(_, _) | PushMocks(_) | PopMocks(_):
+                    AcquireOwner(_, _, _) | DropOwner(_, _) | PushFrame(_) | PopFrame(_):
                         void
 
     for target in program.mocked_functions:
@@ -5702,6 +5793,10 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                 )
             None:
                 void
+
+    -- A guard walker casts each predicate to its callable type.
+    for query in program.guard_tests:
+        types = types.append(query.guard_predicate_type())
 
     callables = types.callable_types()
 
@@ -6768,9 +6863,13 @@ pure func emit_program(
         .is_empty()
         .not()
 
-    if has_mocks:
+    has_guards = checked.guard_tests
+        .is_empty()
+        .not()
+
+    if has_mocks.or(has_guards):
         fragments = fragments.append(
-            mock_header_runtime(
+            frame_header_runtime(
                 requirements.thread_pool.or(requirements.fibers),
                 requirements.thread_pool
             )
@@ -6917,9 +7016,14 @@ pure func emit_program(
         if requirements.thread_pool:
             fragments = fragments.append(SCHEDULER_POOL_RUNTIME)
 
-    if has_mocks:
+    if has_mocks.or(has_guards):
         fragments = fragments.append(
-            mock_body_runtime(requirements.fibers, requirements.thread_pool)
+            frame_body_runtime(
+                requirements.fibers,
+                requirements.thread_pool,
+                has_mocks,
+                has_guards
+            )
         )
 
     -- The connection ceiling sets aside a share for the capped helpers whose
@@ -7064,6 +7168,14 @@ pure func emit_program(
             match entry.append_callable_entry(checked):
                 Ok(adapter):
                     fragments = fragments.append(adapter)
+                Err(error):
+                    failure = Some(error)
+                    break
+
+        for query in checked.guard_tests:
+            match query.append_guard_walker(checked.unions):
+                Ok(walker):
+                    fragments = fragments.append(walker)
                 Err(error):
                     failure = Some(error)
                     break

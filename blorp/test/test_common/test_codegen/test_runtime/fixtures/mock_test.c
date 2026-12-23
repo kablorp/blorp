@@ -1,7 +1,7 @@
 /* Native probe of mock_header_runtime / mock_body_runtime integrated with JOIN_RUNTIME and SCHEDULER_RUNTIME:
  * thread-pool inheritance & worker slot restoration (across 1, 2, 4, 8 threads), impure fiber inheritance & sibling
  * isolation, race (`first:`) and `simulate` inheritance, carrier leapfrogging (`blorp_join_range` inside an impure
- * fiber), and non-LIFO pop abort. Built under ASan/UBSan, -O2, and ThreadSanitizer. */
+ * fiber), mock lookups skipping guard frames, and non-LIFO pop abort. Built under ASan/UBSan, -O2, and ThreadSanitizer. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -42,13 +42,13 @@ static int64_t add_env_invoke(void *env, int64_t x) {
 static const struct mock_int_ops ADD_ENV_OPS = { add_env_invoke };
 
 static int64_t target_a(int64_t x) {
-    const struct blorp_mock_frame *mf = blorp_mock_find(TARGET_A);
+    const struct blorp_frame *mf = blorp_mock_find(TARGET_A);
     if (mf != NULL) return ((const struct mock_int_ops *)mf->ops)->invoke(mf->environment, x);
     return x + 1;
 }
 
 static int64_t target_b(int64_t x) {
-    const struct blorp_mock_frame *mf = blorp_mock_find(TARGET_B);
+    const struct blorp_frame *mf = blorp_mock_find(TARGET_B);
     if (mf != NULL) return ((const struct mock_int_ops *)mf->ops)->invoke(mf->environment, x);
     return x + 2;
 }
@@ -72,11 +72,11 @@ static void case_pool_inheritance(void) {
     struct pool_map_job job = { results };
 
     /* Push TARGET_A -> +100, run parallel map, verify all stolen & local pieces see it. */
-    struct blorp_mock_frame frame[1];
-    frame[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)100, NULL };
-    blorp_mock_push(&frame[0]);
+    struct blorp_frame frame[1];
+    frame[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)100, NULL };
+    blorp_frame_push(&frame[0]);
     blorp_join_range(pool_map_piece, &job, N);
-    blorp_mock_pop(&frame[0]);
+    blorp_frame_pop(&frame[0]);
 
     for (int64_t i = 0; i < N; i++) {
         assert(results[i] == (i + 100) + (i + 2));
@@ -103,15 +103,15 @@ static void fiber_child_entry(void *raw) {
     assert(self != NULL);
 
     if (arg->override_a != 0) {
-        struct blorp_mock_frame inner[1];
-        inner[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)arg->override_a, NULL };
-        blorp_mock_push(&inner[0]);
+        struct blorp_frame inner[1];
+        inner[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)arg->override_a, NULL };
+        blorp_frame_push(&inner[0]);
         /* Yield while inner mock is active so sibling fibers interleave on the carrier! */
         blorp_task_sleep(self, 0);
         int64_t v1 = target_a(5);
         blorp_task_sleep(self, 0);
         int64_t v2 = target_b(5);
-        blorp_mock_pop(&inner[0]);
+        blorp_frame_pop(&inner[0]);
         arg->observed = v1 + v2;
     } else {
         blorp_task_sleep(self, 0);
@@ -123,9 +123,9 @@ static void fiber_child_entry(void *raw) {
 }
 
 static void case_fiber_isolation(void) {
-    struct blorp_mock_frame outer[1];
-    outer[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)100, NULL };
-    blorp_mock_push(&outer[0]);
+    struct blorp_frame outer[1];
+    outer[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)100, NULL };
+    blorp_frame_push(&outer[0]);
 
     struct blorp_scope scope;
     struct blorp_task tasks[4];
@@ -148,7 +148,7 @@ static void case_fiber_isolation(void) {
     /* Parent still sees its outer mock intact. */
     assert(target_a(5) == 105);
 
-    blorp_mock_pop(&outer[0]);
+    blorp_frame_pop(&outer[0]);
     assert(target_a(5) == 6);
 }
 
@@ -164,9 +164,9 @@ static void fiber_pool_entry(void *raw) {
     struct blorp_task *self = blorp_task_current();
     assert(self != NULL);
 
-    struct blorp_mock_frame inner[1];
-    inner[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)arg->offset, NULL };
-    blorp_mock_push(&inner[0]);
+    struct blorp_frame inner[1];
+    inner[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)arg->offset, NULL };
+    blorp_frame_push(&inner[0]);
 
     enum { N = 128 };
     int64_t results[N];
@@ -181,14 +181,14 @@ static void fiber_pool_entry(void *raw) {
 
     blorp_task_sleep(self, 0);
     assert(target_a(10) == 10 + arg->offset);
-    blorp_mock_pop(&inner[0]);
+    blorp_frame_pop(&inner[0]);
     arg->sum = total;
 }
 
 static void case_fiber_pool_leapfrog(void) {
-    struct blorp_mock_frame outer[1];
-    outer[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)50, NULL };
-    blorp_mock_push(&outer[0]);
+    struct blorp_frame outer[1];
+    outer[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)50, NULL };
+    blorp_frame_push(&outer[0]);
 
     struct blorp_scope scope;
     struct blorp_task t1, t2;
@@ -204,7 +204,7 @@ static void case_fiber_pool_leapfrog(void) {
     assert(a2.sum > a1.sum);
     assert(target_a(10) == 60);
 
-    blorp_mock_pop(&outer[0]);
+    blorp_frame_pop(&outer[0]);
     assert(target_a(10) == 11);
 }
 
@@ -247,15 +247,15 @@ static void sim_body_entry(void *raw) {
 }
 
 static void case_race_and_simulate(void) {
-    struct blorp_mock_frame outer[1];
-    outer[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)500, NULL };
-    blorp_mock_push(&outer[0]);
+    struct blorp_frame outer[1];
+    outer[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)500, NULL };
+    blorp_frame_push(&outer[0]);
 
     struct sim_arg arg = { 0 };
     blorp_simulate(42, sim_body_entry, &arg);
     assert(arg.result == 510 + 501);
 
-    blorp_mock_pop(&outer[0]);
+    blorp_frame_pop(&outer[0]);
     assert(target_a(10) == 11);
 }
 
@@ -287,18 +287,18 @@ static void mixed_fiber_entry(void *raw) {
     struct mixed_pool_arg *arg = raw;
     struct blorp_task *self = blorp_task_current();
     assert(self != NULL);
-    struct blorp_mock_frame inner[1];
-    inner[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)900, NULL };
-    blorp_mock_push(&inner[0]);
+    struct blorp_frame inner[1];
+    inner[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)900, NULL };
+    blorp_frame_push(&inner[0]);
     blorp_task_sleep(self, 0);
     arg->fiber_val = target_a(5);
-    blorp_mock_pop(&inner[0]);
+    blorp_frame_pop(&inner[0]);
 }
 
 static void case_mixed_pool_scope(void) {
-    struct blorp_mock_frame outer[1];
-    outer[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)200, NULL };
-    blorp_mock_push(&outer[0]);
+    struct blorp_frame outer[1];
+    outer[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)200, NULL };
+    blorp_frame_push(&outer[0]);
 
     struct blorp_scope scope;
     struct blorp_task fiber;
@@ -317,7 +317,7 @@ static void case_mixed_pool_scope(void) {
     assert(arg.fiber_val == 905);
     assert(target_a(7) == 207);
 
-    blorp_mock_pop(&outer[0]);
+    blorp_frame_pop(&outer[0]);
 
     /* Run unmocked mixed scope on the same worker pool to prove worker slots were restored. */
     struct mixed_pool_arg unmocked = { 0, 0, 0 };
@@ -338,9 +338,9 @@ static void mixed_sim_body(void *raw) {
     int64_t *out = raw;
     /* Push a fiber-local mock inside the simulated fiber, then open a mixed scope whose
      * pool work runs inline via blorp_pool_task_run_inline while blorp_task_running == NULL. */
-    struct blorp_mock_frame inner[1];
-    inner[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)400, NULL };
-    blorp_mock_push(&inner[0]);
+    struct blorp_frame inner[1];
+    inner[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)400, NULL };
+    blorp_frame_push(&inner[0]);
 
     struct blorp_scope scope;
     struct blorp_task fiber;
@@ -359,34 +359,50 @@ static void mixed_sim_body(void *raw) {
     assert(arg.fiber_val == 905);
     assert(target_a(7) == 407);
 
-    blorp_mock_pop(&inner[0]);
+    blorp_frame_pop(&inner[0]);
     *out = target_a(7);
 }
 
 static void case_mixed_pool_simulate(void) {
-    struct blorp_mock_frame outer[1];
-    outer[0] = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)50, NULL };
-    blorp_mock_push(&outer[0]);
+    struct blorp_frame outer[1];
+    outer[0] = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)50, NULL };
+    blorp_frame_push(&outer[0]);
 
     int64_t after_inner = 0;
     blorp_simulate(17, mixed_sim_body, &after_inner);
     assert(after_inner == 57);
     assert(target_a(7) == 57);
 
-    blorp_mock_pop(&outer[0]);
+    blorp_frame_pop(&outer[0]);
     assert(target_a(7) == 8);
 }
 
-/* ---- 6. Non-LIFO pop aborts cleanly ---- */
+/* ---- 6. A mock lookup skips guard frames, whatever their id ---- */
+
+static void case_guard_frames_skipped(void) {
+    struct blorp_frame mock, guard;
+    mock = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)100, NULL };
+    guard = (struct blorp_frame){ BLORP_FRAME_GUARD, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)7, NULL };
+    blorp_frame_push(&guard);
+    assert(target_a(1) == 2);
+    blorp_frame_pop(&guard);
+    blorp_frame_push(&mock);
+    blorp_frame_push(&guard);
+    assert(target_a(1) == 101);
+    blorp_frame_pop(&guard);
+    blorp_frame_pop(&mock);
+}
+
+/* ---- 7. Non-LIFO pop aborts cleanly ---- */
 
 static void case_non_lifo_abort(void) {
-    struct blorp_mock_frame f0, f1;
-    f0 = (struct blorp_mock_frame){ TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)10, NULL };
-    f1 = (struct blorp_mock_frame){ TARGET_B, &ADD_ENV_OPS, (void *)(intptr_t)20, NULL };
-    blorp_mock_push(&f0);
-    blorp_mock_push(&f1);
+    struct blorp_frame f0, f1;
+    f0 = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_A, &ADD_ENV_OPS, (void *)(intptr_t)10, NULL };
+    f1 = (struct blorp_frame){ BLORP_FRAME_MOCK, TARGET_B, &ADD_ENV_OPS, (void *)(intptr_t)20, NULL };
+    blorp_frame_push(&f0);
+    blorp_frame_push(&f1);
     /* Violates LIFO: must print error and abort(). */
-    blorp_mock_pop(&f0);
+    blorp_frame_pop(&f0);
 }
 
 int main(int argc, char **argv) {
@@ -411,6 +427,8 @@ int main(int argc, char **argv) {
         case_mixed_pool_scope();
     } else if (strcmp(mode, "mixed_pool_simulate") == 0) {
         case_mixed_pool_simulate();
+    } else if (strcmp(mode, "guard_frames_skipped") == 0) {
+        case_guard_frames_skipped();
     } else if (strcmp(mode, "non_lifo_abort") == 0) {
         case_non_lifo_abort();
     } else {

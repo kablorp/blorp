@@ -5,12 +5,15 @@ import:
         binding_id,
         MatchArmId,
         DecisionNodeId,
+        FrameBindings(MockBindings, GuardBindings),
+        GuardBinding,
         ListLengthTest,
         match_arm_id,
         decision_node_id,
         decision_node_number
     ../../analysis/namespace/builtins as builtins:
         DesignatedBoolean,
+        GuardQuery,
         RuntimeOperation(IntegerLessThan)
     ../../syntax/source: FunctionLabel
     ../../syntax/syntax:
@@ -44,7 +47,7 @@ import:
             ConstructRecord,
             ConstructList,
             Match,
-            MockScope,
+            FrameScope,
             UpdateRecord,
             InvokeFunction,
             InvokeCallable,
@@ -66,7 +69,7 @@ import:
             InitializeBinding,
             ReassignBinding,
             DiscardExpression,
-            MockStatements,
+            FrameStatements,
             RunWhile,
             RunFor,
             BreakSourceLoop,
@@ -208,8 +211,8 @@ union LoweredStep:
     Define(ValueDefinition)
     Join(LoweredJoin)
     Loop(LoweredLoop)
-    PushMocks(List[MockPushBinding])
-    PopMocks(List[ValueId])
+    PushFrame(FrameBindings[MockPushBinding, GuardBinding[ValueId]])
+    PopFrame(List[ValueId])
 
 
 record LoopHeader {
@@ -352,26 +355,30 @@ pure func step_reads(step: LoweredStep) -> List[ValueId]:
             loop.headers
                 .map(pure func(header): header.initial)
                 .concat(loop.body_reads)
-        PushMocks(bindings):
+        PushFrame(MockBindings(bindings)):
             bindings.map(pure func(binding): binding.handler)
-        PopMocks(handlers):
+        PushFrame(GuardBindings(bindings)):
+            bindings.map(pure func(binding): binding.predicate)
+        PopFrame(handlers):
             handlers
+
+
+-- Where a frame was written: its first binding's span.
+pure func frame_span(frame: FrameBindings[MockPushBinding, GuardBinding[ValueId]]) -> Span:
+    spans: List[Span] = match frame:
+        MockBindings(mocks): mocks.map(pure func(binding) -> Span: binding.span)
+        GuardBindings(guards): guards.map(pure func(binding) -> Span: binding.span)
+
+    spans.get_or(0, COMPILER_SPAN)
 
 
 pure func step_span(step: LoweredStep) -> Span:
     match step:
-        Define(definition):
-            definition.span
-        Join(join):
-            join.result.span
-        Loop(loop):
-            loop.result.span
-        PushMocks(bindings):
-            match bindings.get(0):
-                Some(first): first.span
-                None: COMPILER_SPAN
-        PopMocks(_):
-            COMPILER_SPAN
+        Define(definition): definition.span
+        Join(join): join.result.span
+        Loop(loop): loop.result.span
+        PushFrame(bindings): bindings.frame_span()
+        PopFrame(_): COMPILER_SPAN
 
 
 pure func step_value_count(step: LoweredStep) -> Int:
@@ -379,7 +386,7 @@ pure func step_value_count(step: LoweredStep) -> Int:
         Define(_): 1
         Join(join): 1 + join.carried.length()
         Loop(loop): 1 + loop.carried.length()
-        PushMocks(_) | PopMocks(_): 0
+        PushFrame(_) | PopFrame(_): 0
 
 
 pure func block_value_count(steps: List[LoweredStep]) -> Int:
@@ -415,7 +422,7 @@ pure func value_span(steps: List[LoweredStep], value: ValueId) -> Option[Span]:
                 for parameter in loop.carried:
                     if parameter.id == value:
                         found = Some(parameter.span)
-            PushMocks(_) | PopMocks(_):
+            PushFrame(_) | PopFrame(_):
                 void
 
         if found.is_some():
@@ -433,6 +440,7 @@ record LoweredFunctions {
     evaluation_order: List[ConstantInstanceId],
     functions: List[LoweredFunction],
     mocked_functions: List[FunctionInstanceId],
+    guard_tests: List[GuardQuery[VariantInstanceId, TypeRef]],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
 
@@ -462,14 +470,14 @@ private record PendingJoin {
 
 -- Backedges prepend a for cursor's next value; while backedges have no prefix.
 -- The mutable source bindings themselves are read at the exact outgoing edge.
--- `active_mocks` tracks mock handler lists pushed inside this loop so `break`
--- and `continue` emit LIFO `PopMocks` steps before transferring.
+-- `active_frames` tracks the frames' handlers or predicates pushed inside this
+-- loop so `break` and `continue` emit LIFO `PopFrame` steps before transferring.
 private record SourceLoopContext {
     target: LoopTarget,
     carried: List[CarriedBinding],
     next: List[ValueId],
     result: ValueId,
-    active_mocks: Option[List[List[ValueId]]]
+    active_frames: Option[List[List[ValueId]]]
 }
 
 
@@ -506,8 +514,8 @@ private union BlockEntry:
     AwaitingArms(PendingJoin)
     AwaitingWhile(PendingWhile)
     AwaitingFor(PendingFor)
-    MockPushEntry(List[MockPushBinding])
-    MockPopEntry(List[ValueId])
+    FramePushEntry(FrameBindings[MockPushBinding, GuardBinding[ValueId]])
+    FramePopEntry(List[ValueId])
 
 
 -- This builder is confined to one expression; read-only bindings are separate.
@@ -743,7 +751,7 @@ private pure func collect_base_reads(
             found
                 .collect_base_reads(callee, base)
                 .collect_base_reads_in(arguments, base)
-        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | Match(_) | MockScope(_) | FreeCallable(_) | CapturedCallable(_, _) | ReadConstant(_):
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | Match(_) | FrameScope(_) | FreeCallable(_) | CapturedCallable(_, _) | ReadConstant(_):
             found
 
 
@@ -1001,8 +1009,8 @@ private pure func lower_value(
                         value = result.value
                     }
                 )
-        MockScope(_):
-            Err(internal_error(value.span, "mock scope outside block position"))
+        FrameScope(_):
+            Err(internal_error(value.span, "frame scope outside block position"))
 
 
 -- A call and the value it forms: one link of a left-nested chain of calls,
@@ -1323,15 +1331,15 @@ private pure func lower_block_value(
                 binding_facts,
                 context
             )
-        MockScope(scope):
-            prepared: PreparedMock = {
+        FrameScope(scope):
+            prepared: PreparedFrame = {
                 bindings = scope.bindings,
                 setup = scope.setup,
                 body = scope.statements.prepare_source_block(Some(scope.value)),
                 span = scope.span
             }
 
-            builder.lower_prepared_mock_value(bindings, prepared, binding_facts, context)
+            builder.lower_prepared_frame_value(bindings, prepared, binding_facts, context)
         _:
             match builder.lower_value(bindings, [], value, binding_facts):
                 Ok(lowered):
@@ -1662,8 +1670,8 @@ private pure func lower_statement(
             builder.lower_block_value(bindings, value, facts, context)
         DiscardExpression(value):
             builder.lower_block_value(bindings, value, facts, context)
-        MockStatements(scope):
-            Err(internal_error(scope.span, "mock statement was not normalized into a block"))
+        FrameStatements(scope):
+            Err(internal_error(scope.span, "frame statement was not normalized into a block"))
         RunWhile(loop):
             builder.prepare_while(bindings, loop, facts)
         RunFor(loop):
@@ -1674,8 +1682,8 @@ private pure func lower_statement(
             Err(internal_error(span, "source loop control was not normalized into a block tail"))
 
 
-private record PreparedMock {
-    bindings: List[ConcreteMockBinding],
+private record PreparedFrame {
+    bindings: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
     setup: List[ConcreteStatement],
     body: PreparedBlock,
     span: Span
@@ -1689,13 +1697,13 @@ private record PreparedMock {
 private union PreparedStatement:
     StatementValue(ConcreteStatement)
     SelectStatement(PreparedSelection)
-    MockStatement(PreparedMock)
+    FrameStatement(PreparedFrame)
 
 
 private union PreparedValue:
     SourceValue(ConcreteExpr)
     SelectedValue(PreparedSelection)
-    MockValue(PreparedMock)
+    FrameValue(PreparedFrame)
 
 
 private union PreparedTail:
@@ -1703,7 +1711,7 @@ private union PreparedTail:
     ProducesValue(PreparedValue)
     TransfersControl(SourceControl, Span)
     SelectsTerminal(PreparedSelection)
-    MockTerminal(PreparedMock)
+    FrameTerminal(PreparedFrame)
 
 
 private record PreparedBlock {
@@ -1766,13 +1774,13 @@ private pure func prepare_selection(
         ContinuingBranch(prepared)
 
 
-private pure func prepare_mock_block(
-    bindings: List[ConcreteMockBinding],
+private pure func prepare_frame_block(
+    bindings: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
     setup: List[ConcreteStatement],
     statements: List[ConcreteStatement],
     final_value: Option[ConcreteExpr],
     span: Span
-) -> PreparedMock:
+) -> PreparedFrame:
     {
         bindings = bindings,
         setup = setup,
@@ -1787,8 +1795,8 @@ private pure func prepare_value_tail(value: ConcreteExpr) -> PreparedTail:
             match join.prepare_selection(value.value_type, value.span):
                 ContinuingBranch(selection): ProducesValue(SelectedValue(selection))
                 AbruptBranch(selection): SelectsTerminal(selection)
-        MockScope(scope):
-            prepared = prepare_mock_block(
+        FrameScope(scope):
+            prepared = prepare_frame_block(
                 scope.bindings,
                 scope.setup,
                 scope.statements,
@@ -1797,8 +1805,8 @@ private pure func prepare_value_tail(value: ConcreteExpr) -> PreparedTail:
             )
 
             match prepared.body.tail:
-                ProducesValue(_): ProducesValue(MockValue(prepared))
-                _: MockTerminal(prepared)
+                ProducesValue(_): ProducesValue(FrameValue(prepared))
+                _: FrameTerminal(prepared)
         _:
             ProducesValue(SourceValue(value))
 
@@ -1816,8 +1824,8 @@ private pure func prepare_source_block(
                 tail = TransfersControl(BreakSource, span)
             ContinueSourceLoop(span):
                 tail = TransfersControl(ContinueSource, span)
-            MockStatements(scope):
-                mock_body = prepare_mock_block(
+            FrameStatements(scope):
+                frame_body = prepare_frame_block(
                     scope.bindings,
                     scope.setup,
                     scope.statements,
@@ -1825,11 +1833,11 @@ private pure func prepare_source_block(
                     scope.span
                 )
 
-                match mock_body.body.tail:
+                match frame_body.body.tail:
                     ContinuesBlock | ProducesValue(_):
-                        prepared = prepared.append(MockStatement(mock_body))
-                    TransfersControl(_, _) | SelectsTerminal(_) | MockTerminal(_):
-                        tail = MockTerminal(mock_body)
+                        prepared = prepared.append(FrameStatement(frame_body))
+                    TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_):
+                        tail = FrameTerminal(frame_body)
             DiscardExpression(value):
                 match value.form:
                     Match(join):
@@ -1838,8 +1846,8 @@ private pure func prepare_source_block(
                                 prepared = prepared.append(SelectStatement(selection))
                             AbruptBranch(selection):
                                 tail = SelectsTerminal(selection)
-                    MockScope(scope):
-                        mock_body = prepare_mock_block(
+                    FrameScope(scope):
+                        frame_body = prepare_frame_block(
                             scope.bindings,
                             scope.setup,
                             scope.statements,
@@ -1847,18 +1855,18 @@ private pure func prepare_source_block(
                             scope.span
                         )
 
-                        match mock_body.body.tail:
+                        match frame_body.body.tail:
                             ContinuesBlock | ProducesValue(_):
-                                prepared = prepared.append(MockStatement(mock_body))
-                            TransfersControl(_, _) | SelectsTerminal(_) | MockTerminal(_):
-                                tail = MockTerminal(mock_body)
+                                prepared = prepared.append(FrameStatement(frame_body))
+                            TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_):
+                                tail = FrameTerminal(frame_body)
                     _:
                         prepared = prepared.append(StatementValue(statement))
             _:
                 prepared = prepared.append(StatementValue(statement))
 
         match tail:
-            TransfersControl(_, _) | SelectsTerminal(_) | MockTerminal(_): break
+            TransfersControl(_, _) | SelectsTerminal(_) | FrameTerminal(_): break
             _: void
 
     completed: PreparedTail = match tail:
@@ -1915,7 +1923,7 @@ private pure func lower_control(
     exit ?= loop.source_edge(bindings, control, span)
     var pops: List[BlockEntry] = []
 
-    match loop.active_mocks:
+    match loop.active_frames:
         None:
             void
         Some(active_frames):
@@ -1923,7 +1931,7 @@ private pure func lower_control(
 
             while index >= 0:
                 match active_frames.get(index):
-                    Some(handlers): pops = pops.append(MockPopEntry(handlers))
+                    Some(handlers): pops = pops.append(FramePopEntry(handlers))
                     None: void
 
                 index = index - 1
@@ -1936,7 +1944,7 @@ private pure func lower_control(
     })
 
 
-private record MockFrameOpening {
+private record FrameOpening {
     next_value: Int,
     entries: List[BlockEntry],
     bindings: List[Option[ValueId]],
@@ -1945,108 +1953,132 @@ private record MockFrameOpening {
 }
 
 
-private pure func open_mock_frame(
+private pure func open_frame(
     next_value: Int,
     bindings: List[Option[ValueId]],
-    mock_block: PreparedMock,
+    frame_block: PreparedFrame,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
-) -> Result[MockFrameOpening, Diagnostic]:
+) -> Result[FrameOpening, Diagnostic]:
     setup ?= lower_statements(
         next_value,
         bindings,
-        mock_block.setup.prepare_source_block(None),
+        frame_block.setup.prepare_source_block(None),
         facts,
         context
     )
 
     _: Void ?= match setup.completion:
         Continuing: Ok(void)
-        Abrupt(_): Err(internal_error(mock_block.span, "mock setup exited abruptly"))
+        Abrupt(_): Err(internal_error(frame_block.span, "frame setup exited abruptly"))
 
-    -- Elide PushMocks/PopMocks completely when all targets were unreachable so
-    -- we never emit zero-length frame arrays in C.
-    if mock_block.bindings.is_empty():
-        Ok({
-            next_value = setup.next_value,
-            entries = setup.entries,
-            bindings = setup.bindings,
-            frame = None,
-            inner_context = context
-        })
-    else:
-        var push_bindings: List[MockPushBinding] = []
-        var handlers: List[ValueId] = []
-        var failure: Option[Diagnostic] = None
+    pushed ?= frame_block.bindings.frame_push(setup.bindings)
 
-        for binding in mock_block.bindings:
-            match setup.bindings.read_binding(binding.handler, binding.span):
-                Err(error):
-                    failure = Some(error)
-                    break
-                Ok(handler):
-                    push_bindings = push_bindings.append({
-                        target = binding.target,
-                        handler = handler,
-                        span = binding.span
-                    })
+    match pushed:
+        -- Elide PushFrame/PopFrame completely when every binding was elided, so
+        -- we never emit zero-length frame arrays in C.
+        None:
+            Ok({
+                next_value = setup.next_value,
+                entries = setup.entries,
+                bindings = setup.bindings,
+                frame = None,
+                inner_context = context
+            })
+        Some(push):
+            -- The values a frame holds until its pop are what its push reads.
+            handlers = PushFrame(push).step_reads()
 
-                    handlers = handlers.append(handler)
+            inner_context = match context:
+                Some(loop):
+                    next_frames = match loop.active_frames:
+                        Some(frames): frames.append(handlers)
+                        None: [handlers]
 
-        match failure:
-            Some(error):
-                Err(error)
-            None:
-                inner_context = match context:
-                    Some(loop):
-                        next_frames = match loop.active_mocks:
-                            Some(frames): frames.append(handlers)
-                            None: [handlers]
+                    Some({ loop | active_frames = Some(next_frames) })
+                None:
+                    None
 
-                        Some({ loop | active_mocks = Some(next_frames) })
-                    None:
-                        None
-
-                Ok({
-                    next_value = setup.next_value,
-                    entries = setup.entries.append(MockPushEntry(push_bindings)),
-                    bindings = setup.bindings,
-                    frame = Some(handlers),
-                    inner_context = inner_context
-                })
+            Ok({
+                next_value = setup.next_value,
+                entries = setup.entries.append(FramePushEntry(push)),
+                bindings = setup.bindings,
+                frame = Some(handlers),
+                inner_context = inner_context
+            })
 
 
-private pure func append_mock_pop(
+-- What a frame pushes, or None when it has no binding left.
+private pure func frame_push(
+    frame: FrameBindings[ConcreteMockBinding, GuardBinding[BindingId]],
+    bindings: List[Option[ValueId]]
+) -> Result[Option[FrameBindings[MockPushBinding, GuardBinding[ValueId]]], Diagnostic]:
+    match frame:
+        MockBindings([]) | GuardBindings([]):
+            Ok(None)
+        MockBindings(mocks):
+            mocks
+                .translated_list(pure func(binding) -> Result[MockPushBinding, Diagnostic]:
+                    bindings
+                        .read_binding(binding.handler, binding.span)
+                        .map(
+                            pure func(handler) -> MockPushBinding: {
+                                target = binding.target,
+                                handler = handler,
+                                span = binding.span
+                            }
+                        )
+                )
+                .map(MockBindings)
+                .map(Some)
+        GuardBindings(guards):
+            guards
+                .translated_list(pure func(binding) -> Result[GuardBinding[ValueId], Diagnostic]:
+                    bindings
+                        .read_binding(binding.predicate, binding.span)
+                        .map(
+                            pure func(predicate) -> GuardBinding[ValueId]: {
+                                gateway = binding.gateway,
+                                predicate = predicate,
+                                span = binding.span
+                            }
+                        )
+                )
+                .map(GuardBindings)
+                .map(Some)
+
+
+private pure func append_frame_pop(
     entries: List[BlockEntry],
     frame: Option[List[ValueId]]
 ) -> List[BlockEntry]:
     match frame:
         None: entries
-        Some(handlers): entries.append(MockPopEntry(handlers))
+        Some(handlers): entries.append(FramePopEntry(handlers))
 
 
-private pure func lower_prepared_mock_statement(
+private pure func lower_prepared_frame_statement(
     next_value: Int,
     bindings: List[Option[ValueId]],
-    mock_block: PreparedMock,
+    frame_block: PreparedFrame,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
 ) -> Result[BuiltBlock, Diagnostic]:
-    opened ?= open_mock_frame(next_value, bindings, mock_block, facts, context)
+    opened ?= open_frame(next_value, bindings, frame_block, facts, context)
 
     body ?= lower_statements(
         opened.next_value,
         opened.bindings,
-        mock_block.body,
+        frame_block.body,
         facts,
         opened.inner_context
     )
 
     match body.completion:
         Abrupt(_):
-            Err(internal_error(mock_block.span, "continuing mock statement exited abruptly"))
+            Err(internal_error(frame_block.span, "continuing frame statement exited abruptly"))
         Continuing:
-            match mock_block.body.tail:
+            match frame_block.body.tail:
                 ProducesValue(value):
                     match lower_prepared_value(
                         { next_value = body.next_value, entries = [] },
@@ -2063,7 +2095,7 @@ private pure func lower_prepared_mock_statement(
                                 entries = opened.entries
                                     .concat(body.entries)
                                     .concat(result.builder.entries)
-                                    .append_mock_pop(opened.frame),
+                                    .append_frame_pop(opened.frame),
                                 bindings = result.bindings,
                                 completion = Continuing
                             })
@@ -2072,25 +2104,25 @@ private pure func lower_prepared_mock_statement(
                         next_value = body.next_value,
                         entries = opened.entries
                             .concat(body.entries)
-                            .append_mock_pop(opened.frame),
+                            .append_frame_pop(opened.frame),
                         bindings = body.bindings,
                         completion = Continuing
                     })
 
 
-private pure func lower_prepared_mock_terminal(
+private pure func lower_prepared_frame_terminal(
     next_value: Int,
     bindings: List[Option[ValueId]],
-    mock_block: PreparedMock,
+    frame_block: PreparedFrame,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
 ) -> Result[BuiltBlock, Diagnostic]:
-    opened ?= open_mock_frame(next_value, bindings, mock_block, facts, context)
+    opened ?= open_frame(next_value, bindings, frame_block, facts, context)
 
     body ?= lower_statements(
         opened.next_value,
         opened.bindings,
-        mock_block.body,
+        frame_block.body,
         facts,
         opened.inner_context
     )
@@ -2099,30 +2131,30 @@ private pure func lower_prepared_mock_terminal(
     Ok({ body | entries = opened.entries.concat(body.entries) })
 
 
-private pure func lower_prepared_mock_value(
+private pure func lower_prepared_frame_value(
     builder: ExpressionBuilder,
     bindings: List[Option[ValueId]],
-    mock_block: PreparedMock,
+    frame_block: PreparedFrame,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
 ) -> Result[BuiltBlockValue, Diagnostic]:
-    opened ?= open_mock_frame(builder.next_value, bindings, mock_block, facts, context)
+    opened ?= open_frame(builder.next_value, bindings, frame_block, facts, context)
 
     body ?= lower_statements(
         opened.next_value,
         opened.bindings,
-        mock_block.body,
+        frame_block.body,
         facts,
         opened.inner_context
     )
 
     _: Void ?= match body.completion:
         Continuing: Ok(void)
-        Abrupt(_): Err(internal_error(mock_block.span, "value mock block exited abruptly"))
+        Abrupt(_): Err(internal_error(frame_block.span, "value frame block exited abruptly"))
 
-    value: PreparedValue ?= match mock_block.body.tail:
+    value: PreparedValue ?= match frame_block.body.tail:
         ProducesValue(tail_value): Ok(tail_value)
-        _: Err(internal_error(mock_block.span, "value mock block yields no value"))
+        _: Err(internal_error(frame_block.span, "value frame block yields no value"))
 
     result ?= lower_prepared_value(
         { next_value = body.next_value, entries = [] },
@@ -2139,7 +2171,7 @@ private pure func lower_prepared_mock_value(
                 .concat(opened.entries)
                 .concat(body.entries)
                 .concat(result.builder.entries)
-                .append_mock_pop(opened.frame)
+                .append_frame_pop(opened.frame)
         },
         value = result.value,
         bindings = result.bindings
@@ -2228,7 +2260,7 @@ private pure func statement_span(statement: ConcreteStatement) -> Span:
         InitializeBinding(_, value): value.span
         ReassignBinding(_, value): value.span
         DiscardExpression(value): value.span
-        MockStatements(scope): scope.span
+        FrameStatements(scope): scope.span
         RunWhile(loop): loop.span
         RunFor(loop): loop.span
         BreakSourceLoop(span): span
@@ -2262,8 +2294,8 @@ private pure func lower_prepared_statement(
                         bindings = result.bindings,
                         completion = Continuing
                     })
-        MockStatement(mock_block):
-            lower_prepared_mock_statement(next_value, bindings, mock_block, facts, context)
+        FrameStatement(frame_block):
+            lower_prepared_frame_statement(next_value, bindings, frame_block, facts, context)
 
 
 private pure func lower_statements(
@@ -2318,11 +2350,11 @@ private pure func lower_statements(
             ):
                 Err(error): Err(error)
                 Ok(result): Ok({ result | entries = current.entries.concat(result.entries) })
-        MockTerminal(mock_block):
-            match lower_prepared_mock_terminal(
+        FrameTerminal(frame_block):
+            match lower_prepared_frame_terminal(
                 current.next_value,
                 current.bindings,
-                mock_block,
+                frame_block,
                 binding_facts,
                 context
             ):
@@ -2602,10 +2634,10 @@ private pure func complete_joins(
         match entry:
             Defined(definition):
                 steps = steps.append(Define(definition))
-            MockPushEntry(mock_bindings):
-                steps = steps.append(PushMocks(mock_bindings))
-            MockPopEntry(handlers):
-                steps = steps.append(PopMocks(handlers))
+            FramePushEntry(frame_bindings):
+                steps = steps.append(PushFrame(frame_bindings))
+            FramePopEntry(handlers):
+                steps = steps.append(PopFrame(handlers))
             AwaitingWhile(loop):
                 match loop.complete_while(cursor, bindings, unions):
                     Err(error):
@@ -2838,7 +2870,7 @@ private pure func complete_while(
         carried = loop.carried,
         next = [],
         result = empty.value,
-        active_mocks = None
+        active_frames = None
     }
 
     body ?= lower_statements(
@@ -3035,7 +3067,7 @@ private pure func complete_for(
         carried = pending.source_carried,
         next = [next.value],
         result = empty.value,
-        active_mocks = None
+        active_frames = None
     }
 
     body ?= lower_statements(
@@ -3132,8 +3164,8 @@ private pure func lower_prepared_value(
             builder.lower_block_value(bindings, expression, facts, context)
         SelectedValue(selection):
             builder.lower_prepared_join(bindings, selection, facts, context)
-        MockValue(mock_block):
-            builder.lower_prepared_mock_value(bindings, mock_block, facts, context)
+        FrameValue(frame_block):
+            builder.lower_prepared_frame_value(bindings, frame_block, facts, context)
 
 
 private record CompletedLoopBlock {
@@ -3673,6 +3705,7 @@ pure func lower(program: SpecializedProgram) -> Result[LoweredProgram, Diagnosti
             evaluation_order = checked.evaluation_order,
             functions = functions,
             mocked_functions = checked.mocked_functions,
+            guard_tests = checked.guard_tests,
             entrypoint = checked.entrypoint
         })
     )

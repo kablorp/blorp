@@ -1,8 +1,13 @@
 import:
     bool: or
     list: repeat, take
-    ../../analysis/check/model: MatchArmId, DecisionNodeId, ListLengthTest
-    ../../analysis/namespace/builtins: reuses_first_operand
+    ../../analysis/check/model:
+        MatchArmId,
+        DecisionNodeId,
+        FrameBindings(MockBindings, GuardBindings),
+        GuardBinding,
+        ListLengthTest
+    ../../analysis/namespace/builtins: GuardQuery, reuses_first_operand
     ../../syntax/source: FunctionLabel
     ../../syntax/syntax:
         IntegerFormat,
@@ -203,14 +208,14 @@ record OwnedMockPushBinding {
 }
 
 
-record OwnedMockPush {
+record OwnedFramePush {
     frame: Int,
-    bindings: List[OwnedMockPushBinding],
+    bindings: FrameBindings[OwnedMockPushBinding, GuardBinding[OwnedArgument]],
     span: Span
 }
 
 
-record OwnedMockPop {
+record OwnedFramePop {
     frame: Int,
     handlers: List[OwnedArgument],
     span: Span
@@ -225,8 +230,8 @@ union OwnershipOperation:
     DropOwner(OwnerId, Span)
     -- Discharges the owner as DropOwner does, keeping a unique counted cell.
     ReleaseForReuse(OwnerId, ReuseCell, Span)
-    PushMocks(OwnedMockPush)
-    PopMocks(OwnedMockPop)
+    PushFrame(OwnedFramePush)
+    PopFrame(OwnedFramePop)
 
 
 -- A value leaving its block on a return or yield edge, with the owner a
@@ -413,6 +418,7 @@ record OwnershipProgram {
     evaluation_order: List[ConstantInstanceId],
     functions: List[OwnedFunction],
     mocked_functions: List[FunctionInstanceId],
+    guard_tests: List[GuardQuery[VariantInstanceId, TypeRef]],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
 
@@ -544,7 +550,7 @@ private pure func block_uses(
         span = step.step_span()
 
         match step:
-            lower.PushMocks(_) | lower.PopMocks(_):
+            lower.PushFrame(_) | lower.PopFrame(_):
                 void
             Define(definition):
                 if definition.id.value_number() != first_value + introduced_count:
@@ -1924,37 +1930,48 @@ private pure func projection_lasts(
                     Ok((last < retired).or(retired == drops.length()))
 
 
-private pure func insert_push_mocks(
-    bindings: List[lower.MockPushBinding],
+private pure func insert_push_frame(
+    frame: FrameBindings[lower.MockPushBinding, GuardBinding[ValueId]],
     sources: List[ResultOwnership],
     enclosing: List[EnclosingBlock],
     first_value: Int
 ) -> Result[OwnershipOperation, Diagnostic]:
-    span = match bindings.get(0):
-        Some(first): first.span
-        None: COMPILER_SPAN
+    bindings: Result[FrameBindings[OwnedMockPushBinding, GuardBinding[OwnedArgument]], Diagnostic] = match frame:
+        MockBindings(mocks):
+            mocks
+                .translated_list(pure func(binding) -> Result[OwnedMockPushBinding, Diagnostic]:
+                    binding.handler
+                        .borrow_argument(sources, enclosing, first_value, binding.span)
+                        .map(
+                            pure func(handler) -> OwnedMockPushBinding: {
+                                target = binding.target,
+                                handler = handler,
+                                span = binding.span
+                            }
+                        )
+                )
+                .map(MockBindings)
+        GuardBindings(guards):
+            guards
+                .translated_list(
+                    pure func(binding) -> Result[GuardBinding[OwnedArgument], Diagnostic]:
+                        binding.predicate
+                            .borrow_argument(sources, enclosing, first_value, binding.span)
+                            .map(
+                                pure func(predicate) -> GuardBinding[OwnedArgument]: {
+                                    gateway = binding.gateway,
+                                    predicate = predicate,
+                                    span = binding.span
+                                }
+                            )
+                )
+                .map(GuardBindings)
 
-    var owned_bindings: List[OwnedMockPushBinding] = []
-    var failure: Option[Diagnostic] = None
-
-    for binding in bindings:
-        match binding.handler.borrow_argument(sources, enclosing, first_value, binding.span):
-            Err(error):
-                failure = Some(error)
-                break
-            Ok(handler):
-                owned_bindings = owned_bindings.append({
-                    target = binding.target,
-                    handler = handler,
-                    span = binding.span
-                })
-
-    match failure:
-        Some(error): Err(error)
-        None: Ok(PushMocks({ frame = 0, bindings = owned_bindings, span = span }))
+    owned ?= bindings
+    Ok(PushFrame({ frame = 0, bindings = owned, span = lower.frame_span(frame) }))
 
 
-private pure func insert_pop_mocks(
+private pure func insert_pop_frame(
     handlers: List[ValueId],
     sources: List[ResultOwnership],
     enclosing: List[EnclosingBlock],
@@ -1974,7 +1991,7 @@ private pure func insert_pop_mocks(
 
     match failure:
         Some(error): Err(error)
-        None: Ok(PopMocks({ frame = 0, handlers = owned_handlers, span = span }))
+        None: Ok(PopFrame({ frame = 0, handlers = owned_handlers, span = span }))
 
 
 private pure func insert_steps(
@@ -2083,15 +2100,15 @@ private pure func insert_steps(
         pre_step_drops = drops.get(step_position)
 
         available_result: Result[Option[ResultOwnership], Diagnostic] = match step:
-            lower.PushMocks(bindings):
-                match insert_push_mocks(bindings, sources, enclosing, first_value):
+            lower.PushFrame(bindings):
+                match insert_push_frame(bindings, sources, enclosing, first_value):
                     Err(error):
                         Err(error)
                     Ok(operation):
                         entries = entries.append(Inserted(operation))
                         Ok(None)
-            lower.PopMocks(handlers):
-                match insert_pop_mocks(handlers, sources, enclosing, first_value):
+            lower.PopFrame(handlers):
+                match insert_pop_frame(handlers, sources, enclosing, first_value):
                     Err(error):
                         Err(error)
                     Ok(operation):
@@ -3845,7 +3862,7 @@ private pure func append_block(
 
                 collected = collected.append_block(acquisitions, [], [])
                 collected = collected.append_loop_blocks(loop.body, loop.headers, [])
-            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
+            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushFrame(_) | PopFrame(_):
                 void
 
     collected
@@ -4057,7 +4074,7 @@ private pure func cell_pairings(
                                     void
                         None:
                             void
-                ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
+                ReleaseForReuse(_, _, _) | PushFrame(_) | PopFrame(_):
                     void
 
             position = position + 1
@@ -4180,7 +4197,7 @@ private pure func reused_operations(
                 if body_applied > 0:
                     rebuilt = rebuilt.set(position, ExecuteLoop({ loop | body = body }))
                     applied = applied + body_applied
-            AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
+            AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushFrame(_) | PopFrame(_):
                 void
 
         position = position + 1
@@ -4327,7 +4344,7 @@ pure func insert_function(
 
     inserted.function
         .publish_function(records, unions)
-        .map(assign_owned_mock_frames)
+        .map(assign_owned_frames)
 
 
 -- The walk of one inserted function that finds which owned parameters reach
@@ -4607,7 +4624,7 @@ private pure func reached_parameters(
                                                     void
 
                                             acquired = acquired + 1
-                        Some(PushMocks(_) | PopMocks(_)):
+                        Some(PushFrame(_) | PopFrame(_)):
                             void
                         Some(ExecuteJoin(join)):
                             for output in [join.result].concat(join.carried):
@@ -5082,7 +5099,7 @@ private pure func call_facts(
                                     failure = Some(error)
                                 (_, Err(error)):
                                     failure = Some(error)
-                        lower.PushMocks(_) | lower.PopMocks(_):
+                        lower.PushFrame(_) | lower.PopFrame(_):
                             void
                         Loop(loop):
                             match table.carried_by(
@@ -5546,7 +5563,7 @@ private pure func inserted_instances(
         None: Ok(functions)
 
 
-private record ActiveOwnedMockFrame {
+private record ActiveOwnedFrame {
     frame: Int,
     span: Span
 }
@@ -5555,7 +5572,7 @@ private record ActiveOwnedMockFrame {
 private record NumberedOperations {
     operations: List[OwnershipOperation],
     next_frame: Int,
-    stack: List[ActiveOwnedMockFrame]
+    stack: List[ActiveOwnedFrame]
 }
 
 
@@ -5571,13 +5588,13 @@ private record NumberedLoopTail {
 }
 
 
--- Assigns function-wide unique frame IDs to PushMocks/PopMocks strictly in LIFO
--- order and copies each frame's span onto its matching PopMocks. Runs only when
--- the program mocks at least one function so ApplicationBuild pays zero cost.
-private pure func number_owned_mock_operations(
+-- Assigns function-wide unique frame IDs to PushFrame/PopFrame strictly in LIFO
+-- order and copies each frame's span onto its matching PopFrame. Runs only when
+-- the program pushes a mock or guard frame, so other programs pay nothing.
+private pure func number_owned_frame_operations(
     operations: List[OwnershipOperation],
     initial_frame: Int,
-    initial_stack: List[ActiveOwnedMockFrame]
+    initial_stack: List[ActiveOwnedFrame]
 ) -> NumberedOperations:
     var out: List[OwnershipOperation] = []
     var next_frame = initial_frame
@@ -5587,12 +5604,12 @@ private pure func number_owned_mock_operations(
         match operation:
             DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
                 out = out.append(operation)
-            PushMocks(push):
+            PushFrame(push):
                 frame_id = next_frame
                 next_frame = next_frame + 1
                 stack = stack.append({ frame = frame_id, span = push.span })
-                out = out.append(PushMocks({ push | frame = frame_id }))
-            PopMocks(pop):
+                out = out.append(PushFrame({ push | frame = frame_id }))
+            PopFrame(pop):
                 top_index = stack.length() - 1
 
                 numbered_pop = match stack.get(top_index):
@@ -5602,19 +5619,19 @@ private pure func number_owned_mock_operations(
                     None:
                         pop
 
-                out = out.append(PopMocks(numbered_pop))
+                out = out.append(PopFrame(numbered_pop))
             ExecuteJoin(join):
                 var arms: List[OwnedJoinArm] = []
 
                 for arm in join.arms:
-                    numbered = number_owned_mock_operations(arm.operations, next_frame, stack)
+                    numbered = number_owned_frame_operations(arm.operations, next_frame, stack)
                     next_frame = numbered.next_frame
 
                     next_exit = match arm.exit:
                         Yield(_):
                             arm.exit
                         TransferLoop(target, tail):
-                            tailed = number_owned_mock_tail(tail, next_frame, numbered.stack)
+                            tailed = number_owned_frame_tail(tail, next_frame, numbered.stack)
                             next_frame = tailed.next_frame
                             TransferLoop(target, tailed.tail)
 
@@ -5622,17 +5639,17 @@ private pure func number_owned_mock_operations(
 
                 out = out.append(ExecuteJoin({ join | arms = arms }))
             ExecuteLoop(loop):
-                numbered = number_owned_mock_block(loop.body, next_frame, stack)
+                numbered = number_owned_frame_block(loop.body, next_frame, stack)
                 next_frame = numbered.next_frame
                 out = out.append(ExecuteLoop({ loop | body = numbered.body }))
 
     { operations = out, next_frame = next_frame, stack = stack }
 
 
-private pure func number_owned_mock_tail(
+private pure func number_owned_frame_tail(
     tail: OwnedLoopTail,
     initial_frame: Int,
-    stack: List[ActiveOwnedMockFrame]
+    stack: List[ActiveOwnedFrame]
 ) -> NumberedLoopTail:
     match tail:
         ExitLoop(_):
@@ -5642,20 +5659,20 @@ private pure func number_owned_mock_tail(
             var arms: List[OwnedLoopArm] = []
 
             for arm in matched.arms:
-                numbered = number_owned_mock_block(arm.body, next_frame, stack)
+                numbered = number_owned_frame_block(arm.body, next_frame, stack)
                 next_frame = numbered.next_frame
                 arms = arms.append({ arm | body = numbered.body })
 
             { tail = MatchLoop({ matched | arms = arms }), next_frame = next_frame }
 
 
-private pure func number_owned_mock_block(
+private pure func number_owned_frame_block(
     body: OwnedLoopBlock,
     initial_frame: Int,
-    stack: List[ActiveOwnedMockFrame]
+    stack: List[ActiveOwnedFrame]
 ) -> NumberedLoopBlock:
-    numbered = number_owned_mock_operations(body.operations, initial_frame, stack)
-    tailed = number_owned_mock_tail(body.tail, numbered.next_frame, numbered.stack)
+    numbered = number_owned_frame_operations(body.operations, initial_frame, stack)
+    tailed = number_owned_frame_tail(body.tail, numbered.next_frame, numbered.stack)
 
     {
         body = { operations = numbered.operations, tail = tailed.tail },
@@ -5663,8 +5680,8 @@ private pure func number_owned_mock_block(
     }
 
 
-private pure func assign_owned_mock_frames(function: OwnedFunction) -> OwnedFunction:
-    numbered = number_owned_mock_operations(function.operations, 0, [])
+private pure func assign_owned_frames(function: OwnedFunction) -> OwnedFunction:
+    numbered = number_owned_frame_operations(function.operations, 0, [])
     { function | operations = numbered.operations }
 
 
@@ -5679,10 +5696,14 @@ pure func insert_ownership(
         pure func(function): function.function.publish_function(contents.records, contents.unions)
     )
 
-    functions = if contents.mocked_functions.is_empty():
+    functions = if (
+        contents.mocked_functions
+            .is_empty()
+            .and(contents.guard_tests.is_empty())
+    ):
         published
     else:
-        published.map(assign_owned_mock_frames)
+        published.map(assign_owned_frames)
 
     Ok({
         records = contents.records,
@@ -5691,6 +5712,7 @@ pure func insert_ownership(
         evaluation_order = contents.evaluation_order,
         functions = functions,
         mocked_functions = contents.mocked_functions,
+        guard_tests = contents.guard_tests,
         entrypoint = contents.entrypoint
     })
 
