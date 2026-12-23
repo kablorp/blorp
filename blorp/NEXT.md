@@ -697,10 +697,11 @@ done.
   - **Status:** planned on 2026-12-22, after a soundness and an ergonomics
     review; Keith decided its six open questions. Landing 1, the one-line
     form and the `template` declaration, landed on 2026-12-23 at +1,199
-    production lines, under a ceiling Keith raised to 1,200.
-  - **Next:** landing 2, the multi-line form; a spike of the pieces
-    representation sets the html and sql modules' cost ceilings. The sql
-    module also waits for a Postgres client.
+    production lines, under a ceiling Keith raised to 1,200. Landing 2, the
+    multi-line form, followed at +183 against an estimate of 250.
+  - **Next:** landing 3, the pipe-String token records `raw`, with decision
+    3; a spike of the pieces representation sets the html and sql modules'
+    cost ceilings. The sql module also waits for a Postgres client.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their

@@ -1,7 +1,8 @@
 # Template literals for SQL and HTML
 
-**Status:** revision 2, 2026-12-22; landing 1 reviewed and landing (see
-"Landing 1 results"). Revision 1 recorded a design conversation. Keith
+**Status:** revision 2, 2026-12-22; landing 1 landed (see "Landing 1
+results"), and landing 2, the multi-line form, is implemented (see "Landing 2
+results"). Revision 1 recorded a design conversation. Keith
 chose per-language prefixes, `html"..."` and `sql"..."`, over a single
 `t"..."`, and asked that they work with multi-line pipe Strings. Revision 2
 fixes the findings of a soundness review and an ergonomics review (see
@@ -796,6 +797,152 @@ the others.
   it, and its fix updated the test's count. A `concat` that returned the
   other list when one is empty would save these copies for every list; that
   belongs to the runtime.
+
+## Landing 2 results (2026-12-23)
+
+**Token design.**
+- **Form.** `StringForm` says how a String's text decodes and whether a
+  template names it: `QuotedStringForm`, `PipeStringForm`,
+  `QuotedTemplateForm(WrittenName)` and `PipeTemplateForm(WrittenName)`, as
+  the brief proposed. The decoding switch and the `TemplateLiteral` builder
+  each match two variants with one or-pattern, so the four variants read
+  directly where a layout and a name product would need a second match.
+  Before interning, the scan keeps one `TemplateOpening(ScannedTemplate)`:
+  the name, and a `quoted` Bool set by the function that scans the literal,
+  which `lexed_program` turns into the matching form. A multi-line opening
+  spans only the name, so the formatter's `token_at(span.start)` finds it.
+- **The rule.** Only the lexer sees where a line ends and how deep the next
+  one is. A word that is not a keyword opens a multi-line literal when
+  nothing but spaces follow it to its LF and the next line's code starts
+  with `|`, indented deeper than both the physical line holding the word and
+  the innermost open level. The second bound keeps a valid program's
+  meaning: in `x = f(1,` then `2) + total` on a line shallower than its
+  block, markers at the block's level are a String after the statement. The
+  test runs in the word arm, so inside brackets it comes before the LF would
+  be read as trivia. A continuation line whose indentation is no level
+  opens no template, and a completion hole before the LF is a token on the
+  word's line, so neither opens one.
+- **The block.** `pipe_tokens` takes the opening, as `quoted_tokens` does,
+  so a template always has its opening, text segments and `StringEnd`, and
+  never collapses into one `PipeString` token. Its last LF is the line's
+  Newline, as a pipe String's is, so no Indent or Dedent comes from the
+  marker lines.
+- **Parsing.** Pipe text is kept verbatim and quoted text decoded, by form.
+  `template_at` reads both forms, so `page.shout` above marker lines is also
+  "a template literal cannot follow a dot". A name followed by a quoted
+  String is rejected where the name is parsed, since nothing continues an
+  expression with a String.
+- **Formatting.** `is_pipe_string` is true for both pipe forms, so a
+  template's last line ends its item as a pipe String's does, but
+  `starts_with_pipe` is false for any template literal, which starts with its
+  name. The name is written where the line's code puts it, and its marker
+  lines one level deeper than that line, through `emit_marker_lines`, which
+  the pipe String's emitter now shares.
+
+**Deviations, for review:**
+- **One scanned opening, not two.** A first cut gave `ScannedToken` a
+  variant per form. That fourth variant made GCC stop inlining the
+  scanned token's drop into the list release, and cost +0.95% retired
+  instructions over the whole self-compile (`instruction-profile`:
+  `blorp_union_drop_at_N` +71M, `word_spellings` +27M, `lexed_program`
+  +29M), +0.67% on macOS. Two variants with one payload are a payload and a
+  named Bool (AGENTS.md), so the scan now keeps the form as `quoted`, and
+  the profile is +0.11%.
+- **Markers at the name's indentation** have no error of their own. That
+  shape is valid when the name is a value, and the parsed String keeps no
+  record that it was a pipe String. The misuse help covers it: `x = shout`
+  followed by `|a` says "shout is a template, not a value", with the help
+  "write `shout"..."`, or end a line with `shout` and indent `|` lines below
+  it". A check test pins it.
+- **The space error applies wherever a name is parsed,** as the brief words
+  it, so `assert a "why"` now reports "`a` is followed by a String" rather
+  than "expected a newline after the assert", and `f(a "x")` reports it
+  rather than "expected ')' after the call arguments". Both of those are
+  usually a missing comma, so the help names a third reading, `a, "why"` for
+  two values, which the code review asked for in place of the assert's lost
+  help. The assert line test now writes `assert ok() "why"`, and a test of
+  its own checks `assert a == b "why"`. Scoping the error to binding and
+  value lines would keep both old messages, at the cost of
+  `print(shout "x")`, and would spread one rule over several call sites.
+- **`test` ending its line above marker lines** keeps "a test is named by a
+  string", with the help ``write test "adds two numbers":``. Otherwise it
+  would read as a template named `test` and report "expected 'func' after
+  'pure'".
+- **The argument form's layout.** A template literal never hugs its
+  bracket, as a pipe String never does, so `print(spoken(shout` above its
+  marker lines formats to one call per line, with `shout` alone on its line.
+- **`x = raw` above deeper markers** now reads as a template named `raw`
+  and reports "raw is not a template", with the help "import a template by
+  name, or declare one with `template raw:`". Landing 3 and decision 3 own
+  `raw`.
+- The pipe-String lexer test "pipe string may follow a header line" read
+  `f` and a deeper marker line, which is now a template literal; it is
+  `f:` now, a header line.
+
+**Tests.**
+- **Lexer** (11): the binding form with a hole; a hole-free block keeps its
+  opening and `StringEnd`; markers at the same indentation stay a Newline
+  and a `PipeString`; a keyword or a comment after the name opens nothing;
+  the argument form; the literal ending a block before a Dedent, and ending
+  a block lambda inside brackets; markers no deeper than the open level;
+  markers no deeper than the continuation line holding the name; and a
+  completion hole after the name.
+- **Parser** (3, and one case in the dot test): LF-joined text with a
+  backslash kept; the space error, after a binding's name and inside a call
+  with a hole; `test` above marker lines; and `page.shout` above marker
+  lines.
+- **Check** (1, and the new help in 5 cases): markers at the name's
+  indentation.
+- **Formatter** (3): the binding form and the argument form format to
+  themselves, and markers two levels deeper are written one level deeper.
+- **E2e** (1): `templates/multiline.brp` prints a binding with String and
+  Int holes and an argument whose `\n` stays two bytes. Its compile ceiling
+  was first set at its measured cost, 60,521 allocations, with no headroom;
+  after rebasing onto `7cf43e792` the same compile measured 60,631, so the
+  ceiling is now that plus 15%, 69,726, the rule the greeting case and the
+  other suites follow.
+- **Probes.** Making the parser decode a pipe template's escapes fails only
+  the verbatim case. Scanning the multi-line opening as quoted, as the brief
+  suggests, fails that case, `test` above marker lines, five lexer
+  traces and the three formatter cases, all of which read the form. Dropping
+  the open-level bound, the continuation line's tracking or the completion
+  hole's bound each fails only its own lexer case.
+
+**Lines,** against `c9e10aeaa`: production +272 and −89, net **+183**
+across 7 files, under the 250 estimate (`lex` +96, `parse` +57, the
+formatter +23, `syntax` +4, `render` +3); tests +283 and −18 across 10
+files; `grammar.ebnf` +20 −7; README +38 −15. All production files are as
+`blorp format` writes them.
+
+**Self-compile cost,** base `c9e10aeaa`, candidate `c84adee4f` (the
+change before this record; its production and library sources match the
+landing commit's but for the space error's help String and its comment,
+which the fixed-input compile never reaches), on an Apple M4, macOS 26.7.1, under a load
+average near 9 from other sessions:
+`blorp/scripts/self-compile-cost c9e10aeaa c84adee4f --rounds 5`.
+
+| fixed input | base | candidate | change |
+|---|---:|---:|---:|
+| allocations | 20,458,495 | 20,458,495 | +0.0000% |
+| peak heap, bytes | 289,640,452 | 289,640,452 | +0.0000% |
+| instructions, median of 5 | 23,045,191,652 | 22,982,097,689 | −0.27% |
+
+The emitted C is identical (`c7f392da003cbf80`). The instruction samples
+spread by 1.5% under that load: base 22,930,545,137, 23,170,460,655,
+23,185,639,827, 23,045,191,652, 22,844,739,933; candidate 22,982,097,689,
+23,003,632,300, 23,331,136,951, 22,905,461,264, 22,877,780,801. So the
+exact count is cachegrind's, which has no sampling noise:
+`blorp/scripts/instruction-profile c9e10aeaa <candidate>`, a Linux GCC -O2
+build in Docker of the same source, gives 19,172,736,973 against
+19,193,345,229, **+0.11%**, under the 0.15% ceiling. The increase is `template_marker_line` +11.3M (every name not
+touching a quote asks it; each test runs only when the one before passed),
+`lex_text` +7.7M, and `string_after_name` +5.7M (every name expression);
+`lexed_program` is 5.1M lower. Own source: allocations +0.09% and
+instructions +0.25%, for the larger source. Raw samples are under
+`blorp/build/self-compile-cost/c9e10aeaa-c84adee4f/run-968exbtg/` in the
+worktree, and both reports and the profile of the first cut under
+`blorp/build/template-literals-l2/`.
+
 
 ## Reviews
 

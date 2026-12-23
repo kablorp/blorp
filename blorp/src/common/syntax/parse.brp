@@ -283,7 +283,7 @@ import:
             CompletionHoleToken
         ),
         NameForm(LowerSnake),
-        StringForm(QuotedStringForm, PipeStringForm, TemplateStringForm),
+        StringForm(QuotedStringForm, PipeStringForm, QuotedTemplateForm, PipeTemplateForm),
         TypeSyntax(
             TypeParameterSyntax,
             AtomicType,
@@ -1890,11 +1890,58 @@ private pure func consume_name_or_call(start: ParserState) -> Result[ParsedBase,
                 if qualified_alias:
                     name.consume_qualified()
                 else:
-                    Ok({
-                        base = NameExpression(name.name),
-                        span = name.name.span,
-                        next = name.next
-                    })
+                    match name.string_after_name():
+                        Some(error):
+                            Err(error)
+                        None:
+                            Ok({
+                                base = NameExpression(name.name),
+                                span = name.name.span,
+                                next = name.next
+                            })
+
+
+-- `shout "x"`: a name, then a quoted String, which no expression continues
+-- with. A template literal's name touches its quote, and a call's argument is
+-- in parentheses; which of the two the name is, only checking knows, so the
+-- help writes both, with the String as written. It also writes the comma,
+-- since `assert x == y "why"` and `f(a "x")` are missing one.
+private pure func string_after_name(name: ParsedName) -> Option[Diagnostic]:
+    string: Option[Result[Span, Diagnostic]] = match name.next.current_token():
+        Some(token):
+            match token.kind:
+                QuotedString(_):
+                    Some(Ok(token.span))
+                StringStart(QuotedStringForm):
+                    Some(
+                        name.next
+                            .consume_interpolated(token.span, QuotedStringForm)
+                            .map(pure func(literal) -> Span: literal.span)
+                    )
+                _:
+                    None
+        None:
+            None
+
+    match string:
+        Some(Ok(span)):
+            spelling = name.next.input.lexed.names.spelling_of(name.name.id)
+
+            written = name.next.input.lexed.source_text
+                .byte_slice(span.start, span.end)
+                .get_or("")
+
+            Some(
+                diagnostic(
+                    name.name.span,
+                    "`${spelling}` is followed by a String",
+                    "write `${spelling}${written}` without the space for a template literal, `${spelling}(${written})` for a call, or `${spelling}, ${written}` for two values"
+                )
+            )
+        Some(Err(error)):
+            Some(error)
+        None:
+            None
 
 
 private record StringTextPiece {
@@ -1925,8 +1972,9 @@ private pure func append_string_text(
 
 -- Parts are flat and already located: no reparsing, fake declaration or
 -- synthetic callable name is needed to parse a hole in its lexical scope. A
--- template literal's opening carries its name, and its text decodes as a
--- quoted String's does.
+-- template literal's opening carries its name, and its text decodes as the
+-- String of its form does: a quoted one's escapes are decoded, and pipe lines
+-- are verbatim.
 private pure func consume_interpolated(
     start: ParserState,
     opening: Span,
@@ -1952,9 +2000,9 @@ private pure func consume_interpolated(
                                 break
                             StringSegment(raw):
                                 decoded = match form:
-                                    QuotedStringForm | TemplateStringForm(_):
+                                    QuotedStringForm | QuotedTemplateForm(_):
                                         raw.string_value(token.span)
-                                    PipeStringForm:
+                                    PipeStringForm | PipeTemplateForm(_):
                                         Ok(raw)
 
                                 scan = match decoded:
@@ -2019,7 +2067,7 @@ private pure func consume_interpolated(
     next ?= scan
 
     base: ExpressionBase = match form:
-        TemplateStringForm(name): TemplateLiteral(name, parts)
+        QuotedTemplateForm(name) | PipeTemplateForm(name): TemplateLiteral(name, parts)
         QuotedStringForm | PipeStringForm: InterpolatedString(parts)
 
     Ok({ base = base, span = { opening | end = end }, next = next })
@@ -9846,7 +9894,7 @@ private pure func consume_declaration(
         Err(
             state
                 .after_purity()
-                .spaceless_test()
+                .misread_test()
         )
     else if state.at_at_sign():
         state.consume_annotated_function(module)
@@ -9964,37 +10012,46 @@ private pure func test_description(state: ParserState) -> Result[String, Diagnos
             Err(state.unnamed_test())
 
 
--- The name of the template literal that opens at `state`, if one does.
+-- The name of the template literal that opens at `state`, in either form, if
+-- one does.
 private pure func template_at(state: ParserState) -> Option[WrittenName]:
     match state.current_token():
         Some(token):
             match token.kind:
-                StringStart(TemplateStringForm(name)): Some(name)
+                StringStart(QuotedTemplateForm(name) | PipeTemplateForm(name)): Some(name)
                 _: None
         None:
             None
 
 
--- `state` is at `test"x"`, which reads as a template literal named `test`.
--- The help repeats the description as written, after the missing space.
-private pure func spaceless_test(state: ParserState) -> Diagnostic:
-    match (state.current_token(), state.template_at()):
-        (Some(opening), Some(name)):
-            match state.consume_interpolated(opening.span, TemplateStringForm(name)):
-                Err(error):
-                    error
-                Ok(literal):
-                    description = state.input.lexed.source_text
-                        .byte_slice(name.span.end, literal.span.end)
-                        .get_or("")
+-- `state` is where a test begins, at a template literal named `test`.
+-- `test"x"` misses its space, and the help repeats the description as
+-- written, after it; `test` ending its line above marker lines has no
+-- description, which is one quoted line.
+private pure func misread_test(state: ParserState) -> Diagnostic:
+    match state.current_token():
+        Some(opening):
+            match opening.kind:
+                StringStart(QuotedTemplateForm(name)):
+                    match state.consume_interpolated(opening.span, QuotedTemplateForm(name)):
+                        Err(error):
+                            error
+                        Ok(literal):
+                            description = state.input.lexed.source_text
+                                .byte_slice(name.span.end, literal.span.end)
+                                .get_or("")
 
-                    diagnostic(
-                        name.span,
-                        "test needs a space before its description",
-                        "write `test ${description}:`"
-                    )
-        _:
-            internal_error(state.parser_span(), "a spaceless test has no template literal")
+                            diagnostic(
+                                name.span,
+                                "test needs a space before its description",
+                                "write `test ${description}:`"
+                            )
+                StringStart(PipeTemplateForm(_)):
+                    state.unnamed_test()
+                _:
+                    internal_error(opening.span, "a misread test has no template literal")
+        None:
+            internal_error(state.parser_span(), "a misread test has no template literal")
 
 
 -- `state` is at `test` or `pure test`: a description and an indented body.

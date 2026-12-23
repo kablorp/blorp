@@ -1,7 +1,7 @@
 import:
     bool: and, not, or
     ../utils/text as text_utils
-    ./names: NameTable
+    ./names: NameId, NameTable
     ./source: SourceId
     ./syntax:
         Diagnostic,
@@ -99,7 +99,7 @@ import:
             CharLiteral,
             CompletionHoleToken
         ),
-        StringForm(QuotedStringForm, PipeStringForm, TemplateStringForm),
+        StringForm(QuotedStringForm, PipeStringForm, QuotedTemplateForm, PipeTemplateForm),
         UTF8_CONTINUATION_START,
         WrittenName,
         diagnostic,
@@ -1046,12 +1046,21 @@ pure func word_kind(spelling: String) -> Option[TokenKind]:
         _: None
 
 
--- A template literal's name, scanned before the quote it touches: its
--- spelling and byte range.
+-- A template literal's name, scanned before the quote it touches or the
+-- marker lines below it: its spelling and byte range.
 private record TemplateName {
     spelling: String,
     start: Int,
     end: Int
+}
+
+
+-- A template literal's opening as scanned: its name, and whether the name
+-- touches the quote of a one-line literal rather than ending its line above
+-- the marker lines of a multi-line one.
+private record ScannedTemplate {
+    name: TemplateName,
+    quoted: Bool
 }
 
 
@@ -1061,8 +1070,7 @@ private record TemplateName {
 -- `intern_names` receives.
 private union ScannedToken:
     WordToken(String, Int, Int, NameForm)
-    -- A template literal's opening, its name and the quote it touches.
-    TemplateOpening(TemplateName)
+    TemplateOpening(ScannedTemplate)
     ReadyToken(Token)
 
 
@@ -1421,7 +1429,7 @@ private pure func quoted_tokens(
     var start = contents
 
     var tokens: List[ScannedToken] = match template:
-        Some(name): [TemplateOpening(name)]
+        Some(name): [TemplateOpening({ name = name, quoted = True })]
         None: []
 
     while True:
@@ -1856,18 +1864,25 @@ private pure func pipe_block(text: SourceText, first: LinePrefix) -> Result[Pipe
     Ok({ value = parts.join("\n"), end = end })
 
 
--- A no-hole pipe keeps the existing joined token. Once a hole occurs, text
--- and code tokens retain original source offsets rather than joined offsets.
+-- The pipe String whose first marker ends `first`, or the multi-line template
+-- literal `template` names. A pipe String without holes is one joined token.
+-- Anything else has boundaries, and a template literal always does, so that
+-- its opening carries its name; text and code tokens keep their source
+-- offsets rather than joined ones.
 private pure func pipe_tokens(
     text: SourceText,
     first: LinePrefix,
-    completion_hole: Option[CompletionHole]
+    completion_hole: Option[CompletionHole],
+    template: Option[TemplateName]
 ) -> Result[ScannedCode, Diagnostic]:
     contents = first.end + 1
     var scan: Result[Int, Diagnostic] = Ok(contents)
     var prefix: List[String] = []
-    var tokens: List[ScannedToken] = []
     var end = contents
+
+    var tokens: List[ScannedToken] = match template:
+        Some(name): [TemplateOpening({ name = name, quoted = False })]
+        None: []
 
     while True:
         match scan:
@@ -1984,6 +1999,43 @@ private pure func raw_block_marker_line(text: SourceText, start: Int) -> Option[
         None
 
 
+-- The first marker line of a multi-line template literal, when the word
+-- ending at `word_end` names one: only spaces follow the word to its LF, and
+-- the next line's code starts with `|`, indented deeper than `word_line`, the
+-- line holding the word. Markers no deeper than the innermost open level are
+-- a String after the word's line, which is valid without templates, so a
+-- continuation line indented shallower than its block does not make them
+-- deeper; a continuation line whose indentation is no level opens none. A
+-- completion hole the scan stops at, at `stop`, is a token after the word.
+private pure func template_marker_line(
+    text: SourceText,
+    word_end: Int,
+    word_line: LinePrefix,
+    levels: List[Int],
+    stop: Int
+) -> Option[LinePrefix]:
+    -- Every name passes through here, so each test runs only when the one
+    -- before it passed; `and` would evaluate them all.
+    line_end = text.run_end(word_end, SpaceByte)
+
+    if text.byte_is(line_end, ASCII_LF):
+        marker_line = text.line_prefix(line_end + 1)
+
+        if (line_end < stop).and(text.byte_is(marker_line.end, ASCII_BAR)):
+            match (text.indentation_level(word_line), text.indentation_level(marker_line)):
+                (Ok(word_level), Ok(marker_level)):
+                    if marker_level > word_level.max(levels.top_level()):
+                        Some(marker_line)
+                    else:
+                        None
+                _:
+                    None
+        else:
+            None
+    else:
+        None
+
+
 -- What the code of a line is, after its indentation prefix: a pipe String
 -- or raw block token, or ordinary code starting at the prefix's end.
 private union LineCode:
@@ -1999,7 +2051,7 @@ private pure func line_code(
     completion_hole: Option[CompletionHole]
 ) -> Result[LineCode, Diagnostic]:
     if text.byte_is(prefix.end, ASCII_BAR):
-        match text.pipe_tokens(prefix, completion_hole):
+        match text.pipe_tokens(prefix, completion_hole, None):
             Ok(block): Ok(PipeLine(block))
             Err(error): Err(error)
     else:
@@ -2133,6 +2185,11 @@ private pure func bracket_depth(depth: Int, kind: TokenKind) -> Int:
             depth
 
 
+-- A template literal's name as the parser reads it, once interned.
+private pure func written_name(text: SourceText, name: TemplateName, id: NameId) -> WrittenName:
+    { id = id, span = { source = text.origin, start = name.start, end = name.end } }
+
+
 -- The spelling of each WordToken, in token order.
 private pure func word_spellings(tokens: List[ScannedToken]) -> List[String]:
     var spellings: List[String] = []
@@ -2140,7 +2197,7 @@ private pure func word_spellings(tokens: List[ScannedToken]) -> List[String]:
     for scanned in tokens:
         match scanned:
             WordToken(spelling, _, _, _): spellings = spellings.append(spelling)
-            TemplateOpening(name): spellings = spellings.append(name.spelling)
+            TemplateOpening(template): spellings = spellings.append(template.name.spelling)
             ReadyToken(_): void
 
     spellings
@@ -2170,14 +2227,17 @@ private pure func lexed_program(
             (WordToken(_, start, end, form), Some(id)):
                 lexed = lexed.append(token(text, IdentifierToken(id, form), start, end))
                 word_position = word_position + 1
-            (TemplateOpening(name), Some(id)):
-                written: WrittenName = {
-                    id = id,
-                    span = { source = text.origin, start = name.start, end = name.end }
-                }
+            (TemplateOpening(template), Some(id)):
+                name = template.name
+                written = text.written_name(name, id)
 
-                opening: TokenKind = StringStart(TemplateStringForm(written))
-                lexed = lexed.append(token(text, opening, name.start, name.end + 1))
+                -- A one-line literal's opening holds its quote too.
+                opening: Token = if template.quoted:
+                    token(text, StringStart(QuotedTemplateForm(written)), name.start, name.end + 1)
+                else:
+                    token(text, StringStart(PipeTemplateForm(written)), name.start, name.end)
+
+                lexed = lexed.append(opening)
                 word_position = word_position + 1
             (WordToken(_, _, _, _) | TemplateOpening(_), None):
                 missing = Some(
@@ -2362,6 +2422,9 @@ private pure func lex_text(
 
                 -- Whether the last token scanned on this code line is a `:`.
                 var last_colon: Bool = False
+                -- The physical line being scanned: the code line's own, or a
+                -- continuation line's inside brackets.
+                var physical_line: LinePrefix = line.prefix
 
                 while True:
                     while True:
@@ -2401,6 +2464,7 @@ private pure func lex_text(
                                     -- trivia, a column-1 fence is an error, and its code may be
                                     -- a pipe String as on any line.
                                     continued = text.line_prefix(cursor + 1)
+                                    physical_line = continued
 
                                     bracketed_doc_block = if continued.start == continued.end:
                                         text.fence_at(continued.end)
@@ -2457,31 +2521,63 @@ private pure func lex_text(
                                                 WordToken(spelling, start, end, _):
                                                     last_colon = False
 
-                                                    -- A name touching a quote opens a template
-                                                    -- literal; a keyword touching one stays a
-                                                    -- keyword, as in `for c in"ab"`.
-                                                    if text.byte_is(end, ASCII_DOUBLE_QUOTE):
+                                                    -- A name touching a quote opens a one-line
+                                                    -- template literal, and a name ending its
+                                                    -- line above deeper marker lines a multi-line
+                                                    -- one. A keyword stays a keyword, as in
+                                                    -- `for c in"ab"`.
+                                                    template: Option[Result[ScannedCode, Diagnostic]] = if text.byte_is(
+                                                        end,
+                                                        ASCII_DOUBLE_QUOTE
+                                                    ):
                                                         name: TemplateName = {
                                                             spelling = spelling,
                                                             start = start,
                                                             end = end
                                                         }
 
-                                                        match text.quoted_tokens(
-                                                            end,
-                                                            completion_hole,
-                                                            Some(name)
-                                                        ):
-                                                            Err(error):
-                                                                Err(error)
-                                                            Ok(quoted):
-                                                                for item in quoted.tokens:
-                                                                    tokens = tokens.append(item)
-
-                                                                Ok(quoted.end)
+                                                        Some(
+                                                            text.quoted_tokens(
+                                                                end,
+                                                                completion_hole,
+                                                                Some(name)
+                                                            )
+                                                        )
                                                     else:
-                                                        tokens = tokens.append(scanned)
-                                                        Ok(end)
+                                                        match text.template_marker_line(
+                                                            end,
+                                                            physical_line,
+                                                            levels,
+                                                            stop
+                                                        ):
+                                                            Some(marker_line):
+                                                                name: TemplateName = {
+                                                                    spelling = spelling,
+                                                                    start = start,
+                                                                    end = end
+                                                                }
+
+                                                                Some(
+                                                                    text.pipe_tokens(
+                                                                        marker_line,
+                                                                        completion_hole,
+                                                                        Some(name)
+                                                                    )
+                                                                )
+                                                            None:
+                                                                None
+
+                                                    match template:
+                                                        Some(Ok(literal)):
+                                                            for item in literal.tokens:
+                                                                tokens = tokens.append(item)
+
+                                                            Ok(literal.end)
+                                                        Some(Err(error)):
+                                                            Err(error)
+                                                        None:
+                                                            tokens = tokens.append(scanned)
+                                                            Ok(end)
                                                 TemplateOpening(_):
                                                     Err(
                                                         internal_error(

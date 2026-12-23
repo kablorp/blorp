@@ -778,7 +778,9 @@ A `|` that starts a line begins a pipe String: the text after each marker,
 verbatim and without escapes, joined with LF. It continues while the next line
 has the same indentation before its `|`. The text starts after the single
 marker, so `||x` is the text `|x`. `raw` alone on a line before the marker
-lines makes a raw block, in which `${` is text.
+lines makes a raw block, in which `${` is text. A template's name at the end
+of a line above deeper marker lines makes a multi-line
+[template literal](#template-literals).
 
 A literal is a static String that no evaluation allocates, and every
 evaluation shares it. Single-quoted Char literals are lexed but rejected
@@ -787,9 +789,11 @@ evaluation shares it. Single-quoted Char literals are lexed but rejected
 #### Template literals
 
 A name written directly before a quote is a template literal: `shout"hello
-${name}"`. A library declares the template, and its holes go through the
-library's own trait instead of becoming text, so a library can tell its own
-values from a caller's Strings. A program imports the template by name:
+${name}"`. So is a name that ends its line above marker lines indented deeper
+than that line, whose lines are the literal's text, as a pipe String's are. A
+library declares the template, and its holes go through the library's own
+trait instead of becoming text, so a library can tell its own values from a
+caller's Strings. A program imports the template by name:
 
 ```blorp
 import:
@@ -844,7 +848,18 @@ template shout:
     holes = ShoutPart
 ```
 
-The program prints `hello <ada>, you are 36`.
+The program prints `hello <ada>, you are 36`. Over several lines, the same
+literal is:
+
+```blorp
+greeting = shout
+    |hello ${name},
+    |you are ${36}
+```
+
+and its text is `hello ` and `,\nyou are `. A multi-line literal may be an
+argument, with the closing bracket or comma on the line after its last
+marker line, as after a pipe String.
 
 Checking rewrites the literal into calls, so later phases see only calls:
 
@@ -856,9 +871,10 @@ Each run of the literal's own text goes through `text`, and each hole
 through the hole trait's one method, even a String hole; the parts are
 joined left to right with `+`. Holes run once, in written order, and
 `shout""` is `plain("")`. The program imports neither `plain` nor
-`ShoutPart`: the literal calls them by identity. The text accepts a quoted
-String's escapes. A hole whose type does not implement the trait is an error
-("Float does not implement ShoutPart, so it cannot fill a hole in
+`ShoutPart`: the literal calls them by identity. A one-line literal's text
+accepts a quoted String's escapes; a multi-line literal's lines, like a pipe
+String's, are verbatim. A hole whose type does not implement the trait is an
+error ("Float does not implement ShoutPart, so it cannot fill a hole in
 `shout"..."`"), whose help suggests implementing the trait when the
 literal's module declares the type, and interpolating its text otherwise; a
 type parameter needs the trait as its bound ("t has no ShoutPart bound"). A
@@ -881,13 +897,20 @@ each of these rules is its own error:
 their own namespace, so a module that imports `shout` may still name a local
 or parameter `shout`; a module may not declare a template and a value, such
 as a function or a trait method, of one name. A template name is used only
-before a quote ("shout is a template, not a value"), and only by its
-imported name, never after a dot. A function written before a quote is an
-error whose help calls it ("print is a function, not a template"). A keyword
-next to a String keeps its meaning, as in `for c in"ab"`. A test's
-description needs its space: `test"x":` is rejected ("test needs a space
-before its description"). A constant may hold a template literal, which
-constant evaluation computes.
+before a quote or above deeper marker lines ("shout is a template, not a
+value"), and only by its imported name, never after a dot. Marker lines at
+the name's own indentation are a pipe String on lines of their own, after a
+line that ends with the name, so `x = shout` there is that error. A function
+written before a quote is an error whose help calls it ("print is a
+function, not a template"). A name, a space and a quoted String, as in
+`shout "x"`, is an error that names each reading, since only checking knows
+which the name is ("`shout` is followed by a String", with the help to write
+`shout"x"` for a template literal, `shout("x")` for a call, or `shout, "x"`
+for two values, as in an assert message missing its comma). A keyword next
+to a String keeps its meaning, as in `for c in"ab"`. A test's description
+needs its space: `test"x":` is rejected ("test needs a space before its
+description"). A constant may hold a template literal, which constant
+evaluation computes.
 
 #### String operations
 
