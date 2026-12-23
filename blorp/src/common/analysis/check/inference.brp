@@ -531,42 +531,21 @@ private pure func merge_hint(
         BindInference(_, known):
             Ok(Some(known))
         CallableEquality(purity, parameters, others, result, other):
-            var values: List[InferenceType] = []
-            var complete: Bool = True
-            var failure: Option[CheckError] = None
-            var position = 0
-
-            for parameter in parameters:
-                match parameter.merge_hint_child(others, position, slots, span):
-                    Ok(Some(value)): values = values.append(value)
-                    Ok(None): complete = False
-                    Err(error): failure = Some(error)
-
-                if (
-                    complete
-                        .not()
-                        .or(failure.is_some())
-                ):
-                    break
-
-                position = position + 1
-
-            match failure:
-                Some(error):
+            match parameters.merged_hints(others, True, slots, span):
+                Err(error):
                     Err(error)
-                None:
-                    if complete.not():
-                        Ok(None)
-                    else:
-                        match result.merge_hint(other, slots, span):
-                            Err(error):
-                                Err(error)
-                            Ok(None):
-                                Ok(None)
-                            Ok(Some(value)):
-                                match left.retained_hint(right):
-                                    Some(retained): Ok(Some(retained))
-                                    None: Ok(Some(InferredCallable(purity, values, value)))
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match result.merge_hint(other, slots, span):
+                        Err(error):
+                            Err(error)
+                        Ok(None):
+                            Ok(None)
+                        Ok(Some(value)):
+                            match left.retained_hint(right):
+                                Some(retained): Ok(Some(retained))
+                                None: Ok(Some(InferredCallable(purity, values, value)))
         ListEquality(left_element, right_element):
             match left_element.merge_hint(right_element, slots, span):
                 Ok(merged):
@@ -581,66 +560,28 @@ private pure func merge_hint(
                     Err(error)
         TupleEquality(left_arguments, right_arguments):
             retained = left.retained_hint(right)
-            var values: List[InferenceType] = []
-            var position = 0
-            var complete: Bool = True
-            var failure: Option[CheckError] = None
 
-            for argument in left_arguments:
-                match argument.merge_hint_child(right_arguments, position, slots, span):
-                    Err(error):
-                        failure = Some(error)
-                        break
-                    Ok(None):
-                        complete = False
-                        break
-                    Ok(Some(value)):
-                        if retained.is_none():
-                            values = values.append(value)
-
-                position = position + 1
-
-            match failure:
-                Some(error):
+            match left_arguments.merged_hints(right_arguments, retained.is_none(), slots, span):
+                Err(error):
                     Err(error)
-                None:
-                    if complete:
-                        match retained:
-                            Some(value): Ok(Some(value))
-                            None: Ok(Some(values.tuple_inference_type()))
-                    else:
-                        Ok(None)
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match retained:
+                        Some(value): Ok(Some(value))
+                        None: Ok(Some(values.tuple_inference_type()))
         NominalEquality(owner, left_arguments, right_arguments):
             retained = left.retained_hint(right)
-            var values: List[InferenceType] = []
-            var position = 0
-            var complete: Bool = True
-            var failure: Option[CheckError] = None
 
-            for argument in left_arguments:
-                match argument.merge_hint_child(right_arguments, position, slots, span):
-                    Err(error):
-                        failure = Some(error)
-                        break
-                    Ok(None):
-                        complete = False
-                        break
-                    Ok(Some(value)):
-                        if retained.is_none():
-                            values = values.append(value)
-
-                position = position + 1
-
-            match failure:
-                Some(error):
+            match left_arguments.merged_hints(right_arguments, retained.is_none(), slots, span):
+                Err(error):
                     Err(error)
-                None:
-                    if complete:
-                        match retained:
-                            Some(value): Ok(Some(value))
-                            None: Ok(Some(owner.substituted_nominal(values)))
-                    else:
-                        Ok(None)
+                Ok(None):
+                    Ok(None)
+                Ok(Some(values)):
+                    match retained:
+                        Some(value): Ok(Some(value))
+                        None: Ok(Some(owner.substituted_nominal(values)))
         InferenceMismatch:
             Ok(None)
 
@@ -667,6 +608,46 @@ private pure func merge_hint_child(
         .or_checker_invariant(span, InvalidInferenceWorklist)
 
     first.merge_hint(value, slots, span)
+
+
+-- Merges each of `left`'s hints with `right`'s at the same position: `None`
+-- when any pair has no merged hint, else the merged hints in order. A caller
+-- that will keep an accepted type instead passes `collect` false, so no list
+-- is built.
+private pure func merged_hints(
+    left: List[InferenceType],
+    right: List[InferenceType],
+    collect: Bool,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[List[InferenceType]], CheckError]:
+    var values: List[InferenceType] = []
+    var position = 0
+    var complete: Bool = True
+    var failure: Option[CheckError] = None
+
+    for hint in left:
+        match hint.merge_hint_child(right, position, slots, span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(None):
+                complete = False
+                break
+            Ok(Some(value)):
+                if collect:
+                    values = values.append(value)
+
+        position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if complete:
+                Ok(Some(values))
+            else:
+                Ok(None)
 
 
 private pure func hint_atom_matches(expected: TypeRef, known: InferenceType) -> Bool:
@@ -1325,27 +1306,22 @@ pure func list_inference_type(element: InferenceType) -> InferenceType:
 
 
 pure func tuple_inference_type(arguments: List[InferenceType]) -> InferenceType:
-    var values: List[TypeRef] = []
-    var complete: Bool = True
-
-    for argument in arguments:
-        match argument:
-            AcceptedType(value):
-                values = values.append(value)
-            _:
-                complete = False
-                break
-
-    if complete:
-        AcceptedType(TupleType(values))
-    else:
-        InferredTuple(arguments)
+    match arguments.accepted_types():
+        Some(values): AcceptedType(TupleType(values))
+        None: InferredTuple(arguments)
 
 
 private pure func substituted_nominal(
     owner: AggregateId,
     arguments: List[InferenceType]
 ) -> InferenceType:
+    match arguments.accepted_types():
+        Some(values): AcceptedType(NominalType(owner, values))
+        None: InferredNominal(owner, arguments)
+
+
+-- The accepted type of every argument, or `None` when any is still inferred.
+private pure func accepted_types(arguments: List[InferenceType]) -> Option[List[TypeRef]]:
     var values: List[TypeRef] = []
     var complete: Bool = True
 
@@ -1358,9 +1334,9 @@ private pure func substituted_nominal(
                 break
 
     if complete:
-        AcceptedType(NominalType(owner, values))
+        Some(values)
     else:
-        InferredNominal(owner, arguments)
+        None
 
 
 pure func inference_head(

@@ -835,8 +835,9 @@ done.
       decisions;
     - L1 to L4 landed on 2026-12-22, L5 without its percent-coding, which
       waits for a faster constant evaluator, and L6.
-    - the one-pass UTF-8 runtime change landed on 2026-12-23.
-  - **Next:** Keith picks among L7 to L11 and the eight decisions.
+    - the one-pass UTF-8 runtime change and two of L7's six items landed
+      on 2026-12-23; L7's other four were already done or dropped.
+  - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups
 

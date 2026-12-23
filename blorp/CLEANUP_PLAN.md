@@ -9,8 +9,8 @@ the standard library. It looked for:
 
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
-L6, and on 2026-12-23 the one-pass UTF-8 change; **nothing else here is
-approved.** Keith's standing rule for audits applies: "focus on
+L6, and on 2026-12-23 the one-pass UTF-8 change and two of L7's items;
+**nothing else here is approved.** Keith's standing rule for audits applies: "focus on
 correctness and long-term maintainability. Only high ROI changes should be
 considered." Each landing below is one change, gets its own brief and review,
 and lands only when Keith picks it.
@@ -349,6 +349,34 @@ Each item is independent and could be its own commit.
 **Size:** about −250. **Risk:** low; there is no behaviour change. **Evidence:**
 XS-10, XS-6, CHK-5, XS-11, XS-7 and SYN-3, verified.
 
+- **Landed** 2026-12-23 with two of the six items; on 2026-12-23 Keith chose
+  to land those and drop the rest.
+  - **`merge_hint`.** One `merged_hints` merges the arguments for the
+    callable arm as well as the tuple and nominal arms.
+  - **Accepted-type loops.** One `accepted_types` serves
+    `tuple_inference_type` and `substituted_nominal`. The loop the audit
+    placed at `:1343` wraps each type rather than accepting it, so it is a
+    different job and stays.
+  - **Not done:**
+    - the mock-target walk was already shared: `collect_mocked_targets` in
+      `bodies.brp` calls `collect_scoped_frames`;
+    - the two `chained_operand`s differ on purpose: the permission
+      evaluator returns the operand itself to avoid allocating a record per
+      link, and specialization returns a `CallLink` carrying the inner call.
+      Sharing only the rule saves no lines;
+    - the shared work stack would save about 12 lines;
+    - the shared CLI option reader would save about 20 lines for more
+      indirection, and a shared help block reads worse than each command's
+      own.
+  - −24 production lines and no test lines.
+  - **Cost:** allocations and peak heap are identical on the fixed input,
+    whose C is identical, and −0.02% on the compiler's own source.
+    Instructions moved −0.26% on the fixed input and −0.07% on the own
+    source, within noise. Measured with `blorp/scripts/self-compile-cost
+    --rounds 21` at `-O2` on an Apple M4, base `535d04a5a`, candidate
+    `b86061e66`, this change before its rebase and squash. Raw samples are
+    in `build/cleanup/l7-cost`.
+
 ### L8. Move the cold failure loops onto the existing helpers
 
 - **The loops.** `blorp/src` has 254 `var failure: Option[...]` loops.
@@ -498,7 +526,7 @@ performance component, and picked this one ahead of L9.
     self-compile reads at most the 6.9 MB measured above, so the most it can
     save is about 41 million instructions, 0.2% of stage 2, which this
     noise hides.
-  - Raw samples are in the change's worktree, under `build/utf8/cost`.
+  - Raw samples are in `build/cleanup/utf8/cost`.
 
 ## Decisions for Keith
 
@@ -578,7 +606,8 @@ adds machinery.
   parameter** (SYS-2): `_sha512` works on 64-bit words and 128-byte blocks, so
   it is not a copy. Small payoff.
 - **The compiler's CLI on `argument_parser`**: it changes every usage message.
-  L7's shared option reader is the cheap step.
+  L7's shared option reader, the cheap step, was dropped as not worth its
+  indirection.
 - **`display_width` in the formatter**: the formatter's one column per code
   point is a separate measure, and switching it would change formatting.
 
