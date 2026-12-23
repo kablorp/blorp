@@ -787,6 +787,15 @@ the others.
   282,940,428. The step, about 45.9 MB, is the C's size: the String outgrew
   its capacity and doubled it. Streaming the C, or sizing its buffer once,
   would remove the step; that belongs to the emitter, not this landing.
+- **One allocation more per appended module.** `append_module` copies each
+  of the builder's declaration lists with `concat`, which allocates even when
+  both lists are empty, and `templates` is one more list. So
+  `lookup_errors/append_modules`, which appends 64 empty modules, rose from
+  1,091 to 1,155 allocations. The before-landing jobs do not run the language
+  e2e suites, so the after-landing run of `bc49e7646` was the first to see
+  it, and its fix updated the test's count. A `concat` that returned the
+  other list when one is empty would save these copies for every list; that
+  belongs to the runtime.
 
 ## Reviews
 
