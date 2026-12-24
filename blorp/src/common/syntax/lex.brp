@@ -360,6 +360,12 @@ private STRING_LINE_BREAK: ErrorText = {
 }
 
 
+private RAW_BEFORE_QUOTE: ErrorText = {
+    message = "`raw` starts a raw block only at the end of a line",
+    help = "end the line with `raw` and indent `|` lines below it, or write `$\\{` in a String for a literal `$\{`"
+}
+
+
 private RAW_CONTROL_BYTE: ErrorText = {
     message = "unsupported raw byte in String literal",
     help = "use printable text and fixed escapes for control bytes"
@@ -1965,7 +1971,7 @@ private pure func pipe_tokens(
 
     if tokens.is_empty():
         Ok({
-            tokens = [ReadyToken(token(text, PipeString(prefix.join("")), first.end, end))],
+            tokens = [ReadyToken(token(text, PipeString(prefix.join(""), False), first.end, end))],
             end = end
         })
     else:
@@ -1976,27 +1982,26 @@ private pure func pipe_tokens(
 private RAW_WORD_WIDTH: Int = 3
 
 
--- The indentation prefix of the marker line that opens a raw block when the
--- code at `start` is the word `raw`, trailing spaces, a LF and then that
--- indented marker line.
-private pure func raw_block_marker_line(text: SourceText, start: Int) -> Option[LinePrefix]:
-    word_end = text.run_end(start, IdentifierByte)
-    line_end = text.run_end(word_end, SpaceByte)
-    marker_line = text.line_prefix(line_end + 1)
-
-    is_raw_word = (word_end == start + RAW_WORD_WIDTH)
+private pure func is_raw_word(text: SourceText, start: Int, end: Int) -> Bool:
+    (end == start + RAW_WORD_WIDTH)
         .and(text.byte_is(start, ASCII_LOWER_R))
         .and(text.byte_is(start + 1, ASCII_LOWER_A))
         .and(text.byte_is(start + 2, ASCII_LOWER_W))
 
-    if (
-        is_raw_word
-            .and(text.byte_is(line_end, ASCII_LF))
-            .and(text.byte_is(marker_line.end, ASCII_BAR))
-    ):
-        Some(marker_line)
-    else:
-        None
+
+-- The raw block `raw` opens, from the word at `start` to the end of the block
+-- whose first marker ends `first`: one token, whose `${` is text.
+private pure func raw_block(
+    text: SourceText,
+    start: Int,
+    first: LinePrefix
+) -> Result[ScannedCode, Diagnostic]:
+    block ?= text.pipe_block(first)
+
+    Ok({
+        tokens = [ReadyToken(token(text, PipeString(block.value, True), start, block.end))],
+        end = block.end
+    })
 
 
 -- The first marker line of a multi-line template literal, when the word
@@ -2037,7 +2042,7 @@ private pure func template_marker_line(
 
 
 -- What the code of a line is, after its indentation prefix: a pipe String
--- or raw block token, or ordinary code starting at the prefix's end.
+-- token, or ordinary code starting at the prefix's end.
 private union LineCode:
     PipeLine(ScannedCode)
     OrdinaryCode
@@ -2055,24 +2060,7 @@ private pure func line_code(
             Ok(block): Ok(PipeLine(block))
             Err(error): Err(error)
     else:
-        match text.raw_block_marker_line(prefix.end):
-            Some(marker_line):
-                match text.pipe_block(marker_line):
-                    Ok(block):
-                        Ok(
-                            PipeLine({
-                                tokens = [
-                                    ReadyToken(
-                                        token(text, PipeString(block.value), prefix.end, block.end)
-                                    )
-                                ],
-                                end = block.end
-                            })
-                        )
-                    Err(error):
-                        Err(error)
-            None:
-                Ok(OrdinaryCode)
+        Ok(OrdinaryCode)
 
 
 -- An open bracketed block: `group` is the bracket depth
@@ -2529,19 +2517,31 @@ private pure func lex_text(
                                                         end,
                                                         ASCII_DOUBLE_QUOTE
                                                     ):
-                                                        name: TemplateName = {
-                                                            spelling = spelling,
-                                                            start = start,
-                                                            end = end
-                                                        }
-
-                                                        Some(
-                                                            text.quoted_tokens(
-                                                                end,
-                                                                completion_hole,
-                                                                Some(name)
+                                                        if text.is_raw_word(start, end):
+                                                            Some(
+                                                                Err(
+                                                                    error_at(
+                                                                        text,
+                                                                        start,
+                                                                        end,
+                                                                        RAW_BEFORE_QUOTE
+                                                                    )
+                                                                )
                                                             )
-                                                        )
+                                                        else:
+                                                            name: TemplateName = {
+                                                                spelling = spelling,
+                                                                start = start,
+                                                                end = end
+                                                            }
+
+                                                            Some(
+                                                                text.quoted_tokens(
+                                                                    end,
+                                                                    completion_hole,
+                                                                    Some(name)
+                                                                )
+                                                            )
                                                     else:
                                                         match text.template_marker_line(
                                                             end,
@@ -2550,19 +2550,29 @@ private pure func lex_text(
                                                             stop
                                                         ):
                                                             Some(marker_line):
-                                                                name: TemplateName = {
-                                                                    spelling = spelling,
-                                                                    start = start,
-                                                                    end = end
-                                                                }
-
-                                                                Some(
-                                                                    text.pipe_tokens(
-                                                                        marker_line,
-                                                                        completion_hole,
-                                                                        Some(name)
+                                                                if text.is_raw_word(start, end):
+                                                                    -- `raw` ending its line opens a
+                                                                    -- raw block, whose `${` is text.
+                                                                    Some(
+                                                                        text.raw_block(
+                                                                            start,
+                                                                            marker_line
+                                                                        )
                                                                     )
-                                                                )
+                                                                else:
+                                                                    name: TemplateName = {
+                                                                        spelling = spelling,
+                                                                        start = start,
+                                                                        end = end
+                                                                    }
+
+                                                                    Some(
+                                                                        text.pipe_tokens(
+                                                                            marker_line,
+                                                                            completion_hole,
+                                                                            Some(name)
+                                                                        )
+                                                                    )
                                                             None:
                                                                 None
 

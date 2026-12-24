@@ -699,9 +699,12 @@ done.
     form and the `template` declaration, landed on 2026-12-23 at +1,199
     production lines, under a ceiling Keith raised to 1,200. Landing 2, the
     multi-line form, followed at +183 against an estimate of 250.
-  - **Next:** landing 3, the pipe-String token records `raw`, with decision
-    3; a spike of the pieces representation sets the html and sql modules'
-    cost ceilings. The sql module also waits for a Postgres client.
+    Landing 3 followed at +52: `raw` takes the template shape, and its
+    `PipeString` token records that `raw` opened it.
+  - **Next:** landing 4, the language server and `blorp doc`; a spike of the
+    pieces representation sets the html and sql modules' cost ceilings; the
+    formatter writes a raw block after `=` once a seed lexes that form. The
+    sql module also waits for a Postgres client.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their

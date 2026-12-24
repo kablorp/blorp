@@ -156,13 +156,16 @@ test:
 
 # The formatting gate. The roots are named so the walk never reaches build
 # output. FORMAT_EXCLUDED holds the sources that are unformatted on purpose:
-# the formatter's own layout inputs, and must-fail fixtures that the parser
+# the formatter's own layout inputs, must-fail fixtures that the parser
 # rejects (so the formatter cannot read them), whose rejections the e2e driver
-# checks. It uses the test compiler already built; `make test` builds it first, and
+# checks, and the raw block fixture, which writes `raw` after `=` where the
+# formatter writes it alone on its line until a pinned seed lexes that form.
+# It uses the test compiler already built; `make test` builds it first, and
 # run alone it needs `make -C blorp test-compiler` (or `compiler`) beforehand.
 FORMAT_ROOTS := blorp/packages blorp/scripts blorp/src blorp/standard_library blorp/test
 FORMAT_EXCLUDED := \
 	blorp/test/test_format/fixtures \
+	blorp/test/test_compile/fixtures/templates/raw_block.brp \
 	blorp/test/test_compile/fixtures/unsupported/propagation_if.brp \
 	blorp/test/test_compile/fixtures/unsupported/propagation_match.brp \
 	blorp/test/test_compile/fixtures/variants/alias_union_variant.brp \

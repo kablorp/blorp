@@ -777,10 +777,13 @@ help suggests interpolation.
 A `|` that starts a line begins a pipe String: the text after each marker,
 verbatim and without escapes, joined with LF. It continues while the next line
 has the same indentation before its `|`. The text starts after the single
-marker, so `||x` is the text `|x`. `raw` alone on a line before the marker
-lines makes a raw block, in which `${` is text. A template's name at the end
-of a line above deeper marker lines makes a multi-line
-[template literal](#template-literals).
+marker, so `||x` is the text `|x`. The word `raw` at the end of a line above
+deeper marker lines makes a raw block, in which `${` is text: `query = raw`
+then the `|` lines, as an argument, or alone on a constant's line. A
+template's name in the same place makes a multi-line
+[template literal](#template-literals). `raw` followed directly by a quote is
+an error ("`raw` starts a raw block only at the end of a line"), and no
+template can be named `raw`.
 
 A literal is a static String that no evaluation allocates, and every
 evaluation shares it. Single-quoted Char literals are lexed but rejected

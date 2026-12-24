@@ -147,9 +147,9 @@ needs `\"`, or single quotes, which HTML accepts.
 
   This shape is an error today wherever it appears, so it changes the meaning
   of no valid program. Markers at the same indentation as the name keep
-  today's meaning, a statement followed by a String. `raw` accepts markers at
-  its own indentation today, which makes the same text mean two things. It
-  should follow the deeper rule too, in a separate change.
+  today's meaning, a statement followed by a String. `raw` followed the same
+  rule from landing 3: it opens a raw block, whose `${` is text, exactly where
+  a name opens a multi-line template, and a template cannot be named `raw`.
 
 A multi-line template can be an argument, with the comma or closing bracket on
 the next line, as pipe Strings already can be. A trailing comma on a pipe line
@@ -943,6 +943,115 @@ instructions +0.25%, for the larger source. Raw samples are under
 worktree, and both reports and the profile of the first cut under
 `blorp/build/template-literals-l2/`.
 
+
+## Landing 3 results (2026-12-23)
+
+**Token design.** A raw block is a `PipeString(String, Bool)` token whose
+flag says `raw` opened it; a hole-free pipe String's flag is False. It spans
+`raw` to the block's end, as a multi-line template's opening starts at its
+name, and its last LF is the line's Newline, so the marker lines make no
+Indent or Dedent. The lexer opens it in the word arm, where
+`template_marker_line` already decides a template's opening: when the word
+is `raw` (compared byte by byte, no substring), `raw_block` scans the block
+with `pipe_block` instead of `pipe_tokens` opening a template. Deleted:
+`raw_block_marker_line` and the raw arm of `line_code`, which no longer reads
+a word. The formatter reads the flag (`is_raw_block`), never the spelling;
+every other consumer ignores it, and the parser builds the same
+`StringExpression`, so checking is unchanged.
+
+The first implementation gave a raw block its own token kind,
+`RawString(String)`. That cost +1.06% instructions by exact cachegrind count
+(18,899,359,477 to 19,099,245,410) with identical emitted C: with a ninth
+payload variant, GCC stopped inlining `parse.current_token` and `lex.token`
+and the union's drop grew 73M. That is the cost landing 2 met with a scanned
+variant, and the same remedy, a flag in an existing variant, removes it.
+`raw` is a `ContextualWords`
+member, `raw_word`, minted by the program seed after `sendable_word`; the
+template declaration rejects `template raw:` by that NameId ("raw names a raw
+block, so it cannot name a template", with the help "give the template
+another name, such as `raw_sql`"). `raw"x"` is the lexer's error "`raw` starts
+a raw block only at the end of a line".
+
+**Deviations, for review:**
+- **The formatter keeps a raw block alone on its line.** The brief had
+  `starts_with_pipe` answer False for a raw block, so that `x = raw` formats
+  to itself. The pinned seed lexes `raw` only as the first code on its line,
+  and the compiler's own sources (149 sites, constants and bindings) are
+  built by the seed, so the formatter writing `QUERY: String = raw` would
+  break the bootstrap and `format-check`. So a raw block is placed as a pipe
+  String is (`x =` then `raw` on the next line), written from the token
+  (`is_raw_block`) as `raw` and marker lines one level deeper; no source file
+  changes. The one change after a seed lexes the new form is
+  `starts_with_pipe`'s raw case. The reproduction's fixture
+  (`templates/raw_block.brp`) writes `raw` after `=`, so it is in
+  `FORMAT_EXCLUDED`; the formatter's own tests show the canonical form.
+- The pipe-String test "raw word may carry trailing spaces" now indents its
+  markers four spaces: two is no indentation level, so it opens nothing, as
+  for templates.
+- `runtime_text.test.brp` reads every `PipeString`, raw or not: one of
+  `string.brp`'s seven runtime literals is a plain pipe String.
+
+**Tests.**
+- **Lexer** (8 new or changed): `x = raw` above deeper markers is one raw
+  `PipeString` with `${` kept; `raw` beginning its line is unchanged; `raw`
+  as an argument; `raw` ending a block; same-indentation markers after `raw`
+  are a word, a Newline and a pipe String (replaces the case that relied on
+  them); `raw"x"` is the error; `raw_sql` above deeper markers is still a
+  template opening.
+- **Parser** (1): `template raw:` with its message, help and span.
+- **Formatter** (4): a binding's raw block is written alone on its line, an
+  argument and a constant format to themselves, and markers two levels deeper
+  are written one level deeper.
+- **E2e** (1): `templates/raw_block.brp` prints the reproduction's
+  `SELECT ${not_a_hole}` and an argument's raw text; compile ceiling
+  66,051 allocations, its measured 57,435 plus 15%.
+- **Probe.** Putting the old `line_code` raw arm back beside the new path
+  fails only "raw markers at the word's indentation are a pipe String after
+  it".
+
+**Review,** by a code reviewer on Sonnet: approve after fixes, with 0
+blockers, 2 should-fixes and 4 nits. Fixed: `NEXT.md` still named
+`RawString`, and the commit message is rewritten for the landed design. Three
+nits taken: a binding moved into the arm that uses it, a comment rewrapped,
+and a comment naming the flag where the formatter reads it. Left for the
+seed follow-up: the formatter writes a raw block after other code without the
+fault a pipe String gets, which the new lexer accepts.
+
+**Lines,** against `8b8b97631`: production +146 and −94, net **+52** across
+8 files, under the 100 estimate; tests +129 and −8.
+
+**Self-compile cost** of the landed design, base `8b8b97631`, candidate
+`396644f1a`, on an Apple M4, macOS 26.7.1, under a load average near 20 from
+other sessions. `blorp/scripts/self-compile-cost 8b8b97631 396644f1a
+--rounds 3`, raw samples under the worktree's
+`blorp/build/self-compile-cost/8b8b97631-396644f1a/run-i24q1hdg/`; exact
+counts from `blorp/scripts/instruction-profile 8b8b97631 396644f1a`.
+
+| fixed input | base | candidate | change |
+|---|---:|---:|---:|
+| allocations | 20,733,769 | 20,734,011 | +0.0012% |
+| peak heap, bytes | 292,557,931 | 292,557,874 | −0.0000% |
+| instructions, median of 3 | 23,072,953,360 | 23,073,163,773 | +0.0009% |
+| instructions, exact (cachegrind, -O2) | 18,899,359,477 | 18,878,758,883 | −0.109% |
+
+The emitted C is identical (`2c9310ea2fd36c83`). Own source: allocations
++0.0174%, instructions −0.13% (median of 3). In the exact count,
+`raw_block_marker_line` and `line_code` no longer run (−27.4M); the largest
+increase is `elaborate_value`, +8.6M. The landing commit differs from
+`396644f1a` only by moving a binding into the arm that uses it, two comments
+and the documents.
+
+**Ceiling correction.** The allocation ceiling was +0%; the candidate makes
+242 more, because a raw block is now recognised in the word arm. The word
+`raw` is scanned before the test, so its spelling is sliced (`lex.code_token`)
+and joins the interning batch (`dict.appended`), where the old `line_code` arm
+read the bytes before any word was scanned. A probe with four raw constants
+makes 12 more allocations than the base compiler, and one module or three
+without raw blocks make none, so the cost follows raw blocks, of which the
+compiler's source has 148, and not program size. Testing for `raw` before the
+word scan would split the word arm for 242 allocations in 20.7 million, so the
+coordinator corrected landing 3's allocation ceiling from +0% to +0.002%
+under the standing delegation for routine corrections.
 
 ## Reviews
 
