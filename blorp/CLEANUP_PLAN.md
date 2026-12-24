@@ -10,8 +10,9 @@ the standard library. It looked for:
 This document ranks what the audit found and proposes landings. Keith picked
 L1 to L3 on 2026-12-22, and they landed together, then L4, part of L5 and
 L6, and on 2026-12-23 the one-pass UTF-8 change, two of L7's items, the
-fixed-union markers, the membership change, specialize's instance buckets
-and the name table identity on append; **nothing else here is approved.**
+fixed-union markers, the membership change, specialize's instance buckets,
+the name table identity on append and the fixed records; **nothing else
+here is approved.**
 Keith's standing rule for audits applies: "focus on correctness and long-term
 maintainability. Only high ROI changes should be considered." Each landing
 below is one change, gets its own brief and review, and lands only when Keith
@@ -559,7 +560,9 @@ fixed unions.
     plain data (of 846), and fixing them lets 5 more unions qualify:
     `BindingError`, `ExpectedTypeSite`, `Next`, `OwnedArgument` and
     `PureTaskCall`. Measured on a scratch copy; it also fixes 48 records, so
-    whether records follow is Keith's decision.
+    whether records follow is Keith's decision. Keith approved the records
+    on 2026-12-23; see "Fixed records" below, which counts 47 records and 4
+    unions (`Next` holds `Bytes`).
   - `*.test.brp`: 19 ordinary unions in 15 files, and about 11 of them would
     qualify (`debug.test.brp` holds a union that contains itself, so it stops
     the compile there). Not changed.
@@ -580,6 +583,75 @@ fixed unions.
   - Own source: allocations +112 (+0.0005%, the library text it embeds),
     instructions -0.20%, within noise at this load.
   - Raw samples are in `build/fixed-unions/cost`.
+
+### Fixed records
+
+Approved by Keith on 2026-12-23, after the fixed unions: "Yes, mark the
+records fixed".
+
+- **Problem.** `fixed record` is a checked promise that a record stays plain
+  data. An ordinary record that holds only plain data carries no promise: a
+  String or List field added later changes its storage class and nothing
+  says so. It also cannot be a field of a fixed type, so it kept five unions
+  from qualifying. The scratch count of 48 in "Fixed unions" was a
+  scratch-copy estimate; this change re-derived it.
+- **Method.** The fixed unions' fixpoint, records first. Mark every
+  non-generic ordinary record in production code (`blorp/src` and
+  `blorp/standard_library`, no `*.test.brp`), compile with the base
+  compiler, remove the marker from the record each "fixed record field must
+  be stored inline" error lands in, and repeat. The compiler reports one
+  error per compile, so about 200 compiles ran. Records whose own text
+  names a String, List, Dict, Set, Bytes or function field were unmarked
+  without a compile, since the checker must reject them. Targets, in order:
+  the compiler (`src/main.brp`, which reaches `lsp`, `format`, `doc`, `run`
+  and `test`), a scratch program importing each public library module, and
+  every library `*.test.brp` as one test-suite compile. Then the same loop
+  for unions, then records again. A full round of both changed nothing.
+  Coverage was checked by appending a fixed record with an ordinary-record
+  field to each edited file and requiring the compile to name it: all 25
+  edited files are reached. `debug` was left out of the import program (its
+  one function name clashes with `float32.log`); it declares no record.
+  The scripts lived in the ignored `build/fixed-records/` and are not kept.
+- **Counts.**
+  - Newly fixed records: 47, of 829 non-generic ordinary ones: 40 in the
+    compiler, 7 in the library (`http`: `Status`, `Limits`, `ValueLine`,
+    `StatusLine`; `time`: `Fraction`; `wav`: `WavFormat`;
+    `network/_certificate_paths`: `Search`).
+  - Newly fixed unions: 4, all in the compiler: `BindingError`,
+    `ExpectedTypeSite`, `OwnedArgument` and `PureTaskCall`. `Next`
+    (`http_server`) stays ordinary: its `KeepOpen(Bytes, Int)` holds a
+    `Bytes`.
+  - Still ordinary because the checker rejects them: 782 records, 568 of
+    which hold a String, List, Dict, Set, Bytes or function and 214 a field
+    of an ordinary record or union (`Span`, `TypeRef`, ...) or a generic
+    type such as `Option`; and 351 unions.
+  - Kept ordinary by choice: none. No comment on a qualifying record or union
+    says it is to carry managed data later. `http.Status` and `http.Limits`
+    are the only public ones, so the promise is now part of their API: a
+    managed field added to `Limits` later removes the marker.
+  - Uncovered files: none. The 20 generic records, the generic unions and
+    every `*.test.brp` were not touched.
+- **Identity.** The marker changes no layout. With one compiler (the base
+  build), the C of the compiler's source at `2f6770880` and at this change
+  have the same number of lines (378,224) and differ in 4 lines, each a
+  `BLORP_STATIC_STRING` holding a library file, longer by 6 bytes for each
+  `fixed ` added (7 in all). With those masked the two files are identical.
+  The `http`, `http_client`, `time` and `wav` test suites, compiled by one
+  compiler against both library trees, give byte-identical C; `http_client`
+  reaches `_certificate_paths`.
+- **Landed** 2026-12-23: +0 production lines, +0 test lines (51 lines
+  changed in 25 files, none pushed past width 100).
+  - `blorp/scripts/self-compile-cost 2f6770880 79c073a5e --rounds 3`, run at
+    a host load of 13 to 17, so the instruction rows carry its noise; the
+    candidate is this change's code before its record was added.
+  - Fixed input: C identical, allocations (20,878,921) and peak heap
+    (294,557,799 bytes) identical, instructions 22,647,861,973 to
+    22,672,903,208 (+0.11%, within noise: the three base rounds alone span
+    22,556 M to 22,965 M, and the compilers are built from the same C bar
+    the embedded library text).
+  - Own source: allocations +220 (+0.0011%, the library text it embeds),
+    peak heap +1,167 bytes, instructions +0.09%.
+  - Raw samples are in `build/fixed-records/cost`.
 
 ### Sub-linear membership checks
 

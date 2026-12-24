@@ -857,6 +857,8 @@ done.
       `ParsedList` on 2026-12-23.
     - specialize looks mocked instances up from the checker's targets
       instead of walking every body, on 2026-12-23.
+    - 47 plain-data records and the 4 unions they unblocked are now marked
+      `fixed` (2026-12-23).
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups
