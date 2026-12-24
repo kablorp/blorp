@@ -820,6 +820,31 @@ under its own name and field name (`BinderResult.binder`, `ParsedType.written`,
     all in start-up argument and path handling, none in a compiler function).
     A parser with identical counts in every function allocates identically.
 
+### Mocked instances come from the checker's targets
+
+Specialize walked every translated body after translation
+(`collect_mocked_functions` and five helpers) to list the instances that mock
+frames target. The checker already hands it the mock targets, and each
+resolves with the `find_runtime_instance` call the frames themselves use.
+
+- **Change.** `mocked_instances` looks each checked target up; the walk is
+  gone. The list is a superset in one case: a function that is reached, but
+  whose only mock frame sits in a body nothing reaches, is now listed and gets
+  an unused hook in a test build. Every consumer tests membership or
+  emptiness. Its order is now the checker's target order.
+- **Landed** 2026-12-23: production +25 −137 (net −112, stop above −80), no
+  test change. Ceilings: C identical, instructions within +0.3%.
+  - `blorp/scripts/instruction-profile 70df36c3c e88aefa5c`: emitted C
+    identical; instructions +0.0019% (18,531,865,064 to 18,532,214,771), all
+    of it allocator layout in the C library; specialize +29.
+  - The superset case ran as six programs (dead frame, uninstantiated generic
+    frame, generic, callable-parameter and trait-method targets): each
+    compiles, verifies and passes.
+- **Not done.** Of the four permissions cuts assessed, this was the only one
+  worth making. Folding Pass 0 into the eval walk saves about 280 lines but
+  reports flow errors before placement and ceiling errors; scope erasure in
+  specialize and a worklist fixpoint cost more than they save.
+
 ## Decisions for Keith
 
 These are not routine cleanups. Each changes behaviour or a public API, or

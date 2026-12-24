@@ -143,7 +143,7 @@ mock_block    = "mock" mock_header spaces ":" NEWLINE INDENT mock_body DEDENT ;
   - In `prepare_user_call`, prepare every `CallableOperand` via runtime-closure preparation (identical to `MakeCallable`: request `runtime_key` + call `mark_closure_environment` for capturing `LambdaCallable` and `StaticCallable` `ForwardedCallable`) while binding the callee parameter to `RuntimeCallable(written_parameter)`.
   - In `translate_call_operands`, translate every `CallableOperand` with `translate_callable_choice` (emitting `FreeCallable` / `CapturedCallable` / `ReadBinding`) instead of `translate_callable_operand`.
 - Translate `MockScope`/`MockStatements` into boxed `ConcreteMockScope`/`ConcreteMockStatements`, looking up each target with `find_runtime_instance -> Result[Option[FunctionInstanceId], Diagnostic]`; omit unreachable targets (`None`). Walk `ConcreteMockScope`/`ConcreteMockStatements` (including `setup`) in `admit_scalar_*` (`7009–7124`) and `expression_steps`/`statements_steps` (`7523–7610`).
-- Publish deduplicated `mocked_functions: List[FunctionInstanceId]` (`M`) on `SpecializedFunctions` (empty in `ApplicationBuild`).
+- Publish `mocked_functions: List[FunctionInstanceId]` (`M`), the runtime instance of each checked mock target, on `SpecializedFunctions` (empty in `ApplicationBuild`).
 
 #### Lowering (`lower.brp`, Soundness B5 & B7)
 

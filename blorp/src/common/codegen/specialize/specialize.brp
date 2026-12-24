@@ -768,6 +768,7 @@ record SpecializedContents {
     -- initializer reaches can read (CTFE_PLAN.md, K3).
     evaluation_order: List[ConstantInstanceId],
     functions: List[ConcreteFunction],
+    -- Every function a mock frame may replace: see `mocked_instances`.
     mocked_functions: List[FunctionInstanceId],
     -- One row per gateway whose instances test guards, derived from the reached
     -- guarded gateways (`tested`) before translation: emit writes a walker for
@@ -8967,10 +8968,7 @@ pure func specialize_program(
             checked.guard_test(row, prepared.unions, prepared.records)
     )
 
-    mocked_functions: List[FunctionInstanceId] = if checked.mocked_targets.is_empty():
-        []
-    else:
-        functions.collect_mocked_functions()
+    mocked_functions ?= prepared.functions.mocked_instances(checked.mocked_targets)
 
     constants ?= prepared.constants.translated_list(
         pure func(id: ConstantId) -> Result[ConcreteConstant, Diagnostic]:
@@ -9049,141 +9047,31 @@ private pure func guard_test(
     )
 
 
-private pure func append_mock_targets(
-    found: List[FunctionInstanceId],
-    frame: model.FrameBindings[ConcreteMockBinding, model.GuardBinding[BindingId]]
-) -> List[FunctionInstanceId]:
-    var collected = found
+-- Each checked mock target's runtime instance, in the checker's target order.
+-- A target is concrete, so no substitution applies, and the checker lists each
+-- once. One the program never reaches has no instance and gets no hook; one
+-- reached only outside its mock frames is still listed, so the list may be
+-- wider than the frames that name it.
+private pure func mocked_instances(
+    keys: IndexedList[FunctionRequest],
+    targets: List[model.CheckedMockTarget]
+) -> Result[List[FunctionInstanceId], Diagnostic]:
+    var found: List[FunctionInstanceId] = []
+    var failure: Option[Diagnostic] = None
 
-    match frame:
-        model.MockBindings(bindings):
-            for binding in bindings:
-                if (
-                    collected
-                        .any(pure func(id): id == binding.target)
-                        .not()
-                ):
-                    collected = collected.append(binding.target)
-        model.GuardBindings(_):
-            void
+    for target in targets:
+        match keys.find_runtime_instance(target.body, target.arguments, COMPILER_SPAN):
+            Ok(Some(instance)):
+                found = found.append(instance)
+            Ok(None):
+                void
+            Err(error):
+                failure = Some(error)
+                break
 
-    collected
-
-
-private pure func expr_mock_targets(
-    found: List[FunctionInstanceId],
-    value: ConcreteExpr
-) -> List[FunctionInstanceId]:
-    match value.form:
-        FrameScope(scope):
-            found
-                .append_mock_targets(scope.bindings)
-                .statements_mock_targets(scope.setup)
-                .statements_mock_targets(scope.statements)
-                .expr_mock_targets(scope.value)
-        Match(join):
-            var collected = found.expr_mock_targets(join.scrutinee)
-
-            for arm in join.arms:
-                collected = collected
-                    .statements_mock_targets(arm.statements)
-                    .expr_mock_targets(arm.value)
-
-            collected
-        ConstructVariant(_, values) | ConstructList(values) | InvokeFunction(_, values):
-            found.exprs_mock_targets(values)
-        InvokeCallable(callee, arguments):
-            found
-                .expr_mock_targets(callee)
-                .exprs_mock_targets(arguments)
-        ConstructRecord(_, fields):
-            found.exprs_mock_targets(fields.map(pure func(field): field.value))
-        UpdateRecord(_, update):
-            found
-                .expr_mock_targets(update.base)
-                .exprs_mock_targets(update.replacements.map(pure func(field): field.value))
-        CapturedCallable(_, environment):
-            found.expr_mock_targets(environment)
-        ReadRecordField(receiver, _):
-            found.expr_mock_targets(receiver)
-        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | FreeCallable(_) | ReadConstant(_):
-            found
-
-
-private pure func exprs_mock_targets(
-    found: List[FunctionInstanceId],
-    values: List[ConcreteExpr]
-) -> List[FunctionInstanceId]:
-    var collected = found
-
-    for value in values:
-        collected = collected.expr_mock_targets(value)
-
-    collected
-
-
-private pure func statements_mock_targets(
-    found: List[FunctionInstanceId],
-    statements: List[ConcreteStatement]
-) -> List[FunctionInstanceId]:
-    var collected = found
-
-    for statement in statements:
-        collected = match statement:
-            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
-                collected.expr_mock_targets(value)
-            FrameStatements(scope):
-                collected
-                    .append_mock_targets(scope.bindings)
-                    .statements_mock_targets(scope.setup)
-                    .statements_mock_targets(scope.statements)
-            RunWhile(loop):
-                collected
-                    .expr_mock_targets(loop.condition)
-                    .statements_mock_targets(loop.body)
-            RunFor(loop):
-                iterated = match loop.iteration:
-                    ListIteration(iterable, _): collected.expr_mock_targets(iterable)
-                    AscendingIntRange(low, high, _): collected.exprs_mock_targets([low, high])
-
-                iterated.statements_mock_targets(loop.body)
-            BreakSourceLoop(_) | ContinueSourceLoop(_):
-                collected
-
-    collected
-
-
-private pure func exit_mock_targets(
-    found: List[FunctionInstanceId],
-    exit: ConcreteExit
-) -> List[FunctionInstanceId]:
-    match exit:
-        ReturnExpression(value): found.expr_mock_targets(value)
-        RecurWith(values, _): found.exprs_mock_targets(values)
-
-
-private pure func collect_mocked_functions(
-    functions: List[ConcreteFunction]
-) -> List[FunctionInstanceId]:
-    var collected: List[FunctionInstanceId] = []
-
-    for function in functions:
-        collected = collected.statements_mock_targets(function.statements)
-
-        collected = match function.body:
-            ConcreteValueBody(exit):
-                collected.exit_mock_targets(exit)
-            ConcreteMatchBody(matched):
-                var next = collected.expr_mock_targets(matched.scrutinee)
-
-                for arm in matched.arms:
-                    next = next
-                        .statements_mock_targets(arm.statements)
-                        .exit_mock_targets(arm.body)
-
-                next
-
-    collected
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
 
 
 -- `prepared` with constant `constant` reached when a user module declares it.
