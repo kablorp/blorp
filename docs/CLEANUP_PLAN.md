@@ -940,6 +940,28 @@ and specialize each carried about 27 arms that passed one through unchanged.
 - **Not done.** `runtime_contract` restates `PureEffect` and `ValueResult` in
   about 20 arms that the family now guarantees.
 
+### One walk for a body's calls and creations
+
+Check and specialize ask each body for the calls it makes and for the
+callables and constants it creates. `append_calls` and `instance_requests`
+answered in two walks, each listing every node's children.
+
+- **Change.** `append_uses` walks once and returns `BodyUses { calls,
+  requests }`: calls after a node's children, requests before them, as each
+  list was. The `--release` pair is fused the same way. A test pins the call
+  order; no node can be a request with a request below it, so request order
+  is pinned as source order.
+- **Landed** 2026-12-24: production +87 −130 (net −43), test +38 −2.
+  Hypothesis: about −0.3% instructions.
+  - `blorp/scripts/instruction-profile 0f7e18087 9aa9b9875` (the same code
+    before renames and comments): emitted C identical; instructions −1.12%
+    (18,208,113,651 to 18,003,729,636). `child_expressions` halves, and the
+    list drops, appends and concats it fed go with it.
+  - Sharing only the top-level flatten (`d712f8f55`) gave −0.07%: the cost
+    was the per-node child lists, not the flatten.
+- **Not done.** The plain and `--release` walkers stay two functions; one
+  would put a predicate call on every node of the plain path.
+
 ## Decisions for Keith
 
 These are not routine cleanups. Each changes behaviour or a public API, or

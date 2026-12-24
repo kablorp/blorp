@@ -2345,31 +2345,10 @@ pure func statement_expressions(statements: List[CheckedStatement]) -> List[Chec
     values
 
 
--- Calls in evaluation order: a node's children left to right, then the node.
-private pure func append_calls(
-    collected: List[CheckedCall],
-    values: List[CheckedExpr]
-) -> List[CheckedCall]:
-    var calls = collected
-
-    for value in values:
-        calls = calls.append_calls(value.form.child_expressions())
-
-        match value.form:
-            InvokeFunction(call): calls = calls.append(call)
-            _: void
-
-    calls
-
-
 private pure func exit_expressions(exit: CheckedExit) -> List[CheckedExpr]:
     match exit:
         ReturnExpression(value): [value]
         RecurWith(arguments, _): arguments
-
-
-pure func expression_calls(value: CheckedExpr) -> List[CheckedCall]:
-    append_calls([], [value])
 
 
 pure func function_calls(function: CheckedFunction) -> List[CheckedCall]:
@@ -2380,20 +2359,19 @@ pure func function_calls(function: CheckedFunction) -> List[CheckedCall]:
             []
 
 
-pure func function_instance_requests(function: CheckedFunction) -> List[CheckedExpr]:
+-- What a checked function's body calls and creates; nothing when it has no body.
+pure func function_uses(function: CheckedFunction) -> BodyUses:
     match function.elaboration:
         ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
-            body_instance_requests(elaborated.statements, elaborated.body)
+            body_uses(elaborated.statements, elaborated.body)
         BodyNotReached:
-            []
+            { calls = [], requests = [] }
 
 
-pure func lambda_calls(lambda: CheckedLambda) -> List[CheckedCall]:
-    body_calls(lambda.statements, lambda.body)
-
-
+-- Also builds the requests list and drops it; acceptable because its one
+-- production caller, the permission gateways, is cold.
 pure func body_calls(statements: List[CheckedStatement], body: CheckedBody) -> List[CheckedCall]:
-    append_calls([], body_expressions(statements, body))
+    body_uses(statements, body).calls
 
 
 -- Like `child_expressions`, but omits `DiscardExpression(value)` statements
@@ -2487,35 +2465,14 @@ private pure func body_expressions_excluding(
             values
 
 
-private pure func append_calls_excluding(
-    collected: List[CheckedCall],
-    values: List[CheckedExpr],
-    skip_discard: pure (CheckedExpr) -> Bool
-) -> List[CheckedCall]:
-    var calls = collected
-
-    for value in values:
-        calls = calls.append_calls_excluding(
-            value.form.child_expressions_excluding(skip_discard),
-            skip_discard
-        )
-
-        match value.form:
-            InvokeFunction(call): calls = calls.append(call)
-            _: void
-
-    calls
-
-
--- Used by `--release` specialization to omit calls inside elided `debug.log`
--- statements without cloning the checked AST.
-pure func body_calls_excluding(
+-- Used by `--release` specialization to omit calls and creations inside elided
+-- `debug.log` statements without cloning the checked AST.
+pure func body_uses_excluding(
     statements: List[CheckedStatement],
     body: CheckedBody,
     skip_discard: pure (CheckedExpr) -> Bool
-) -> List[CheckedCall]:
-    append_calls_excluding(
-        [],
+) -> BodyUses:
+    { calls = [], requests = [] }.append_uses_excluding(
         body_expressions_excluding(statements, body, skip_discard),
         skip_discard
     )
@@ -2563,61 +2520,84 @@ pure func has_callable_parameters(signature: FunctionSignature) -> Bool:
     )
 
 
--- The values that request an instance without running it: a created callable
--- requests its body's, and a constant read its constant's. This walk follows
--- only evaluated operands; each lambda's body is a separate request.
-private pure func instance_requests(values: List[CheckedExpr]) -> List[CheckedExpr]:
-    var found: List[CheckedExpr] = []
+-- What a body calls and creates, from one walk of its expression tree. Calls
+-- come in evaluation order: a node's children left to right, then the node.
+-- Requests are the values that request an instance without running it: a
+-- created callable requests its body's, and a constant read its constant's.
+-- They come in pre-order. The walk follows only evaluated operands; each
+-- lambda's body is a separate request.
+--
+-- Both lists come from one walk because every consumer wants both, and each
+-- depends on its list's order: specialization prepares every creation before
+-- any call, and each list keeps its own order; checking only scans both.
+record BodyUses {
+    calls: List[CheckedCall],
+    requests: List[CheckedExpr]
+}
+
+
+-- Each list is taken out of `found` before it grows, and handed to `inner` and
+-- taken back. The appends are in place only while `found` and `inner` are dead
+-- after their fields are taken (last-use moves), so each list has one owner
+-- when appended to; keeping either record live across an append would copy
+-- both lists.
+private pure func append_uses(found: BodyUses, values: List[CheckedExpr]) -> BodyUses:
+    var calls = found.calls
+    var requests = found.requests
 
     for value in values:
         match value.form:
-            MakeCallable(_) | ReadConstant(_): found = found.append(value)
+            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
             _: void
 
-        found = found.concat(
-            value.form
-                .child_expressions()
-                .instance_requests()
-        )
+        inner = { calls = calls, requests = requests }.append_uses(value.form.child_expressions())
 
-    found
+        calls = inner.calls
+        requests = inner.requests
 
+        match value.form:
+            InvokeFunction(call): calls = calls.append(call)
+            _: void
 
-pure func body_instance_requests(
-    statements: List[CheckedStatement],
-    body: CheckedBody
-) -> List[CheckedExpr]:
-    body_expressions(statements, body).instance_requests()
+    { calls = calls, requests = requests }
 
 
-private pure func instance_requests_excluding(
+private pure func append_uses_excluding(
+    found: BodyUses,
     values: List[CheckedExpr],
     skip_discard: pure (CheckedExpr) -> Bool
-) -> List[CheckedExpr]:
-    var found: List[CheckedExpr] = []
+) -> BodyUses:
+    var calls = found.calls
+    var requests = found.requests
 
     for value in values:
         match value.form:
-            MakeCallable(_) | ReadConstant(_): found = found.append(value)
+            MakeCallable(_) | ReadConstant(_): requests = requests.append(value)
             _: void
 
-        found = found.concat(
-            value.form
-                .child_expressions_excluding(skip_discard)
-                .instance_requests_excluding(skip_discard)
+        inner = { calls = calls, requests = requests }.append_uses_excluding(
+            value.form.child_expressions_excluding(skip_discard),
+            skip_discard
         )
 
-    found
+        calls = inner.calls
+        requests = inner.requests
+
+        match value.form:
+            InvokeFunction(call): calls = calls.append(call)
+            _: void
+
+    { calls = calls, requests = requests }
 
 
-pure func body_instance_requests_excluding(
-    statements: List[CheckedStatement],
-    body: CheckedBody,
-    skip_discard: pure (CheckedExpr) -> Bool
-) -> List[CheckedExpr]:
-    body_expressions_excluding(statements, body, skip_discard).instance_requests_excluding(
-        skip_discard
-    )
+-- What one expression calls and creates.
+pure func expression_uses(value: CheckedExpr) -> BodyUses:
+    { calls = [], requests = [] }.append_uses([value])
+
+
+-- What a body's statements and exit call and create.
+pure func body_uses(statements: List[CheckedStatement], body: CheckedBody) -> BodyUses:
+    { calls = [], requests = [] }.append_uses(body_expressions(statements, body))
 
 
 -- The callable parameters a body uses as values: a read of a parameter's own
@@ -2657,7 +2637,3 @@ private pure func callable_parameter_values(
         found = found.concat(callable_parameter_values(bindings, value.form.child_expressions()))
 
     found
-
-
-pure func expression_instance_requests(value: CheckedExpr) -> List[CheckedExpr]:
-    [value].instance_requests()

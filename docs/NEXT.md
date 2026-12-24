@@ -839,6 +839,8 @@ done.
       instead of walking every body, on 2026-12-23.
     - 28 pure value primitives became one family, `PlainOperation`, on
       2026-12-23.
+    - a body's calls and creations come from one walk, for 1.12% fewer
+      self-compile instructions, on 2026-12-24.
     - 47 plain-data records and the 4 unions they unblocked are now marked
       `fixed` (2026-12-23).
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
