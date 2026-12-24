@@ -908,3 +908,23 @@ seed's runtime and do not move. Production +15 lines (`runtime/list.brp`,
 `runtime/string_concat.brp`); tests +75 net, most of them hand-kept
 allocation counts going down. Raw samples were under the session's scratch
 directory and are not kept.
+
+**Runtime cost: the in-place List helpers' rare paths (2026-12-23).** From
+base `091b89d64`, the first version of the record above. The take_left
+append, set and concat helpers held the copy for a shared root and the
+resize inline, so clang never inlined them; each rare path is now a
+`BLORP_COLD` function, one `_shared` per helper and one `_grow` per append
+and concat helper, and the count test and capacity test inline at the call
+site. Retired instructions of the benchmarks at `-O2`, this change together
+with the record above, against `ab2d3f15b`, outputs identical:
+
+| benchmark | base | candidate | change |
+|---|---|---|---|
+| `list_ops` | 2,274.7 M | 1,608.7 M | -29.3% |
+| `dict_ops` | 1,495.8 M | 1,143.5 M | -23.6% |
+| `binary_trees` | 3,098.1 M | 3,076.9 M | -0.7% |
+
+The compiler itself does not move: `self-compile-cost 091b89d64 46ad397be
+--rounds 3 --stage2` gives stage 2 allocations 19,388,528 on both sides and
+instructions +0.19%, inside the noise, with identical stage-2 C. Production
++21 lines (`runtime/list.brp`); tests +41.

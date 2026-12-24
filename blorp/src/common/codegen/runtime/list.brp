@@ -387,12 +387,43 @@ private pure func store_occurrence(acquire: String, slot: String) -> String:
 
 -- The caller has checked required length and concrete byte bounds before any
 -- addition. Resizing `values` moves its existing slot obligations unchanged.
-private pure func reserve_unique(type_name: String, required: String, maximum: String) -> String:
-    "if(${required}>values->capacity){const size_t capacity=blorp_list_capacity(values->capacity,${required},${maximum});"
+private pure func reserve_unique(helper: String, required: String) -> String:
+    "if(${required}>values->capacity)values=${helper}_grow(values,(size_t)(${required}));"
+
+
+-- The resize of an in-place helper, out of line: see `helper_head`.
+private pure func grow_function(type_name: String, helper: String, maximum: String) -> String:
+    "static BLORP_COLD ${type_name} ${helper}_grow(${type_name} values,size_t required){"
+        .concat("const size_t capacity=blorp_list_capacity(values->capacity,required,${maximum});")
         .concat(
             "${type_name} grown=blorp_memory_resize(values,sizeof *values+capacity*sizeof *values->values);if(!grown)abort();"
         )
-        .concat("values=grown;values->capacity=capacity;}")
+        .concat("grown->capacity=capacity;return grown;}")
+
+
+-- The start of an in-place helper, and before it the cold function that takes
+-- a root with other owners: it copies with `copy`, then drops this owner's
+-- count. An in-place helper keeps its rare paths in `BLORP_COLD` functions,
+-- `${helper}_shared` and `${helper}_grow`, so that a call site inlines only the
+-- count test and the capacity test.
+private pure func helper_head(
+    key: ListElementKey,
+    helper: String,
+    copy: String,
+    parameters: String,
+    arguments: String
+) -> String:
+    type_name = key.list_c_type()
+    cold = "static BLORP_COLD ${type_name} ${helper}_shared(${type_name} values,${parameters}){"
+
+    cold
+        .concat(
+            "${type_name} result=${copy}(values,${arguments});blorp_list_drop_${key.list_suffix()}(values);return result;}"
+        )
+        .concat("${type_name} ${helper}(${type_name} values,${parameters}){")
+        .concat(
+            "if(atomic_load_explicit(&values->references,memory_order_acquire)!=1)return ${helper}_shared(values,${arguments});"
+        )
 
 
 -- The release body of a List layout, which drops each element and frees the root.
@@ -547,17 +578,12 @@ pure func list_update_runtime(
                 None:
                     ""
                 Some(helper):
-                    "${type_name} ${helper}(${type_name} values,${element_type} value){"
-                        .concat(
-                            "if(atomic_load_explicit(&values->references,memory_order_acquire)!=1){"
-                        )
-                        .concat(
-                            "${type_name} result=${name}(values,value);blorp_list_drop_${suffix}(values);return result;}"
-                        )
+                    grow_function(type_name, helper, capacity)
+                        .concat(helper_head(key, helper, name, "${element_type} value", "value"))
                         .concat(
                             "const size_t count=(size_t)values->length;if(count>=(uintmax_t)INT64_MAX||count>=${capacity})abort();"
                         )
-                        .concat(reserve_unique(type_name, "count+1", capacity))
+                        .concat(reserve_unique(helper, "count+1"))
                         .concat("${element_type} element=value;${acquire}")
                         .concat(list_slot_store("values", "count", "element"))
                         .concat("return values;}")
@@ -577,13 +603,13 @@ pure func list_update_runtime(
                 None:
                     ""
                 Some(helper):
-                    "${type_name} ${helper}(${type_name} values,int64_t index,${element_type} value){"
-                        .concat(
-                            "if(atomic_load_explicit(&values->references,memory_order_acquire)!=1){"
-                        )
-                        .concat(
-                            "${type_name} result=${name}(values,index,value);blorp_list_drop_${suffix}(values);return result;}"
-                        )
+                    helper_head(
+                        key,
+                        helper,
+                        name,
+                        "int64_t index,${element_type} value",
+                        "index,value"
+                    )
                         .concat("if(index<0||index>=values->length)return values;")
                         .concat("{${element_type} element=value;(void)element;${acquire}}")
                         .concat(
@@ -642,20 +668,15 @@ pure func list_update_runtime(
                 None:
                     ""
                 Some(helper):
-                    "${type_name} ${helper}(${type_name} values,${borrowed}right){"
-                        .concat(
-                            "if(atomic_load_explicit(&values->references,memory_order_acquire)!=1){"
-                        )
-                        .concat(
-                            "${type_name} result=${name}(values,right);blorp_list_drop_${suffix}(values);return result;}"
-                        )
+                    grow_function(type_name, helper, capacity)
+                        .concat(helper_head(key, helper, name, "${borrowed}right", "right"))
                         .concat(
                             "const uint64_t first=(uint64_t)values->length;const uint64_t second=(uint64_t)right->length;"
                         )
                         .concat(
                             "if(second>(uint64_t)INT64_MAX-first||second>${capacity}-first)abort();"
                         )
-                        .concat(reserve_unique(type_name, "first+second", capacity))
+                        .concat(reserve_unique(helper, "first+second"))
                         .concat(
                             "for(uint64_t index=0;index<second;index++){${element_type} element=right->values[index];${acquire}"
                         )
