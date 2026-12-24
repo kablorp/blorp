@@ -8,6 +8,13 @@
 #   benchmarks/ocaml/<name>.ml
 #   benchmarks/python/<name>.py
 #   benchmarks/args/<name>.txt        # optional shared CLI args
+#   benchmarks/inputs/<name>.py       # optional input generator (see below)
+#
+# A benchmark with a generator gets a deterministic input file. The generator
+# runs once per invocation, before any timed run, into
+# build/benchmark-inputs/<name>.txt, and is skipped when that file was made by
+# the same generator source (keyed by its SHA-256). Every language receives the
+# file's path as its LAST argument, after the shared args.
 #
 # Each language runner instruments the benchmark entry point inside the spawned
 # process and reports a machine-readable BENCH line. The shell harness only
@@ -48,11 +55,12 @@ BENCH_ALLOC_STATS="${BENCH_ALLOC_STATS:-0}"
 BENCH_RESOURCE_STATS="${BENCH_RESOURCE_STATS:-0}"
 BENCH_VERBOSE="${BENCH_VERBOSE:-0}"
 BENCH_FAILED=0
+INPUT_DIR="$PROJECT_DIR/build/benchmark-inputs"
 TEMP_DIR=$(mktemp -d)
 trap "rm -rf $TEMP_DIR" EXIT
 
 # Ordered benchmark list (determines display order)
-ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees compiler_ast compiler_emit"
+ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees compiler_ast compiler_emit word_count"
 EXTRA_BENCHMARKS="control_flow_accumulators helper_accumulators"
 
 die() { echo "error: $1" >&2; exit 1; }
@@ -76,6 +84,51 @@ bench_args_for() {
     local args_file="$SCRIPT_DIR/args/$name.txt"
     [ -f "$args_file" ] && cat "$args_file"
     return 0
+}
+
+input_generator_for() {
+    printf "%s/inputs/%s.py" "$SCRIPT_DIR" "$1"
+}
+
+input_path_for() {
+    printf "%s/%s.txt" "$INPUT_DIR" "$1"
+}
+
+# Writes the benchmark's generated input unless the cached file was made by the
+# current generator source. The stamp file holds the generator's SHA-256; the
+# input is written under a temporary name and renamed, so an interrupted
+# generator never leaves a file that looks complete.
+ensure_input() {
+    local name="$1"
+    local generator input stamp source_hash partial
+    generator="$(input_generator_for "$name")"
+    [ -f "$generator" ] || return 0
+    input="$(input_path_for "$name")"
+    stamp="$input.generator-sha256"
+
+    source_hash="$("$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$generator")" ||
+        die "cannot hash $generator"
+    if [ -f "$input" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$source_hash" ]; then
+        echo "Input: $name reused from $input"
+        return 0
+    fi
+
+    mkdir -p "$INPUT_DIR" || die "cannot create $INPUT_DIR"
+    # The partial file sits beside the input, on the same filesystem, so the
+    # move below is a rename.
+    partial="$input.partial"
+    echo "Input: generating $name (generator sha256 ${source_hash:0:12})"
+    "$PYTHON" "$generator" "$partial" || die "input generator failed: $generator"
+    mv -f "$partial" "$input" || die "cannot move the generated input to $input"
+    printf "%s\n" "$source_hash" >"$stamp"
+}
+
+ensure_inputs() {
+    local name
+    for name in $1; do
+        has_bench blorp "$name" || continue
+        ensure_input "$name"
+    done
 }
 
 src_for() {
@@ -513,6 +566,9 @@ run_one() {
         # shellcheck disable=SC2206
         args=($args_text)
     fi
+    if [ -f "$(input_generator_for "$name")" ]; then
+        args+=("$(input_path_for "$name")")
+    fi
 
     printf "  %-18s" "$name"
 
@@ -660,6 +716,7 @@ fi
 
 echo ""
 
+ensure_inputs "$RUN_BENCHMARKS"
 build_compiled_benchmarks "$RUN_BENCHMARKS"
 echo ""
 

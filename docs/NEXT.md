@@ -842,6 +842,11 @@ done.
     - 47 plain-data records and the 4 unions they unblocked are now marked
       `fixed` (2026-12-23).
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
+- **Benchmarks:** [`BENCHMARKS_PLAN.md`](BENCHMARKS_PLAN.md).
+  - **Status:** Keith started batch one on 2026-12-24. `word_count` and the
+    harness's generated inputs landed on 2026-12-24.
+  - **Next:** `nbody`, `rbtree` and `rbtree_ck`, then `json`, then one sweep
+    of all of them on a quiet host.
 
 ## Smaller follow-ups
 

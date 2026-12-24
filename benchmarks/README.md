@@ -31,6 +31,7 @@ benchmarks/
   ocaml/<name>.ml
   python/<name>.py
   args/<name>.txt        # optional shared CLI args
+  inputs/<name>.py       # optional generator of a large input file
 ```
 
 The benchmark name is the filename without the extension. A benchmark must have
@@ -49,9 +50,10 @@ languages without a counterpart show `-`. Listing the workloads needs no
 compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
-`list_ops`, `compiler_emit`, and `dict_ops` (over the `dict` module, iterating
-`D.values` because a Dict has no `for` loop yet). They share inputs, iteration
-counts and result checksums with the C, Go, OCaml and Python counterparts. The
+`list_ops`, `compiler_emit`, `word_count` and `dict_ops` (over the `dict`
+module, iterating `D.values` because a Dict has no `for` loop yet). They share
+inputs, iteration counts and result checksums with the C, Go, OCaml and Python
+counterparts. The
 two accumulator probes under Extra Benchmarks are Blorp-only: they compare no
 other language. The `vs C`, `vs Go`,
 `vs OCaml` and `vs Py` notes are that language's elapsed time divided by Blorp's,
@@ -81,6 +83,7 @@ These run when the filter is omitted or set to `all`.
 | `binary_trees` | Allocation-heavy binary tree construction/checking | blorp, C, Go, OCaml, Python |
 | `compiler_ast` | Recursive AST construction, immutable tree rewrites, and pattern matching | blorp, Go, OCaml |
 | `compiler_emit` | C-like code emission and generated-text checksumming | blorp, Go, OCaml |
+| `word_count` | Read a generated 40 MB text, split on runs of space, tab and newline (the input holds no other whitespace), lowercase, count in a String-keyed hash map, rank by count then word. Python's `split`, `lower` and `Counter` run in C inside CPython | blorp, C, Go, OCaml, Python |
 
 ## Extra Benchmarks
 
@@ -162,11 +165,37 @@ BENCH_VERBOSE=1                 bash benchmarks/bench.sh   # Print build logs on
    `benchmarks/ocaml/<name>.ml`, and `benchmarks/python/<name>.py`.
 3. If every language should receive the same CLI args, add
    `benchmarks/args/<name>.txt`.
-4. Add `<name>` to `ALL_BENCHMARKS` in `benchmarks/bench.sh`, or to
+4. If the benchmark needs a large input, add a generator
+   `benchmarks/inputs/<name>.py` (see Generated inputs below).
+5. Add `<name>` to `ALL_BENCHMARKS` in `benchmarks/bench.sh`, or to
    `EXTRA_BENCHMARKS` if it should be runnable and listed but excluded from
    the default `all` suite.
-5. Run `BENCH_RUNS=1 BENCH_WARMUPS=0 bash benchmarks/bench.sh <name>` to verify
+6. Add its exact expected output to `EXPECTED_OUTPUTS` in
+   `benchmarks/bench_run.py`, so every port is checked for the same result.
+7. Run `BENCH_RUNS=1 BENCH_WARMUPS=0 bash benchmarks/bench.sh <name>` to verify
    the source builds and reports a `BENCH` line.
+
+### Generated inputs
+
+A benchmark that needs more input than a command-line argument can carry has a
+generator, `benchmarks/inputs/<name>.py`. It is Python with only the standard
+library, takes one argument (the output path) and must write the same bytes on
+every machine and Python version: a fixed seed and its own PRNG (the word_count
+generator uses SplitMix64 and integer arithmetic), never `random` or floats.
+
+`bench.sh` runs the generator once per invocation, before any build or timed
+run, and writes `build/benchmark-inputs/<name>.txt` at the repository root (the
+ignored `build/` directory). Next to it, `<name>.txt.generator-sha256` holds the
+SHA-256 of the generator source that wrote it. The generator is skipped while
+the stamp matches the source, so editing the generator regenerates the file, and
+the file is written under a temporary name and renamed, so an interrupted run
+leaves no half-written input. The harness never deletes anything.
+
+Every language receives the input path as the last argument, after the shared
+arguments from `args/<name>.txt`; a port reads `argv[argc - 1]`. Reading the
+file is part of each language's timed run. That is fair because every port
+reads the same file, and the read is small next to the work it feeds (for
+word_count, under 1% of Blorp's instructions).
 
 ## Performance Notes
 
