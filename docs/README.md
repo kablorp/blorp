@@ -1561,7 +1561,8 @@ are checked against it; otherwise the first branch decides the type. Without
 on the next line continues it.
 
 `while condition:` and `for item in iterable:` are statements. `for` walks a
-List or an ascending, end-exclusive Int range `low..high`; the iterable or
+List, an ascending, end-exclusive Int range `low..high`, or a
+[channel's receiver](#streams-and-channels); the iterable or
 both bounds are evaluated once, low first, and an empty or reversed range runs
 nothing. Each iteration binds a fresh immutable item (or `_`). `break` and
 `continue` act on the nearest loop and stand alone on their line; they cannot
@@ -1867,7 +1868,7 @@ use gets the general diagnostic for its construct:
 | `items[0]` | `indexed field access requires a tuple` |
 | `items.length()` | `no method length for ParallelList[Int] is in scope` |
 | `items.append(2)` | `no method append for ParallelList[Int] is in scope` |
-| `for item in items` | `for iterable must be a List or an Int range` |
+| `for item in items` | `for iterable must be a List, an Int range or a ChannelReceiver` |
 
 When no import or keyword suggestion applies, `no method X for T is in scope`
 also adds a note listing `T`'s methods currently in scope (for example,
@@ -2547,8 +2548,24 @@ what the work needs, and let the block cancel the rest.
 | `this stream block's line gives a value that is unused` | a reader line whose value is not bound |
 | `x is bound by this stream block, so the other lines cannot use it` | a line that uses another line's binding |
 
-`for value in receiver:` and the `channel` block, whose lines may wait on each
-other and which reports a deadlock, are not supported yet.
+`for value in receiver:` receives until `receive` would give `None`, that is,
+until the channel has ended and its buffer is drained or the reading task is
+cancelled, and binds each value as `value`. `break` stops it early. It is the
+`while` over `receive()` and a `match` that `sum_all` could be written with, and
+makes the same allocations:
+
+```blorp
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    for value in values:
+        total = total + value
+    total
+```
+
+The loop receives, so a pure function cannot hold one:
+`for over a ChannelReceiver receives, so a pure function cannot use it`
+(`remove pure from the function`). The `channel` block, whose lines may wait on
+each other and which reports a deadlock, is not supported yet.
 
 ### Modules, imports and the prelude
 

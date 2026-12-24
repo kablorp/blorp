@@ -13,6 +13,7 @@ import:
         decision_node_number
     ../../analysis/namespace/builtins as builtins:
         DesignatedBoolean,
+        DesignatedOption,
         GuardQuery,
         RuntimeOperation(IntegerLessThan)
     ../../syntax/source: FunctionLabel
@@ -78,7 +79,7 @@ import:
         ),
         ConcreteWhile,
         ConcreteFor,
-        ConcreteIteration(ListIteration, AscendingIntRange),
+        ConcreteIteration(ListIteration, AscendingIntRange, ChannelReceiverIteration),
         ConcreteUnion,
         ConcreteConstant,
         ConstantInstanceId,
@@ -492,10 +493,25 @@ private record PendingWhile {
 }
 
 
-private union ForInput:
+-- A loop walked by an index its header carries.
+private union IndexedInput:
     -- The list, its element type and the index's initial value.
     ListInput(ValueId, TypeRef, ValueId)
     RangeInput(ValueId, ValueId, DesignatedBoolean[VariantInstanceId])
+
+
+-- What a loop reads: the receiver, the element type and the option that
+-- `receive` returns. Each turn calls `receive`, so there is no index.
+private record ReceiverInput {
+    receiver: ValueId,
+    element: TypeRef,
+    option: DesignatedOption[VariantInstanceId]
+}
+
+
+private union ForInput:
+    IndexedFor(IndexedInput)
+    ReceivingFor(ReceiverInput)
 
 
 private record PendingFor {
@@ -1584,7 +1600,7 @@ private pure func prepare_list_input(
     Ok({
         builder = zero.builder,
         bindings = list.bindings,
-        iteration = ListInput(list.value, element, zero.value)
+        iteration = IndexedFor(ListInput(list.value, element, zero.value))
     })
 
 
@@ -1602,7 +1618,24 @@ private pure func prepare_range_input(
     Ok({
         builder = last.builder,
         bindings = last.bindings,
-        iteration = RangeInput(first.value, last.value, boolean)
+        iteration = IndexedFor(RangeInput(first.value, last.value, boolean))
+    })
+
+
+private pure func prepare_receiver_input(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    receiver: ConcreteExpr,
+    element: TypeRef,
+    option: DesignatedOption[VariantInstanceId],
+    facts: List[ConcreteBinding]
+) -> Result[PreparedForInput, Diagnostic]:
+    received ?= builder.lower_block_value(bindings, receiver, facts, None)
+
+    Ok({
+        builder = received.builder,
+        bindings = received.bindings,
+        iteration = ReceivingFor({ receiver = received.value, element = element, option = option })
     })
 
 
@@ -1617,6 +1650,8 @@ private pure func prepare_for_input(
             builder.prepare_list_input(bindings, iterable, element, facts)
         AscendingIntRange(start, end, boolean):
             builder.prepare_range_input(bindings, start, end, boolean, facts)
+        ChannelReceiverIteration(receiver, element, option):
+            builder.prepare_receiver_input(bindings, receiver, element, option, facts)
 
 
 private pure func prepare_for(
@@ -2916,7 +2951,7 @@ private pure func complete_while(
     )
 
 
-private pure func for_initial(iteration: ForInput) -> ValueId:
+private pure func for_initial(iteration: IndexedInput) -> ValueId:
     match iteration:
         ListInput(_, _, initial): initial
         RangeInput(initial, _, _): initial
@@ -2924,7 +2959,7 @@ private pure func for_initial(iteration: ForInput) -> ValueId:
 
 private pure func for_condition(
     builder: ExpressionBuilder,
-    iteration: ForInput,
+    iteration: IndexedInput,
     index: ValueId,
     span: Span
 ) -> BuiltValue:
@@ -2961,7 +2996,7 @@ private pure func list_selection(list: ValueId, index: ValueId, next_value: Int)
 
 private pure func for_selection(
     condition: ValueId,
-    iteration: ForInput,
+    iteration: IndexedInput,
     index: ValueId,
     next_value: Int
 ) -> BuiltSelection:
@@ -2986,13 +3021,14 @@ private record ForItem {
 -- the list before anything else.
 private pure func bind_item(
     pending: PendingFor,
+    iteration: IndexedInput,
     bindings: List[Option[ValueId]],
     index: ValueId,
     next_value: Int
 ) -> ForItem:
     empty: ExpressionBuilder = { next_value = next_value, entries = [] }
 
-    match (pending.iteration, pending.item):
+    match (iteration, pending.item):
         (_, None):
             { builder = empty, bindings = bindings }
         (ListInput(list, element, _), Some(id)):
@@ -3008,6 +3044,165 @@ private pure func bind_item(
 
 private pure func complete_for(
     pending: PendingFor,
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    match pending.iteration:
+        IndexedFor(iteration): pending.complete_indexed_for(iteration, initial_value, facts, unions)
+        ReceivingFor(input): pending.complete_receiving_for(input, initial_value, facts, unions)
+
+
+-- What the Some arm of a receiving loop takes from the received option.
+private record ReceivedItem {
+    next_value: Int,
+    edge: SelectionEdge,
+    inputs: List[ValueParameter],
+    bindings: List[Option[ValueId]]
+}
+
+
+-- Each turn calls `receive` as a `while` over it would, and its selection
+-- enters the Some arm with the payload as the item, or leaves the loop for
+-- None. A `_` item takes no payload.
+private pure func complete_receiving_for(
+    pending: PendingFor,
+    input: ReceiverInput,
+    initial_value: Int,
+    facts: List[ConcreteBinding],
+    unions: List[ConcreteUnion]
+) -> Result[CompletedBlock, Diagnostic]:
+    headers ?= build_headers(
+        initial_value,
+        pending.bindings,
+        pending.source_carried,
+        pending.span,
+        facts
+    )
+
+    empty = define_value(
+        { next_value = headers.next_value, entries = [] },
+        VoidValue,
+        VoidType,
+        pending.span
+    )
+
+    receive: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.ChannelCall(
+        builtins.ChannelReceive(input.option),
+        input.element
+    )
+
+    option_type = specialized.UnionType(input.option.some.variant_owner())
+
+    received = empty.builder.define_value(
+        CallValue(specialized.RuntimeFunction(receive), [input.receiver]),
+        option_type,
+        pending.span
+    )
+
+    condition_block ?= received.builder.entries.complete_joins(
+        received.builder.next_value,
+        facts,
+        unions
+    )
+
+    -- The edge's projection takes the next id, and the arm's payload input the one after.
+    projection: ValueParameter = {
+        id = ValueId.Underlying(condition_block.next_value),
+        value_type = input.element,
+        span = pending.span
+    }
+
+    payload: ValueParameter = { projection |
+        id = ValueId.Underlying(condition_block.next_value + 1)
+    }
+
+    chosen: Result[ReceivedItem, Diagnostic] = match pending.item:
+        None:
+            Ok({
+                next_value = condition_block.next_value,
+                edge = { arm = match_arm_id(0), definitions = [], arguments = [] },
+                inputs = [],
+                bindings = headers.bindings
+            })
+        Some(id):
+            specialized
+                .variant_field(input.option.some, 0, unions, pending.span)
+                .map(
+                    pure func(field) -> ReceivedItem: {
+                        next_value = condition_block.next_value + 2,
+                        edge = {
+                            arm = match_arm_id(0),
+                            definitions = [BorrowUnionField(projection, field, received.value)],
+                            arguments = [projection.id]
+                        },
+                        inputs = [payload],
+                        bindings = headers.bindings.set(id.binding_number(), Some(payload.id))
+                    }
+                )
+
+    taken ?= chosen
+
+    context: SourceLoopContext = {
+        target = loop_target(pending.result.id),
+        carried = pending.source_carried,
+        next = [],
+        result = empty.value,
+        active_frames = None
+    }
+
+    body ?= lower_statements(taken.next_value, taken.bindings, pending.body, facts, Some(context))
+    true_block ?= body.complete_source_body(context, pending.span, facts, unions)
+
+    false_values ?= headers.bindings.carried_values(
+        pending.source_carried.handed_out(),
+        pending.span
+    )
+
+    place: ConcretePatternPlace = { value_type = option_type, route = specialized.MatchRoot }
+
+    selection: LoweredSelection = {
+        scrutinee = received.value,
+        nodes = [
+            EnterArm(taken.edge),
+            EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
+            TestVariant(place, input.option.some, decision_node_id(0), decision_node_id(1))
+        ],
+        entry = decision_node_id(2)
+    }
+
+    arms: List[LoopArm] = [
+        { id = match_arm_id(0), inputs = taken.inputs, body = true_block.body },
+        {
+            id = match_arm_id(1),
+            inputs = [],
+            body = {
+                steps = [],
+                tail = ExitLoop(
+                    Break({ value = empty.value, carried = false_values, span = pending.span })
+                )
+            }
+        }
+    ]
+
+    Ok(
+        source_loop_step(
+            headers.headers,
+            pending.result,
+            pending.carried,
+            {
+                steps = condition_block.steps,
+                tail = MatchLoop({ selection = selection, arms = arms })
+            },
+            initial_value,
+            true_block.next_value
+        )
+    )
+
+
+private pure func complete_indexed_for(
+    pending: PendingFor,
+    iteration: IndexedInput,
     initial_value: Int,
     facts: List[ConcreteBinding],
     unions: List[ConcreteUnion]
@@ -3033,7 +3228,7 @@ private pure func complete_for(
         pending.span
     )
 
-    condition = empty.builder.for_condition(pending.iteration, index.id, pending.span)
+    condition = empty.builder.for_condition(iteration, index.id, pending.span)
 
     condition_block ?= condition.builder.entries.complete_joins(
         condition.builder.next_value,
@@ -3041,13 +3236,9 @@ private pure func complete_for(
         unions
     )
 
-    selected = condition.value.for_selection(
-        pending.iteration,
-        index.id,
-        condition_block.next_value
-    )
+    selected = condition.value.for_selection(iteration, index.id, condition_block.next_value)
 
-    item = pending.bind_item(headers.bindings, index.id, selected.next_value)
+    item = pending.bind_item(iteration, headers.bindings, index.id, selected.next_value)
 
     one = item.builder.define_value(
         IntegerValue(Int64Format, 1),
@@ -3103,9 +3294,9 @@ private pure func complete_for(
         }
     ]
 
-    all_headers: List[LoopHeader] = [
-        { parameter = index, initial = pending.iteration.for_initial() }
-    ].concat(headers.headers)
+    all_headers: List[LoopHeader] = [{ parameter = index, initial = iteration.for_initial() }].concat(
+        headers.headers
+    )
 
     Ok(
         source_loop_step(

@@ -1,0 +1,219 @@
+---
+`for value in receiver:` (STREAMS_AND_CHANNELS_PLAN.md, 6f). Each case prints
+one line and flushes it, so a run that hangs names the last case that
+finished. Every printed value is a sum, a count or a check that every schedule
+reaches.
+---
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Sendable, send, receive
+    console/output: flush
+    first: First(Finished, Timeout)
+    time: milliseconds, seconds, sleep
+
+
+record Batch {
+    label: String,
+    items: List[Int]
+}
+
+
+-- Sends each value, stopping once every reader line has finished.
+func offer_all[t: Sendable](values: List[t], out: ChannelSender[t]) -> Void:
+    for value in values:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+-- Sleeps an hour, so only the cancel can end it in time.
+func dozing(out: ChannelSender[Int]) -> Void:
+    sleep(seconds(3600))
+    void
+
+
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+
+    total
+
+
+-- Waits for the writer line to finish, so what it reads is all in the buffer.
+func sum_after_writer(values: ChannelReceiver[Int]) -> Int:
+    sleep(milliseconds(50))
+    values.sum_all()
+
+
+-- The first value is how many to add; odd values are skipped.
+func add_some(values: ChannelReceiver[Int]) -> Int:
+    limit = match values.receive():
+        Some(count): count
+        None: 0
+
+    var total = 0
+    var taken = 0
+
+    for value in values:
+        if value % 2 == 1:
+            continue
+
+        total = total + value
+        taken = taken + 1
+
+        if taken == limit:
+            break
+
+    total
+
+
+-- Keeps the last word of at most three letters and counts the others;
+-- stops at "stop".
+func last_short(words: ChannelReceiver[String]) -> String:
+    var short = "none"
+    var long_count = 0
+
+    for word in words:
+        if word == "stop":
+            break
+
+        if word.byte_length() > 3:
+            long_count = long_count + 1
+            continue
+
+        short = word
+
+    "${short} ${long_count}"
+
+
+-- The labels and the item counts of the batches, in order.
+func describe(batches: ChannelReceiver[Batch]) -> String:
+    var labels = ""
+    var count = 0
+
+    for batch in batches:
+        labels = "${labels}${batch.label} "
+        count = count + batch.items.length()
+
+    "${labels}${count}"
+
+
+-- The reader's deadline passes while the writer line still sleeps.
+func read_until_deadline(values: ChannelReceiver[Int]) -> String:
+    outcome = first:
+        timeout(milliseconds(20))
+        values.sum_all()
+
+    match outcome:
+        Finished(_): "finished"
+        Timeout: "timeout"
+
+
+-- A self-tail function loops on every round; Ints are unmanaged, so it is admitted.
+@tail_recursive
+func sum_rounds(rounds: Int, values: ChannelReceiver[Int], total: Int) -> Int:
+    var taken = total
+
+    for value in values:
+        taken = taken + value
+
+    match rounds <= 0:
+        True: taken
+        False: sum_rounds(rounds - 1, values, taken)
+
+
+func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+-- Capacity 8 holds all five managed values after the writer line finishes.
+func drain() -> Void:
+    stream words: Channel[String](8):
+        offer_all(["a", "bb", "ccc", "dddd", "eeeee"], words.sender)
+        count = words.count_words()
+
+    say("drain: ${count}")
+
+
+func count_words(words: ChannelReceiver[String]) -> Int:
+    sleep(milliseconds(50))
+    var count = 0
+
+    for _ in words:
+        count = count + 1
+
+    count
+
+
+-- A writer that sends nothing ends the loop before its first turn.
+func empty() -> Void:
+    stream numbers: Channel[Int](0):
+        offer_all([], numbers.sender)
+        total = sum_all(numbers)
+
+    say("empty: ${total}")
+
+
+func carried() -> Void:
+    stream numbers: Channel[Int](2):
+        offer_all([2, 1, 4, 5, 6, 7, 8, 9, 10], numbers.sender)
+        total = add_some(numbers)
+
+    stream after_writer: Channel[Int](16):
+        offer_all([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], after_writer.sender)
+        everything = sum_after_writer(after_writer)
+
+    say("carried: ${total} ${everything}")
+
+
+func managed() -> Void:
+    stream words: Channel[String](2):
+        offer_all(["ab", "word", "cat", "text", "stop", "never", "seen"], words.sender)
+        found = last_short(words)
+
+    stream batches: Channel[Batch](1):
+        offer_all(
+            [
+                { label = "x", items = [1, 2, 3] },
+                { label = "y", items = [] },
+                { label = "z", items = [4, 5] }
+            ],
+            batches.sender
+        )
+
+        described = describe(batches)
+
+    say("managed: ${found} / ${described}")
+
+
+func tail() -> Void:
+    stream numbers: Channel[Int](2):
+        offer_all([1, 2, 3, 4], numbers.sender)
+        total = sum_rounds(2, numbers, 0)
+
+    say("tail: ${total}")
+
+
+func cancelled() -> Void:
+    stream naps: Channel[Int](0):
+        dozing(naps.sender)
+        outcome = read_until_deadline(naps)
+
+    say("cancelled: ${outcome}")
+
+
+func main() -> Void:
+    allow Console, Clock:
+        drain()
+        empty()
+        carried()
+        managed()
+        tail()
+        cancelled()

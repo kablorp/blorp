@@ -354,6 +354,7 @@ import:
             PropagationResultInOption,
             NonBooleanCondition,
             NonIterableFor,
+            ReceivingForInPure,
             TupleBindingRequiresTuple,
             TupleBindingArityMismatch
         ),
@@ -535,7 +536,7 @@ import:
         ),
         CheckedWhile,
         CheckedFor,
-        CheckedIteration(ListIteration, AscendingIntRange),
+        CheckedIteration(ListIteration, AscendingIntRange, ChannelReceiverIteration),
         TypeRef(
             CallableType,
             VoidType,
@@ -3719,9 +3720,9 @@ private pure func resolve_iteration(
             if written.applications.is_empty():
                 start.resolve_range_iteration(end, block, context)
             else:
-                written.resolve_list_iteration(block, context)
+                written.resolve_value_iteration(block, context)
         _:
-            written.resolve_list_iteration(block, context)
+            written.resolve_value_iteration(block, context)
 
 
 private pure func reject_permission_expression(
@@ -3779,7 +3780,9 @@ private pure func resolve_range_iteration(
     })
 
 
-private pure func resolve_list_iteration(
+-- A List is walked by position; a receiver is read until `receive` gives
+-- None, the channel's end or this task's cancel.
+private pure func resolve_value_iteration(
     written: ValueExpression,
     block: ResolvedStatements,
     context: ResolutionContext
@@ -3787,24 +3790,34 @@ private pure func resolve_list_iteration(
     _: Void ?= written.reject_permission_expression()
     resolved ?= block.resolve_value(written, UntypedValue, context)
 
-    match resolved.value.value_type:
+    picked: (CheckedIteration, TypeRef) ?= match resolved.value.value_type:
         ListType(element):
-            scopes = merge_scopes(block.scopes, resolved.scopes)
-
-            Ok({
-                iteration = ListIteration(resolved.value, element),
-                element = element,
-                block = { block |
-                    lambdas = resolved.lambdas,
-                    bindings = resolved.bindings,
-                    reassigned = resolved.reassigned,
-                    uses = [],
-                    scopes = scopes
-                },
-                uses = resolved.uses
-            })
+            Ok((ListIteration(resolved.value, element), element))
+        ChannelEndType(Receiving, element):
+            Ok(
+                (
+                    ChannelReceiverIteration(resolved.value, element, context.designated.option),
+                    element
+                )
+            )
         _:
             Err(statement_error(written.span, NonIterableFor(resolved.value.value_type)))
+
+    (iteration, element) = picked
+    scopes = merge_scopes(block.scopes, resolved.scopes)
+
+    Ok({
+        iteration = iteration,
+        element = element,
+        block = { block |
+            lambdas = resolved.lambdas,
+            bindings = resolved.bindings,
+            reassigned = resolved.reassigned,
+            uses = [],
+            scopes = scopes
+        },
+        uses = resolved.uses
+    })
 
 
 private record ForItemScope {
@@ -4050,6 +4063,15 @@ private pure func resolve_for(
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     iterated ?= written.iterable.resolve_iteration(block, context)
+
+    _: Void ?= match iterated.iteration:
+        ChannelReceiverIteration(_, _, _):
+            if context.caller.purity == Pure:
+                Err(statement_error(written.iterable.span, ReceivingForInPure))
+            else:
+                Ok(void)
+        ListIteration(_, _) | AscendingIntRange(_, _, _):
+            Ok(void)
 
     item ?= written.binder.bind_for_binder(
         iterated.element,
@@ -10026,6 +10048,10 @@ private pure func erase_iteration(
         ListIteration(iterable, element):
             match iterable.erase_expr():
                 Ok(erased): Ok(ListIteration(erased, element))
+                Err(error): Err(error)
+        ChannelReceiverIteration(receiver, element, option):
+            match receiver.erase_expr():
+                Ok(erased): Ok(ChannelReceiverIteration(erased, element, option))
                 Err(error): Err(error)
         AscendingIntRange(start, end, boolean):
             match start.erase_expr():

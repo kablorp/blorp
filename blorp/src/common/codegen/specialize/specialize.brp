@@ -661,6 +661,8 @@ record ConcreteWhile {
 union ConcreteIteration:
     ListIteration(ConcreteExpr, TypeRef)
     AscendingIntRange(ConcreteExpr, ConcreteExpr, DesignatedBoolean[VariantInstanceId])
+    -- The element, and the option `receive` returns, as the checked form has them.
+    ChannelReceiverIteration(ConcreteExpr, TypeRef, DesignatedOption[VariantInstanceId])
 
 
 record ConcreteFor {
@@ -3794,6 +3796,13 @@ private pure func statement_types(statements: List[model.CheckedStatement]) -> L
                 match loop.iteration:
                     model.ListIteration(iterable, _):
                         types = types.concat(iterable.value_types())
+                    model.ChannelReceiverIteration(receiver, element, option):
+                        types = types
+                            .concat(receiver.value_types())
+                            .append({
+                                value_type = option.received_option_type(element),
+                                span = loop.span
+                            })
                     model.AscendingIntRange(start, end, boolean):
                         types = types
                             .concat(start.value_types())
@@ -7645,6 +7654,42 @@ private pure func translate_statements(
                                                                 concrete_element
                                                             )
                                                         )
+                                        model.ChannelReceiverIteration(receiver, element, option):
+                                            match translate_expr(context, receiver):
+                                                Err(error):
+                                                    Err(error)
+                                                Ok(value):
+                                                    match context.translated_type(
+                                                        element,
+                                                        loop.span
+                                                    ):
+                                                        Err(error):
+                                                            Err(error)
+                                                        Ok(concrete_element):
+                                                            match context.translated_type(
+                                                                option.received_option_type(
+                                                                    element
+                                                                ),
+                                                                loop.span
+                                                            ):
+                                                                Err(error):
+                                                                    Err(error)
+                                                                Ok(option_type):
+                                                                    option
+                                                                        .translate_option(
+                                                                            option_type,
+                                                                            context.unions,
+                                                                            loop.span
+                                                                        )
+                                                                        .map(
+                                                                            pure func(
+                                                                                concrete_option
+                                                                            ): ChannelReceiverIteration(
+                                                                                value,
+                                                                                concrete_element,
+                                                                                concrete_option
+                                                                            )
+                                                                        )
                                         model.AscendingIntRange(start, end, boolean):
                                             match translate_expr(context, start):
                                                 Err(error):
@@ -7921,6 +7966,14 @@ private pure func translate_exit(
                 Err(error): Err(error)
 
 
+-- The option a receiving loop's `receive` gives, for the checked element.
+private pure func received_option_type(
+    option: DesignatedOption[VariantId],
+    element: model.TypeRef
+) -> model.TypeRef:
+    model.NominalType(model.UnionAggregate(option.some.variant_owner()), [element])
+
+
 private pure func admit_scalar_type(
     value_type: TypeRef,
     span: Span,
@@ -8104,6 +8157,22 @@ private pure func admit_scalar_statements(
                                     unions,
                                     records
                                 )
+                    ChannelReceiverIteration(receiver, element, option):
+                        -- Each turn owns the option `receive` gives and the item in it, as
+                        -- a managed list's storage is owned by the cursor.
+                        match receiver.admit_scalar_value(bindings, unions, records):
+                            Err(error):
+                                Err(error)
+                            Ok(_):
+                                match element.admit_scalar_type(receiver.span, unions, records):
+                                    Err(error):
+                                        Err(error)
+                                    Ok(_):
+                                        UnionType(option.some.variant_owner()).admit_scalar_type(
+                                            receiver.span,
+                                            unions,
+                                            records
+                                        )
                     AscendingIntRange(start, end, _):
                         match start.admit_scalar_value(bindings, unions, records):
                             Err(error): Err(error)
@@ -8620,8 +8689,10 @@ private pure func statements_steps(
                     .statements_steps(loop.body)
             RunFor(loop):
                 iterated = match loop.iteration:
-                    ListIteration(values, _): steps.expression_steps(values)
-                    AscendingIntRange(low, high, _): steps.expressions_steps([low, high])
+                    ListIteration(values, _) | ChannelReceiverIteration(values, _, _):
+                        steps.expression_steps(values)
+                    AscendingIntRange(low, high, _):
+                        steps.expressions_steps([low, high])
 
                 iterated.statements_steps(loop.body)
             BreakSourceLoop(_) | ContinueSourceLoop(_):

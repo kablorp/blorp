@@ -215,7 +215,7 @@ the declared parameters, then the count passed.
 | --- | --- |
 | `items[0]` | `indexed field access requires a tuple`, help `use a tuple value with a literal index, such as value[0]` (a List gets the same) |
 | `items.length()` | `no method length for ParallelList[Int] is in scope`, help `use a value of a declared receiver type, or import a function accepting this type`, with six candidate notes |
-| `for item in items` | `for iterable must be a List or an Int range`, help `iterate a List value, or write start..end with Int bounds` |
+| `for item in items` | `for iterable must be a List, an Int range or a ChannelReceiver`, help `iterate a List value, a ChannelReceiver, or write start..end with Int bounds` |
 | `items.append(2)` | `no method append for ParallelList[Int] is in scope` |
 
 Accurate, but none teaches "call methods after `parallel(...)`". A

@@ -2075,6 +2075,52 @@ use it` / `remove pure from the function`).
 - **Ceilings:** production 330 (raw 230 × 1.45), tests 500 (raw 400 × 1.24).
   A `for` over a receiver makes exactly the allocations of the same `while`
   loop.
+- **Results:** production 312 lines net, tests 379, documents 17.
+  - **Lines.** The first build was 361, and the review's fixes took it to
+    376. About 60 of those quoted the loop's own words in the purity
+    message, which needed a record of the binder's names, the tuple and `_`
+    forms and a case for an iterable that is not a name. A pure function
+    cannot take an end at all (R2), so only a pure lambda that captures a
+    receiver reaches the message. It is now fixed text, `for over a
+    ChannelReceiver receives, so a pure function cannot use it`, which is
+    the one departure from this entry's wording.
+  - **The shape.** Lower's `ForInput` is `IndexedFor(IndexedInput) |
+    ReceivingFor(ReceiverInput)`: a receiving loop has no index, so the list
+    and range loops keep theirs and nothing invents one. Each turn is the
+    `receive` call, a test of the option's variant and a borrow of its
+    payload, so own, verify and emit are unchanged. `NonIterableFor`'s
+    message names the receiver, and resource scopes admit the receiver as
+    `receive`'s operand is admitted, not as a list's storage is.
+  - **From the review.** A tail-recursive function's scalar admission checks
+    the option each turn owns as well as the element, as the `while` form
+    does through its `receive` call; both forms admit an `Int` element and
+    refuse a managed one. The help of "pure functions cannot take the
+    channel end" read "receiveing is impure", and is corrected.
+  - **Tests.** `receiving_loops.brp` covers the drain, an empty channel, a
+    header read, `continue`, `break`, carried `var`s, `String` and record
+    elements, and a cancel (a reader in `first:` with a 20 ms deadline while
+    its writer sleeps an hour): 25 allocations, balanced at 1, 4 and 8
+    threads. The readers of `streams.brp`, `nesting.brp` and
+    `one_allocation.brp` are rewritten with `for` and keep their output and
+    allocation counts; `first_lines` stays a `while`. The two `sum_all`
+    forms make 3 allocations each. A loop body cannot return early: the
+    language has no `return`, and `?=` is refused in a loop.
+  - **Bite.** The loop has no cancel logic of its own, so the bite went in
+    the runtime: `blorp_channel_receive` waiting for the writer's finish
+    made the cancel case, and `streams.brp`, time out at 120 s.
+  - **Fixtures.** 432 compiled by the base and the candidate: 261 emit the
+    same C, 165 are refused with the same diagnostics, and 6 differ, each
+    rewritten, new or carrying the widened message.
+  - **Self-compile** (`instruction-profile 517d8eb91 010f31109`, `-O2`):
+    instructions 18,338,043,505 to 18,338,663,182, +0.0034%, emitted C
+    identical. Fixed-input allocations 21,083,701 to 21,084,965, +0.0060%,
+    and peak heap unchanged (`self-compile-cost`, measured before the
+    message became fixed text, which removed check code only).
+- **Follow-ups:** the permission evaluator gives a loop's item the
+  receiver's summary where `receive` gives an empty one, which is
+  conservative; `(a, b) ?= value` is a parse error, so a pair from a
+  `Result` takes a binding and then a destructuring; hover and completion
+  on a receiving loop's item were not checked.
 
 **6g. Commits in `first:`.** `RaceBranch`, the hidden-operation rule and its
 messages, emit's waiters and wraps, the explicit index, `blorp_race_offer`
