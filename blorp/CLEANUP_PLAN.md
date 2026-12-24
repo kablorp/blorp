@@ -819,9 +819,8 @@ repeated seven arms that differed only in the name.
     −0.85%. The signs disagree between runs, and a pure code move measured
     the same day swung −0.48%, so this is noise, not a cost.
   - Raw samples are in `build/self-compile-cost/`.
-- **Not done.** The same pattern for the 25 value-in, value-out primitives
-  (about −120 lines) waits for a shared invariant worth naming and an exact
-  `instruction-profile` measurement.
+- **Followed by** `PlainOperation` for the value-in, value-out primitives,
+  below.
 
 ### Name table identity on append
 
@@ -916,6 +915,30 @@ resolves with the `find_runtime_instance` call the frames themselves use.
   worth making. Folding Pass 0 into the eval walk saves about 280 lines but
   reports flow errors before placement and ceiling errors; scope erasure in
   specialize and a worklist fixpoint cost more than they save.
+
+### One family for the plain value primitives
+
+28 integer, float and string primitives are pure, nongeneric and take values
+to a value: no element type, no designated result, no permission. Each was a
+variant of `ParsedRuntimeOperation` and again of `RuntimeOperation`, so check
+and specialize each carried about 27 arms that passed one through unchanged.
+
+- **Change.** `PlainOperation` in `syntax.brp` names the 28, with one wrapper
+  per union (`PlainBuiltin`, `PlainCall`), as `OptionalOperation` has. Check's
+  `accepted_operation` and specialize's `concrete_operation` have one arm for
+  the family; the effect, permission and native-call matches take it as one
+  pattern. Contract, help, evaluate and emit still match every member, with no
+  default arm. The name is not "direct": `is_direct_runtime_target` and
+  `DirectAudio` already mean other things.
+- **Landed** 2026-12-23: production +392 −573 (net −181, stop above −90),
+  test +267 −244, the growth being import lists. Ceilings: C identical,
+  instructions within +0.3%.
+  - `blorp/scripts/instruction-profile 0f7e18087 e9598834f` (the same code
+    before the rename): emitted C identical; instructions −0.0020%
+    (18,208,113,651 to 18,207,742,004). `evaluate.apply_operation` +248k and
+    `emit.c_callable` +84k pay for the nested match.
+- **Not done.** `runtime_contract` restates `PureEffect` and `ValueResult` in
+  about 20 arms that the family now guarantees.
 
 ## Decisions for Keith
 
