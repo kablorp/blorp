@@ -1,0 +1,198 @@
+---
+Stream blocks inside and around the other concurrency forms
+(STREAMS_AND_CHANNELS_PLAN.md, "Every concurrency form, nested both ways"),
+and cancels through each. Each case prints one line and flushes it.
+`for value in receiver:` is 6f's, so readers loop on `receive`.
+---
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, send, receive
+    console/output: flush
+    first: First(Finished, Timeout), simulate
+    time: milliseconds, seconds
+
+
+func count_up(count: Int, out: ChannelSender[Int]) -> Void:
+    for value in 0..count:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+func endless(out: ChannelSender[Int]) -> Void:
+    var next = 1
+
+    while out.send(next):
+        next = next + 1
+
+    void
+
+
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value): total = total + value
+            None: open = False
+
+    total
+
+
+func take(count: Int, values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var taken = 0
+
+    while taken < count:
+        match values.receive():
+            Some(value):
+                total = total + value
+                taken = taken + 1
+            None:
+                taken = count
+
+    total
+
+
+func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value): open = out.send(value)
+            None: open = False
+
+    void
+
+
+-- A whole block, whose value is the sum of 0 to count - 1.
+func block_sum(count: Int) -> Int:
+    stream numbers: Channel[Int](2):
+        count_up(count, numbers.sender)
+        total = sum_all(numbers)
+
+    total
+
+
+-- A block whose reader never stops, so only a cancel ends it.
+func never_ends() -> Int:
+    stream numbers: Channel[Int](2):
+        endless(numbers.sender)
+        total = sum_all(numbers)
+
+    total
+
+
+-- Sends from a first: work branch until the deadline or the readers stop it.
+func send_in_race(out: ChannelSender[Int]) -> Void:
+    raced = first:
+        timeout(seconds(10))
+        count_up(10, out)
+
+    void
+
+
+func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+-- A block in a concurrent task; tasks in a writer line share its sender and
+-- tasks in a reader line read its channel; a stopped reader cancels a writer
+-- line's nested tasks.
+func concurrent_nesting() -> Void:
+    concurrent:
+        inside = block_sum(10)
+        beside = block_sum(5)
+
+    stream numbers: Channel[Int](4):
+        concurrent:
+            count_up(100, numbers.sender)
+            count_up(100, numbers.sender)
+
+        concurrent:
+            left = sum_all(numbers)
+            right = sum_all(numbers)
+
+    stream endless_pair: Channel[Int](2):
+        concurrent:
+            endless(endless_pair.sender)
+            endless(endless_pair.sender)
+
+        some = take(3, endless_pair)
+
+    say("concurrent: ${inside} ${beside} ${left + right} ${some > 0}")
+
+
+-- A block in a work branch, a deadline that cancels a branch's endless block,
+-- and a line whose function sends from a work branch.
+func first_nesting() -> Void:
+    won = first:
+        timeout(seconds(10))
+        block_sum(4)
+
+    lost = first:
+        timeout(milliseconds(20))
+        never_ends()
+
+    stream numbers: Channel[Int](0):
+        send_in_race(numbers.sender)
+        total = sum_all(numbers)
+
+    won_text = match won:
+        Finished(value): "finished ${value}"
+        Timeout: "timeout"
+
+    lost_text = match lost:
+        Finished(_): "finished"
+        Timeout: "timeout"
+
+    say("first: ${won_text} ${lost_text} ${total}")
+
+
+-- A block in simulate's body under several seeds, and simulate in a line.
+func simulate_nesting() -> Void:
+    var sums = ""
+
+    for seed in 1..4:
+        sums = "${sums} ${simulate(seed, func() -> Int: block_sum(20))}"
+
+    stream numbers: Channel[Int](1):
+        count_up(3, numbers.sender)
+        total = sum_all(numbers)
+        simulated = simulate(9, func() -> Int: block_sum(3))
+
+    say("simulate:${sums} ${total} ${simulated}")
+
+
+-- An inner block's line sends on the outer block's channel, and the inner
+-- writer is cancelled with the outer line that holds it.
+func stream_nesting() -> Void:
+    stream outer: Channel[Int](1):
+        stream inner: Channel[Int](1):
+            count_up(10, inner.sender)
+            relay(inner, outer.sender)
+
+        total = sum_all(outer)
+
+    stream stopped: Channel[Int](1):
+        stream inner: Channel[Int](1):
+            endless(inner.sender)
+            relay(inner, stopped.sender)
+
+        first_two = take(2, stopped)
+
+    say("stream: ${total} ${first_two}")
+
+
+func main() -> Void:
+    allow Console, Clock:
+        concurrent_nesting()
+        first_nesting()
+        simulate_nesting()
+        stream_nesting()

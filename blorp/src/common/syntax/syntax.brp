@@ -708,6 +708,9 @@ fixed union ParsedBuiltinType:
     -- `type ChannelSender[t: Sendable] = builtin` or its receiving twin, in
     -- the channel module only: the type's name, then its element parameter's.
     ChannelEndBuiltin(ChannelDirection, WrittenName, WrittenName)
+    -- `type Channel[t: Sendable] = builtin`, in the channel module only: the
+    -- type a block's header declares a channel with, which nothing else names.
+    ChannelBuiltin(WrittenName, WrittenName)
 
 
 -- Which end of a channel a type is. Each direction is its own user-visible
@@ -729,7 +732,7 @@ pure func builtin_type_name(declaration: ParsedBuiltinType) -> WrittenName:
     match declaration:
         IntegerBuiltin(name, _) | FloatBuiltin(name, _): name
         StringBuiltin(name) | VoidBuiltin(name): name
-        ListBuiltin(name, _) | ChannelEndBuiltin(_, name, _): name
+        ListBuiltin(name, _) | ChannelEndBuiltin(_, name, _) | ChannelBuiltin(name, _): name
 
 
 -- Signature acceptance owns the process ABI. Later phases translate only the
@@ -1714,6 +1717,39 @@ record ParsedConcurrentBlock {
 }
 
 
+-- One channel of a block's header, `name: Channel[t](capacity)`. Check
+-- verifies that the type is `Channel[t]` (R6) and checks the capacity in the
+-- scope around the block.
+record ParsedChannelDeclaration {
+    name: WrittenName,
+    channel_type: TypeSyntax,
+    capacity: ValueExpression,
+    -- From the name to the capacity's `)`.
+    span: Span
+}
+
+
+-- A block's header: its channels, in order, at least one; the offset of the
+-- `)` that closes a parenthesized header, `stream (...):`; and the offset of
+-- the header's `:`.
+record ParsedChannelHeader {
+    channels: List[ParsedChannelDeclaration],
+    close_paren: Option[Int],
+    colon: Int
+}
+
+
+-- `stream name: Channel[t](capacity), ...:` and its lines, of which there is
+-- at least one. Each line is a task, as a `concurrent:` block's is, and the
+-- block has no value. `keyword` is the word `stream`; the block ends where
+-- its last line does.
+record ParsedStreamBlock {
+    keyword: Span,
+    header: ParsedChannelHeader,
+    lines: List[ParsedStatement]
+}
+
+
 -- The deadline keeps its written position for formatting; checking evaluates
 -- it before creating any branch captures.
 record ParsedDeadline {
@@ -1752,6 +1788,7 @@ union ParsedStatement:
     Break(Span)
     Continue(Span)
     ConcurrentBlock(ParsedConcurrentBlock)
+    StreamBlock(ParsedStreamBlock)
     AssertStatement(ParsedAssert)
 
 
@@ -1768,6 +1805,7 @@ pure func statement_start(statement: ParsedStatement) -> Int:
         Break(span): span.start
         Continue(span): span.start
         ConcurrentBlock(block): block.keyword.start
+        StreamBlock(block): block.keyword.start
         AssertStatement(written): written.span.start
 
 
@@ -1782,15 +1820,16 @@ pure func statement_end(statement: ParsedStatement) -> Int:
         ForLoop(loop): loop.span.end
         Break(span): span.end
         Continue(span): span.end
-        ConcurrentBlock(block): block.block_end()
+        ConcurrentBlock(block): block.tasks.lines_end(block.keyword.end)
+        StreamBlock(block): block.lines.lines_end(block.header.colon + 1)
         AssertStatement(written): written.span.end
 
 
--- A block ends where its last task does.
-private pure func block_end(block: ParsedConcurrentBlock) -> Int:
-    match block.tasks.last():
+-- A block ends where its last line does, or, with none, at `empty_end`.
+private pure func lines_end(lines: List[ParsedStatement], empty_end: Int) -> Int:
+    match lines.last():
         Some(last): last.statement_end()
-        None: block.keyword.end
+        None: empty_end
 
 
 -- `test "description":` and its body, a list of statements: a last value is one

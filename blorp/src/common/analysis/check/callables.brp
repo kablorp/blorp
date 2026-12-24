@@ -9,6 +9,7 @@ import:
     ../../syntax/syntax:
         PlainOperation(StringConcat, StringAppendInt),
         Purity(Impure, Pure),
+        ChannelDirection(Receiving),
         Span,
         TypeSyntax,
         ValueExpression,
@@ -32,7 +33,7 @@ import:
         Entry
     ./callable_types: NominalCallableFacts
     ./completion_facts: CompletionPermissionScope
-    ./declarations: ResolvedType, TypeScope
+    ./declarations: ResolvedType, TypeScope, resolve_channel_element
     ./errors:
         CallError(ArgumentCountMismatch, ImpureCall, ImpureCallableCall),
         ConcurrencyError(TaskRejection),
@@ -41,6 +42,7 @@ import:
         ImpureCallee(CalledFunction, CalledMethod),
         VariantCallback,
         CheckError,
+        CheckErrorKind(TraitRejection),
         CheckerInvariant(InvalidResolvedFunction, InvalidFunctionContract, InvalidReceiverScope),
         call_error,
         checker_invariant,
@@ -50,8 +52,10 @@ import:
             MissingImplementation,
             IntegerWithoutNegation,
             DifferentMethodFamilies,
-            FamilyFunctionConflict
+            FamilyFunctionConflict,
+            SendableBoundMissing
         ),
+        SendableRequirer(AppliedRequirer, HeaderRequirer),
         EarlierConflict(WrittenEarlier, InheritedFamily, InheritedFunction),
         MethodCandidateSite
     ./model:
@@ -70,12 +74,12 @@ import:
         BodyRoot(FunctionRoot, InitializerRoot),
         ConstantHeader,
         FunctionSignature,
-        TypeRef(ParameterType, IntegerType),
+        TypeRef(ParameterType, IntegerType, ChannelEndType),
         canonical_operation_member,
         CheckedRecord,
         CheckedUnion
     ./name_uses: NameUse, Referent(FunctionReferent, TraitMethodReferent), name_use
-    ./scope: CallableBinding
+    ./scope: CallableBinding, LocalBinding
     ./signatures: AcceptedFunction, AcceptedBody(BuiltinBody)
     ./traits: TraitAvailability
     ./well_formed: TraitAvailability methods
@@ -333,7 +337,35 @@ record ResolutionContext {
     -- Whether this body may open a `mock` block, as far as its place says.
     may_mock: Bool,
     -- Each template's accepted rules, by TemplateId.
-    templates: List[AcceptedTemplate]
+    templates: List[AcceptedTemplate],
+    -- The channels of the stream blocks whose lines enclose this body.
+    channels: EnclosingChannels
+}
+
+
+-- The channels a body's enclosing stream block lines see. Almost every body
+-- is in no block's lines, and every copy of a ResolutionContext copies this
+-- field, so that case holds no list, whose copy would be an atomic count.
+-- The other case holds a channel and the rest, so it is never empty.
+union EnclosingChannels:
+    OutsideStreamLines
+    InStreamLines(ScopedChannel, List[ScopedChannel])
+
+
+-- `enclosing`, with `channel` of a block whose lines it now encloses. The
+-- channels are in no particular order: `live_channel` finds one by its
+-- binding, and binding ids are unique.
+pure func entering(enclosing: EnclosingChannels, channel: ScopedChannel) -> EnclosingChannels:
+    match enclosing:
+        OutsideStreamLines: InStreamLines(channel, [])
+        InStreamLines(first, more): InStreamLines(channel, more.append(first))
+
+
+-- A channel of an enclosing stream block, by its two bindings: the one its
+-- name reads, its ChannelReceiver, and the one `name.sender` reads.
+record ScopedChannel {
+    receiver: LocalBinding,
+    sender: LocalBinding
 }
 
 
@@ -382,6 +414,37 @@ pure func resolve_body_type(
     )
 
     Ok(resolved)
+
+
+-- A block header's `Channel[t]`: `t`, proved under the enclosing function's
+-- bounds, Sendable among them, as an end's element is (R1, R6). A missing
+-- Sendable bound names the `Channel[t]` the user wrote, not its receiver.
+pure func resolve_header_element(
+    context: ResolutionContext,
+    written: TypeSyntax,
+    uses: List[NameUse]
+) -> Result[ResolvedType, CheckError]:
+    element ?= context.body_types.resolve_channel_element(written, uses)
+    requirements ?= context.root_requirements(written.type_span())
+
+    _: Void ?= context.traits
+        .prove_well_formed(
+            written,
+            ChannelEndType(Receiving, element.resolved_value_type()),
+            requirements
+        )
+        .map_err(pure func(error) -> CheckError:
+            match error.kind:
+                TraitRejection(SendableBoundMissing(AppliedRequirer(ChannelEndType(_, carried)), parameter)):
+                    trait_error(
+                        error.span,
+                        SendableBoundMissing(HeaderRequirer(carried), parameter)
+                    )
+                _:
+                    error
+        )
+
+    Ok(element)
 
 
 -- The trait bounds a body may assume: its function's, and none in a constant's

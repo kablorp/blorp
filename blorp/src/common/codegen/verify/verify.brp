@@ -1,5 +1,5 @@
 import:
-    list: take
+    list: repeat, take
     ../../analysis/check/model:
         FrameBindings(MockBindings, GuardBindings),
         MatchArmId,
@@ -98,6 +98,8 @@ import:
             RuntimeFunction,
             JoinTasks,
             StartFibers,
+            StartStream,
+            ReadChannelSlot,
             RaceTasks,
             MapElements,
             FilterElements,
@@ -109,6 +111,8 @@ import:
         MapCallback(DirectCallback, ClosureCallback),
         SimulatedBody(DirectBody, ClosureBody),
         FiberTasks,
+        StreamLines,
+        stream_instances,
         PureTaskCall(JoinedPureCall),
         TaskJoin,
         TaskRace,
@@ -607,6 +611,12 @@ private pure func call_signature(
             tasks.join_signature(value_type, span, functions, records)
         StartFibers(block):
             block.fiber_signature(value_type, span, functions, records)
+        StartStream(block):
+            block.stream_signature(value_type, span, functions, records)
+        ReadChannelSlot(_):
+            match value_type:
+                ChannelEndType(_, _): Ok({ parameters = [], return_type = value_type })
+                _: Err(verification_error(span, "a channel slot's value is not a channel end"))
         RaceTasks(race):
             race.race_signature(value_type, span, functions, unions)
         MapElements(callback):
@@ -733,6 +743,35 @@ private pure func fiber_signature(
         Ok({ parameters = parameters, return_type = value_type })
     else:
         Err(verification_error(span, "a fiber block's result does not hold its tasks' results"))
+
+
+-- The arguments are each channel's Int capacity, then the lines'
+-- environments; the result is the tuple of the lines' results.
+private pure func stream_signature(
+    block: StreamLines,
+    value_type: TypeRef,
+    span: Span,
+    functions: List[OwnedFunction],
+    records: List[ConcreteRecord]
+) -> Result[FunctionSignature, Diagnostic]:
+    slots ?= block
+        .stream_instances()
+        .translated_list(pure func(line: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            line.task_slot(functions, span)
+        )
+
+    if (
+        value_type.tuple_fields(records)
+        == Some(slots.map(pure func(slot) -> TypeRef: slot.return_type))
+    ):
+        var parameters: List[TypeRef] = repeat(IntegerType(Int64Format), block.channels.length())
+
+        for slot in slots:
+            parameters = parameters.concat(slot.parameters.map(parameter_type))
+
+        Ok({ parameters = parameters, return_type = value_type })
+    else:
+        Err(verification_error(span, "a stream block's result does not hold its lines' results"))
 
 
 -- A race lends its task environments, then takes its optional Duration.
@@ -1111,10 +1150,14 @@ private pure func transferred_borrows(
                         Ok(arguments)
                 _:
                     Ok(arguments)
-        -- A join lends each environment to its task, a parallel map or filter
-        -- its List and its callback's environment or closure to its pieces,
-        -- and simulate its body's to its trampoline.
-        JoinTasks(_) | StartFibers(_) | RaceTasks(_) | MapElements(_) | FilterElements(_, _) | FiberMap(_) | FiberEach(_) | AcceptEach(_) | SimulateBody(_):
+        -- A join or a stream block lends each environment to its task, and a
+        -- stream block its capacities, which are Ints; a parallel map or
+        -- filter its List and its callback's environment or closure to its
+        -- pieces, and simulate its body's to its trampoline.
+        JoinTasks(_) | StartFibers(_) | StartStream(_) | RaceTasks(_) | MapElements(_) | FilterElements(_, _) | FiberMap(_) | FiberEach(_) | AcceptEach(_) | SimulateBody(_):
+            Ok(arguments)
+        -- A channel end's slot takes no argument.
+        ReadChannelSlot(_):
             Ok(arguments)
         UserFunction(id):
             match functions.get(id.function_number()):

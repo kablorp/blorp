@@ -349,6 +349,43 @@ record FiberTasks {
 }
 
 
+-- A stream block's lines, each its lambda's instance, started in source order
+-- as fibers of one scope, which the call waits for, and its channels in header
+-- order. The call's arguments are each channel's capacity, then the
+-- environment of each line whose instance takes one; its value is the tuple
+-- of the lines' results.
+record StreamLines {
+    first: FunctionInstanceId,
+    more: List[FunctionInstanceId],
+    channels: List[StreamChannel]
+}
+
+
+-- A stream block's channel: the runtime bindings of its ends, its element,
+-- and its writer and reader lines by position among the block's lines.
+record StreamChannel {
+    receiver: BindingId,
+    sender: BindingId,
+    element: TypeRef,
+    writer: Int,
+    readers: List[Int]
+}
+
+
+-- An end of a stream block's channel: a pointer to the channel at `channel`
+-- in the frame of the block whose first line is `block`. The block's first
+-- end declares the frame, before the lines' environments capture any end.
+fixed record ChannelSlot {
+    block: FunctionInstanceId,
+    channel: Int,
+    declares_frame: Bool
+}
+
+
+pure func stream_instances(block: StreamLines) -> List[FunctionInstanceId]:
+    [block.first].concat(block.more)
+
+
 -- A race's concrete First union and its two constructor positions, sharing
 -- one owner so a TaskRace cannot pair variants of different unions.
 fixed record RaceResult {
@@ -432,6 +469,9 @@ union CallTarget:
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
     JoinTasks(TaskJoin)
     StartFibers(FiberTasks)
+    StartStream(StreamLines)
+    -- Its value is a channel end, which no argument computes.
+    ReadChannelSlot(ChannelSlot)
     RaceTasks(TaskRace)
     -- Its value is the List of the callback's results.
     MapElements(MapCallback)
@@ -3550,7 +3590,7 @@ private record CallLink {
 -- called value's types precede the operands', so a value call ends a chain.
 private pure func chained_operand(call: model.CheckedCall) -> Option[CallLink]:
     match call.target:
-        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_) | model.RaceTasks(_):
+        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_) | model.RaceTasks(_) | model.StartStream(_):
             None
         model.TraitMethod(_) | model.UserFunction(_, _) | model.CallableParameter(_) | model.RuntimeFunction(_):
             match call.operands:
@@ -3690,6 +3730,9 @@ private pure func append_node_types(
                             .fiber_block_tasks()
                             .block_captures()
                     ):
+                        types = types.append_value_types(capture)
+                model.StartStream(block):
+                    for capture in block.lines.block_captures():
                         types = types.append_value_types(capture)
                 model.RaceTasks(block):
                     for capture in (
@@ -5021,6 +5064,15 @@ private pure func prepare_call(
                 )
 
             each
+        model.StartStream(block):
+            var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
+
+            for task in block.lines:
+                each = each.and_then(pure func(current) -> Result[PreparedInstances, Diagnostic]:
+                    current.prepare_task(task, request, storage_arguments, checked)
+                )
+
+            each
         model.RaceTasks(block):
             var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
 
@@ -5772,6 +5824,10 @@ private pure func translate_call(
             context
                 .fiber_tasks(block)
                 .map(pure func(tasks): StartFibers(tasks))
+        model.StartStream(block):
+            context
+                .stream_lines(block, call.span)
+                .map(pure func(lines): StartStream(lines))
         model.RaceTasks(block):
             context
                 .task_race(block, call, result_type)
@@ -6206,6 +6262,99 @@ private pure func fiber_tasks(
                 .map(pure func(tasks): Some(JoinedPureCall(tasks)))
 
     Ok({ first = first, more = more, beside = beside })
+
+
+private pure func stream_lines(
+    context: TranslationContext,
+    block: model.ChannelBlock,
+    span: Span
+) -> Result[StreamLines, Diagnostic]:
+    lines ?= block.lines.translated_list(
+        pure func(line: model.BlockTask) -> Result[FunctionInstanceId, Diagnostic]:
+            context.task_instance(line)
+    )
+
+    channels ?= block.channels.translated_list(
+        pure func(channel: model.BlockChannel) -> Result[StreamChannel, Diagnostic]:
+            context.stream_channel(channel, span)
+    )
+
+    match lines:
+        [first, ...more]: Ok({ first = first, more = more, channels = channels })
+        []: Err(internal_error(span, "a stream block has no line"))
+
+
+private pure func stream_channel(
+    context: TranslationContext,
+    channel: model.BlockChannel,
+    span: Span
+) -> Result[StreamChannel, Diagnostic]:
+    receiver ?= context.callables.runtime_binding(channel.receiver, span)
+    sender ?= context.callables.runtime_binding(channel.sender, span)
+    element ?= context.translated_type(channel.element, span)
+
+    Ok({
+        receiver = receiver,
+        sender = sender,
+        element = element,
+        writer = channel.writer,
+        readers = channel.readers
+    })
+
+
+-- The channel ends of the stream block whose call `statement` binds, as
+-- check binds every block's call: no checked statement initializes an end,
+-- so each reads its channel's slot before that statement, where the lines'
+-- environments capture them. Any other statement defines no end.
+private pure func channel_ends(statement: ConcreteStatement) -> List[ConcreteStatement]:
+    match statement:
+        InitializeBinding(_, value):
+            match value.form:
+                InvokeFunction(call, _):
+                    match call.target:
+                        StartStream(lines): lines.stream_ends(call.span)
+                        _: []
+                _:
+                    []
+        _:
+            []
+
+
+private pure func stream_ends(lines: StreamLines, span: Span) -> List[ConcreteStatement]:
+    var ends: List[ConcreteStatement] = []
+
+    for (index, channel) in lines.channels.enumerate():
+        slot: ChannelSlot = { block = lines.first, channel = index, declares_frame = index == 0 }
+
+        ends = ends
+            .append(channel_end(channel.receiver, slot, Receiving, channel.element, span))
+            .append(
+                channel_end(
+                    channel.sender,
+                    { slot | declares_frame = False },
+                    Sending,
+                    channel.element,
+                    span
+                )
+            )
+
+    ends
+
+
+private pure func channel_end(
+    binding: BindingId,
+    slot: ChannelSlot,
+    direction: ChannelDirection,
+    element: TypeRef,
+    span: Span
+) -> ConcreteStatement:
+    value: ConcreteExpr = {
+        form = InvokeFunction({ target = ReadChannelSlot(slot), span = span }, []),
+        value_type = ChannelEndType(direction, element),
+        span = span
+    }
+
+    InitializeBinding(binding, value)
 
 
 -- The checked race carries its sealed declaration identities. No designation
@@ -7255,6 +7404,10 @@ private pure func translate_call_arguments(
             context.task_environments([left, right])
         model.StartFibers(block):
             context.task_environments(block.fiber_block_tasks())
+        model.StartStream(block):
+            context
+                .task_environments(block.lines)
+                .map(pure func(environments): values.concat(environments))
         model.RaceTasks(block):
             context
                 .task_environments([block.first].concat(block.more))
@@ -7376,7 +7529,7 @@ private pure func translate_statements(
     else:
         statements
 
-    active.translated_list(
+    translated ?= active.translated_list(
         pure func(statement: model.CheckedStatement) -> Result[ConcreteStatement, Diagnostic]:
             match statement:
                 model.InitializeBinding(id, value):
@@ -7547,6 +7700,25 @@ private pure func translate_statements(
                                                         })
                                                     )
     )
+
+    -- A list without a stream block, every list of most programs, is returned
+    -- as translated: the common path must not rebuild it.
+    if translated.any(
+        pure func(statement) -> Bool: statement
+            .channel_ends()
+            .is_empty()
+            .not()
+    ):
+        var defined: List[ConcreteStatement] = []
+
+        for statement in translated:
+            defined = defined
+                .concat(statement.channel_ends())
+                .append(statement)
+
+        Ok(defined)
+    else:
+        Ok(translated)
 
 
 private pure func translate_place_variant(
@@ -8367,6 +8539,10 @@ private pure func expression_steps(
                     block
                         .fiber_instances()
                         .map(pure func(id): CallsInstance(id, call.span))
+                StartStream(block):
+                    block
+                        .stream_instances()
+                        .map(pure func(id): CallsInstance(id, call.span))
                 RaceTasks(race):
                     race
                         .race_instances()
@@ -8374,7 +8550,7 @@ private pure func expression_steps(
                 MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _) | FiberMap(DirectCallback(id)) | FiberEach(DirectCallback(id)) | AcceptEach(DirectCallback(id)) | SimulateBody(DirectBody(id)):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | FiberMap(ClosureCallback(_)) | FiberEach(ClosureCallback(_)) | AcceptEach(ClosureCallback(_)) | SimulateBody(ClosureBody(_)) | RuntimeFunction(_):
+                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | FiberMap(ClosureCallback(_)) | FiberEach(ClosureCallback(_)) | AcceptEach(ClosureCallback(_)) | SimulateBody(ClosureBody(_)) | RuntimeFunction(_) | ReadChannelSlot(_):
                     []
 
             found

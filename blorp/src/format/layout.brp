@@ -50,6 +50,8 @@ import:
         ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         ParsedMockBinding,
         ParsedMockBlock,
+        ParsedChannelDeclaration,
+        ParsedStreamBlock,
         ParsedRecordField,
         ParsedAssert,
         scope_keyword,
@@ -67,6 +69,7 @@ import:
             Break,
             Continue,
             ConcurrentBlock,
+            StreamBlock,
             AssertStatement
         ),
         PostfixOperation(ReceiverInvocation, FieldAccess, TupleIndex, CompletionMemberHole),
@@ -170,6 +173,9 @@ union ListItem:
     TextItem(String, Span)
     PermissionListItem(ParsedPermissionItem)
     GatewayListItem(WrittenGateway)
+    -- A channel of a block's header: its name and type never break, and its
+    -- capacity breaks as a call's one argument.
+    ChannelItem(ParsedChannelDeclaration)
 
 
 -- A bracketed list: its brackets, whether a space pads them on one line (as
@@ -195,6 +201,7 @@ private pure func item_end(item: ListItem) -> Int:
         TextItem(_, span): span.end
         PermissionListItem(entry): entry.permission_item_span().end
         GatewayListItem(gw): gw.span.end
+        ChannelItem(channel): channel.span.end
 
 
 private pure func item_start(item: ListItem) -> Int:
@@ -206,6 +213,7 @@ private pure func item_start(item: ListItem) -> Int:
         TextItem(_, span): span.start
         PermissionListItem(entry): entry.permission_item_span().start
         GatewayListItem(gw): gw.span.start
+        ChannelItem(channel): channel.name.span.start
 
 
 private pure func item_text(source: SourceView, item: ListItem) -> Option[String]:
@@ -226,6 +234,12 @@ private pure func item_text(source: SourceView, item: ListItem) -> Option[String
             source.permission_item_text(entry)
         GatewayListItem(gw):
             source.written_gateway_text(gw)
+        ChannelItem(channel):
+            source
+                .value_text(channel.capacity, WholeValue)
+                .map(
+                    pure func(capacity) -> String: "${source.channel_head_text(channel)}(${capacity})"
+                )
 
 
 -- Whether an item's last line is a block's or a pipe String's, which nothing
@@ -236,7 +250,7 @@ private pure func item_ends_line(source: SourceView, item: ListItem) -> Bool:
         FieldItem(field): source.ends_line(field.value, WholeValue)
         EntryItem(entry): source.ends_line(entry.value, WholeValue)
         MockBindingItem(binding): source.ends_line(binding.replacement, WholeValue)
-        TextItem(_, _) | PermissionListItem(_) | GatewayListItem(_): False
+        TextItem(_, _) | PermissionListItem(_) | GatewayListItem(_) | ChannelItem(_): False
 
 
 -- Whether nothing may follow `value` on its last line: it ends with a block
@@ -392,6 +406,25 @@ private pure func emit_item(printer: Printer, item: ListItem, indent: Int, reser
                             indent,
                             reserve
                         )
+        ChannelItem(channel):
+            type_end = channel.channel_type.type_span().end
+
+            printer
+                .refusing_comments(HeaderConstruct, channel.name.span.start, type_end)
+                .text(printer.source.channel_head_text(channel))
+                .emit_list(
+                    {
+                        open = "(",
+                        close = ")",
+                        padded = False,
+                        start = type_end,
+                        closer = channel.span.end - 1,
+                        hug = True
+                    },
+                    [ValueItem(channel.capacity, WholeValue)],
+                    indent,
+                    reserve
+                )
         GatewayListItem(gw):
             named = printer.text(printer.source.gateway_name_text(gw))
 
@@ -1851,23 +1884,45 @@ pure func emit_permission_block(
 
 
 pure func emit_mock_block(printer: Printer, block: ParsedMockBlock, indent: Int) -> Printer:
-    source = printer.source
-    header_has_comment = source.has_comment(block.span.start, block.header_end)
+    printer
+        .emit_listed_header(
+            "mock",
+            block.bindings.map(
+                pure func(binding: ParsedMockBinding) -> ListItem: MockBindingItem(binding)
+            ),
+            block.span.start,
+            block.header_end,
+            block.close_paren,
+            indent
+        )
+        .emit_block(block.body, indent + 1)
 
-    flat_line: Option[String] = if header_has_comment:
+
+-- The header of a `mock` or `stream` block, from `start` to `header_end`
+-- after its colon: one line when it fits and holds no comment, otherwise
+-- `keyword (`, one item per line and `):`. A one-item parenthesized header
+-- that fits prints bare, and a trailing comma is dropped.
+private pure func emit_listed_header(
+    printer: Printer,
+    keyword: String,
+    items: List[ListItem],
+    start: Int,
+    header_end: Int,
+    close_paren: Option[Int],
+    indent: Int
+) -> Printer:
+    source = printer.source
+
+    flat_line: Option[String] = if source.has_comment(start, header_end):
         None
     else:
         match (
-            block.bindings
-                .map(
-                    pure func(binding: ParsedMockBinding) -> Option[String]: source.mock_binding_text(
-                        binding
-                    )
-                )
+            items
+                .map(pure func(item: ListItem) -> Option[String]: source.item_text(item))
                 .joined(", ")
         ):
             Some(listed):
-                one_line = "mock ${listed}:"
+                one_line = "${keyword} ${listed}:"
 
                 if printer.fits(one_line, 0):
                     Some(one_line)
@@ -1876,33 +1931,53 @@ pure func emit_mock_block(printer: Printer, block: ParsedMockBlock, indent: Int)
             None:
                 None
 
-    headed = match flat_line:
+    match flat_line:
         Some(one_line):
             printer.text(one_line)
         None:
-            closer = block.close_paren.get_or(block.header_end - 1)
-
             shape: ListShape = {
                 open = "(",
                 close = ")",
                 padded = False,
-                start = block.span.start,
-                closer = closer,
+                start = start,
+                closer = close_paren.get_or(header_end - 1),
                 hug = False
             }
 
             printer
-                .text("mock ")
-                .emit_broken_list(
-                    shape,
-                    block.bindings.map(
-                        pure func(binding: ParsedMockBinding) -> ListItem: MockBindingItem(binding)
-                    ),
-                    indent
-                )
+                .text("${keyword} ")
+                .emit_broken_list(shape, items, indent)
                 .text(":")
 
-    headed.emit_block(block.body, indent + 1)
+
+-- A channel's name and type, which never break.
+private pure func channel_head_text(
+    source: SourceView,
+    channel: ParsedChannelDeclaration
+) -> String:
+    "${source.name_text(channel.name)}: ${source.type_text(channel.channel_type)}"
+
+
+-- A `stream` block: its header by `emit_listed_header`, then its lines.
+pure func emit_stream_block(printer: Printer, block: ParsedStreamBlock, indent: Int) -> Printer:
+    source = printer.source
+    header_end = block.header.colon + 1
+
+    headed = printer.emit_listed_header(
+        "stream",
+        block.header.channels.map(pure func(channel) -> ListItem: ChannelItem(channel)),
+        block.keyword.start,
+        header_end,
+        block.header.close_paren,
+        indent
+    )
+
+    body: Span = { block.keyword |
+        start = source.next_code_start(header_end),
+        end = StreamBlock(block).statement_end()
+    }
+
+    headed.emit_block({ statements = block.lines, value = None, span = body }, indent + 1)
 
 
 -- An `if` and its branches. Each `else:` block prints as written: the
@@ -2283,6 +2358,8 @@ pure func emit_statement(printer: Printer, statement: ParsedStatement, indent: I
                             { statements = block.tasks, value = None, span = body },
                             indent + 1
                         )
+                StreamBlock(block):
+                    printer.emit_stream_block(block, indent)
                 AssertStatement(asserted):
                     keyword = printer.text("assert ")
 

@@ -1334,6 +1334,16 @@ private pure func render_type_term_error(
                     )
                 Err(fault):
                     fault
+        errors.ChannelArgumentCount(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Ok(spelled):
+                    rendered(
+                        span,
+                        "${spelled} requires one type argument",
+                        "write ${spelled}[String] for a channel of Strings"
+                    )
+                Err(fault):
+                    fault
 
 
 -- The declaration kind, as in "record" or "union".
@@ -1954,7 +1964,7 @@ private pure func render_call_error(
                         "match bindings cannot be called",
                         "use the binding as a value, or rename it to call the function"
                     )
-                check.BodyLocal:
+                check.BodyLocal | check.BlockChannelEnd:
                     rendered(
                         span,
                         "local bindings cannot be called",
@@ -2561,6 +2571,12 @@ private pure func render_value_error(
                         "range bound must have type Int",
                         "use an Int expression for each bound in start..end"
                     )
+                errors.ChannelCapacity:
+                    rendered(
+                        span,
+                        "a channel's capacity must have type Int",
+                        "give the number of values it holds before a send waits, as Channel[Path](64)"
+                    )
                 errors.FirstArmValue:
                     match mismatch.expected.type_spelling(context, span):
                         Err(error):
@@ -2777,7 +2793,7 @@ private pure func render_binding_error(
         errors.LocalBindingConflict(previous, origin):
             kind = match origin:
                 check.ParameterBinding(_) | check.CallableParameterBinding(_): "parameter"
-                check.BodyLocal | check.MatchCapture: "local"
+                check.BodyLocal | check.MatchCapture | check.BlockChannelEnd: "local"
 
             binding_conflict(span, previous.name, kind, "function", previous.span, context)
 
@@ -3909,6 +3925,8 @@ private pure func render_concurrency_error(
                 "a first: branch can contain at most one call on a lent resource",
                 "choose arguments or branch before first:, put an independent call in its own branch, or run the second call after first:"
             )
+        errors.StreamRejection(rule):
+            render_stream_error(span, rule, context)
         errors.FirstResourceImpureWork(callee):
             match callee:
                 Some(named):
@@ -3927,6 +3945,145 @@ private pure func render_concurrency_error(
                         "a first: branch using a lent resource cannot run other impure work",
                         "keep expressions around the resource call pure so losing the race cannot lose input or leave an effect, or run the other work after first:"
                     )
+
+
+-- How a stream line's message names a sender it reaches.
+private pure func sender_spelling(
+    sender: errors.ReachedSender,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match sender:
+        errors.BlockSender(name):
+            name
+                .parsed_spelling(context.parsed.names, span)
+                .map(pure func(spelled) -> String: "${spelled}.sender")
+        errors.SenderParameter(name):
+            name.parsed_spelling(context.parsed.names, span)
+
+
+-- What a stream rule's message names, spelled: a type, a channel or end, the
+-- two senders a line reaches, or nothing.
+private pure func stream_rule_subject(
+    rule: errors.StreamRule,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match rule:
+        errors.ChannelOutsideHeader(written) | errors.HeaderNotChannel(written):
+            written.type_spelling(context, span)
+        errors.TwoSenders(first, second):
+            match (first.sender_spelling(context, span), second.sender_spelling(context, span)):
+                (Ok(one), Ok(other)): Ok("${one} and ${other}")
+                (Err(fault), _) | (_, Err(fault)): Err(fault)
+        errors.StreamInPureBody | errors.UnusedStreamLineValue:
+            Ok("")
+        errors.CapacityReadsChannel(name) | errors.SecondWriterLine(name) | errors.ChannelWithoutWriter(name) | errors.ChannelWithoutReader(name) | errors.SenderOutsideBlock(name, _) | errors.ChannelAfterBlock(name) | errors.ReaderAboveWriter(name) | errors.ReaderInCycle(name) | errors.WriterReadsOwnChannel(name) | errors.WriterLineBinds(name) | errors.LineSiblingBinding(name):
+            name.parsed_spelling(context.parsed.names, span)
+
+
+-- A stream block's rules (STREAMS_AND_CHANNELS_PLAN.md, "The rules").
+private pure func render_stream_error(
+    span: Span,
+    rule: errors.StreamRule,
+    context: RenderContext
+) -> Diagnostic:
+    match rule.stream_rule_subject(context, span):
+        Ok(subject):
+            (message, help) = rule.stream_rule_text(subject)
+            rendered(span, message, help)
+        Err(fault):
+            fault
+
+
+-- A stream rule's message and help, about `subject`.
+private pure func stream_rule_text(rule: errors.StreamRule, subject: String) -> (String, String):
+    match rule:
+        errors.ChannelOutsideHeader(_):
+            (
+                "Channel[${subject}] declares a channel in a block's header, so nothing else can have its type",
+                "take ChannelReceiver[${subject}] to read from it, or ChannelSender[${subject}] to send on it"
+            )
+        errors.HeaderNotChannel(_):
+            (
+                "a channel's type is Channel[t], and ${subject} is not a Channel",
+                "write Channel[${subject}] for a channel that carries ${subject}"
+            )
+        errors.CapacityReadsChannel(_):
+            (
+                "${subject} is a channel of this block, and a capacity is evaluated before the block starts",
+                "use a value bound before the block as the capacity"
+            )
+        errors.SecondWriterLine(_):
+            (
+                "${subject}.sender is used by two lines of this block",
+                "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+            )
+        errors.ChannelWithoutWriter(_):
+            (
+                "${subject} has no writer: no line of this block uses ${subject}.sender",
+                "pass ${subject}.sender to the line that sends, or remove ${subject}"
+            )
+        errors.ChannelWithoutReader(_):
+            (
+                "${subject} is never read: no line of this block reads it",
+                "read ${subject} in a line of the block, or remove it"
+            )
+        errors.TwoSenders(_, _):
+            (
+                "this task can reach two senders, ${subject}",
+                "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+            )
+        errors.SenderOutsideBlock(_, check.ParameterBinding(_)):
+            (
+                ".sender names the writing end of a block's channel, and ${subject} is a parameter",
+                "pass the ChannelSender itself: the block's writer line passes ${subject}.sender"
+            )
+        errors.SenderOutsideBlock(_, _):
+            (
+                ".sender names the writing end of a block's channel, and ${subject} is not a channel of a block",
+                "use .sender on the channel's name in a line of its stream block, or take a ChannelSender parameter"
+            )
+        errors.ChannelAfterBlock(_):
+            (
+                "${subject} is a channel of the stream block above, so it ends with the block",
+                "read it in a line of the block"
+            )
+        errors.StreamInPureBody:
+            (
+                "a stream block's lines send, so a pure function cannot hold one",
+                "remove pure from the function"
+            )
+        errors.ReaderAboveWriter(_):
+            (
+                "this line reads ${subject}, whose writer line is below it",
+                "in a stream block a line reads only channels written above it; move this line below ${subject}'s writer"
+            )
+        errors.ReaderInCycle(_):
+            (
+                "this line reads ${subject}, whose writer line is below it",
+                "these lines read each other's channels, so they can wait on each other; a channel block allows that, and gives Err(Deadlock) if they do"
+            )
+        errors.WriterReadsOwnChannel(_):
+            (
+                "this line writes ${subject}, so it cannot read it",
+                "read ${subject} in a line below this one"
+            )
+        errors.WriterLineBinds(_):
+            (
+                "this line writes ${subject}, so it binds no value: a cancel would lose it",
+                "send what it computes, or bind it in a line that writes nothing"
+            )
+        errors.UnusedStreamLineValue:
+            (
+                "this stream block's line gives a value that is unused",
+                "bind it, as total = sum_all(counts)"
+            )
+        errors.LineSiblingBinding(_):
+            (
+                "${subject} is bound by this stream block, so the other lines cannot use it",
+                "if a line needs ${subject}, put it after the block"
+            )
 
 
 private pure func render_task_rule(rule: errors.TaskRule, span: Span, name: String) -> Diagnostic:
@@ -5084,6 +5241,12 @@ private pure func render_trait_error(
                 "a channel end cannot implement a trait: it is lent to the functions that take it",
                 "write a function that takes the end as its first parameter, and call it as a method"
             )
+        errors.ChannelImplementation:
+            rendered(
+                span,
+                "Channel cannot implement a trait: it names a channel only in a block's header",
+                "implement the trait for the type the channel carries, and take the channel's ends"
+            )
 
 
 private EQUALITY_MEMBER_HELP: String = "provide the member's required trait implementation, or write an Equatable implementation for the containing type"
@@ -5413,7 +5576,8 @@ private pure func unsendable_diagnostic(
     Ok(noted(span, message, SENDABLE_HELP, holder.member_note(last.written)))
 
 
--- `ChannelReceiver[t] requires t: Sendable`, or `hold requires t: Sendable`.
+-- `ChannelReceiver[t] requires t: Sendable`, `Channel[t] requires t: Sendable`,
+-- or `hold requires t: Sendable`.
 private pure func missing_sendable_diagnostic(
     requirer: errors.SendableRequirer,
     parameter: check.TypeParameterId,
@@ -5421,8 +5585,14 @@ private pure func missing_sendable_diagnostic(
     context: RenderContext
 ) -> Result[Diagnostic, Diagnostic]:
     required_by ?= match requirer:
-        errors.AppliedRequirer(applied): applied.type_spelling(context, span)
-        errors.CalledRequirer(function): function.function_spelling(context, span)
+        errors.AppliedRequirer(applied):
+            applied.type_spelling(context, span)
+        errors.CalledRequirer(function):
+            function.function_spelling(context, span)
+        errors.HeaderRequirer(carried):
+            carried
+                .type_spelling(context, span)
+                .map(pure func(spelled) -> String: "Channel[${spelled}]")
 
     name ?= parameter.parameter_spelling(context, span)
 

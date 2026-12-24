@@ -48,7 +48,8 @@ import:
         DesignatedBoolean,
         DesignatedRace,
         DesignatedUnions
-    ../namespace/namespace: TypeHead(ListHead, ChannelEndHead, PrimitiveHead, RecordHead, UnionHead)
+    ../namespace/namespace:
+        TypeHead(ListHead, ChannelEndHead, ChannelHead, PrimitiveHead, RecordHead, UnionHead)
 
 
 -- Check admission owns these complete per-module lookups until body checking
@@ -1414,6 +1415,11 @@ union CallTarget:
     -- Its value is the tuple of the fibers' results, then beside's.
     StartFibers(BlockFibers)
     RaceTasks(BlockRace)
+    -- A stream block's lines as fibers in one scope the call waits for, each
+    -- channel opened first with the capacity its call's operand at the
+    -- channel's header position gives. Its value is the tuple of the lines'
+    -- results.
+    StartStream(ChannelBlock)
 
 
 -- The tasks of a block with an impure task and some other task: the impure
@@ -1431,6 +1437,42 @@ record BlockRace {
     first: BlockTask,
     more: List[BlockTask],
     designation: DesignatedRace[VariantId]
+}
+
+
+-- A stream block, resolved: its channels and the lines that start as its
+-- fibers. Only check's resolution of the block builds one, after validating
+-- every wiring rule, so each channel has one writer line and at least one
+-- reader line, every position is a line of `lines`, and every reader is
+-- below its writer.
+record ChannelBlock {
+    kind: ChannelBlockKind,
+    -- In header order, each with its writer line and its reader lines.
+    channels: List[BlockChannel],
+    -- The block's lines, in order, each a fiber.
+    lines: List[BlockTask]
+}
+
+
+-- The guarantee a block gives. The channel block, whose wiring is free and
+-- whose value is its last line's, is 6i's (STREAMS_AND_CHANNELS_PLAN.md).
+fixed union ChannelBlockKind:
+    -- Readers below writers, writer lines cancelled by their last reader; no value.
+    StreamKind
+
+
+-- One channel of a block. Its name reads `receiver`, its ChannelReceiver, in
+-- the block's lines, and `name.sender` reads `sender`, its ChannelSender:
+-- both are bindings of the body that holds the block, which no statement
+-- initializes, since they are the one channel's two ends.
+record BlockChannel {
+    receiver: BindingId,
+    sender: BindingId,
+    -- The t of the header's Channel[t], resolved as any type annotation is.
+    element: TypeRef,
+    -- By position among the block's lines: one writer, at least one reader.
+    writer: Int,
+    readers: List[Int]
 }
 
 
@@ -1632,6 +1674,9 @@ fixed union BindingOrigin:
     CallableParameterBinding(CallableParameterId)
     BodyLocal
     MatchCapture
+    -- An end of a stream block's channel, which its lines read: the
+    -- channel's name or `name.sender`.
+    BlockChannelEnd
 
 
 record BindingDefinition {
@@ -2196,6 +2241,9 @@ pure func receiver_type(head: TypeHead, arguments: List[TypeRef]) -> Option[Type
             match arguments:
                 [element]: Some(ChannelEndType(direction, element))
                 _: None
+        -- No value has a channel's type (R7).
+        ChannelHead:
+            None
 
 
 pure func parameter_owner(id: TypeParameterId) -> TypeParameterOwner:
@@ -2283,7 +2331,7 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                     block
                         .fiber_block_tasks()
                         .block_captures()
-                RaceTasks(_) | TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
+                RaceTasks(_) | StartStream(_) | TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
                     []
 
             for operand in call.operands:
@@ -2293,6 +2341,7 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                     CallableOperand(_, choice, _):
                         children = children.concat(choice.choice_expressions())
 
+            -- A race's deadline and a block's capacities come before its tasks.
             match call.target:
                 RaceTasks(race):
                     children.concat(
@@ -2300,6 +2349,8 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                             .concat(race.more)
                             .block_captures()
                     )
+                StartStream(block):
+                    children.concat(block.lines.block_captures())
                 _:
                     children
         LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadCapture(_) | ReadConstant(_):

@@ -1,0 +1,390 @@
+---
+`stream` heads a block only by the head rule (STREAMS_AND_CHANNELS_PLAN.md,
+"Syntax"): outside a control header, before a name and `:`, `(`, `,` or `=`,
+before `(`, a name and `:`, or before `:` and a line end. Everywhere else it
+is a name, so the programs that used one read as before. The header's
+mistakes each get their own message, whose help quotes what was written. A
+rejection's span is the first `spanned` after the first `anchor`.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/syntax/names: NameTable, name_spelling
+    ../../../../src/common/syntax/parse: module_contents, module_names
+    ../../../../src/common/syntax/syntax:
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement, ExpressionStatement, StreamBlock),
+        ParsedStreamBlock
+    ../../../support/text_search: find_text
+    ./parse_rejection: parsed
+
+
+-- The source has one function: its statements before its final value, each
+-- written back as its kind, and a stream block as its channels' names and its
+-- lines' count.
+private pure func statement_kinds(source: String) -> Result[List[String], String]:
+    match parsed(source):
+        Err(error):
+            Err("refused: ${error.message} / ${error.help}")
+        Ok(module):
+            names = module_names(module)
+
+            match module_contents(module).functions:
+                [FreeFunction(function)]:
+                    Ok(
+                        function.statements.map(
+                            pure func(statement) -> String: statement.kind(names)
+                        )
+                    )
+                _:
+                    Err("expected one function")
+
+
+private pure func kind(statement: ParsedStatement, names: NameTable) -> String:
+    match statement:
+        BindingStatement(binding): "binding ${name_spelling(names, binding.name.id).get_or("?")}"
+        ExpressionStatement(_): "expression"
+        StreamBlock(block): block.written_back(names)
+        _: "other"
+
+
+private pure func written_back(block: ParsedStreamBlock, names: NameTable) -> String:
+    channels = block.header.channels.map(pure func(channel) -> String:
+        name_spelling(names, channel.name.id).get_or("?")
+    )
+
+    "stream ${channels.join(", ")} with ${block.lines.length()} lines"
+
+
+-- The parser refuses `source` with this message and help, spanning the first
+-- `spanned` after the first `anchor`.
+private pure func rejects(
+    source: String,
+    anchor: String,
+    spanned: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    start = find_text(source, spanned, find_text(source, anchor, 0).get_or(0)).get_or(0)
+    end = start + spanned.byte_length()
+
+    match parsed(source):
+        Ok(_):
+            fail("parsed without a diagnostic")
+        Err(error):
+            if (
+                (error.span.start == start)
+                    .and(error.span.end == end)
+                    .and(error.message == message)
+                    .and(error.help == help)
+            ):
+                Ok(void)
+            else:
+                fail(
+                    (
+                        "expected ${start}..${end} ${message} / ${help}; "
+                        + "reported ${error.span.start}..${error.span.end} ${error.message} / ${error.help}"
+                    )
+                )
+
+
+-- A block whose line is `work(paths)`, after `header`.
+private pure func block_with(header: String) -> String:
+    "func run() -> Int:\n    ${header}\n        work(paths)\n    0\n"
+
+
+private UNTYPED_MESSAGE: String = "a channel in a stream block's header names the type it carries"
+
+private CAPACITY_MESSAGE: String = "a channel in a stream block's header needs a capacity"
+
+
+private CAPACITY_HELP: String = "give one, as paths: Channel[Path](64), or (0) for each send to wait for a receive"
+
+
+private NAMED_CAPACITY_MESSAGE: String = "expected ')' after the channel's capacity"
+
+
+private NAMED_CAPACITY_HELP: String = "write the capacity alone, as paths: Channel[Path](0); Blorp has no named arguments"
+
+
+test "a header declares its channels and each line is a task":
+    source: String =
+        |func run() -> Int:
+        |    stream paths: Channel[Path](0), lines: Channel[String](64):
+        |        walk(paths.sender)
+        |        read_all(paths, lines.sender)
+        |        total = count(lines)
+        |    total
+        |
+
+    assert statement_kinds(source) == Ok(["stream paths, lines with 3 lines"])
+
+
+test "a parenthesized header may wrap and end with a comma":
+    source: String =
+        |func run() -> Int:
+        |    stream (
+        |        paths: Channel[Path](0),
+        |        lines: Channel[String](64),
+        |    ):
+        |        walk(paths.sender)
+        |        total = count(lines)
+        |    total
+        |
+
+    assert statement_kinds(source) == Ok(["stream paths, lines with 2 lines"])
+
+
+test "a channel may be named first or stream":
+    source: String =
+        |func run() -> Int:
+        |    stream first: Channel[Int](0), stream: Channel[Int](0):
+        |        work(first)
+        |    0
+        |
+
+    assert statement_kinds(source) == Ok(["stream first, stream with 1 lines"])
+
+
+test "a name stream reads as before":
+    source: String =
+        |func run(next: Bool) -> Int:
+        |    stream = 5
+        |    other: Int = stream
+        |    stream (5)
+        |    stream.next()
+        |    if stream:
+        |        1
+        |    else:
+        |        0
+        |
+
+    assert (
+        statement_kinds(source)
+        == Ok(["binding stream", "binding other", "expression", "expression"])
+    )
+
+
+test "a binding annotated after stream reads as before":
+    assert (
+        statement_kinds("func run() -> Int:\n    stream: Int = 5\n    stream\n")
+        == Ok(["binding stream"])
+    )
+
+
+test "channel or a value reads as before":
+    assert rejects(
+        "func run() -> Int:\n    name = channel or \"general\"\n    0\n",
+        "channel",
+        "or",
+        "expected a newline after the binding",
+        "put each statement on its own line"
+    )
+
+
+-- A name after `stream` heads a block only before `:`, `(`, `,` or `=`.
+test "stream or a value reads as before":
+    assert rejects(
+        "func run() -> Int:\n    name = stream or \"general\"\n    0\n",
+        "stream",
+        "or",
+        "expected a newline after the binding",
+        "put each statement on its own line"
+    )
+
+
+test "a channel block's header reads as before":
+    assert rejects(
+        block_with("channel paths: Channel[Path](0):"),
+        "channel",
+        "paths",
+        "expected a newline after the return expression",
+        "put each declaration on a new line"
+    )
+
+
+test "a header declares each channel with a colon":
+    assert rejects(
+        block_with("stream paths = Channel[Path](0):"),
+        "paths",
+        "=",
+        "a stream block's header declares each channel with ':', not '='",
+        "write ':' in place of '=', as paths: Channel[Path](0)"
+    )
+
+
+test "a channel needs a capacity":
+    assert rejects(
+        block_with("stream paths: Channel[Path]:"),
+        "paths",
+        "Channel[Path]",
+        CAPACITY_MESSAGE,
+        CAPACITY_HELP
+    )
+
+
+test "an empty capacity is no capacity":
+    assert rejects(
+        block_with("stream paths: Channel[Path]():"),
+        "paths",
+        "Channel[Path]",
+        CAPACITY_MESSAGE,
+        CAPACITY_HELP
+    )
+
+
+test "a channel names its type":
+    assert rejects(
+        block_with("stream paths:"),
+        "stream",
+        "paths",
+        UNTYPED_MESSAGE,
+        "write paths: Channel[String](64)"
+    )
+
+
+test "a channel names its type before its capacity":
+    assert rejects(
+        block_with("stream paths(16):"),
+        "stream",
+        "paths",
+        UNTYPED_MESSAGE,
+        "write paths: Channel[String](16)"
+    )
+
+
+test "a header ends with a colon":
+    assert rejects(
+        block_with("stream paths: Channel[Path](0)"),
+        "(0)",
+        "\n",
+        "expected ':' after the channels",
+        "separate channels with ',' and end the header with ':'"
+    )
+
+
+test "an unparenthesized header has no trailing comma":
+    assert rejects(
+        block_with("stream paths: Channel[Path](0),:"),
+        "(0)",
+        ",",
+        "an unparenthesized header does not allow a trailing comma",
+        "remove the trailing ',', or wrap the channels in parentheses: stream (...):"
+    )
+
+
+test "a capacity is not a named argument":
+    assert rejects(
+        block_with("stream paths: Channel[Path](capacity = 0):"),
+        "capacity",
+        "=",
+        NAMED_CAPACITY_MESSAGE,
+        NAMED_CAPACITY_HELP
+    )
+
+
+test "a capacity is one value":
+    assert rejects(
+        block_with("stream paths: Channel[Path](0, 16):"),
+        "(0",
+        ",",
+        NAMED_CAPACITY_MESSAGE,
+        NAMED_CAPACITY_HELP
+    )
+
+
+test "each channel gives its own type and capacity":
+    assert rejects(
+        block_with("stream paths, lines: Channel[Path](0):"),
+        "paths",
+        ",",
+        "each channel in a stream block's header gives its own type and capacity",
+        "write paths: Channel[Path](0), lines: Channel[Path](0)"
+    )
+
+
+test "a channel's name is not a reserved word":
+    assert rejects(
+        block_with("stream type: Channel[Int](0):"),
+        "stream",
+        "type",
+        "`type` is a reserved keyword and cannot be used as a name",
+        "choose another identifier such as `type_name`"
+    )
+
+
+test "a channel's name is lower_snake_case":
+    assert rejects(
+        block_with("stream Paths: Channel[Int](0):"),
+        "stream",
+        "Paths",
+        "a channel is written in lower_snake_case",
+        "write `paths`"
+    )
+
+
+test "a parenthesized header follows a space":
+    assert rejects(
+        block_with("stream(paths: Channel[Int](0)):"),
+        "stream",
+        "(",
+        "expected a space between `stream` and `(`",
+        "write `stream (...):` with a space before `(`"
+    )
+
+
+test "a parenthesized header closes its parenthesis":
+    assert rejects(
+        block_with("stream (paths: Channel[Int](0):"),
+        "(0)",
+        ":",
+        "expected ')' after the channels",
+        "separate channels with ',' and close the header with '):'"
+    )
+
+
+test "a block declares its channels in its header":
+    assert rejects(
+        block_with("stream:"),
+        "run",
+        "stream",
+        "a stream block declares its channels in its header",
+        "write stream paths: Channel[String](64):, then use paths in its lines; tasks without channels go in concurrent:"
+    )
+
+
+test "a stream block has no value":
+    assert rejects(
+        block_with("total = stream counts: Channel[Int](0):"),
+        "total",
+        "stream",
+        "a stream block has no value",
+        "bind values in its lines: a line that writes nothing may bind, and the binding joins the scope after the block"
+    )
+
+
+test "a block's body starts on the next line":
+    assert rejects(
+        "func run() -> Int:\n    stream paths: Channel[Int](0): work(paths)\n    0\n",
+        "(0):",
+        "work",
+        "`stream` blocks must be indented on the next line",
+        "put the body on an indented line under `stream ...:`"
+    )
+
+
+test "a line cannot leave its task with ?=":
+    source: String =
+        |func run() -> Result[Int, String]:
+        |    stream paths: Channel[Int](0):
+        |        walk(paths.sender)
+        |        total ?= count(paths)
+        |    Ok(total)
+        |
+
+    assert rejects(
+        source,
+        "total",
+        "?=",
+        "`?=` cannot leave a concurrent task",
+        "match the result inside the task, or use ?= after the block"
+    )

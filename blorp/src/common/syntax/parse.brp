@@ -1,6 +1,7 @@
 import:
     bool: and, or
     int64: INT_MIN, INT_MAX
+    list: join
     string: from_codepoint
     ../utils/results: translated_list
     ./names: ContextualWords, NameId, NameTable
@@ -16,7 +17,8 @@ import:
             DeclaredParameter,
             DeclaredLocal,
             DeclaredField,
-            DeclaredImportAlias
+            DeclaredImportAlias,
+            DeclaredChannel
         ),
         accepts,
         misnamed_help,
@@ -163,7 +165,8 @@ import:
             StringBuiltin,
             VoidBuiltin,
             ListBuiltin,
-            ChannelEndBuiltin
+            ChannelEndBuiltin,
+            ChannelBuiltin
         ),
         ChannelDirection(Sending, Receiving),
         channel_end_spelling,
@@ -216,6 +219,8 @@ import:
         ParsedWhile,
         ParsedFor,
         ParsedConcurrentBlock,
+        ParsedChannelDeclaration,
+        ParsedStreamBlock,
         statement_end,
         statement_start,
         ParsedStatement(
@@ -228,6 +233,7 @@ import:
             Break,
             Continue,
             ConcurrentBlock,
+            StreamBlock,
             AssertStatement
         ),
         ParsedTest,
@@ -355,7 +361,8 @@ private record ParserInput {
     -- NameTable by value.
     concurrent_word: NameId,
     first_word: NameId,
-    select_word: NameId
+    select_word: NameId,
+    stream_word: NameId
 }
 
 
@@ -2980,6 +2987,18 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                                 Err(start.reject_select_block())
                             else:
                                 start.consume_base_operand(token)
+                        -- S4: a stream block is a statement.
+                        Some(StreamWord):
+                            if start.at_channel_head():
+                                Err(
+                                    diagnostic(
+                                        token.span,
+                                        "a stream block has no value",
+                                        "bind values in its lines: a line that writes nothing may bind, and the binding joins the scope after the block"
+                                    )
+                                )
+                            else:
+                                start.consume_base_operand(token)
                         Some(ConcurrentWord) | None:
                             start.consume_base_operand(token)
                 _:
@@ -4659,7 +4678,7 @@ private pure func consume_enclosed_member(
                 .or(state.at_wildcard())
         ):
             match state.contextual_block():
-                Some(FirstWord) | Some(SelectWord): False
+                Some(FirstWord) | Some(SelectWord) | Some(StreamWord): False
                 Some(ConcurrentWord) | None: True
         else:
             False
@@ -6231,6 +6250,8 @@ private pure func consume_line_form(state: ParserState) -> Result[LineForm, Diag
                     .map(pure func(value: ParsedValue): ValueForm(value))
             Some(SelectWord):
                 Err(state.reject_select_block())
+            Some(StreamWord):
+                state.consume_stream_block("stream")
             None:
                 if state.at_binding():
                     state.consume_binding()
@@ -6350,11 +6371,13 @@ private fixed union ContextualBlockWord:
     ConcurrentWord
     FirstWord
     SelectWord
+    StreamWord
 
 
 -- `concurrent`, `first` and `select` head a block only before `:` and a line
 -- end, so `concurrent: Int = 5`, `first: Int = 5` and `select: Int = 5` stay
 -- bindings, and `first:` / `select:` stay ordinary names inside control headers.
+-- `stream` heads a block by the head rule (`at_channel_head`).
 private pure func block_head_word(input: ParserInput, id: NameId) -> Option[ContextualBlockWord]:
     if id == input.concurrent_word:
         Some(ConcurrentWord)
@@ -6362,6 +6385,8 @@ private pure func block_head_word(input: ParserInput, id: NameId) -> Option[Cont
         Some(FirstWord)
     else if id == input.select_word:
         Some(SelectWord)
+    else if id == input.stream_word:
+        Some(StreamWord)
     else:
         None
 
@@ -6401,12 +6426,58 @@ private pure func contextual_block(state: ParserState) -> Option[ContextualBlock
                                 Some(SelectWord)
                             else:
                                 None
+                        Some(StreamWord):
+                            if state.at_channel_head():
+                                Some(StreamWord)
+                            else:
+                                None
                         None:
                             None
                 _:
                     None
         None:
             None
+
+
+-- The head rule: the word at `state` heads a block of channels, outside a
+-- control header, when it is followed by a name and then `:`, `(`, `,` or
+-- `=`; by `(`, a name and `:`; or by `:` and a line end. A name is an
+-- identifier or a reserved word. Only the name with `:` and the
+-- parenthesized form begin a valid header; the other shapes, none of which
+-- parses otherwise, exist to report a header's mistakes. So `stream = 5`,
+-- `stream: Int = 5`, `stream (5)`, `stream.next()` and `if stream:` read as
+-- they would without the rule, and `name = stream or "general"` is not a
+-- block, since `"general"` follows the name.
+private pure func at_channel_head(state: ParserState) -> Bool:
+    after = state.position + 1
+
+    if state.in_header():
+        False
+    else if state.name_at(after):
+        match state.symbol_at(after + 1):
+            Some(Colon) | Some(LeftParen) | Some(Comma) | Some(Equals): True
+            _: False
+    else:
+        match state.symbol_at(after):
+            Some(LeftParen):
+                state
+                    .name_at(after + 1)
+                    .and(state.symbol_at(after + 2) == Some(Colon))
+            Some(Colon):
+                state.symbol_at(after + 1) == Some(Newline)
+            _:
+                False
+
+
+-- Whether the token at `position` is an identifier or a reserved word.
+private pure func name_at(state: ParserState, position: Int) -> Bool:
+    match state.input.lexed.tokens.get(position):
+        Some(token):
+            match token.kind:
+                IdentifierToken(_, _) | KeywordToken(_): True
+                _: False
+        None:
+            False
 
 
 private pure func reject_select_block(state: ParserState) -> Diagnostic:
@@ -6574,6 +6645,388 @@ private pure func consume_concurrent_block(state: ParserState) -> Result[LineFor
     block: ParsedConcurrentBlock = { keyword = keyword, tasks = tasks }
 
     Ok(StatementForm(ConcurrentBlock(block), body.next.with_context(state.context)))
+
+
+-- `state` is at a block's word, which the head rule found, spelled `word`:
+-- its header, then each line of the indented block, read as a task as a
+-- `concurrent:` block reads its tasks. The task context ends with the block.
+private pure func consume_stream_block(
+    state: ParserState,
+    word: String
+) -> Result[LineForm, Diagnostic]:
+    keyword = state.parser_span()
+
+    header ?= state
+        .shifted(1)
+        .consume_channel_header(keyword, word)
+
+    after_colon = header.next.shifted(1)
+
+    after_newline ?= after_colon.expect(
+        after_colon.at_newline(),
+        "`${word}` blocks must be indented on the next line",
+        "put the body on an indented line under `${word} ...:`"
+    )
+
+    opened ?= after_newline.expect(
+        after_newline.at_indent(),
+        INDENTED_BLOCK_MESSAGE,
+        INDENTED_BLOCK_HELP
+    )
+
+    body ?= opened
+        .with_context(ConcurrentTask)
+        .consume_block()
+
+    lines = match body.item.value:
+        Some(value): body.item.statements.append(ExpressionStatement(value))
+        None: body.item.statements
+
+    block: ParsedStreamBlock = {
+        keyword = keyword,
+        header = {
+            channels = header.channels,
+            close_paren = header.close_paren,
+            colon = header.next.parser_span().start
+        },
+        lines = lines
+    }
+
+    Ok(StatementForm(StreamBlock(block), body.next.with_context(state.context)))
+
+
+-- A header's channels, the offset of the `)` that closes a parenthesized
+-- header, and the state at its `:`.
+private record ChannelHeaderResult {
+    channels: List[ParsedChannelDeclaration],
+    close_paren: Option[Int],
+    next: ParserState
+}
+
+
+-- `state` follows the block's word, spelled `word`, at `keyword`.
+private pure func consume_channel_header(
+    state: ParserState,
+    keyword: Span,
+    word: String
+) -> Result[ChannelHeaderResult, Diagnostic]:
+    if state.at_colon():
+        Err(
+            diagnostic(
+                keyword,
+                "a ${word} block declares its channels in its header",
+                "write ${word} paths: Channel[String](64):, then use paths in its lines; tasks without channels go in concurrent:"
+            )
+        )
+    else if state.at_left_paren():
+        state.consume_parenthesized_header(word)
+    else:
+        state
+            .consume_inline_channels(word, [])
+            .and_then(pure func(listed) -> Result[ChannelHeaderResult, Diagnostic]:
+                listed.next
+                    .at_header_colon()
+                    .map(
+                        pure func(colon) -> ChannelHeaderResult: {
+                            channels = listed.items,
+                            close_paren = None,
+                            next = colon
+                        }
+                    )
+            )
+
+
+-- `stream (...):`, from its `(`.
+private pure func consume_parenthesized_header(
+    state: ParserState,
+    word: String
+) -> Result[ChannelHeaderResult, Diagnostic]:
+    _: Void ?= if state.at_spaced_token():
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                state.parser_span(),
+                "expected a space between `${word}` and `(`",
+                "write `${word} (...):` with a space before `(`"
+            )
+        )
+
+    listed ?= state
+        .shifted(1)
+        .with_enclosure(Bracketed)
+        .consume_parenthesized_items(
+            [],
+            pure func(
+                _: Int,
+                item: ParserState
+            ) -> Result[ParsedItem[ParsedChannelDeclaration], Diagnostic]:
+                item.consume_channel_declaration(word)
+        )
+
+    closed ?= listed.next.expect(
+        listed.next.at_right_paren(),
+        "expected ')' after the channels",
+        "separate channels with ',' and close the header with '):'"
+    )
+
+    colon ?= closed
+        .with_enclosure(state.enclosure)
+        .at_header_colon()
+
+    Ok({
+        channels = listed.items,
+        close_paren = Some(listed.next.parser_span().start),
+        next = colon
+    })
+
+
+-- `state`, when it is at the `:` that ends a header.
+private pure func at_header_colon(state: ParserState) -> Result[ParserState, Diagnostic]:
+    if state.at_colon():
+        Ok(state)
+    else:
+        Err(
+            expected_syntax(
+                state,
+                "expected ':' after the channels",
+                "separate channels with ',' and end the header with ':'"
+            )
+        )
+
+
+-- An unparenthesized header's channels, after `channels`.
+private pure func consume_inline_channels(
+    state: ParserState,
+    word: String,
+    channels: List[ParsedChannelDeclaration]
+) -> Result[ParsedList[ParsedChannelDeclaration], Diagnostic]:
+    parsed ?= state.consume_channel_declaration(word)
+    gathered = channels.append(parsed.item)
+    after_comma = parsed.next.shifted(1)
+
+    if (
+        parsed.next
+            .at_comma()
+            .not()
+    ):
+        Ok({ items = gathered, next = parsed.next })
+    else if (
+        after_comma
+            .at_colon()
+            .or(after_comma.at_newline())
+    ):
+        Err(
+            diagnostic(
+                parsed.next.parser_span(),
+                "an unparenthesized header does not allow a trailing comma",
+                "remove the trailing ',', or wrap the channels in parentheses: ${word} (...):"
+            )
+        )
+    else:
+        after_comma.consume_inline_channels(word, gathered)
+
+
+-- A help's example of what a declaration gives after its name: its type and capacity.
+private EXAMPLE_CHANNEL: String = "Channel[String](64)"
+
+
+-- The source as written over `span`.
+private pure func written_text(state: ParserState, span: Span) -> String:
+    state.input.lexed.source_text
+        .byte_slice(span.start, span.end)
+        .get_or("")
+
+
+-- One channel, `name: Channel[t](capacity)`, at its name. A help quotes what
+-- the user wrote and fills in only what is missing from EXAMPLE_CHANNEL.
+private pure func consume_channel_declaration(
+    state: ParserState,
+    word: String
+) -> Result[ParsedItem[ParsedChannelDeclaration], Diagnostic]:
+    name ?= state.consume_declared_name(DeclaredChannel, "expected a channel name")
+    spelled = state.written_text(name.name.span)
+    after = name.next
+    typed = after.shifted(1)
+    untyped = "a channel in a ${word} block's header names the type it carries"
+
+    if (
+        after
+            .at_colon()
+            .and(
+                typed
+                    .at_newline()
+                    .or(typed.at_colon())
+                    .not()
+            )
+    ):
+        typed.consume_typed_channel(word, name.name, spelled)
+    else if after.at_left_paren():
+        capacity = match after.consume_capacity(word, spelled, name.name.span):
+            Ok(written): state.written_text(written.body.span)
+            Err(_): "64"
+
+        Err(diagnostic(name.name.span, untyped, "write ${spelled}: Channel[String](${capacity})"))
+    else if after.at_equals():
+        Err(
+            diagnostic(
+                after.parser_span(),
+                "a ${word} block's header declares each channel with ':', not '='",
+                "write ':' in place of '=', as ${spelled}: ${typed.written_channel(word)}"
+            )
+        )
+    else if after.at_comma():
+        Err(
+            diagnostic(
+                after.parser_span(),
+                "each channel in a ${word} block's header gives its own type and capacity",
+                "write ${typed.shared_channels(word, [spelled])}"
+            )
+        )
+    else:
+        Err(diagnostic(name.name.span, untyped, "write ${spelled}: ${EXAMPLE_CHANNEL}"))
+
+
+-- A declaration's type and capacity, from its type at `state`.
+private pure func consume_typed_channel(
+    state: ParserState,
+    word: String,
+    name: WrittenName,
+    spelled: String
+) -> Result[ParsedItem[ParsedChannelDeclaration], Diagnostic]:
+    channel_type ?= state.consume_type("expected the type of the channel")
+    type_span = channel_type.item.type_span()
+    declared = "${spelled}: ${state.written_text(type_span)}"
+    capacity ?= channel_type.next.consume_capacity(word, declared, type_span)
+
+    Ok({
+        item = {
+            name = name,
+            channel_type = channel_type.item,
+            capacity = capacity.body,
+            span = { name.span | end = capacity.next.parser_span().start }
+        },
+        next = capacity.next
+    })
+
+
+-- What a declaration written from `state` gives after its name, `Type(capacity)`, or
+-- EXAMPLE_CHANNEL when it does not read as one.
+private pure func written_channel(state: ParserState, word: String) -> String:
+    match state.consume_type("expected the type of the channel"):
+        Ok(channel_type):
+            type_span = channel_type.item.type_span()
+
+            match channel_type.next.consume_capacity(word, "", type_span):
+                Ok(capacity):
+                    state.written_text({ type_span | end = capacity.next.parser_span().start })
+                Err(_):
+                    EXAMPLE_CHANNEL
+        Err(_):
+            EXAMPLE_CHANNEL
+
+
+-- `names` and the names listed from `state`, `a, b, c: Channel[t](n)`, each
+-- given the type and capacity the last one has.
+private pure func shared_channels(state: ParserState, word: String, names: List[String]) -> String:
+    var cursor = state
+    var listed = names
+
+    while (
+        cursor
+            .name_at(cursor.position)
+            .and(
+                cursor
+                    .shifted(1)
+                    .at_comma()
+            )
+    ):
+        listed = listed.append(cursor.written_token())
+        cursor = cursor.shifted(2)
+
+    shared = if (
+        cursor
+            .name_at(cursor.position)
+            .and(
+                cursor
+                    .shifted(1)
+                    .at_colon()
+            )
+    ):
+        listed = listed.append(cursor.written_token())
+
+        cursor
+            .shifted(2)
+            .written_channel(word)
+    else:
+        EXAMPLE_CHANNEL
+
+    listed
+        .map(pure func(name: String) -> String: "${name}: ${shared}")
+        .join(", ")
+
+
+-- `(capacity)` at `state`, after the type at `type_span`; the declaration so
+-- far, `declared`, is what a help quotes. The result's state follows `)`.
+private pure func consume_capacity(
+    state: ParserState,
+    word: String,
+    declared: String,
+    type_span: Span
+) -> Result[ParsedValue, Diagnostic]:
+    inside = state
+        .shifted(1)
+        .with_enclosure(Bracketed)
+
+    _: Void ?= if (
+        state
+            .at_left_paren()
+            .and(
+                inside
+                    .at_right_paren()
+                    .not()
+            )
+    ):
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                type_span,
+                "a channel in a ${word} block's header needs a capacity",
+                "give one, as ${declared}(64), or (0) for each send to wait for a receive"
+            )
+        )
+
+    value ?= inside.consume_value()
+
+    if value.next.at_right_paren():
+        Ok(
+            { value |
+                next = value.next
+                    .shifted(1)
+                    .with_enclosure(state.enclosure)
+            }
+        )
+    else:
+        -- `(capacity = 0)` names its capacity after the `=`.
+        written = if value.next.at_equals():
+            match (
+                value.next
+                    .shifted(1)
+                    .consume_value()
+            ):
+                Ok(named): named.body.span
+                Err(_): value.body.span
+        else:
+            value.body.span
+
+        Err(
+            expected_syntax(
+                value.next,
+                "expected ')' after the channel's capacity",
+                "write the capacity alone, as ${declared}(${state.written_text(written)}); Blorp has no named arguments"
+            )
+        )
 
 
 -- `state` is at `while`: the condition, then a body read as a loop body.
@@ -8909,8 +9362,8 @@ private BUILTIN_TYPE_HELP: String = "declare type Int = builtin, type UInt8 = bu
 
 
 -- The one parameter in `[t]` of the generic builtin `head`, List, or in
--- `[t: Sendable]` when the builtin is a channel end, which carries only
--- Sendable values; `next` follows the closing bracket.
+-- `[t: Sendable]` when the builtin is a channel or its end, which carries
+-- only Sendable values; `next` follows the closing bracket.
 private pure func consume_builtin_parameter(
     state: ParserState,
     head: String,
@@ -9002,7 +9455,7 @@ private pure func consume_builtin_type(
 
 
 -- The declared builtin, and the state after its name, or after the
--- bracketed parameter of List or a channel end. `state` is at the declared name.
+-- bracketed parameter of List, a channel or a channel end. `state` is at the declared name.
 private pure func consume_builtin_head(
     state: ParserState,
     name: ParsedName
@@ -9015,6 +9468,15 @@ private pure func consume_builtin_head(
             .map(
                 pure func(parameter) -> ParsedItem[ParsedBuiltinType]: {
                     item = ListBuiltin(name.name, parameter.name),
+                    next = parameter.next
+                }
+            )
+    else if state.at_word(words.channel_word):
+        name.next
+            .consume_builtin_parameter("Channel", True)
+            .map(
+                pure func(parameter) -> ParsedItem[ParsedBuiltinType]: {
+                    item = ChannelBuiltin(name.name, parameter.name),
                     next = parameter.next
                 }
             )
@@ -10296,7 +10758,8 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
             aliases = [],
             concurrent_word = words.concurrent_word,
             first_word = words.first_word,
-            select_word = words.select_word
+            select_word = words.select_word,
+            stream_word = words.stream_word
         },
         position = 0,
         context = FunctionBody,

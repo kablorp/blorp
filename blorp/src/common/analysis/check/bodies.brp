@@ -84,6 +84,8 @@ import:
         ParsedWhile,
         ParsedFor,
         ParsedConcurrentBlock,
+        ParsedStreamBlock,
+        ParsedChannelDeclaration,
         ParsedFirstBlock,
         ParsedDeadline,
         ParsedFirstLine(FirstBranch, FirstDeadline),
@@ -105,6 +107,7 @@ import:
             Break,
             Continue,
             ConcurrentBlock,
+            StreamBlock,
             AssertStatement
         ),
         ParsedAssert,
@@ -113,6 +116,7 @@ import:
         Visibility(Public),
         WrittenName,
         Purity(Pure, Impure),
+        ChannelDirection(Receiving, Sending),
         trait_methods
     ../../utils/results: translated_list
     ../../utils/text: on_one_line
@@ -159,7 +163,7 @@ import:
         ),
         Namespace,
         OfferedValue(OfferedConstant, OfferedConstructor, OfferedFunction, OfferedMethod),
-        TypeHead(ListHead, ChannelEndHead, PrimitiveHead, RecordHead, UnionHead),
+        TypeHead(ListHead, ChannelEndHead, ChannelHead, PrimitiveHead, RecordHead, UnionHead),
         entry_value,
         module_entries,
         named_trait,
@@ -173,6 +177,10 @@ import:
         CheckedTest,
         DesignatedTesting,
         ResolutionContext,
+        ScopedChannel,
+        EnclosingChannels(OutsideStreamLines),
+        entering,
+        resolve_header_element,
         TestErrorKind(FailureError, StopError),
         accept_method_call,
         accepted_function,
@@ -201,7 +209,13 @@ import:
         CheckError,
         LentType(DeclaredResource, ChannelEnd),
         DeclaredLiteral(DeclaredInteger, DeclaredFloat),
-        CheckErrorKind(CallRejection, TraitRejection, ValueRejection, ConstructorRejection),
+        CheckErrorKind(
+            CallRejection,
+            TraitRejection,
+            ValueRejection,
+            ConstructorRejection,
+            ConcurrencyRejection
+        ),
         CallError(
             ImpureCall,
             ImpureCallableCall,
@@ -228,6 +242,23 @@ import:
         ),
         PureRaceSite(PureFunctionRace, PureLambdaRace, ConstantRace),
         TaskRule(TaskSiblingBinding, TaskAssignment),
+        StreamRule(
+            CapacityReadsChannel,
+            SecondWriterLine,
+            ChannelWithoutWriter,
+            ChannelWithoutReader,
+            TwoSenders,
+            ChannelAfterBlock,
+            StreamInPureBody,
+            ReaderAboveWriter,
+            ReaderInCycle,
+            WriterReadsOwnChannel,
+            WriterLineBinds,
+            UnusedStreamLineValue,
+            LineSiblingBinding
+        ),
+        ReachedSender(BlockSender, SenderParameter),
+        stream_error,
         call_error,
         concurrency_error,
         RecursionError(
@@ -273,6 +304,7 @@ import:
             InvalidReceiverScope,
             InvalidResolvedFunction,
             InvalidInferenceWorklist,
+            InvalidBlockTask,
             InvalidCheckedUnion,
             InvalidRecordDeclaration,
             InvalidResolvedParameter,
@@ -291,6 +323,7 @@ import:
             InferredBindingDeclaration,
             SourceAnnotation,
             ForRangeBound,
+            ChannelCapacity,
             GuardPredicate,
             MockReplacement
         ),
@@ -426,8 +459,17 @@ import:
         CheckedConstant,
         BindingDefinition,
         BindingId,
-        BindingOrigin(BodyLocal, MatchCapture, ParameterBinding, CallableParameterBinding),
+        BindingOrigin(
+            BodyLocal,
+            MatchCapture,
+            ParameterBinding,
+            CallableParameterBinding,
+            BlockChannelEnd
+        ),
         BlockTask,
+        BlockChannel,
+        ChannelBlockKind(StreamKind),
+        CheckedCapture,
         CallTarget(
             RuntimeFunction,
             TraitMethod,
@@ -437,6 +479,7 @@ import:
             RunTask,
             JoinTasks,
             StartFibers,
+            StartStream,
             RaceTasks
         ),
         CheckedArm,
@@ -493,7 +536,16 @@ import:
         CheckedWhile,
         CheckedFor,
         CheckedIteration(ListIteration, AscendingIntRange),
-        TypeRef(CallableType, VoidType, IntegerType, ListType, NominalType, StringType, TupleType),
+        TypeRef(
+            CallableType,
+            VoidType,
+            IntegerType,
+            ListType,
+            NominalType,
+            StringType,
+            TupleType,
+            ChannelEndType
+        ),
         TypeParameterOwner(FunctionDeclaration, TraitDeclaration),
         AggregateId(RecordAggregate, UnionAggregate),
         FunctionSignature,
@@ -537,6 +589,7 @@ import:
         LocalBinding,
         bind_callable,
         bind_local,
+        bind_data,
         with_literal,
         lookup_binding,
         scoped_definition,
@@ -1936,7 +1989,7 @@ private pure func union_has_variant_name(
 
 private pure func type_head_is_generic(head: TypeHead, context: ResolutionContext) -> Bool:
     match head:
-        ListHead | ChannelEndHead(_):
+        ListHead | ChannelEndHead(_) | ChannelHead:
             True
         PrimitiveHead(_):
             False
@@ -3197,6 +3250,8 @@ private pure func resolve_statement(
             resolve_loop_control(ContinueSourceLoop(span), span, block, context)
         ConcurrentBlock(written):
             written.resolve_concurrent_block(block, context)
+        StreamBlock(written):
+            written.resolve_stream_block(block, context)
         AssertStatement(written):
             written.resolve_nested_assert(block, context)
         ExpressionStatement(expression):
@@ -3277,11 +3332,59 @@ private pure func resolve_statement_block(
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    prefix ?= written.statements.resolve_statements(block, context)
+    written.statements
+        .resolve_statements(block, context)
+        .and_then(pure func(prefix) -> Result[ResolvedStatements, CheckError]:
+            match written.value:
+                Some(value): resolve_statement(ExpressionStatement(value), prefix, context)
+                None: Ok(prefix)
+        )
+        .naming_ended_channels(written.statements)
 
-    match written.value:
-        Some(value): resolve_statement(ExpressionStatement(value), prefix, context)
-        None: Ok(prefix)
+
+-- `result`, with R8's rewrite of its error. A body that checks takes the `Ok`
+-- arm, which neither allocates a closure nor rebuilds the result, as
+-- `map_err` would on every statement block.
+private pure func naming_ended_channels(
+    result: Result[t, CheckError],
+    statements: List[ParsedStatement]
+) -> Result[t, CheckError]:
+    match result:
+        Ok(_): result
+        Err(error): Err(error.as_ended_channel(statements))
+
+
+-- R8: a name unknown after a stream block of `statements` that declares it
+-- as a channel is that channel, which ends with its block. Each statement
+-- list remaps its errors here: a function's or a lambda's body, a block of
+-- statements, and a `concurrent:` or stream block's tasks. So a use anywhere
+-- after a block in the same list is named, however deeply it is nested; a
+-- use after a statement that only holds the block, such as a loop, is left an
+-- unknown value. Nothing else can make that name unknown there.
+private pure func as_ended_channel(
+    error: CheckError,
+    statements: List[ParsedStatement]
+) -> CheckError:
+    match error.kind:
+        ValueRejection(UnknownValue(name)) | CallRejection(UnknownFunction(name)):
+            ended = statements.any(pure func(statement) -> Bool:
+                match statement:
+                    StreamBlock(block):
+                        (statement.statement_end() <= error.span.start).and(
+                            block.header.channels.any(
+                                pure func(channel) -> Bool: channel.name.id == name
+                            )
+                        )
+                    _:
+                        False
+            )
+
+            if ended:
+                stream_error(error.span, ChannelAfterBlock(name))
+            else:
+                error
+        _:
+            error
 
 
 -- A value after the statements that compute what it reads.
@@ -4018,6 +4121,7 @@ private pure func task_names(tasks: List[ParsedStatement]) -> List[NameId]:
             BindingStatement(binding): [binding.name.id]
             TupleBinding(binders, _, _): binders.binder_names()
             ConcurrentBlock(block): block.tasks.task_names()
+            StreamBlock(block): block.lines.task_names()
             _: []
 
         names = names.concat(bound)
@@ -4975,34 +5079,67 @@ private pure func resolve_concurrent_block(
         context = context
     }
 
-    var tasks: List[CheckedTask] = []
-    var lambdas = block.lambdas
-    var uses = block.uses
-    var scopes = block.scopes
-    var failure: Option[CheckError] = None
+    checked ?= written.tasks.check_tasks(block.lambdas, site)
+    call ?= checked.tasks.block_call(checked.lambdas, site)
 
-    for task in written.tasks:
-        match task.task_lambda(context.caller.body, lambdas, site):
-            Err(error):
-                failure = Some(error)
-                break
-            Ok(checked):
-                tasks = tasks.append(checked)
-                lambdas = checked.lambda.lambdas
-                uses = uses.concat(checked.lambda.uses)
-                scopes = merge_scopes(scopes, checked.lambda.scopes)
-
-    _: Void ?= match failure:
-        Some(error): Err(error)
-        None: Ok(void)
-
-    call ?= tasks.block_call(lambdas, site)
-
-    rows: List[LambdaRow] ?= if tasks.any(pure func(task) -> Bool: task.lambda.purity == Impure):
+    rows: List[LambdaRow] ?= if checked.tasks.any(
+        pure func(task) -> Bool: task.lambda.purity == Impure
+    ):
         call.lambdas.record_impure_call(context.caller, written.keyword)
     else:
         Ok(call.lambdas)
 
+    { block |
+        lambdas = rows,
+        uses = block.uses.concat(checked.uses),
+        scopes = merge_scopes(block.scopes, checked.scopes)
+    }.bind_block_call(call, task_call(call.target, call.value_type, written.keyword), context)
+
+
+-- A block's tasks, each checked in order as a task's lambda, with the rows
+-- after them and the uses and permission scopes they add.
+private record CheckedTasks {
+    tasks: List[CheckedTask],
+    lambdas: List[LambdaRow],
+    uses: List[NameUse],
+    scopes: BodyScopes
+}
+
+
+private pure func check_tasks(
+    written: List[ParsedStatement],
+    lambdas: List[LambdaRow],
+    site: TaskSite
+) -> Result[CheckedTasks, CheckError]:
+    var checked: CheckedTasks = { tasks = [], lambdas = lambdas, uses = [], scopes = NO_SCOPES }
+    var failure: Option[CheckError] = None
+
+    for task in written:
+        match task.task_lambda(site.context.caller.body, checked.lambdas, site):
+            Err(error):
+                failure = Some(error.as_ended_channel(written))
+                break
+            Ok(next):
+                checked = {
+                    tasks = checked.tasks.append(next),
+                    lambdas = next.lambda.lambdas,
+                    uses = checked.uses.concat(next.lambda.uses),
+                    scopes = merge_scopes(checked.scopes, next.lambda.scopes)
+                }
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(checked)
+
+
+-- `called`, a block's call, held by an unnamed binding until each name a
+-- task bound is bound again from its result.
+private pure func bind_block_call(
+    block: ResolvedStatements,
+    call: BlockCall,
+    called: CheckedExpr,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
     id = block.bindings.next_binding()
 
     definition: BindingDefinition = {
@@ -5010,24 +5147,463 @@ private pure func resolve_concurrent_block(
         mutable = False,
         named = False,
         value_type = call.value_type,
-        span = written.keyword
+        span = called.span
     }
 
     value: CheckedExpr = {
         form = ReadBinding(id),
         value_type = call.value_type,
-        span = written.keyword
+        span = called.span
     }
 
     { block |
-        lambdas = rows,
         bindings = block.bindings.declare(definition),
-        statements = block.statements.append(
-            InitializeBinding(id, task_call(call.target, call.value_type, written.keyword))
-        ),
-        uses = uses,
-        scopes = scopes
+        statements = block.statements.append(InitializeBinding(id, called))
     }.rebind_block(call, value, context)
+
+
+-- A stream block's channel as its header declared it, once checked: the
+-- name's two bindings, its element, and its capacity, checked in the scope
+-- around the block.
+private record HeaderChannel {
+    name: WrittenName,
+    ends: ScopedChannel,
+    element: TypeRef,
+    capacity: CheckedExpr
+}
+
+
+-- A stream block's header, checked in the scope around the block, with the
+-- rows and uses after it.
+private record CheckedChannelHeader {
+    channels: List[HeaderChannel],
+    block: ResolvedStatements
+}
+
+
+-- R6: the first unknown name a capacity reads that is a channel of its block.
+private pure func capacity_error(
+    error: CheckError,
+    channels: List[ParsedChannelDeclaration]
+) -> CheckError:
+    match error.kind:
+        ValueRejection(UnknownValue(name)) | CallRejection(UnknownFunction(name)):
+            if channels.any(pure func(channel) -> Bool: channel.name.id == name):
+                stream_error(error.span, CapacityReadsChannel(name))
+            else:
+                error
+        _:
+            error
+
+
+-- One channel of a header: its element and capacity, checked before any
+-- channel of the block is in scope (R6), and its two ends, bound for the
+-- block's lines. Its name conflicts with any binding in scope, and with an
+-- earlier channel of the header, as any binding's does.
+private pure func check_header_channel(
+    header: CheckedChannelHeader,
+    written: ParsedChannelDeclaration,
+    declared: List[ParsedChannelDeclaration],
+    context: ResolutionContext
+) -> Result[CheckedChannelHeader, CheckError]:
+    block = header.block
+    resolved ?= context.resolve_header_element(written.channel_type, [])
+    element = resolved.resolved_value_type()
+
+    capacity ?= block
+        .resolve_value(
+            written.capacity,
+            CheckedAgainst(IntegerType(Int64Format), ChannelCapacity),
+            context
+        )
+        .map_err(pure func(error) -> CheckError: error.capacity_error(declared))
+
+    receiver_id = capacity.bindings.next_binding()
+
+    receiver: BindingDefinition = {
+        origin = BlockChannelEnd,
+        mutable = False,
+        named = True,
+        value_type = ChannelEndType(Receiving, element),
+        span = written.name.span
+    }
+
+    sender: BindingDefinition = { receiver |
+        named = False,
+        value_type = ChannelEndType(Sending, element)
+    }
+
+    scope = header.channels
+        .map(pure func(channel) -> ScopedValue: DataLocal(channel.ends.receiver))
+        .concat(block.scope)
+
+    receiving ?= scope.bind_data(
+        context.namespace,
+        context.module,
+        context.caller.body,
+        written.name,
+        receiver_id,
+        receiver
+    )
+
+    with_receiver = capacity.bindings.declare(receiver)
+
+    sending ?= scope.bind_data(
+        context.namespace,
+        context.module,
+        context.caller.body,
+        written.name,
+        with_receiver.next_binding(),
+        sender
+    )
+
+    ends: ScopedChannel = { receiver = receiving, sender = sending }
+
+    resolved_uses = match resolved:
+        ResolvedTypeTerm(_, uses): uses
+
+    Ok({
+        channels = header.channels.append({
+            name = written.name,
+            ends = ends,
+            element = element,
+            capacity = capacity.value
+        }),
+        block = { block |
+            lambdas = capacity.lambdas,
+            bindings = with_receiver.declare(sender),
+            reassigned = capacity.reassigned,
+            uses = block.uses
+                .concat(resolved_uses)
+                .concat(capacity.uses),
+            scopes = merge_scopes(block.scopes, capacity.scopes)
+        }
+    })
+
+
+-- The captures of a block's line: what it, and every lambda inside it,
+-- reads from the body that holds the block.
+private pure func line_captures(line: CheckedTask) -> Result[List[CheckedCapture], CheckError]:
+    match line.lambda.lambdas.get(line.lambda.id.lambda_number()):
+        Some(CheckedLambdaRow(row, _)): Ok(row.captures)
+        _: Err(checker_invariant(line.lambda.span, InvalidBlockTask))
+
+
+-- Where line `captures` reads `binding`, if it does.
+private pure func capture_of(
+    captures: List[CheckedCapture],
+    binding: ScopedBindingId
+) -> Option[CheckedCapture]:
+    captures.find(pure func(capture) -> Bool: capture.binding == binding)
+
+
+-- How R4's message names a sender a line reaches: a channel of this block by
+-- its name, or an end the line captured by the binding's name.
+private pure func reached_sender(
+    capture: CheckedCapture,
+    channels: List[HeaderChannel]
+) -> ReachedSender:
+    owned = channels.filter(pure func(channel) -> Bool:
+        channel.ends.sender.binding_site().binding == capture.binding
+    )
+
+    match owned:
+        [channel, ..._]: BlockSender(channel.name.id)
+        []: SenderParameter(capture.name)
+
+
+-- R4: a line, with each task and callback it starts, reaches at most one
+-- sender declared outside it.
+private pure func one_sender(
+    captures: List[CheckedCapture],
+    channels: List[HeaderChannel]
+) -> Result[Void, CheckError]:
+    senders = captures.filter(pure func(capture) -> Bool:
+        match capture.value_type.value_type:
+            ChannelEndType(Sending, _): True
+            _: False
+    )
+
+    match senders:
+        [first, second, ..._]:
+            Err(
+                stream_error(
+                    second.value_type.span,
+                    TwoSenders(first.reached_sender(channels), second.reached_sender(channels))
+                )
+            )
+        _:
+            Ok(void)
+
+
+-- A channel's writer and readers, by line position, from the lines'
+-- captures (R3, S1's self-loop).
+private pure func wire_channel(
+    channel: HeaderChannel,
+    lines: List[List[CheckedCapture]]
+) -> Result[BlockChannel, CheckError]:
+    sender = channel.ends.sender.binding_site().binding
+    receiver = channel.ends.receiver.binding_site().binding
+    var writers: List[(Int, CheckedCapture)] = []
+    var readers: List[Int] = []
+    var position = 0
+
+    for captures in lines:
+        match captures.capture_of(sender):
+            Some(capture): writers = writers.append((position, capture))
+            None: void
+
+        if (
+            captures
+                .capture_of(receiver)
+                .is_some()
+        ):
+            readers = readers.append(position)
+
+        position = position + 1
+
+    writer: Int ?= match writers:
+        [(only, _)]:
+            Ok(only)
+        [_, (_, second), ..._]:
+            Err(stream_error(second.value_type.span, SecondWriterLine(channel.name.id)))
+        []:
+            Err(stream_error(channel.name.span, ChannelWithoutWriter(channel.name.id)))
+
+    own_read = lines
+        .get(writer)
+        .get_or([])
+        .capture_of(receiver)
+
+    match (own_read, readers):
+        (Some(read), _):
+            Err(stream_error(read.value_type.span, WriterReadsOwnChannel(channel.name.id)))
+        (None, []):
+            Err(stream_error(channel.name.span, ChannelWithoutReader(channel.name.id)))
+        (None, _):
+            Ok({
+                receiver = receiver.binding,
+                sender = sender.binding,
+                element = channel.element,
+                writer = writer,
+                readers = readers
+            })
+
+
+-- Whether line `waiting` waits, through the channels it reads, on line `awaited`:
+-- the lines a line waits on are the writers of the channels it reads.
+private pure func waits_on(channels: List[BlockChannel], waiting: Int, awaited: Int) -> Bool:
+    var pending: List[Int] = [waiting]
+    var seen: List[Int] = []
+    var found = False
+
+    while found.not():
+        match pending:
+            []:
+                break
+            [line, ...rest]:
+                pending = rest
+
+                if (
+                    seen
+                        .contains(line)
+                        .not()
+                ):
+                    seen = seen.append(line)
+
+                    for channel in channels:
+                        if channel.readers.contains(line):
+                            if channel.writer == awaited:
+                                found = True
+
+                            pending = pending.append(channel.writer)
+
+    found
+
+
+-- S1: in a stream block every reader is below its channel's writer. A
+-- reader above it is refused, naming a cycle when one runs through the two.
+private pure func readers_below_writers(
+    wired: List[BlockChannel],
+    channels: List[HeaderChannel],
+    lines: List[List[CheckedCapture]]
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for (declared, channel) in channels.zip(wired):
+        receiver = declared.ends.receiver.binding_site().binding
+
+        for reader in channel.readers:
+            read = lines
+                .get(reader)
+                .get_or([])
+                .capture_of(receiver)
+
+            match (read, failure):
+                (Some(capture), None):
+                    if reader < channel.writer:
+                        rule: StreamRule = if wired.waits_on(channel.writer, reader):
+                            ReaderInCycle(declared.name.id)
+                        else:
+                            ReaderAboveWriter(declared.name.id)
+
+                        failure = Some(stream_error(capture.value_type.span, rule))
+                _:
+                    void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
+-- S3: a writer line binds nothing, since a cancel would lose its value.
+private pure func writers_bind_nothing(
+    wired: List[BlockChannel],
+    channels: List[HeaderChannel],
+    lines: List[CheckedTask]
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for (declared, channel) in channels.zip(wired):
+        made: List[TaskResult] = match lines.get(channel.writer):
+            Some(line): line.results
+            None: []
+
+        for result in made:
+            match (result.made, failure):
+                ([first, ..._], None):
+                    failure = Some(
+                        stream_error(first.binding_site().span, WriterLineBinds(declared.name.id))
+                    )
+                _:
+                    void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
+-- The block's channels, wired from its lines' captures and validated once
+-- here, so a ChannelBlock holds only a sound wiring: R4 for each line, then
+-- R3 and S1's self-loop for each channel, then S3 and S1.
+private pure func wire_block(
+    channels: List[HeaderChannel],
+    lines: List[CheckedTask]
+) -> Result[List[BlockChannel], CheckError]:
+    captures ?= lines.translated_list(line_captures)
+
+    _: Void ?= captures
+        .translated_list(pure func(line) -> Result[Void, CheckError]: line.one_sender(channels))
+        .map(pure func(_) -> Void: void)
+
+    wired ?= channels.translated_list(
+        pure func(channel) -> Result[BlockChannel, CheckError]: channel.wire_channel(captures)
+    )
+
+    _: Void ?= wired.writers_bind_nothing(channels, lines)
+    _: Void ?= wired.readers_below_writers(channels, captures)
+    Ok(wired)
+
+
+-- A line's expression gives a value the block cannot keep.
+private pure func stream_line_error(error: CheckError) -> CheckError:
+    match error.kind:
+        ConcurrencyRejection(UnboundTaskValue):
+            stream_error(error.span, UnusedStreamLineValue)
+        ConcurrencyRejection(TaskRejection(TaskSiblingBinding, name)):
+            stream_error(error.span, LineSiblingBinding(name))
+        _:
+            error
+
+
+-- A `stream` block (STREAMS_AND_CHANNELS_PLAN.md, "The `stream` block"). Its
+-- header is checked in the scope around it; each channel's name then reads
+-- its receiving end in the lines alone, and `name.sender` its sending end.
+-- Each line is a task's lambda, as a `concurrent:` block's is, and each
+-- starts as a fiber; the lines that write nothing bind into the enclosing
+-- scope after the block from the tuple of the lines' results.
+private pure func resolve_stream_block(
+    written: ParsedStreamBlock,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    _: Void ?= if context.caller.purity == Pure:
+        Err(stream_error(written.keyword, StreamInPureBody))
+    else:
+        Ok(void)
+
+    var header: CheckedChannelHeader = { channels = [], block = block }
+    var failure: Option[CheckError] = None
+
+    for channel in written.header.channels:
+        match header.check_header_channel(channel, written.header.channels, context):
+            Ok(checked):
+                header = checked
+            Err(error):
+                failure = Some(error)
+                break
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    opened = header.block
+    ends = header.channels.map(pure func(channel) -> ScopedChannel: channel.ends)
+    var enclosing = context.channels
+
+    for channel in ends:
+        enclosing = enclosing.entering(channel)
+
+    site: TaskSite = {
+        keyword = written.keyword,
+        end = StreamBlock(written).statement_end(),
+        scope = ends
+            .map(pure func(channel) -> ScopedValue: DataLocal(channel.receiver))
+            .concat(opened.scope),
+        siblings = written.lines.task_names(),
+        context = { context | channels = enclosing }
+    }
+
+    checked ?= written.lines
+        .check_tasks(opened.lambdas, site)
+        .map_err(stream_line_error)
+
+    wired ?= header.channels.wire_block(checked.tasks)
+    rows ?= checked.lambdas.record_impure_call(context.caller, written.keyword)
+    var results: List[TaskResult] = []
+
+    for line in checked.tasks:
+        results = results.concat(line.results)
+
+    call: BlockCall = {
+        target = StartStream({
+            kind = StreamKind,
+            channels = wired,
+            lines = checked.tasks.map(pure func(line) -> BlockTask: line.lambda.block_task())
+        }),
+        value_type = TupleType(results.map(pure func(result) -> TypeRef: result.result)),
+        fibers = results,
+        in_place = None,
+        lambdas = rows
+    }
+
+    called: CheckedExpr = {
+        form = InvokeFunction({
+            target = call.target,
+            operands = header.channels.map(pure func(channel) -> CheckedCallOperand:
+                ValueOperand(channel.capacity)
+            ),
+            span = written.keyword
+        }),
+        value_type = call.value_type,
+        span = written.keyword
+    }
+
+    { opened |
+        lambdas = rows,
+        uses = opened.uses.concat(checked.uses),
+        scopes = merge_scopes(opened.scopes, checked.scopes)
+    }.bind_block_call(call, called, context)
 
 
 -- Resolve a declaration's annotation before its initializer. Propagation stays
@@ -8161,7 +8737,7 @@ private pure func reach_calls(
                 match traits.canonical.dict:
                     Some(dict): reached = reached.append(dict.debug_text.function_number())
                     None: void
-            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_) | StartStream(_):
                 void
 
         for operand in call.operands:
@@ -8654,7 +9230,8 @@ pure func resolve_functions(
                     collect_uses = collect_uses,
                     completion_scope = const_completion_scope,
                     may_mock = declaration.module.place_may_mock(modules, False),
-                    templates = templates
+                    templates = templates,
+                    channels = OutsideStreamLines
                 }
 
                 empty: ResolvedStatements = {
@@ -8855,15 +9432,18 @@ pure func resolve_functions(
                                 modules,
                                 for_tests
                             ),
-                            templates = templates
+                            templates = templates,
+                            channels = OutsideStreamLines
                         }
 
                         signature = accepted.signature
 
                         resolved_body = accepted
                             .resolve_body(result, context, lambdas)
-                            .map_err(
-                                pure func(error) -> CheckError: error.as_template_error(context)
+                            .map_err(pure func(error) -> CheckError:
+                                error
+                                    .as_ended_channel(accepted.declaration.statements)
+                                    .as_template_error(context)
                             )
 
                         match resolved_body:
@@ -9306,18 +9886,20 @@ pure func resolve_lambda_block(
     context: ResolutionContext,
     lambdas: List[LambdaRow]
 ) -> Result[ResolvedBody, CheckError]:
-    prefix ?= block.statements.resolve_statements(
-        {
-            bindings = body_bindings(parameters),
-            scope = scope,
-            statements = [],
-            reassigned = [],
-            lambdas = lambdas,
-            uses = [],
-            scopes = NO_SCOPES
-        },
-        context
-    )
+    prefix ?= block.statements
+        .resolve_statements(
+            {
+                bindings = body_bindings(parameters),
+                scope = scope,
+                statements = [],
+                reassigned = [],
+                lambdas = lambdas,
+                uses = [],
+                scopes = NO_SCOPES
+            },
+            context
+        )
+        .naming_ended_channels(block.statements)
 
     written: ValueExpression = block.value.get_or({
         base = VoidExpression,
@@ -9333,7 +9915,10 @@ pure func resolve_lambda_block(
         (VoidTail, Some(_)): StatementValue
         (expected, _): expected
 
-    value ?= prefix.resolve_value(written, expectation, context)
+    value ?= prefix
+        .resolve_value(written, expectation, context)
+        .naming_ended_channels(block.statements)
+
     scopes = merge_scopes(prefix.scopes, value.scopes)
 
     resolved: ResolvedBody = {

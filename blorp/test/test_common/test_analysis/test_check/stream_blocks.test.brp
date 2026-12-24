@@ -1,0 +1,921 @@
+---
+Check's half of the `stream` block (STREAMS_AND_CHANNELS_PLAN.md, "The
+`stream` block"), against the real standard library's `channel` module: the
+header's types and capacities (R6, R7), the wiring a block's lines give each
+channel (R3, R4, S1, S3), `.sender` (R5), a channel's end with its block
+(R8), and the block's place in a pure function (R9). Each rejection marks
+the span of its one diagnostic with `[[` and `]]`, or names it.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/stream-blocks-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+-- A writer, a reader and a relay for the blocks below.
+private PREFIX: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, send, receive
+    |
+    |func main() -> Int:
+    |    0
+    |
+    |
+    |func produce(out: ChannelSender[Int]) -> Void:
+    |    sent = out.send(1)
+    |    void
+    |
+    |
+    |func counter(out: ChannelSender[Int]) -> Int:
+    |    0
+    |
+    |
+    |func total(values: ChannelReceiver[Int]) -> Int:
+    |    match values.receive():
+    |        Some(value): value
+    |        None: 0
+    |
+    |
+    |func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    |    void
+    |
+    |
+    |func split(evens: ChannelSender[Int], odds: ChannelSender[Int]) -> Void:
+    |    void
+    |
+    |
+    |func run_scoped(action: scoped () -> Void) -> Void:
+    |    action()
+    |
+    |
+
+
+private test func diagnose(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose(PREFIX + source):
+        Ok(_): Ok(void)
+        Err(diagnostics): fail("refused: ${diagnostics.first.message} / ${diagnostics.first.help}")
+
+
+-- For a span a `[[` marker cannot close because it ends in a `]`: the one
+-- diagnostic spans the first `spanned` after the first `anchor`.
+private test func rejects_spanning(
+    source: String,
+    anchor: String,
+    spanned: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    start = find_text(source, spanned, find_text(source, anchor, 0).get_or(0)).get_or(0)
+
+    match diagnose(source):
+        Ok(_):
+            fail("checked without a diagnostic")
+        Err(diagnostics):
+            first = diagnostics.first
+            spans = (first.span.start == start).and(first.span.end == start + spanned.byte_length())
+
+            if (
+                spans
+                    .and(first.message == message)
+                    .and(first.help == help)
+            ):
+                Ok(void)
+            else:
+                fail(
+                    (
+                        "expected ${start}..${start + spanned.byte_length()} ${message} / ${help}; "
+                        + "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
+                    )
+                )
+
+
+test "a block's lines write and read its channel, and a line that writes nothing binds":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert accepts(source)
+
+
+test "a parenthesized header declares a pipeline's channels":
+    source: String =
+        |func run() -> Int:
+        |    stream (
+        |        numbers: Channel[Int](4),
+        |        doubled: Channel[Int](4),
+        |    ):
+        |        produce(numbers.sender)
+        |        relay(numbers, doubled.sender)
+        |        counted = total(doubled)
+        |    counted
+        |
+
+    assert accepts(source)
+
+
+test "a channel's name may name a channel of a later block":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        first = total(numbers)
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        second = total(numbers)
+        |    first + second
+        |
+
+    assert accepts(source)
+
+
+-- A task a line starts is part of the line, as is a line of a nested block.
+test "a task a line starts sends for the line":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        concurrent:
+        |            produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert accepts(source)
+
+
+test "a nested block's line sends for the outer line that holds it":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        stream inner: Channel[Int](0):
+        |            produce(inner.sender)
+        |            relay(inner, numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert accepts(source)
+
+
+test "a line may bind several names":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        (low, high) = (total(numbers), 2)
+        |        extra = 5
+        |    low + high + extra
+        |
+
+    assert accepts(source)
+
+
+test "a line may forward a sender the function takes":
+    source: String =
+        |func run(out: ChannelSender[Int]) -> Void:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        relay(numbers, out)
+        |    void
+        |
+
+    assert accepts(source)
+
+
+test "a pure function cannot hold a stream block":
+    marked: String =
+        |pure func run() -> Int:
+        |    [[stream]] numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a stream block's lines send, so a pure function cannot hold one",
+        "remove pure from the function"
+    )
+
+
+test "a pure lambda cannot hold a stream block":
+    marked: String =
+        |func run() -> Int:
+        |    count = pure func() -> Int:
+        |        [[stream]] numbers: Channel[Int](0):
+        |            produce(numbers.sender)
+        |            counted = total(numbers)
+        |        counted
+        |    count()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a stream block's lines send, so a pure function cannot hold one",
+        "remove pure from the function"
+    )
+
+
+test "a generic header's channel names Channel in its missing Sendable bound":
+    source: String =
+        |func run(value: t) -> Void:
+        |    stream values: Channel[t](0):
+        |        void
+        |    void
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "Channel[t]",
+        "t",
+        "Channel[t] requires t: Sendable",
+        "add Sendable to t's bounds, importing it: channel: Sendable"
+    )
+
+
+test "a header's type must be a Channel":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: List[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "stream numbers",
+        "List[Int]",
+        "a channel's type is Channel[t], and List[Int] is not a Channel",
+        "write Channel[List[Int]] for a channel that carries List[Int]"
+    )
+
+
+test "a header's Channel takes one type argument":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: [[Channel]](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "Channel requires one type argument",
+        "write Channel[String] for a channel of Strings"
+    )
+
+
+test "a header's channel carries a Sendable type":
+    source: String =
+        |func run() -> Int:
+        |    stream actions: Channel[(Int) -> Int](0):
+        |        produce(actions.sender)
+        |    0
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "stream actions",
+        "(Int) -> Int",
+        "(Int) -> Int is not Sendable: it is a function",
+        "a Sendable type holds no function; send the data the function needs, and call it where the value is received"
+    )
+
+
+test "a capacity cannot read a channel of its block":
+    marked: String =
+        |func run() -> Int:
+        |    stream sized: Channel[Int]([[numbers]].receive().get_or(8)), numbers: Channel[Int](4):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers is a channel of this block, and a capacity is evaluated before the block starts",
+        "use a value bound before the block as the capacity"
+    )
+
+
+test "a capacity is an Int":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int]([["many"]]):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a channel's capacity must have type Int",
+        "give the number of values it holds before a send waits, as Channel[Path](64)"
+    )
+
+
+test "Channel names a type only in a block's header":
+    source: String = "func take(numbers: Channel[Int]) -> Void:\n    void\n"
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "func take",
+        "Channel[Int]",
+        "Channel[Int] declares a channel in a block's header, so nothing else can have its type",
+        "take ChannelReceiver[Int] to read from it, or ChannelSender[Int] to send on it"
+    )
+
+
+test "Channel takes one type argument":
+    marked: String = "func take(numbers: [[Channel]]) -> Void:\n    void\n"
+
+    assert rejects(
+        PREFIX + marked,
+        "Channel requires one type argument",
+        "write Channel[String] for a channel of Strings"
+    )
+
+
+test "a channel's name conflicts with a binding in scope":
+    marked: String =
+        |func run() -> Int:
+        |    numbers = 3
+        |    stream [[numbers]]: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "`numbers` is already a local in this function",
+        "choose a different name for this binding"
+    )
+
+
+test "Channel cannot implement a trait":
+    marked: String =
+        |trait Tagged:
+        |    func tag(self: Self) -> Int
+        |
+        |implements Tagged for [[Channel]]:
+        |    func tag(self: Self) -> Int:
+        |        0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "Channel cannot implement a trait: it names a channel only in a block's header",
+        "implement the trait for the type the channel carries, and take the channel's ends"
+    )
+
+
+test "a channel has one writer line":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        produce([[numbers]].sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers.sender is used by two lines of this block",
+        "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+    )
+
+
+test "a channel has one writer line when a lambda sends":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        run_scoped(func() -> Void: produce([[numbers]].sender))
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers.sender is used by two lines of this block",
+        "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+    )
+
+
+test "a channel has one writer line when a line binds its sender":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        held = [[numbers]].sender
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers.sender is used by two lines of this block",
+        "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+    )
+
+
+test "a channel needs a writer line":
+    marked: String =
+        |func run() -> Int:
+        |    stream [[numbers]]: Channel[Int](0):
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers has no writer: no line of this block uses numbers.sender",
+        "pass numbers.sender to the line that sends, or remove numbers"
+    )
+
+
+test "a channel needs a reader line":
+    marked: String =
+        |func run() -> Int:
+        |    stream [[numbers]]: Channel[Int](0):
+        |        produce(numbers.sender)
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers is never read: no line of this block reads it",
+        "read numbers in a line of the block, or remove it"
+    )
+
+
+test "a line reaches one sender of the block":
+    marked: String =
+        |func run() -> Int:
+        |    stream evens: Channel[Int](0), odds: Channel[Int](0):
+        |        split(evens.sender, [[odds]].sender)
+        |        low = total(evens)
+        |        high = total(odds)
+        |    low + high
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "a line reaches one sender, a parameter's included":
+    marked: String =
+        |func run(out: ChannelSender[Int]) -> Void:
+        |    stream numbers: Channel[Int](0):
+        |        split(numbers.sender, [[out]])
+        |        counted = total(numbers)
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, numbers.sender and out",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "a line reaches one sender through a lambda":
+    marked: String =
+        |func run() -> Int:
+        |    stream evens: Channel[Int](0), odds: Channel[Int](0):
+        |        run_scoped(func() -> Void: split(evens.sender, [[odds]].sender))
+        |        low = total(evens)
+        |        high = total(odds)
+        |    low + high
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "a line reaches one sender through nested lambdas":
+    marked: String =
+        |func run() -> Int:
+        |    stream evens: Channel[Int](0), odds: Channel[Int](0):
+        |        run_scoped(func() -> Void:
+        |            produce(evens.sender)
+        |            run_scoped(func() -> Void: produce([[odds]].sender))
+        |        )
+        |        low = total(evens)
+        |        high = total(odds)
+        |    low + high
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "a line reaches one sender through the tasks of a concurrent block":
+    marked: String =
+        |func run() -> Int:
+        |    stream evens: Channel[Int](0), odds: Channel[Int](0):
+        |        concurrent:
+        |            produce(evens.sender)
+        |            produce([[odds]].sender)
+        |        low = total(evens)
+        |        high = total(odds)
+        |    low + high
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )
+
+
+test "sender names only a block channel's writing end":
+    marked: String =
+        |func run(paths: ChannelReceiver[Int]) -> Void:
+        |    produce([[paths.sender]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        ".sender names the writing end of a block's channel, and paths is a parameter",
+        "pass the ChannelSender itself: the block's writer line passes paths.sender"
+    )
+
+
+test "sender after a local that is not a block's channel names a fitting fix":
+    marked: String =
+        |func run(values: ChannelReceiver[Int]) -> Void:
+        |    held = values
+        |    produce([[held.sender]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        ".sender names the writing end of a block's channel, and held is not a channel of a block",
+        "use .sender on the channel's name in a line of its stream block, or take a ChannelSender parameter"
+    )
+
+
+test "a scoped callable made before the block cannot carry another sender into a line":
+    marked: String =
+        |func both(action: scoped () -> Void, out: ChannelSender[Int]) -> Void:
+        |    action()
+        |
+        |
+        |func run(out: ChannelSender[Int]) -> Void:
+        |    send_one = func() -> Void: produce(out)
+        |    stream numbers: Channel[Int](1):
+        |        both([[send_one]], numbers.sender)
+        |        counted = total(numbers)
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "send_one is scoped, so a concurrent task cannot use it",
+        "call it before or after the block"
+    )
+
+
+test "a line's value cannot be a channel end":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        [[held = numbers]]
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a concurrent task's value cannot be the channel end ChannelReceiver[Int]",
+        "use the end inside the task, and bind what the call gives"
+    )
+
+
+test "a line's value cannot be a closure over a channel end":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        [[read = func() -> Int: total(numbers)]]
+        |    read()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "scoped callables cannot be returned",
+        "invoke the callable during this call, or return a closure that captures only ordinary values"
+    )
+
+
+test "a line's value cannot be a tuple holding a channel end":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        (held, one) = (numbers, 1)
+        |    one
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "(held, one) = ",
+        "(numbers, 1)",
+        "generic parameters and containers cannot mention the channel end ChannelReceiver[Int]",
+        "the inferred type here is (ChannelReceiver[Int], Int); pass the end itself to the function that uses it"
+    )
+
+
+test "a line cannot assign a variable from outside the block":
+    marked: String =
+        |func run() -> Int:
+        |    var counted = 0
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        [[counted]] = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a concurrent task cannot assign counted",
+        "bind the result to a new name in the task, and use that name after the block"
+    )
+
+
+test "a channel ends with its block":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    counted + total([[numbers]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers is a channel of the stream block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "a channel ends with its block in a nested use too":
+    marked: String =
+        |func run(more: Bool) -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |    if more:
+        |        total([[numbers]])
+        |    else:
+        |        counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers is a channel of the stream block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "a channel ends with its block in a lambda's body too":
+    marked: String =
+        |func run() -> Int:
+        |    count = func() -> Int:
+        |        stream numbers: Channel[Int](0):
+        |            produce(numbers.sender)
+        |            counted = total(numbers)
+        |        counted + total([[numbers]])
+        |    count()
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "numbers is a channel of the stream block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "a channel of a nested block ends before the outer block's later lines":
+    marked: String =
+        |func run() -> Int:
+        |    stream outer: Channel[Int](0):
+        |        stream inner: Channel[Int](0):
+        |            produce(inner.sender)
+        |            relay(inner, outer.sender)
+        |        counted = total(outer) + total([[inner]])
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "inner is a channel of the stream block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "a line reads only channels written above it":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        counted = total([[numbers]])
+        |        produce(numbers.sender)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line reads numbers, whose writer line is below it",
+        "in a stream block a line reads only channels written above it; move this line below numbers's writer"
+    )
+
+
+test "lines that read each other's channels are named as a cycle":
+    marked: String =
+        |func run() -> Void:
+        |    stream left: Channel[Int](0), right: Channel[Int](0):
+        |        relay([[right]], left.sender)
+        |        relay(left, right.sender)
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line reads right, whose writer line is below it",
+        "these lines read each other's channels, so they can wait on each other; a channel block allows that, and gives Err(Deadlock) if they do"
+    )
+
+
+test "a writer line cannot read its own channel":
+    marked: String =
+        |func run() -> Void:
+        |    stream numbers: Channel[Int](0):
+        |        relay([[numbers]], numbers.sender)
+        |        counted = total(numbers)
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line writes numbers, so it cannot read it",
+        "read numbers in a line below this one"
+    )
+
+
+test "a writer line cannot read its own channel in a lambda":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        run_scoped(func() -> Void:
+        |            produce(numbers.sender)
+        |            seen = total([[numbers]])
+        |        )
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line writes numbers, so it cannot read it",
+        "read numbers in a line below this one"
+    )
+
+
+test "a writer line binds nothing":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        [[made]] = counter(numbers.sender)
+        |        counted = total(numbers)
+        |    counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line writes numbers, so it binds no value: a cancel would lose it",
+        "send what it computes, or bind it in a line that writes nothing"
+    )
+
+
+test "a writer line binds nothing through a concurrent block it holds":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        concurrent:
+        |            produce(numbers.sender)
+        |            [[made]] = 5
+        |        counted = total(numbers)
+        |    made + counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line writes numbers, so it binds no value: a cancel would lose it",
+        "send what it computes, or bind it in a line that writes nothing"
+    )
+
+
+test "a writer line binds nothing through a stream block it holds":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        stream inner: Channel[Int](0):
+        |            produce(inner.sender)
+        |            [[made]] = total(inner) + counter(numbers.sender)
+        |        counted = total(numbers)
+        |    made + counted
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this line writes numbers, so it binds no value: a cancel would lose it",
+        "send what it computes, or bind it in a line that writes nothing"
+    )
+
+
+test "a line's value must be bound":
+    marked: String =
+        |func run() -> Void:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        [[total(numbers)]]
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this stream block's line gives a value that is unused",
+        "bind it, as total = sum_all(counts)"
+    )
+
+
+test "a line cannot use another line's binding":
+    marked: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        again = [[counted]] + 1
+        |    again
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "counted is bound by this stream block, so the other lines cannot use it",
+        "if a line needs counted, put it after the block"
+    )

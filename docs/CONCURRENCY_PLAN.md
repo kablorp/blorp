@@ -413,6 +413,11 @@ group a task cannot capture would add closures and no capability.
 
 ### Channels
 
+**Replaced** by [`STREAMS_AND_CHANNELS_PLAN.md`](STREAMS_AND_CHANNELS_PLAN.md),
+whose stream blocks landed as 6e2: a block's header declares its channels,
+functions take their lent ends, and nothing closes. What follows is the
+design as first proposed, kept for its reasoning.
+
 A channel is one handle, `Channel[T]`. Copies of the handle refer to one
 queue, so it is the one value whose copies alias, and for that reason it has
 no `==`. Its operations are impure, and the kernel synchronizes them.

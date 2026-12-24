@@ -1,0 +1,485 @@
+---
+Stream blocks (STREAMS_AND_CHANNELS_PLAN.md, "Tests"). Each case prints one
+line and flushes it, so a run that hangs names the last case that finished.
+Every printed value is a sum, a count or a check that every schedule
+reaches. `for value in receiver:` is 6f's, so readers loop on `receive`.
+Given a directory, it runs the I/O cases instead: a file pipeline in it, and
+a filter of standard input, which the suite holds open.
+---
+import:
+    bytes: to_bytes, to_text
+    channel: Channel, ChannelReceiver, ChannelSender, Sendable, send, receive
+    console/output: flush
+    console/read_line: read_line
+    files/read: ReadError, fold_lines, read_text
+    files/write: Writer, WriteError, write_all, write_text, with_atomic_writer
+    list: get
+    path: Path, to_path
+    time: seconds, sleep
+
+
+union Event:
+    Click(Int)
+    Key(String)
+
+
+-- Sends 0 to count - 1, stopping once every reader line has finished.
+func count_up(count: Int, out: ChannelSender[Int]) -> Void:
+    for value in 0..count:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+-- Sends each value, stopping once every reader line has finished.
+func offer_all[t: Sendable](values: List[t], out: ChannelSender[t]) -> Void:
+    for value in values:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+-- The sum of every value the channel carries until its writer line finishes.
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value): total = total + value
+            None: open = False
+
+    total
+
+
+-- The sum of the first `count` values, after which the line finishes.
+func take(count: Int, values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var taken = 0
+
+    while taken < count:
+        match values.receive():
+            Some(value):
+                total = total + value
+                taken = taken + 1
+            None:
+                taken = count
+
+    total
+
+
+-- Sends each value it receives, plus `step`.
+func relay(values: ChannelReceiver[Int], step: Int, out: ChannelSender[Int]) -> Void:
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value): open = out.send(value + step)
+            None: open = False
+
+    void
+
+
+func send_words(count: Int, out: ChannelSender[String]) -> Void:
+    for index in 0..count:
+        if (
+            out
+                .send("word ${index}")
+                .not()
+        ):
+            break
+
+    void
+
+
+-- How many words arrive, and whether each is the next in order.
+func read_words(words: ChannelReceiver[String]) -> (Int, Bool):
+    var count = 0
+    var ordered = True
+    var open = True
+
+    while open:
+        match words.receive():
+            Some(word):
+                ordered = ordered.and(word == "word ${count}")
+                count = count + 1
+            None:
+                open = False
+
+    (count, ordered)
+
+
+-- The sum of the values, and whether each is twice the one before it was doubled.
+func sum_in_order(values: ChannelReceiver[Int]) -> (Int, Bool):
+    var total = 0
+    var expected = 0
+    var ordered = True
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value):
+                ordered = ordered.and(value == expected * 2)
+                total = total + value
+                expected = expected + 1
+            None:
+                open = False
+
+    (total, ordered)
+
+
+func double_all(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    var open = True
+
+    while open:
+        match values.receive():
+            Some(value): open = out.send(value * 2)
+            None: open = False
+
+    void
+
+
+func endless(out: ChannelSender[Int]) -> Void:
+    var next = 1
+
+    while out.send(next):
+        next = next + 1
+
+    void
+
+
+-- Sleeps ten seconds between sends, so only the cancel can end it in time.
+func sleepy(out: ChannelSender[Int]) -> Void:
+    while out.send(1):
+        sleep(seconds(10))
+
+    void
+
+
+func report(results: ChannelReceiver[Result[Int, String]]) -> String:
+    var total = 0
+    var failure = "none"
+    var open = True
+
+    while open:
+        match results.receive():
+            Some(Ok(value)): total = total + value
+            Some(Err(message)): failure = message
+            None: open = False
+
+    "${total} then ${failure}"
+
+
+func clicks(out: ChannelSender[Event]) -> Void:
+    for x in 0..100:
+        if (
+            out
+                .send(Click(x))
+                .not()
+        ):
+            break
+
+    void
+
+
+func keys(out: ChannelSender[Event]) -> Void:
+    for index in 0..50:
+        if (
+            out
+                .send(Key("k${index}"))
+                .not()
+        ):
+            break
+
+    void
+
+
+-- How many events of each variant arrive.
+func tally(events: ChannelReceiver[Event]) -> (Int, Int):
+    var click_count = 0
+    var key_count = 0
+    var open = True
+
+    while open:
+        match events.receive():
+            Some(Click(_)): click_count = click_count + 1
+            Some(Key(_)): key_count = key_count + 1
+            None: open = False
+
+    (click_count, key_count)
+
+
+-- 50 stages built at run time, each a nested block whose first line adds one.
+func chain(depth: Int, values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    if depth == 0:
+        relay(values, 0, out)
+    else:
+        stream inner: Channel[Int](1):
+            relay(values, 1, inner.sender)
+            chain(depth - 1, inner, out)
+
+        void
+
+
+func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+-- Capacity 0: a thousand managed values arrive in order, each released once.
+func rendezvous() -> Void:
+    stream words: Channel[String](0):
+        send_words(1000, words.sender)
+        (count, ordered) = read_words(words)
+
+    say("rendezvous: ${count} ${ordered}")
+
+
+func pipeline() -> Void:
+    stream numbers: Channel[Int](4), doubled: Channel[Int](4):
+        count_up(10000, numbers.sender)
+        double_all(numbers, doubled.sender)
+        (total, ordered) = sum_in_order(doubled)
+
+    say("pipeline: ${total} ${ordered}")
+
+
+-- A reader that stops cancels its writer: an endless one, a sleeping one,
+-- and three stages, each cancelled in turn by the stage below it.
+func early_stop() -> Void:
+    stream numbers: Channel[Int](4):
+        endless(numbers.sender)
+        first_five = take(5, numbers)
+
+    stream naps: Channel[Int](0):
+        sleepy(naps.sender)
+        woken = take(1, naps)
+
+    stream source: Channel[Int](2), shifted: Channel[Int](2):
+        endless(source.sender)
+        relay(source, 100, shifted.sender)
+        upstream = take(3, shifted)
+
+    say("early stop: ${first_five} ${woken} ${upstream}")
+
+
+func errors_as_elements() -> Void:
+    stream results: Channel[Result[Int, String]](2):
+        offer_all([Ok(1), Ok(2), Err("disk full")], results.sender)
+        reported = report(results)
+
+    say("errors: ${reported}")
+
+
+-- Two sources in one writer line's concurrent: block, totalled per variant.
+func merged() -> Void:
+    stream events: Channel[Event](8):
+        concurrent:
+            clicks(events.sender)
+            keys(events.sender)
+
+        (click_count, key_count) = tally(events)
+
+    say("merged: ${click_count} clicks ${key_count} keys")
+
+
+-- Two reader lines share one channel, each value read by one of them; the
+-- one that stops early leaves the rest to the other. A line that reads no
+-- channel binds.
+func competing() -> Void:
+    stream values: Channel[Int](8):
+        count_up(1001, values.sender)
+        left = take(5, values)
+        right = sum_all(values)
+        label = "competing"
+
+    say("${label}: ${left + right}")
+
+
+-- A writer that sends nothing, and a negative capacity, which is 0; both
+-- blocks name their channel `values`.
+func capacities() -> Void:
+    empty: List[Int] = []
+
+    stream values: Channel[Int](0):
+        offer_all(empty, values.sender)
+        nothing = sum_all(values)
+
+    stream values: Channel[Int](-1):
+        count_up(4, values.sender)
+        some = sum_all(values)
+
+    say("capacities: ${nothing} ${some}")
+
+
+func chained() -> Void:
+    stream source: Channel[Int](1), sink: Channel[Int](1):
+        count_up(10, source.sender)
+        chain(50, source, sink.sender)
+        total = sum_all(sink)
+
+    say("chain: ${total}")
+
+
+union PipeError:
+    ReadFailed(ReadError)
+    WriteFailed(WriteError)
+    ReadersFinished
+
+
+func send_line(out: ChannelSender[String], count: Int, line: String) -> Result[Int, PipeError]:
+    if out.send(line):
+        Ok(count + 1)
+    else:
+        Err(ReadersFinished)
+
+
+-- Sends each line of the file from fold_lines' callback, and stops the fold
+-- once every reader line has finished.
+func send_lines(source: Path, out: ChannelSender[String]) -> Void:
+    folded = fold_lines(
+        source,
+        0,
+        func(count: Int, line: String) -> Result[Int, PipeError]: out.send_line(count, line),
+        pure func(error: ReadError) -> PipeError: ReadFailed(error)
+    )
+
+    void
+
+
+-- Writes the first `count` lines it receives from with_atomic_writer's callback.
+func write_first(
+    count: Int,
+    lines: ChannelReceiver[String],
+    target: Path
+) -> Result[Int, PipeError]:
+    with_atomic_writer(
+        target,
+        func(writer: Writer) -> Result[Int, PipeError]: lines.write_some(count, writer),
+        pure func(error: WriteError) -> PipeError: WriteFailed(error)
+    )
+
+
+func write_some(
+    lines: ChannelReceiver[String],
+    count: Int,
+    writer: Writer
+) -> Result[Int, PipeError]:
+    var written = 0
+    var failure: Option[WriteError] = None
+
+    while written < count:
+        match lines.receive():
+            Some(line):
+                match write_all(writer, to_bytes(line + "\n")):
+                    Ok(_):
+                        written = written + 1
+                    Err(error):
+                        failure = Some(error)
+                        written = count
+            None:
+                written = count
+
+    match failure:
+        Some(error): Err(WriteFailed(error))
+        None: Ok(written)
+
+
+-- Example 2's shape: the reader stops after five of a hundred lines, and the
+-- writer's read of the regular file finishes before the cancel ends its send.
+func file_pipeline(source: Path, target: Path) -> Void:
+    var text = ""
+
+    for index in 0..100:
+        text = "${text}line ${index}\n"
+
+    match write_text(source, text):
+        Ok(_):
+            stream lines: Channel[String](4):
+                send_lines(source, lines.sender)
+                written = write_first(5, lines, target)
+
+            copied = match (written, read_text(target)):
+                (Ok(count), Ok(contents)):
+                    "${count} ${contents == "line 0\nline 1\nline 2\nline 3\nline 4\n"}"
+                _:
+                    "failed"
+
+            say("file pipeline: ${copied}")
+        Err(_):
+            say("file pipeline: cannot write the source")
+
+
+func send_input(out: ChannelSender[String]) -> Void:
+    var open = True
+
+    while open:
+        open = match read_line():
+            Ok(Some(line)):
+                out.send(
+                    line
+                        .to_text()
+                        .get_or("not UTF-8")
+                )
+            _:
+                False
+
+    void
+
+
+func first_lines(count: Int, lines: ChannelReceiver[String]) -> String:
+    var taken = ""
+    var left = count
+
+    while left > 0:
+        match lines.receive():
+            Some(line):
+                taken = "${taken} ${line}"
+                left = left - 1
+            None:
+                left = 0
+
+    taken
+
+
+-- The reader stops after five lines, and the cancel ends the writer's read of
+-- standard input, which no one closes.
+func input_filter() -> Void:
+    stream lines: Channel[String](0):
+        send_input(lines.sender)
+        taken = first_lines(5, lines)
+
+    say("standard input:${taken}")
+
+
+func main(arguments: List[String]) -> Int:
+    allow Console, Clock, FileRead, FileWrite:
+        match get(arguments, 1):
+            None:
+                rendezvous()
+                pipeline()
+                early_stop()
+                errors_as_elements()
+                merged()
+                competing()
+                capacities()
+                chained()
+                0
+            Some(directory):
+                match ("${directory}/source.txt".to_path(), "${directory}/target.txt".to_path()):
+                    (Ok(source), Ok(target)):
+                        file_pipeline(source, target)
+                        input_filter()
+                        0
+                    _:
+                        2

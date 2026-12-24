@@ -75,6 +75,7 @@ import:
             CompletionNameHole
         ),
         Purity(Pure, Impure),
+        ChannelDirection(Receiving),
         TypeSyntax,
         InterpolationPart(TextPart, HolePart),
         interpolation_holes
@@ -118,6 +119,8 @@ import:
         method_id_contract,
         declared_id_contract,
         ResolutionContext,
+        ScopedChannel,
+        EnclosingChannels(OutsideStreamLines, InStreamLines),
         usable_here,
         without_assert_exit,
         ResolvedReceiver(ReceiverCandidates, UniqueReceiver),
@@ -219,6 +222,8 @@ import:
         ConcurrencyError(TaskRejection),
         TaskRule(TaskVarRead),
         concurrency_error,
+        StreamRule(ChannelAfterBlock, SenderOutsideBlock),
+        stream_error,
         ConstructorError(ConstructorNeedsExpectedType, ConstructorFunctionNeedsExpectedType),
         VariantUse(Built),
         constructor_error,
@@ -410,7 +415,7 @@ import:
         CheckedExit(ReturnExpression),
         CheckedStatement(DiscardExpression),
         BindingDefinition,
-        BindingOrigin(ParameterBinding),
+        BindingOrigin(ParameterBinding, BlockChannelEnd),
         TypeUse,
         binding_id,
         CallIdentity(
@@ -434,7 +439,8 @@ import:
             RunTask,
             JoinTasks,
             StartFibers,
-            RaceTasks
+            RaceTasks,
+            StartStream
         ),
         AggregateId(UnionAggregate),
         TypeRef(
@@ -444,7 +450,8 @@ import:
             IntegerType,
             FloatType,
             StringType,
-            NominalType
+            NominalType,
+            ChannelEndType
         ),
         TypeParameterId,
         CanonicalEquality,
@@ -459,7 +466,8 @@ import:
             FunctionReferent,
             ModuleReferent,
             TraitMethodReferent,
-            VariantReferent
+            VariantReferent,
+            ChannelSenderReferent
         ),
         WrittenUses(NoUses, OneUse, QualifiedUses),
         name_use,
@@ -519,7 +527,8 @@ private union ResolvedPostfix:
     InvokeReceiver(ReceiverApplication, ResolvedReceiver)
     ReadIndex(ValueExpression, Span)
     ReadField(WrittenName)
-    ReachCompletionMember(Span)
+    -- True when the hole follows a block channel's name, which offers `sender`.
+    ReachCompletionMember(Span, Bool)
 
 
 -- A called name: a call with the use of its name, a stored callable read with
@@ -593,7 +602,7 @@ private pure func postfix_hints(
             Some(PendingOverloadInvocation(_, _)):
                 -- A common concrete receiver hint would prove a declaration clash.
                 hint = None
-            Some(PendingField(_)) | Some(PendingTupleIndex(_, _)) | Some(PendingCompletionMember(_)):
+            Some(PendingField(_)) | Some(PendingTupleIndex(_, _)) | Some(PendingCompletionMember(_, _)):
                 hint = None
             None:
                 failure = Some(checker_invariant(COMPILER_SPAN, InvalidInferenceWorklist))
@@ -607,8 +616,8 @@ private pure func postfix_hints(
 private union PendingPostfix:
     PendingTupleIndex(ValueExpression, Span)
     PendingField(WrittenName)
-    -- Checking stops here, with the receiver's members.
-    PendingCompletionMember(Span)
+    -- Checking stops here, with the receiver's members, and `sender` when True.
+    PendingCompletionMember(Span, Bool)
     PendingReceiverInvocation(ReceiverApplication, PendingCall)
     PendingOverloadInvocation(ReceiverApplication, List[ReceiverFunction])
 
@@ -640,6 +649,9 @@ private union ExpressionWork:
     FinishLambda(LambdaFinish)
     -- Reads the members at a completion hole once the lambdas have resolved.
     ReadCompletionMembers(Span, InferenceUse, ResolutionContext)
+    -- The same after a block channel's name, which offers `sender` too (R5).
+    -- A Bool beside the others would make every ExpressionWork larger.
+    ReadChannelCompletionMembers(Span, InferenceUse, ResolutionContext)
     ContinuePostfix(
         List[PendingPostfix],
         List[Option[InferenceType]],
@@ -1698,6 +1710,176 @@ private pure func plan_dict_literal(
                 Ok(PlannedCall(empty, [], ReturnPlacement(span, body.span), head, NoUses))
 
 
+-- Whether a read of a local `definition` binds is a channel's: an end a
+-- stream block binds, or `.sender` after any other ChannelReceiver. Every
+-- local read asks, with the definition it reads anyway, so the tests run
+-- cheapest first and copy nothing (a tuple of the origin and the type would
+-- copy the type).
+private pure func reads_channel(
+    definition: BindingDefinition,
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Bool:
+    match definition.origin:
+        BlockChannelEnd:
+            True
+        _:
+            match definition.value_type:
+                ChannelEndType(Receiving, _):
+                    body
+                        .sender_field(context)
+                        .is_some()
+                _:
+                    False
+
+
+-- The `sender` of `body`, when it is `name.sender`, perhaps followed by more postfixes.
+private pure func sender_field(
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Option[WrittenName]:
+    match body.applications:
+        [FieldAccess(field), ..._]:
+            if field.id == context.names.contextual_words().sender_word:
+                Some(field)
+            else:
+                None
+        _:
+            None
+
+
+-- Whether a member hole right after `body`'s base may offer `sender`: the
+-- base names a channel of an enclosing block, by binding identity (R5).
+private pure func offers_sender(
+    scope: List[ScopedValue],
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Bool:
+    match (body.base, body.applications):
+        (NameExpression(name), [CompletionMemberHole(_), ..._]):
+            match scope.lookup_binding(name.id):
+                Some(DataLocal(binding)):
+                    binding
+                        .live_channel(context)
+                        .is_some()
+                _:
+                    False
+        _:
+            False
+
+
+-- The error that ends checking at a member hole: the receiver's members,
+-- with `sender` after a block channel's name, or the error reading them.
+private pure func completion_members(
+    context: ResolutionContext,
+    hole: Span,
+    receiver: InferenceUse,
+    slots: List[InferenceSlot],
+    assumptions: List[model.TraitRequirement],
+    after_channel: Bool
+) -> CheckError:
+    match context.receiver_members(receiver, slots, assumptions):
+        Ok(members):
+            offered = if after_channel:
+                sender_word = context.names.contextual_words().sender_word
+                { members | fields = members.fields.append(sender_word) }
+            else:
+                members
+
+            completion_hole_reached(hole, MemberFacts(offered))
+        Err(error):
+            error
+
+
+-- The channel of an enclosing block's lines whose name reads `binding`.
+private pure func live_channel(
+    binding: LocalBinding,
+    context: ResolutionContext
+) -> Option[ScopedChannel]:
+    id = binding.binding_site().binding
+
+    match context.channels:
+        OutsideStreamLines:
+            None
+        InStreamLines(first, more):
+            named = pure func(channel: ScopedChannel) -> Bool: (
+                channel.receiver.binding_site().binding
+                == id
+            )
+
+            if named(first):
+                Some(first)
+            else:
+                more.find(named)
+
+
+-- `name.sender` after the name of an enclosing block's channel: the channel,
+-- whose sender binding the read takes, and the `sender` field the base
+-- consumes. `resolve_postfixes` and `plan_channel_read` both decide by it.
+-- Outside every stream block's lines there is no channel to find, and every
+-- postfixed local asks, so that case returns before any lookup.
+private pure func block_sender(
+    binding: LocalBinding,
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Option[(ScopedChannel, WrittenName)]:
+    match context.channels:
+        OutsideStreamLines:
+            None
+        InStreamLines(_, _):
+            match body.sender_field(context):
+                Some(field):
+                    binding
+                        .live_channel(context)
+                        .map(pure func(channel): (channel, field))
+                None:
+                    None
+
+
+-- A read of a block channel's name, which only the block's lines may read
+-- (R8), where `name.sender` reads the channel's sender binding; or `.sender`
+-- after an end no enclosing block declares (R5).
+private pure func plan_channel_read(
+    binding: LocalBinding,
+    name: WrittenName,
+    body: ValueExpression,
+    context: ResolutionContext
+) -> Result[PlannedBase, CheckError]:
+    site = binding.binding_site()
+    definition = binding.binding_definition()
+
+    match binding.block_sender(body, context):
+        Some((channel, field)):
+            uses: WrittenUses = QualifiedUses(
+                name.name_use(BindingReferent(site.binding)),
+                field.name_use(ChannelSenderReferent(site.binding))
+            )
+
+            Ok(
+                PlannedLeaf(
+                    PendingCapture(channel.sender.binding_site().binding, name.id),
+                    channel.sender.binding_definition().value_type,
+                    uses
+                )
+            )
+        None:
+            match (binding.live_channel(context), body.sender_field(context), definition.origin):
+                (Some(_), _, _):
+                    Ok(
+                        PlannedLeaf(
+                            PendingCapture(site.binding, name.id),
+                            definition.value_type,
+                            OneUse(name.name_use(BindingReferent(site.binding)))
+                        )
+                    )
+                -- Only an ended channel's name reaches here without `.sender`.
+                (None, None, _) | (None, _, BlockChannelEnd):
+                    Err(stream_error(name.span, ChannelAfterBlock(name.id)))
+                (None, Some(field), origin):
+                    span = { body.base_span | end = field.span.end }
+                    Err(stream_error(span, SenderOutsideBlock(name.id, origin)))
+
+
 -- Out of `plan_body_base`, where the same code costs a compile 0.04%.
 private pure func name_hole_reached(
     scope: List[ScopedValue],
@@ -1832,14 +2014,18 @@ private pure func plan_body_base(
                         name.name_use(BindingReferent(binding.binding_site().binding))
                     )
 
-                    if binding.binding_site().binding.owner == context.caller.body:
+                    definition = binding.binding_definition()
+
+                    if definition.reads_channel(body, context):
+                        binding.plan_channel_read(name, body, context)
+                    else if binding.binding_site().binding.owner == context.caller.body:
                         Ok(
                             PlannedLeaf(
                                 AcceptedBinding(
                                     binding.local_binding_id(),
                                     binding.literal_binding()
                                 ),
-                                binding.binding_definition().value_type,
+                                definition.value_type,
                                 read
                             )
                         )
@@ -1847,7 +2033,7 @@ private pure func plan_body_base(
                         Ok(
                             PlannedLeaf(
                                 PendingCapture(binding.binding_site().binding, name.id),
-                                binding.binding_definition().value_type,
+                                definition.value_type,
                                 read
                             )
                         )
@@ -2128,8 +2314,10 @@ private pure func resolve_postfixes(
     body: ValueExpression,
     context: ResolutionContext
 ) -> Result[List[ResolvedPostfix], CheckError]:
-    receiver_decision: Result[Void, CheckError] = if body.applications.is_empty():
-        Ok(void)
+    -- How many postfixes the base takes: `.sender` after a block channel's
+    -- name reads the channel's sender binding (`plan_channel_read`).
+    receiver_decision: Result[Int, CheckError] = if body.applications.is_empty():
+        Ok(0)
     else:
         match body.base:
             NameExpression(name):
@@ -2145,8 +2333,10 @@ private pure func resolve_postfixes(
                                         CallableReceiverSyntax(ParameterTarget(accepted.parameter))
                                     )
                                 )
-                    Some(DataLocal(_)):
-                        Ok(void)
+                    Some(DataLocal(binding)):
+                        match binding.block_sender(body, context):
+                            Some(_): Ok(1)
+                            None: Ok(0)
                     None:
                         match context.namespace.named_value(context.module, name.id):
                             Some(NamedFunction(id, _)):
@@ -2157,15 +2347,21 @@ private pure func resolve_postfixes(
                                     )
                                 )
                             _:
-                                Ok(void)
+                                Ok(0)
             _:
-                Ok(void)
+                Ok(0)
 
-    data_receiver ?= receiver_decision
+    base_postfixes ?= receiver_decision
     var contracts: List[ResolvedPostfix] = []
     var failure: Option[CheckError] = None
 
-    for postfix in body.applications:
+    -- Most bases take no postfix, and their applications are not copied.
+    applications = if base_postfixes == 0:
+        body.applications
+    else:
+        body.applications.drop(base_postfixes)
+
+    for postfix in applications:
         match postfix:
             TupleIndex(index, span):
                 contracts = contracts.append(ReadIndex(index, span))
@@ -2173,7 +2369,10 @@ private pure func resolve_postfixes(
                 contracts = contracts.append(ReadField(name))
             -- What follows the hole is never checked.
             CompletionMemberHole(hole):
-                contracts = contracts.append(ReachCompletionMember(hole))
+                contracts = contracts.append(
+                    ReachCompletionMember(hole, scope.offers_sender(body, context))
+                )
+
                 break
             ReceiverInvocation(application):
                 match scope.lookup_binding(application.callee.id):
@@ -2774,9 +2973,9 @@ private pure func elaborate_value(
                                             )
                                         ReadField(name):
                                             postfixes = postfixes.append(PendingField(name))
-                                        ReachCompletionMember(hole):
+                                        ReachCompletionMember(hole, sender):
                                             postfixes = postfixes.append(
-                                                PendingCompletionMember(hole)
+                                                PendingCompletionMember(hole, sender)
                                             )
                                         InvokeReceiver(application, receiver):
                                             match receiver:
@@ -4151,18 +4350,21 @@ private pure func elaborate_value(
                                                         )
 
                                                         operand_count = operand_count + 1
-                                            Some(PendingCompletionMember(hole)):
+                                            Some(PendingCompletionMember(hole, sender)):
                                                 -- Wait for any already-typed lambdas (such as one with
                                                 -- `-> Type`) before reading receiver members; unannotated
                                                 -- lambdas never infer their return type from their body.
                                                 context = site.site_context()
                                                 receiver = current.pending_receiver_use()
 
-                                                reading: ExpressionWork = ReadCompletionMembers(
-                                                    hole,
-                                                    receiver,
-                                                    context
-                                                )
+                                                reading: ExpressionWork = if sender:
+                                                    ReadChannelCompletionMembers(
+                                                        hole,
+                                                        receiver,
+                                                        context
+                                                    )
+                                                else:
+                                                    ReadCompletionMembers(hole, receiver, context)
 
                                                 work = work.push_at(work_count, Some(reading))
                                                 work_count = work_count + 1
@@ -4709,9 +4911,13 @@ private pure func elaborate_value(
                                         checker_invariant(body.span, InvalidInferenceWorklist)
                                     )
                     ReadCompletionMembers(hole, receiver, context):
-                        failure = match context.receiver_members(receiver, slots, assumptions):
-                            Ok(members): Some(completion_hole_reached(hole, MemberFacts(members)))
-                            Err(error): Some(error)
+                        failure = Some(
+                            context.completion_members(hole, receiver, slots, assumptions, False)
+                        )
+                    ReadChannelCompletionMembers(hole, receiver, context):
+                        failure = Some(
+                            context.completion_members(hole, receiver, slots, assumptions, True)
+                        )
                     FinishRoot:
                         operand_count = operand_count - 1
                         value_result = operands.expression_operand(operand_count, body.span)
@@ -5875,7 +6081,7 @@ pure func call_target_purity(
             else:
                 Ok(PureTarget)
         -- Fibers run only impure tasks.
-        StartFibers(_) | RaceTasks(_):
+        StartFibers(_) | RaceTasks(_) | StartStream(_):
             Ok(ImpureTarget(None))
 
 

@@ -48,7 +48,7 @@ import:
         Namespace,
         NamedValue(NamedAlias),
         TraitReference,
-        TypeHead(PrimitiveHead, ListHead, ChannelEndHead, UnionHead, RecordHead),
+        TypeHead(PrimitiveHead, ListHead, ChannelEndHead, ChannelHead, UnionHead, RecordHead),
         Origin(Declared)
     ./errors:
         CheckError,
@@ -72,6 +72,7 @@ import:
             TraitUsedAsType,
             ListTypeArgumentCount,
             ChannelEndArgumentCount,
+            ChannelArgumentCount,
             NonApplicableType,
             MissingTypeArguments,
             TypeArgumentCountMismatch,
@@ -81,6 +82,8 @@ import:
             MockTargetTypeParameterTerm
         ),
         QualifiedError(UnknownModuleAlias, QualifiedNotOffered),
+        StreamRule(ChannelOutsideHeader, HeaderNotChannel),
+        stream_error,
         qualified_error,
         checker_invariant,
         or_checker_invariant,
@@ -455,6 +458,7 @@ private pure func resolve_atomic_head(
         PrimitiveHead(primitive): Ok(primitive.primitive_ref())
         ListHead: Err(type_term_error(name.span, ListTypeArgumentCount))
         ChannelEndHead(_): Err(type_term_error(name.span, ChannelEndArgumentCount(name.id)))
+        ChannelHead: Err(type_term_error(name.span, ChannelArgumentCount(name.id)))
         RecordHead(id): scope.unapplied_nominal(RecordAggregate(id), name.span)
         UnionHead(id): scope.unapplied_nominal(UnionAggregate(id), name.span)
 
@@ -545,6 +549,22 @@ private pure func resolve_applied_head(
                     Err(type_term_error(span, ListTypeArgumentCount))
         ChannelEndHead(direction):
             scope.resolve_end(direction, name, arguments, span, uses)
+        -- `Channel[t]` names a channel only in a block's header (R7).
+        ChannelHead:
+            match arguments:
+                [element]:
+                    match scope.resolve_type(element, uses):
+                        Ok(resolved):
+                            Err(
+                                stream_error(
+                                    span,
+                                    ChannelOutsideHeader(resolved.resolved_value_type())
+                                )
+                            )
+                        Err(error):
+                            Err(error)
+                _:
+                    Err(type_term_error(span, ChannelArgumentCount(name.id)))
         RecordHead(owner):
             scope.resolve_nominal(RecordAggregate(owner), arguments, span, uses)
         UnionHead(owner):
@@ -616,7 +636,7 @@ pure func resolve_receiver_head(
 
 pure func receiver_arity(scope: TypeScope, head: TypeHead, span: Span) -> Result[Int, CheckError]:
     match head:
-        ListHead | ChannelEndHead(_): Ok(1)
+        ListHead | ChannelEndHead(_) | ChannelHead: Ok(1)
         RecordHead(owner): scope.nominal_arity(RecordAggregate(owner), span)
         UnionHead(owner): scope.nominal_arity(UnionAggregate(owner), span)
         PrimitiveHead(_): Ok(0)
@@ -641,6 +661,22 @@ private pure func resolve_qualified_type(
     span: Span,
     uses: List[NameUse]
 ) -> Result[ResolvedType, CheckError]:
+    found ?= scope.qualified_head(qualified, uses)
+
+    if arguments.is_empty():
+        match scope.resolve_atomic_head(found.head, qualified.name):
+            Ok(value_type): Ok(ResolvedTypeTerm(value_type, found.uses))
+            Err(error): Err(error)
+    else:
+        scope.resolve_applied_head(found.head, qualified.name, arguments, span, found.uses)
+
+
+-- The head `Alias.Name` names, with the module and the type appended to `uses`.
+private pure func qualified_head(
+    scope: TypeScope,
+    qualified: ParsedQualified,
+    uses: List[NameUse]
+) -> Result[ResolvedReceiverHead, CheckError]:
     aliased ?= scope.namespace.aliased_module(scope.module, qualified.module)
 
     head: TypeHead ?= match scope.namespace.offered_type(
@@ -651,16 +687,79 @@ private pure func resolve_qualified_type(
         Ok(head): Ok(head)
         Err(reason): Err(scope.qualified_type_rejection(aliased, qualified, reason))
 
-    named = uses
-        .append(qualified.module.name_use(ModuleReferent(aliased.target)))
-        .append(qualified.name.name_use(TypeReferent(head)))
+    Ok({
+        head = head,
+        uses = uses
+            .append(qualified.module.name_use(ModuleReferent(aliased.target)))
+            .append(qualified.name.name_use(TypeReferent(head)))
+    })
 
-    if arguments.is_empty():
-        match scope.resolve_atomic_head(head, qualified.name):
-            Ok(value_type): Ok(ResolvedTypeTerm(value_type, named))
-            Err(error): Err(error)
-    else:
-        scope.resolve_applied_head(head, qualified.name, arguments, span, named)
+
+-- A block header's written `Channel[t]`: `t`, with the uses that name the
+-- `Channel` it is written in.
+private record WrittenChannelElement {
+    element: TypeSyntax,
+    uses: List[NameUse]
+}
+
+
+private pure func written_channel_element(
+    head: TypeHead,
+    uses: List[NameUse],
+    arguments: List[TypeSyntax]
+) -> Option[WrittenChannelElement]:
+    match (head, arguments):
+        (ChannelHead, [element]): Some({ element = element, uses = uses })
+        _: None
+
+
+-- A block header's `Channel[t]`, qualified or not: `t`, resolved as any type
+-- is. A header that names another type is refused with that type (R6).
+pure func resolve_channel_element(
+    scope: TypeScope,
+    written: TypeSyntax,
+    uses: List[NameUse]
+) -> Result[ResolvedType, CheckError]:
+    applied: Result[Option[WrittenChannelElement], CheckError] = match written:
+        AppliedType(name, arguments, _):
+            scope
+                .resolve_head(name, UnknownType(name.id))
+                .map(
+                    pure func(head) -> Option[WrittenChannelElement]: written_channel_element(
+                        head,
+                        uses.append(name.name_use(TypeReferent(head))),
+                        arguments
+                    )
+                )
+        QualifiedType(qualified, arguments, _):
+            scope
+                .qualified_head(qualified, uses)
+                .map(
+                    pure func(found) -> Option[WrittenChannelElement]: written_channel_element(
+                        found.head,
+                        found.uses,
+                        arguments
+                    )
+                )
+        _:
+            Ok(None)
+
+    match applied:
+        Ok(Some(channel)):
+            scope.resolve_type(channel.element, channel.uses)
+        Ok(_):
+            scope
+                .resolve_type(written, uses)
+                .and_then(pure func(resolved) -> Result[ResolvedType, CheckError]:
+                    Err(
+                        stream_error(
+                            written.type_span(),
+                            HeaderNotChannel(resolved.resolved_value_type())
+                        )
+                    )
+                )
+        Err(error):
+            Err(error)
 
 
 -- Produce the rejection fact before wrapping it in the caller's Result. This

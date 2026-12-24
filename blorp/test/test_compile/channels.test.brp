@@ -1,0 +1,238 @@
+---
+Native stream-block programs (STREAMS_AND_CHANNELS_PLAN.md, "Tests"): each
+compiles once within its ceiling, then runs with BLORP_THREADS unset, 1, 4 and
+8, the region lock's races growing with carriers, printing the same exact
+stdout after an exact count of balanced allocations. `streams` runs once more,
+given a directory, for its I/O cases, with standard input a FIFO held open;
+their writers read managed lines while the readers stop early, so that run
+balances at any count. Two programs' C is read for the block's shape.
+
+Every program's compile ceiling is its measured allocations plus 15%.
+---
+import:
+    testing: TestFailure
+    ../driver/e2e: E2eContext, check_in_context, check_program
+    ../driver/file_access: read_file
+    ../driver/harness:
+        NativeRun,
+        Program,
+        build_program,
+        exits_with,
+        fixture_program,
+        isolated,
+        run_expecting,
+        run_program,
+        strict_leak_check,
+        verify_program,
+        with_arguments
+    ../driver/reports: report_allocations
+    ../support/text_search: find_text, has_text
+
+
+private STREAMS_OUTPUT: String = (
+    "rendezvous: 1000 True\npipeline: 99990000 True\nearly stop: 15 1 306\n"
+    + "errors: 3 then disk full\nmerged: 100 clicks 50 keys\ncompeting: 500500\n"
+    + "capacities: 0 6\nchain: 545\n"
+)
+
+
+private NESTING_OUTPUT: String = (
+    "concurrent: 45 10 9900 True\nfirst: finished 6 timeout 45\n"
+    + "simulate: 190 190 190 3 3\nstream: 45 3\n"
+)
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+-- Runs streams ($1) given a directory under $2, with a FIFO standard input
+-- that holds five lines and is never closed, since its holder outlives the run.
+private STREAMS_IO_SCRIPT: String =
+    |dir=$(mktemp -d "$2/streams-io.XXXXXX")
+    |holder=""
+    |trap 'if [ -n "$holder" ]; then kill "$holder" 2>/dev/null || true; fi; rm -rf "$dir"' EXIT
+    |mkfifo "$dir/in"
+    |(printf 'a\nb\nc\nd\ne\n'; exec sleep 60) >"$dir/in" 2>/dev/null &
+    |holder=$!
+    |"$1" "$dir" <"$dir/in"
+    |status=$?
+    |kill "$holder" 2>/dev/null || true
+    |wait "$holder" 2>/dev/null || true
+    |holder=""
+    |exit "$status"
+
+
+-- A run at each thread count that prints `stdout` after `allocations`
+-- balanced allocations.
+private pure func thread_count_runs(stdout: String, allocations: Int) -> List[NativeRun]:
+    counts: List[(String, Option[String])] = [
+        ("threads-unset", None),
+        ("threads-1", Some("1")),
+        ("threads-4", Some("4")),
+        ("threads-8", Some("8"))
+    ]
+
+    var runs: List[NativeRun] = []
+
+    for (label, threads) in counts:
+        runs = runs.append(
+            { with_arguments(label, [], 0, stdout, allocations) |
+                environment = { "BLORP_THREADS" => threads }
+            }
+        )
+
+    runs
+
+
+-- The C of the function `label` names, from its label comment to its closing brace.
+private pure func function_text(emitted: String, label: String) -> String:
+    start = find_text(emitted, "/* ${label} */", 0).get_or(emitted.byte_length())
+    end = find_text(emitted, "\n}\n", start).get_or(emitted.byte_length())
+
+    emitted
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- Whether `first` occurs in `text` and `second` after it.
+private pure func in_order(text: String, first: String, second: String) -> Bool:
+    match find_text(text, first, 0):
+        Some(start): find_text(text, second, start).is_some()
+        None: False
+
+
+-- The first claim whose check does not hold.
+private pure func first_failure(name: String, checks: List[(Bool, String)]) -> Result[Void, String]:
+    var failure: Result[Void, String] = Ok(void)
+
+    for (holds, claim) in checks:
+        if (
+            holds
+                .not()
+                .and(failure.is_ok())
+        ):
+            failure = Err("${name}: expected ${claim}")
+
+    failure
+
+
+-- Builds and runs `program` and gives its C.
+private func verified_c(context: E2eContext, program: Program) -> Result[String, String]:
+    _ ?= verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+    read_file("${context.work_directory}/${program.name}.c")
+
+
+private STREAMS: Program = fixture_program(
+    "channels_streams",
+    "channels/streams",
+    { allocations = 249810 },
+    thread_count_runs(STREAMS_OUTPUT, 2122)
+)
+
+
+-- The program's runs, its I/O run on the normal binary and then the strict
+-- one, then its C: a String channel's descriptor retains and releases each
+-- slot it holds.
+private func verify_streams(context: E2eContext) -> Result[Void, String]:
+    binaries ?= build_program(context.compiler, context.c_compiler, context.work_directory, STREAMS)
+    _ ?= run_program(binaries, STREAMS.runs)
+    _ ?= context.run_streams_io(binaries.normal, False)
+    _ ?= context.run_streams_io(binaries.strict, True)
+    emitted ?= read_file("${context.work_directory}/${STREAMS.name}.c")
+
+    copied = "{struct blorp_string* copy;memcpy(&copy,value,sizeof copy);"
+
+    "streams".first_failure([
+        (
+            emitted.has_text("(const void *value)${copied}blorp_string_retain(copy);}"),
+            "a String descriptor's retain of its slot"
+        ),
+        (
+            emitted.has_text("(void *value)${copied}blorp_string_release(copy);}"),
+            "a String descriptor's release of its slot"
+        )
+    ])
+
+
+-- The program's run, then its C: an Int channel's descriptor has no storage
+-- operations; its lines table names writer line 0 and reader line 1; main
+-- opens the channel before it starts the first line, starts the lines in
+-- order and closes the channel after the join; each trampoline marks its line
+-- finished.
+private func verify_one_allocation(context: E2eContext) -> Result[Void, String]:
+    program = exits_with(
+        "channels_one_allocation",
+        "channels/one_allocation",
+        { allocations = 72233 },
+        0,
+        1
+    )
+
+    emitted ?= context.verified_c(program)
+    main = emitted.function_text("one_allocation.main")
+
+    "one_allocation".first_failure([
+        (emitted.has_text("_type_0={sizeof(int64_t),NULL,NULL};"), "an uncounted descriptor"),
+        (emitted.has_text("_readers_0[]={1};"), "line 1 as the reader"),
+        (emitted.has_text("_lines_0={0,blorp_stream_"), "line 0 as the writer"),
+        (emitted.has_text("blorp_block_line_done(&slots->block,0);}"), "line 0's finish"),
+        (emitted.has_text("blorp_block_line_done(&slots->block,1);}"), "line 1's finish"),
+        (
+            main.in_order("blorp_channel_open(&blorp_stream_", ".tasks[0],"),
+            "the open before the first start"
+        ),
+        (main.in_order(".tasks[0],", ".tasks[1],"), "the lines started in order"),
+        (
+            main.in_order("blorp_scope_wait(", "blorp_channel_close(&blorp_stream_"),
+            "the close after the join"
+        )
+    ])
+
+
+private func run_streams_io(
+    context: E2eContext,
+    binary: String,
+    strict: Bool
+) -> Result[Void, String]:
+    started ?= isolated("/bin/sh", ["-c", STREAMS_IO_SCRIPT, "sh", binary, context.work_directory])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(binary, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+    expected = "file pipeline: 5 True\nstandard input: a b c d e\n"
+
+    _ ?= if strict:
+        report_allocations(ran.stderr).map(pure func(_) -> Void: void)
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${binary}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == expected:
+        Ok(void)
+    else:
+        Err("${binary}: expected stdout ${expected}; got ${ran.stdout}")
+
+
+-- Its I/O run is a file pipeline and a standard-input filter, each of which
+-- cancels its writer when the reader stops.
+test "stream blocks hand off, pipeline, stop early, carry errors, merge, compete, take any capacity, chain at run time and stop reading files and input":
+    assert check_in_context(verify_streams)
+
+
+test "stream blocks nest in and around concurrent:, first:, simulate and each other":
+    assert check_program(
+        fixture_program(
+            "channels_nesting",
+            "channels/nesting",
+            { allocations = 138680 },
+            thread_count_runs(NESTING_OUTPUT, 21)
+        )
+    )
+
+
+test "ten thousand values through a capacity-64 channel make one allocation, and the block's C has its shape":
+    assert check_in_context(verify_one_allocation)

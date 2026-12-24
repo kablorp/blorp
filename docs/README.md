@@ -2465,8 +2465,90 @@ impure function, and never a result, a field, a `var`, a constant or a type
 argument (`the channel end ChannelSender[Int] cannot be stored`). A closure that
 captures one is scoped. A `concurrent:` task and a `first:` branch may capture
 one, since each joins before the call that lent it returns; `simulate` and
-`serve`, which may keep their body, may not. The blocks that open channels and
-hand out their ends are not supported yet.
+`serve`, which may keep their body, may not. A `stream` block opens channels
+and hands out their ends.
+
+#### Streams and channels
+
+A `stream` block declares channels in its header, as `name: Channel[t](capacity)`,
+and runs each of its lines at once, as a `concurrent:` block runs its tasks. In a
+line, `name` is the channel's `ChannelReceiver[t]` and `name.sender` its
+`ChannelSender[t]`. The block waits for every line, and its channels end with it.
+This is [`channels/streams`](../blorp/test/test_compile/fixtures/channels/streams.brp)'s
+shape; it prints `10`:
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, send, receive
+
+func main() -> Void:
+    stream numbers: Channel[Int](2):
+        offer_all([1, 2, 3, 4], numbers.sender)   -- the writer line
+        total = sum_all(numbers)                  -- a reader line
+    allow Console:
+        print(total.to_string())
+```
+
+`offer_all` and `sum_all` are the functions of "Channel ends" above. A header
+with several channels may be wrapped in parentheses, one channel to a line, as
+`stream (lines: Channel[String](64), counts: Channel[Int](16)):`. Each capacity is
+an `Int` evaluated before any line starts; 0 hands each value over directly, and a
+negative capacity is 0. `stream` is a keyword only at the start of such a block:
+elsewhere it is an ordinary name.
+
+The lines are wired by what they use, and the rules make a stream block unable to
+deadlock:
+
+- Each channel has one writer line, the line that uses `name.sender`, and at least
+  one reader line, a line that reads `name`. A line, with every task, lambda and
+  nested block in it, reaches the sender of at most one channel.
+- A line reads only channels written above it, so the writer of every channel a
+  line waits on has started and can finish.
+- A writer line binds nothing: when its readers stop early, it is cancelled. Bind
+  results in the lines that write nothing; their bindings join the scope after the
+  block, as a `concurrent:` task's do. A line's value must be bound, and the block
+  itself has no value.
+- The ends cannot leave their block: a channel's name is unknown after the block,
+  and `.sender` names only an end of an enclosing block's channel.
+- A pure function cannot hold a stream block, since its lines send.
+
+When a writer line finishes, its channel ends: each reader receives the values
+still buffered, then `None`. When the last reader line of a channel finishes, the
+values still buffered are dropped and the writer line, with every task under it,
+is cancelled, so its `send`s give `False` and a sleep or a read of standard input
+ends at once. A reader that has seen enough simply returns. To read more than one
+value in a function that needs only some of them, read in a function that returns
+what the work needs, and let the block cancel the rest.
+
+| Message | Cause |
+| --- | --- |
+| `a stream block's header declares each channel with ':', not '='` | `paths = Channel[...]` in a header |
+| `a channel in a stream block's header names the type it carries` | a channel without `: Channel[t](capacity)` |
+| `each channel in a stream block's header gives its own type and capacity` | `paths, lines: Channel[...]` |
+| `expected ':' after the channels`, `expected ')' after the channels` | a header that does not end where it should |
+| `an unparenthesized header does not allow a trailing comma` | `stream a: ..., :` |
+| `expected ')' after the channel's capacity` | more than one expression in a capacity |
+| `a channel is written in lower_snake_case` | `stream Paths: ...` |
+| `a stream block has no value` | a block used as a value |
+| `a channel's type is Channel[t], and T is not a Channel` | a header type other than `Channel[t]` |
+| `Channel requires one type argument` | `Channel` or `Channel[a, b]` |
+| `Channel[t] declares a channel in a block's header, so nothing else can have its type` | `Channel[t]` anywhere but a header |
+| `x is a channel of this block, and a capacity is evaluated before the block starts` | a capacity that reads the block's channel |
+| `x.sender is used by two lines of this block` | two writer lines |
+| `x has no writer: no line of this block uses x.sender` | a channel nothing sends on |
+| `x is never read: no line of this block reads it` | a channel nothing reads |
+| `this task can reach two senders, a.sender and b.sender` | a line that sends on two channels; send one channel of a union |
+| `.sender names the writing end of a block's channel, and x is ...` | `.sender` on a parameter or another value |
+| `x is a channel of the stream block above, so it ends with the block` | a channel's name after its block |
+| `a stream block's lines send, so a pure function cannot hold one` | a block in a pure function |
+| `this line reads x, whose writer line is below it` | a reader above its writer, or lines that read each other's channels |
+| `this line writes x, so it cannot read it` | a writer that reads its own channel |
+| `this line writes x, so it binds no value: a cancel would lose it` | a binding in a writer line |
+| `this stream block's line gives a value that is unused` | a reader line whose value is not bound |
+| `x is bound by this stream block, so the other lines cannot use it` | a line that uses another line's binding |
+
+`for value in receiver:` and the `channel` block, whose lines may wait on each
+other and which reports a deadlock, are not supported yet.
 
 ### Modules, imports and the prelude
 

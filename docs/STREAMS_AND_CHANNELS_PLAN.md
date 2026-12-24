@@ -1207,7 +1207,7 @@ stream_block   = "stream" required_spaces channel_header spaces ":" NEWLINE INDE
 channel_block  = "channel" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
 channel_header = channel_list | "(" spaces channel_list trailing_comma spaces ")" ;
 channel_list   = channel_decl { spaces "," spaces channel_decl } ;
-channel_decl   = value_name spaces ":" spaces named_type spaces "(" spaces expression trailing_comma spaces ")" ;
+channel_decl   = value_name spaces ":" spaces type_annotation spaces "(" spaces expression spaces ")" ;
 statement      = binding | tuple_binding | while_loop | for_loop | concurrent_block | stream_block
                | assert_statement | "break" NEWLINE | "continue" NEWLINE | expression NEWLINE ;
 control        = if_expr | match_body | lambda | permission_block | first_block | channel_block | mock_block ;
@@ -1382,10 +1382,10 @@ record BlockChannel {
   and each task and callback it starts, reaches at most one sender of a
   channel declared outside it.
 - **C6** looks for a cycle in the graph from each channel's writer to its
-  readers, a self-loop included, by one depth-first pass over the block's
-  lines; under `ChannelKind` a block without one is refused unless its last
-  line writes a channel. S1's help reads the same pass, so it suggests a
-  channel block only for lines that form a cycle.
+  readers, a self-loop included, by one search from line to line through
+  the channels each reads (`waits_on`); under `ChannelKind` a block without
+  one is refused unless its last line writes a channel. S1's help reads the
+  same pass, so it suggests a channel block only for lines that form a cycle.
 - **A channel's type comes from its header,** before any line is checked:
   the annotation must resolve to `ChannelHead` (R6), and its argument must
   be `Sendable` (R1). Each line is then checked against known types, with no
@@ -1996,6 +1996,73 @@ plan's "Channels" marked replaced.
   1.24); self-compile instructions ±0.15%; 10,000 values through a
   capacity-64 channel make exactly one allocation, the ring. Fixtures
   without blocks keep identical C. The likeliest growth audit.
+- **Results:** production 2,404 lines net, tests 2,583, documents 104.
+  - **Lines.** The sketch counted the rules and left out what a block costs
+    around them. Parse and check came to 1,843: the header parser with its
+    eleven messages, each help quoting what the user wrote, is about 480; the
+    rules and the wiring in check about 700; the rule messages 180; the
+    formatter 125; and the language server, namespace and declarations the
+    rest. Specialize, own, verify and emit came to 459, of which about 110
+    define a block's ends by statements specialize puts before the block's
+    call. Keeping block-free programs off the new paths added 102. The first
+    build of parse and check was 1,812 against 1,070 for the whole
+    sub-landing; the audit cut 79 lines (one rule-to-text table, one shared
+    task fold) and found no second copy of anything. Keith raised the ceiling
+    to about 2,100 on 2026-12-23 with the header messages kept whole, and
+    accepted 2,404 on 2026-12-24, the excess being the ends' statements and
+    the cost work. Tests are 2.5 times their estimate for the same
+    reason: 49 check tests and a parser test for each header message.
+  - **Only `stream` is wired.** `ChannelBlock` carries a kind, and the
+    `channel` block, its region and `Deadlock` are 6i's.
+  - **Departures from "The design, by phase".** The capacities are the
+    block call's operands, so they are evaluated as any argument is; R7's
+    message names the type and not the site; emit writes one static
+    descriptor for each channel, not one for each element type; and a
+    capacity that is not an `Int` has its own message. R8's rewrite of a
+    name's error reaches lambda bodies and task lists, and not a use that
+    follows a loop holding the block, which keeps the plain unknown-name
+    message.
+  - **Fixtures.** 428 compared: every fixture without a block keeps its
+    status, output and C. `fixtures/network/race_serve.brp` now runs a
+    stream block in each connection. The three channel fixtures build with
+    `-Werror -Wall -Wextra -pedantic` under clang and gcc and run clean
+    under the address and undefined-behaviour sanitizers and the strict leak
+    check at 1, 4 and 8 threads; `one_allocation.brp` makes one allocation.
+  - **Bites.** Leaving out a reader's line-done call failed the channels
+    suite three runs of three; counting one reader for every channel printed
+    `competing: 10` for `500500`; four of the six check and parse bites were
+    run and each failed its own tests.
+  - **Self-compile** (`instruction-profile 8f0a22c65 7d59043cd`, the base's
+    source, emitted C identical; cachegrind in the CI image on an arm64 Mac):
+    allocations 20,789,751 in both, peak heap +39 bytes of 294,588,481.
+    Instructions at `-O2` 18,207,038,536 to 18,266,697,854, **+0.3277%**,
+    over the ±0.15% ceiling; Keith accepted it on 2026-12-24 on the count
+    that follows. The same pair with `-O2 -fno-inline`, where
+    each instruction counts in the function that runs it: 32,175,457,944 to
+    32,200,961,523, **+0.0793%**. So a block-free compile does about 25
+    million more instructions of work (`elaborate_value` +3.3 million, the
+    specialize test for a block's ends about 4, the drop and copy helpers
+    about 7, parse 1.4, emit 1.5), and the other 34 million at `-O2` are the
+    C compiler choosing differently what to inline: with two more variants
+    in `CallTarget` it inlines that union's copy and stops inlining the
+    copies of the two unions that carry it (`blorp_union_dup_N` +22.9
+    million, lower's and own's callers −16). The first build measured
+    +0.3712%. Three rounds removed a closure built for every statement
+    block, an empty list copied with every check context, a statement list
+    rebuilt for every body and a `Bool` that grew `ExpressionWork` from 120
+    bytes to 128; each change removed its own cost and the total moved
+    little, because the inlining moved again.
+- **Follow-ups:** the C compiler's inlining of the generated copy and drop
+  helpers decides more of a change's instruction count than the change does
+  (here, and 6e1's −0.34%), so a ceiling of ±0.15% at `-O2` cannot separate a
+  change's work from it: `instruction-profile` should report the
+  `-fno-inline` count beside the `-O2` one; a "concurrent task" wording
+  inside a stream line wants the block's kind in `Caller`; verify does not
+  compare a slot's element with the channel's; no retained test covers a
+  timed-out run printing its stdout, which was checked by hand; the two
+  type-mismatch helps and the `lines.close()` help are generic; the
+  worker-pool fixture is 6h's; and 6g's and 6i's estimates are re-made from
+  6e2's actuals before either starts.
 
 **6f. `for item in receiver:`.** `ChannelReceiverIteration`, lower's loop, and
 the purity message (`for value in values receives, so a pure function cannot

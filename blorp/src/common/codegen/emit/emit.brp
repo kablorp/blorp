@@ -267,6 +267,8 @@ import:
             RuntimeFunction,
             JoinTasks,
             StartFibers,
+            StartStream,
+            ReadChannelSlot,
             RaceTasks,
             MapElements,
             FilterElements,
@@ -276,6 +278,9 @@ import:
             AcceptEach
         ),
         FiberTasks,
+        StreamLines,
+        StreamChannel,
+        stream_instances,
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
         SimulatedBody(DirectBody, ClosureBody),
@@ -402,7 +407,7 @@ private pure func append_loop_transfer_name(
 -- `_call` (native_jobs.brp).
 private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[String]:
     match target:
-        JoinTasks(_) | StartFibers(_) | RaceTasks(_):
+        JoinTasks(_) | StartFibers(_) | StartStream(_) | ReadChannelSlot(_) | RaceTasks(_):
             None
         MapElements(callback):
             Some(
@@ -2380,7 +2385,8 @@ private pure func append_trampoline(
     position: Int,
     task: FunctionInstanceId,
     function: OwnedFunction,
-    environment: Int
+    environment: Int,
+    marks_line_done: Bool
 ) -> String:
     takes_environment = function.parameters
         .is_empty()
@@ -2399,12 +2405,21 @@ private pure func append_trampoline(
     else:
         "(void)${call};"
 
-    slots = if stores_result.or(takes_environment):
+    finish = if marks_line_done:
+        "blorp_block_line_done(&slots->block,${position});"
+    else:
+        ""
+
+    slots = if (
+        stores_result
+            .or(takes_environment)
+            .or(marks_line_done)
+    ):
         "struct ${job} *const slots=job;"
     else:
         "(void)job;"
 
-    "${output}static void ${job}_${position}(void *job){${slots}${body}}"
+    "${output}static void ${job}_${position}(void *job){${slots}${body}${finish}}"
 
 
 -- A task's result slot in its job, which a Void result does not have.
@@ -2465,8 +2480,8 @@ private pure func append_job(
 
     Ok(
         "${output}struct ${job}{${slots}};"
-            .append_trampoline(job, 0, tasks.left, left, 0)
-            .append_trampoline(job, 1, tasks.right, right, left.parameters.length())
+            .append_trampoline(job, 0, tasks.left, left, 0, False)
+            .append_trampoline(job, 1, tasks.right, right, left.parameters.length(), False)
     )
 
 
@@ -2588,8 +2603,7 @@ private pure func append_fiber_job(
     framed ?= output.append_task_frame(
         job,
         tasks,
-        block.fiber_count(),
-        block.beside.is_some(),
+        FiberTasks(block.fiber_count(), block.beside.is_some()),
         unions
     )
 
@@ -2598,11 +2612,20 @@ private pure func append_fiber_job(
     var lent = 0
 
     for (instance, function) in instances.zip(tasks):
-        code = code.append_trampoline(job, position, instance, function, lent)
+        code = code.append_trampoline(job, position, instance, function, lent, False)
         position = position + 1
         lent = lent + function.parameters.length()
 
     Ok(code)
+
+
+-- What a task frame holds beside its environments and results: a fiber
+-- block's tasks, and whether a pool task runs beside them; or a stream
+-- block's line tasks, its channels, by count, and the block, whose arrays the
+-- runtime indexes.
+private fixed union FrameRuntime:
+    FiberTasks(Int, Bool)
+    StreamRuntime(Int)
 
 
 -- The opener's frame lends the task environments and holds their result
@@ -2611,8 +2634,7 @@ private pure func append_task_frame(
     output: String,
     job: String,
     tasks: List[OwnedFunction],
-    fibers: Int,
-    has_pool_beside: Bool,
+    runtime: FrameRuntime,
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     var parameters: List[own.OwnedParameter] = []
@@ -2640,13 +2662,198 @@ private pure func append_task_frame(
     for slot in results:
         members = members.concat(slot)
 
-    for index in 0..fibers:
-        members = members.append("struct blorp_task task_${index};")
+    match runtime:
+        FiberTasks(fibers, has_pool_beside):
+            for index in 0..fibers:
+                members = members.append("struct blorp_task task_${index};")
 
-    if has_pool_beside:
-        members = members.append("struct blorp_pool_task pool_beside;")
+            if has_pool_beside:
+                members = members.append("struct blorp_pool_task pool_beside;")
+        StreamRuntime(channels):
+            members = members.append(
+                "struct blorp_task tasks[${tasks.length()}];struct blorp_channel channels[${channels}];struct blorp_block block;"
+            )
 
     Ok("${output}struct ${job}{${members.join("")}};")
+
+
+-- A stream block's frame, named by its first line's instance, which no other
+-- block runs: the struct `blorp_stream_7`, and the local of that name, which
+-- the block's first channel end declares (ReadChannelSlot).
+private pure func stream_frame_name(first: FunctionInstanceId) -> String:
+    "blorp_stream_".append_int(first.function_number())
+
+
+-- A stream block's frame: each environment its lines take, each line's result
+-- but Void, its lines' tasks, its channels and the block, whose arrays the
+-- runtime indexes by line and channel. Each line's trampoline tells the block
+-- that the line finished. Each channel has a descriptor of its element and a
+-- table of its writer and reader lines.
+private pure func append_stream_job(
+    output: String,
+    block: StreamLines,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
+) -> Result[String, Diagnostic]:
+    frame = stream_frame_name(block.first)
+    instances = block.stream_instances()
+
+    lines ?= instances.translated_list(
+        pure func(line: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            functions
+                .get(line.function_number())
+                .to_result(render(COMPILER_SPAN, MissingJoinedTask(line.function_number())))
+    )
+
+    framed ?= output.append_task_frame(frame, lines, StreamRuntime(block.channels.length()), unions)
+    var code = framed
+    var position = 0
+    var lent = 0
+
+    for (instance, function) in instances.zip(lines):
+        code = code.append_trampoline(frame, position, instance, function, lent, True)
+        position = position + 1
+        lent = lent + function.parameters.length()
+
+    statics ?= block.channels
+        .enumerate()
+        .translated_list(pure func(entry) -> Result[String, Diagnostic]:
+            match entry:
+                (index, channel): "".append_channel_statics(frame, index, channel, unions, records)
+        )
+
+    Ok(code.concat(statics.join("")))
+
+
+-- A channel's descriptor, with its element's storage operations on a slot,
+-- NULL where the element has no count, and its lines' table.
+private pure func append_channel_statics(
+    output: String,
+    frame: String,
+    index: Int,
+    channel: StreamChannel,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
+) -> Result[String, Diagnostic]:
+    typed ?= "".append_type_name(channel.element, unions, COMPILER_SPAN)
+
+    retained ?= "".append_storage_operation(
+        channel.element,
+        DuplicateValue,
+        "copy",
+        unions,
+        records,
+        COMPILER_SPAN
+    )
+
+    released ?= "".append_storage_operation(
+        channel.element,
+        DestroyValue,
+        "copy",
+        unions,
+        records,
+        COMPILER_SPAN
+    )
+
+    -- The slot's bytes, copied, since a pointer type's name takes no `const`.
+    copied = "${typed} copy;memcpy(&copy,value,sizeof copy);"
+    retain = "${frame}_retain_${index}"
+    release = "${frame}_release_${index}"
+
+    (operations, defined) = if retained == "":
+        ("NULL,NULL", "")
+    else:
+        (
+            "${retain},${release}",
+            "static void ${retain}(const void *value){${copied}${retained}}static void ${release}(void *value){${copied}${released}}"
+        )
+
+    readers = channel.readers
+        .map(pure func(reader) -> String: "${reader}")
+        .join(",")
+
+    Ok(
+        "${output}${defined}static const struct blorp_channel_type ${frame}_type_${index}={sizeof(${typed}),${operations}};"
+            .concat("static const size_t ${frame}_readers_${index}[]={${readers}};")
+            .concat(
+                "static const struct blorp_channel_lines ${frame}_lines_${index}={${channel.writer},${frame}_readers_${index},${channel.readers.length()}};"
+            )
+    )
+
+
+-- A stream block's call (STREAMS_AND_CHANNELS_PLAN.md, "Specialize, own,
+-- verify and emit"): it opens each channel with its capacity, starts each line
+-- as a fiber in source order, which S2's cancel relies on, waits, and closes
+-- each channel; the tuple takes the results the trampolines stored, moved.
+private pure func append_stream_start(
+    output: String,
+    id: ValueId,
+    value_type: TypeRef,
+    block: StreamLines,
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[String, Diagnostic]:
+    owner: RecordInstanceId ?= match value_type:
+        RecordType(tuple): Ok(tuple)
+        _: Err(render(span, InvalidOperationShape(id)))
+
+    layout ?= records
+        .get(owner.record_number())
+        .to_result(render(span, MissingRecordLayout(owner)))
+
+    frame = stream_frame_name(block.first)
+    scope = "blorp_scope_".append_int(id.value_number())
+    channels = block.channels.length()
+    var code = "${output}${frame}.block=(struct blorp_block){.tasks=${frame}.tasks,.channels=${frame}.channels,.channel_count=${channels}};"
+
+    capacities = arguments.take(channels)
+    environments = arguments.drop(channels)
+
+    for (index, capacity) in capacities.enumerate():
+        code = code
+            .concat(
+                "blorp_channel_open(&${frame}.channels[${index}],&${frame}_type_${index},&${frame}_lines_${index},&${frame}.block,"
+            )
+            .append_local_name(capacity.argument_value())
+            .concat(");")
+
+    for (index, environment) in environments.enumerate():
+        code = code
+            .concat("${frame}.environment_${index}=")
+            .append_local_name(environment.argument_value())
+            .concat(";")
+
+    code = code.concat("struct blorp_scope ${scope};blorp_scope_open(&${scope});")
+
+    for line in (
+        0..block
+            .stream_instances()
+            .length()
+    ):
+        code = code.concat(
+            "blorp_scope_start(&${scope},&${frame}.tasks[${line}],${frame}_${line},&${frame});"
+        )
+
+    code = code.concat("blorp_scope_wait(&${scope});")
+
+    for index in 0..channels:
+        code = code.concat("blorp_channel_close(&${frame}.channels[${index}]);")
+
+    made = owner.made_record(
+        layout,
+        pure func(position: Int) -> String: "${frame}.result_${position}"
+    )
+
+    declared ?= code.append_local_declaration(value_type, InitializedLocal, unions, span)
+
+    Ok(
+        declared
+            .append_local_name(id)
+            .concat("=${made};")
+    )
 
 
 private pure func race_job_name(race: TaskRace) -> String:
@@ -2670,7 +2877,7 @@ private pure func append_race_job(
                 .to_result(render(COMPILER_SPAN, MissingJoinedTask(task.function_number())))
     )
 
-    framed ?= output.append_task_frame(job, tasks, instances.length(), False, unions)
+    framed ?= output.append_task_frame(job, tasks, FiberTasks(instances.length(), False), unions)
     var code: Result[String, Diagnostic] = Ok(framed)
     var position = 0
     var environment = 0
@@ -3434,6 +3641,31 @@ private pure func append_value(
                         records,
                         span
                     )
+                StartStream(block):
+                    output.append_stream_start(
+                        id,
+                        value_type,
+                        block,
+                        arguments,
+                        unions,
+                        records,
+                        span
+                    )
+                ReadChannelSlot(slot):
+                    frame = stream_frame_name(slot.block)
+
+                    declared = if slot.declares_frame:
+                        "${output}struct ${frame} ${frame};"
+                    else:
+                        output
+
+                    declared
+                        .append_local_declaration(value_type, InitializedLocal, unions, span)
+                        .map(pure func(typed):
+                            typed
+                                .append_local_name(id)
+                                .concat("=&${frame}.channels[${slot.channel}];")
+                        )
                 RaceTasks(race):
                     output.append_race_start(id, value_type, race, arguments, unions, span)
                 RuntimeFunction(ConcurrencyCancelled(boolean)):
@@ -5421,7 +5653,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
     accepts_connections = inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
         match job:
             AcceptEachJob(_): True
-            BlockFiberJob(_) | FiberMapJob(_) | FiberEachJob(_): False
+            BlockFiberJob(_) | StreamFiberJob(_) | FiberMapJob(_) | FiberEachJob(_): False
     )
 
     var requirements: RuntimeRequirements = {
@@ -5458,8 +5690,10 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             .or(
                 inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
                     match job:
-                        BlockFiberJob(block): block.beside.is_some()
-                        FiberMapJob(_) | FiberEachJob(_) | AcceptEachJob(_): False
+                        BlockFiberJob(block):
+                            block.beside.is_some()
+                        StreamFiberJob(_) | FiberMapJob(_) | FiberEachJob(_) | AcceptEachJob(_):
+                            False
                 )
             ),
         -- simulate runs its body on a scheduler of its own.
@@ -5799,6 +6033,7 @@ private union PoolJob:
 -- a concurrently map/each job, or serve's accept job.
 private union FiberJob:
     BlockFiberJob(FiberTasks)
+    StreamFiberJob(StreamLines)
     FiberMapJob(MapCallback)
     FiberEachJob(MapCallback)
     AcceptEachJob(MapCallback)
@@ -5896,6 +6131,13 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             fiber_jobs = fiber_jobs.append(BlockFiberJob(fibers))
+                                    StartStream(lines):
+                                        if (
+                                            fiber_jobs
+                                                .contains(StreamFiberJob(lines))
+                                                .not()
+                                        ):
+                                            fiber_jobs = fiber_jobs.append(StreamFiberJob(lines))
                                     RaceTasks(race):
                                         if (
                                             race_jobs
@@ -5947,7 +6189,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             fiber_jobs = fiber_jobs.append(AcceptEachJob(callback))
-                                    UserFunction(_):
+                                    UserFunction(_) | ReadChannelSlot(_):
                                         void
                             ListSuffixDefinition(_, _):
                                 match definition.value_type:
@@ -7370,6 +7612,8 @@ pure func emit_program(
             emitted = match job:
                 BlockFiberJob(block):
                     "".append_fiber_job(block, checked.functions, checked.unions)
+                StreamFiberJob(block):
+                    "".append_stream_job(block, checked.functions, checked.unions, checked.records)
                 FiberMapJob(callback):
                     "".append_fiber_list_job(callback, True, checked.functions, checked.unions)
                 FiberEachJob(callback):

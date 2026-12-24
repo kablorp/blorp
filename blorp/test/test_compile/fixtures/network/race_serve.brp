@@ -4,9 +4,10 @@
 -- `serve` on the listener and clients of its own. The clients finish, so the race
 -- ends and its serve is cancelled; the program prints what each client got, that the
 -- connection ceiling the first serve took is at least 1, and whether the descriptors
--- held before are held after.
+-- held before are held after. One handler holds a stream block per connection.
 import:
     bytes: Bytes, from_list, to_bytes, to_list, to_text
+    channel: Channel, ChannelReceiver, ChannelSender
     console/output: print
     files/list: list_directory
     first: First(Finished, Timeout)
@@ -80,6 +81,40 @@ func echo(connection: Connection) -> Void:
         Ok(Chunk(data)):
             sent = connection.send(data, PATIENCE)
             connection.echo()
+        _:
+            void
+
+
+func offer_bytes(values: List[UInt8], out: ChannelSender[UInt8]) -> Void:
+    for value in values:
+        if (
+            out
+                .send(value)
+                .not()
+        ):
+            break
+
+    void
+
+
+func collect(values: ChannelReceiver[UInt8], so_far: List[UInt8]) -> List[UInt8]:
+    match values.receive():
+        Some(value): values.collect(so_far.append(value))
+        None: so_far
+
+
+-- echo through a stream block: a line can use no resource, so the handler
+-- receives the chunk, passes its bytes from one line to the other, and sends
+-- back what arrived.
+func stream_echo(connection: Connection) -> Void:
+    match connection.receive(PATIENCE):
+        Ok(Chunk(data)):
+            stream bytes: Channel[UInt8](4):
+                offer_bytes(data.to_list(), bytes.sender)
+                echoed = collect(bytes, [])
+
+            sent = connection.send(from_list(echoed), PATIENCE)
+            void
         _:
             void
 
@@ -173,6 +208,17 @@ func echo_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
     Ok(conclude(outcome, reporting))
 
 
+func stream_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
+    port = listener.local_port()
+
+    outcome: First[Void] = first:
+        timeout(RACE_LIMIT)
+        listener.serve(HANDLERS, stream_echo)
+        say(reporting, "stream: ${ask(port, "hello", True)}")
+
+    Ok(conclude(outcome, reporting))
+
+
 func http_case(listener: Listener, reporting: Bool) -> Result[Void, String]:
     port = listener.local_port()
 
@@ -224,6 +270,7 @@ func run_case(
 
 func run_round(reporting: Bool) -> Void:
     run_case("echo", reporting, echo_case)
+    run_case("stream", reporting, stream_case)
     run_case("http", reporting, http_case)
     run_case("two serves", reporting, two_serves_case)
 
