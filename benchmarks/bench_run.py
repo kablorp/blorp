@@ -63,6 +63,11 @@ EXPECTED_OUTPUTS = {
         "32 trees of depth 14 check: 12885164000\n"
         "long lived tree of depth 15 check: 1610629119\n"
     ),
+    # The suite's shared nbody argument is 5000000 steps (benchmarks/args/).
+    "nbody": (
+        "nbody energy before: -169075164\n"
+        "nbody energy after: -169083134\n"
+    ),
 }
 BENCH_RE = re.compile(
     r"^BENCH\s+.*seconds=([0-9]+(?:\.[0-9]+)?)",

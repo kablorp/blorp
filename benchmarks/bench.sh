@@ -60,7 +60,7 @@ TEMP_DIR=$(mktemp -d)
 trap "rm -rf $TEMP_DIR" EXIT
 
 # Ordered benchmark list (determines display order)
-ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees compiler_ast compiler_emit word_count"
+ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees compiler_ast compiler_emit word_count nbody"
 EXTRA_BENCHMARKS="control_flow_accumulators helper_accumulators"
 
 die() { echo "error: $1" >&2; exit 1; }

@@ -88,3 +88,73 @@ Time split, from scratch copies of the port that stop after each phase
   count) instead of one tuple key; `to_ascii_lowercase` goes through a byte list.
   The two largest costs, the scan and the lowercase, are the follow-up candidates
   for Keith.
+
+### nbody
+
+Rules: the Benchmarks Game's n-body. Five bodies (Sun, Jupiter, Saturn,
+Uranus, Neptune) with the standard positions, velocities and masses; the Sun's
+momentum offset to zero; energy; N steps of dt = 0.01 (pairwise velocity
+update with `distance^3 = d2 * sqrt(d2)`, then every position); energy again.
+Every port uses the same operation order. C, Go and Blorp never fuse a
+multiply and an add: C pins `FP_CONTRACT OFF`, as Blorp's generated C does,
+and Go wraps each product in `float64()`. ocamlopt 4.14 fuses on arm64 and has
+no flag to stop it, so OCaml's energies differ in their last bits and it gains
+a little speed. Output is the energies times 10^9, rounded to nearest, as
+integers, which hides that difference, so all five print the same numbers.
+
+Size: `benchmarks/args/nbody.txt` is `5000000` steps. C takes about 0.3-0.5 s
+and Python about 25-45 s, so Python stays in, though it dominates the
+benchmark's run time.
+
+```text
+nbody energy before: -169075164
+nbody energy after: -169083134
+```
+
+(1,000 steps give the published -169087605.)
+
+Measurement: Apple M-series host, macOS, Apple clang 21.0.0, Go 1.27.1,
+OCaml 4.14.2, Python 3.14.4; source revision 8f0a22c65 plus this change.
+Load averages (`uptime`) were 12-14 during the table run (shared host), so
+the time ratios are approximate; the instruction ratio, 2.4x C, is steadier.
+
+```text
+BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh nbody
+```
+
+| Language | Seconds (best of 5) | Peak RSS (bytes) | Instructions retired |
+|----------|--------------------:|-----------------:|---------------------:|
+| blorp    | 0.7907 | 1,392,640 | 5,342,987,413 |
+| C        | 0.2922 | 1,359,872 | 2,212,580,330 |
+| Go       | 0.3135 | 4,325,376 | 3,430,180,403 |
+| OCaml    | 0.3254 | 4,505,600 | 3,855,962,991 |
+| Python   | 23.77 | 16,613,376 | 312,856,113,842 |
+
+Blorp is 2.7x C in time and 2.4x in instructions; Python is 80x C.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check): `allocs=6 releases=6
+leaked=0 bytes=0` for the whole run.
+
+Generated C (`blorp compile ... --library-root blorp/standard_library`):
+- `Body` is a plain `struct blorp_r_0` of seven doubles, passed and returned
+  by value. A `List[Body]` is a heap list with the structs stored inline.
+- Every `List.set` compiles to `blorp_list_set_take_left_0_r0`. The list is
+  uniquely owned along the loop, so it writes in place (one atomic refcount
+  load per call), and never copies the list. Together with the totals above,
+  a step allocates nothing: six allocations over 5,000,000 steps are setup.
+- Element reads are bounds-checked in the inner loop: `get_or` calls
+  `blorp_list_get`, which tests the index, copies the 56-byte struct, wraps it
+  in an Option union that the match then unwraps, and the default `NO_BODY` is
+  copied as an argument on every call. There are 2 reads and 2 sets per pair
+  and 1 read and 1 set per body for positions.
+- The loop range checks, the `blorp_int_add` index increments and the Float
+  operations (plain C `*`, `+`, `sqrt`) are fine; the C compiler sees flat
+  control flow with gotos.
+
+Where the time goes (read from the C, not profiled): the 2.4x instruction gap
+is the per-element access cost, not the arithmetic. C updates fields of
+`bodies[i]` in place, while Blorp reads whole structs, rebuilds a whole new
+`Body` for each update (copying the four unchanged fields), and stores it back
+through a checked, refcount-tested `set`. Finding for Keith: a bounds-check
+free or in-place field update on a uniquely owned List element would remove
+most of it; this change does not touch the compiler.

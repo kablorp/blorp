@@ -50,14 +50,13 @@ languages without a counterpart show `-`. Listing the workloads needs no
 compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
-`list_ops`, `compiler_emit`, `word_count` and `dict_ops` (over the `dict`
-module, iterating `D.values` because a Dict has no `for` loop yet). They share
-inputs, iteration counts and result checksums with the C, Go, OCaml and Python
-counterparts. The
-two accumulator probes under Extra Benchmarks are Blorp-only: they compare no
-other language. The `vs C`, `vs Go`,
-`vs OCaml` and `vs Py` notes are that language's elapsed time divided by Blorp's,
-so a value above 1.0x means Blorp was faster.
+`list_ops`, `compiler_emit`, `word_count`, `nbody` and `dict_ops` (over the
+`dict` module, iterating `D.values` because a Dict has no `for` loop yet). They
+share inputs, iteration counts and result checksums with the C, Go, OCaml and
+Python counterparts. The two accumulator probes under Extra Benchmarks are
+Blorp-only: they compare no other language. The `vs C`, `vs Go`, `vs OCaml` and
+`vs Py` notes are that language's elapsed time divided by Blorp's, so a value
+above 1.0x means Blorp was faster.
 
 The tree and AST ports declare their trees as unions that contain themselves,
 which Blorp stores on the heap, one counted node per tree node, leaves
@@ -84,6 +83,12 @@ These run when the filter is omitted or set to `all`.
 | `compiler_ast` | Recursive AST construction, immutable tree rewrites, and pattern matching | blorp, Go, OCaml |
 | `compiler_emit` | C-like code emission and generated-text checksumming | blorp, Go, OCaml |
 | `word_count` | Read a generated 40 MB text, split on runs of space, tab and newline (the input holds no other whitespace), lowercase, count in a String-keyed hash map, rank by count then word. Python's `split`, `lower` and `Counter` run in C inside CPython | blorp, C, Go, OCaml, Python |
+| `nbody` | Float arithmetic over a List of five plain records (n-body simulation, 5M steps) | blorp, C, Go, OCaml, Python |
+
+`nbody` prints its two energies as integers scaled by 10^9 and rounded to
+nearest, because Blorp has no fixed-decimal Float formatting. All ports use one
+operation order. C, Go and Blorp never fuse a multiply and an add; OCaml 4.14
+fuses on arm64, which favours it slightly and which the rounding hides.
 
 ## Extra Benchmarks
 
@@ -117,10 +122,10 @@ when `BENCH_RUNS` is greater than 1, the harness reports the best timed run.
 This excludes shell overhead, process launch time, and dynamic-loader startup
 from the measured result.
 
-For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`, and
-`compiler_emit`, the sample runner checks exact stdout on every warmup and timed run
-before accepting its `BENCH` marker. Their expected outputs are recorded in
-`benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing only
+For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`,
+`compiler_emit`, `word_count` and `nbody`, the sample runner checks exact stdout
+on every warmup and timed run before accepting its `BENCH` marker. Their
+expected outputs are recorded in `benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing only
 the existing spaces-versus-tabs formatting difference. Its contract uses the
 shared depth-15 argument. Other rows do not yet have an output contract in the
 sample runner.
