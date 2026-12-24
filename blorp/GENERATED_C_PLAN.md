@@ -928,3 +928,15 @@ The compiler itself does not move: `self-compile-cost 091b89d64 46ad397be
 --rounds 3 --stage2` gives stage 2 allocations 19,388,528 on both sides and
 instructions +0.19%, inside the noise, with identical stage-2 C. Production
 +21 lines (`runtime/list.brp`); tests +41.
+
+**Runtime cost: a Dict's growth with no dead entry (2026-12-23).** From base
+`ab2d3f15b`. `dict.rebuilt` copied every key and value into fresh Lists at
+each growth; with `dead_count == 0` it now keeps the entry Lists and fills a
+new index (`fresh_index`, which the compacting path uses too).
+`benchmarks/blorp/dict_ops.brp` at `-O2`, output identical: 1,493 M to
+1,287 M instructions (-13.8%), 14,008 to 7,408 allocations, peak heap
+1,136,395 to 1,049,019 bytes. Building 65,536 keys allocates 37 times, from
+112. The compiler does not move: `self-compile-cost ab2d3f15b 5ae633cd7
+--rounds 3` gives fixed-input allocations -0.056%, peak heap unchanged,
+instructions inside the noise, identical C. Production +18 lines
+(`standard_library/dict.brp`).

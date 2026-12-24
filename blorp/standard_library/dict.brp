@@ -8,7 +8,8 @@ when shared.
 -- Entries live in parallel Lists in first-insertion order and never move; an
 -- open-addressing index of slots finds one. Removal marks an entry dead and its
 -- slot DELETED; a rebuild copies the live entries, in order, into fresh Lists
--- and a fresh index at 1/2 load.
+-- and a fresh index at 1/2 load. With no dead entry the Lists are kept and only
+-- the index is rebuilt.
 import:
     _base: Int, String, List, Bool(True, False), Option(Some, None), Equatable, Hashable
     debug as debug
@@ -203,41 +204,56 @@ private pure func probe[k: Hashable](contents: DictContents[k, v], key: k) -> In
     slot
 
 
--- The live entries in order, in fresh Lists and a fresh index with room for one
--- more entry. Nothing here updates a record field inside a loop: that stays
--- quadratic (a known ownership limit), so it fills locals and builds the record
--- once. The None arm is unreachable: `index` is below keys.length().
-private pure func rebuilt[k: Hashable](old: DictContents[k, v]) -> DictContents[k, v]:
-    live_count = old.keys.length() - old.dead_count
-    var kept_keys: List[k] = []
-    var kept_values: List[v] = []
-
+-- A fresh index at 1/2 load for `entry_keys`, every one live, with room for one more
+-- entry: each key's slot holds its position. Probing with `free_slot` is sound
+-- because a fresh index has no DELETED slots.
+private pure func fresh_index[k: Hashable](entry_keys: List[k]) -> List[Int]:
     var slots = repeat(
         EMPTY_SLOT,
-        (live_count + 1).slot_count(REBUILT_LOAD_NUMERATOR, REBUILT_LOAD_DENOMINATOR)
+        (entry_keys.length() + 1).slot_count(REBUILT_LOAD_NUMERATOR, REBUILT_LOAD_DENOMINATOR)
     )
 
-    var index = 0
+    var position = 0
 
-    for key in old.keys:
-        if old.live.get_or(index, False):
-            match old.values.get(index):
-                Some(value):
-                    slots = slots.set(slots.free_slot(key), kept_keys.length())
-                    kept_keys = kept_keys.append(key)
-                    kept_values = kept_values.append(value)
-                None:
-                    void
+    for key in entry_keys:
+        slots = slots.set(slots.free_slot(key), position)
+        position = position + 1
 
-        index = index + 1
+    slots
 
-    {
-        keys = kept_keys,
-        values = kept_values,
-        live = repeat(True, kept_keys.length()),
-        slots = slots,
-        dead_count = 0
-    }
+
+-- The live entries in order, with a fresh index that has room for one more
+-- entry. With no dead entry the Lists are already compact and are kept, so only
+-- the index is new; otherwise the live entries go to fresh Lists. Nothing here
+-- updates a record field inside a loop: that stays quadratic (a known ownership
+-- limit), so it fills locals and builds the record once. The None arm of the
+-- compacting branch is unreachable: `index` is below keys.length().
+private pure func rebuilt[k: Hashable](old: DictContents[k, v]) -> DictContents[k, v]:
+    if old.dead_count == 0:
+        { old | slots = old.keys.fresh_index() }
+    else:
+        var kept_keys: List[k] = []
+        var kept_values: List[v] = []
+        var index = 0
+
+        for key in old.keys:
+            if old.live.get_or(index, False):
+                match old.values.get(index):
+                    Some(value):
+                        kept_keys = kept_keys.append(key)
+                        kept_values = kept_values.append(value)
+                    None:
+                        void
+
+            index = index + 1
+
+        {
+            keys = kept_keys,
+            values = kept_values,
+            live = repeat(True, kept_keys.length()),
+            slots = kept_keys.fresh_index(),
+            dead_count = 0
+        }
 
 
 -- `contents` with a new entry in `slot`, the EMPTY slot probe ended at for an absent key.
