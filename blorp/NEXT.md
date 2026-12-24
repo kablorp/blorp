@@ -850,6 +850,8 @@ done.
       `verify/policy.brp` on 2026-12-23.
     - the seven Option-returning primitives became one family,
       `OptionalOperation`, on 2026-12-23.
+    - the parser's 38 two-field result records became `ParsedItem` and
+      `ParsedList` on 2026-12-23.
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups

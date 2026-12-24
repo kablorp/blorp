@@ -802,6 +802,24 @@ buckets.
   - Own source: allocations +164, peak heap −0.002%, instructions −0.55%.
   - Raw samples are in `build/name-table/`.
 
+### One result record for the parser
+
+`parse.brp` declared `ParsedItem[item]` and `ParsedList[item]`, then 38 more
+private records of the same shape, `{ payload, next: ParserState }`, each
+under its own name and field name (`BinderResult.binder`, `ParsedType.written`,
+`BlockResult.block`).
+
+- **Change.** The 38 are gone. A single or optional payload is a
+  `ParsedItem[T]` (`.item`), a list payload a `ParsedList[T]` (`.items`). The
+  checker inferred every literal; no annotation was added. Records that carry
+  a span or a second payload stay.
+- **Landed** 2026-12-23: production +309 −529 (net −220, stop above −100),
+  no test change. Ceilings: C identical, instructions within +0.3%.
+  - `blorp/scripts/instruction-profile 70df36c3c 6e856c2b5`: emitted C
+    identical; 18,531,865,064 against 18,531,865,213 instructions (+149,
+    all in start-up argument and path handling, none in a compiler function).
+    A parser with identical counts in every function allocates identically.
+
 ## Decisions for Keith
 
 These are not routine cleanups. Each changes behaviour or a public API, or

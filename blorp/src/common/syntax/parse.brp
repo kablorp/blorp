@@ -880,13 +880,14 @@ private pure func list_separator(state: ParserState) -> ListSeparator:
             ListContinues(after_comma)
 
 
--- One parsed list item and the state after it.
+-- One parsed construct and the state after it.
 private record ParsedItem[item] {
     item: item,
     next: ParserState
 }
 
 
+-- The parsed items of a list and the state after it.
 private record ParsedList[item] {
     items: List[item],
     next: ParserState
@@ -1061,30 +1062,18 @@ private pure func consume_declared_name(
     Ok(name)
 
 
-private record BinderResult {
-    binder: ParsedBinder,
-    next: ParserState
-}
-
-
 -- `_` or a name (the host's binder_name).
 private pure func consume_binder(
     state: ParserState,
     role: NameRole,
     message: String
-) -> Result[BinderResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBinder], Diagnostic]:
     if state.at_wildcard():
-        Ok({ binder = DiscardBinder(state.parser_span()), next = state.shifted(1) })
+        Ok({ item = DiscardBinder(state.parser_span()), next = state.shifted(1) })
     else:
         match state.consume_declared_name(role, message):
-            Ok(name): Ok({ binder = NamedBinder(name.name), next = name.next })
+            Ok(name): Ok({ item = NamedBinder(name.name), next = name.next })
             Err(error): Err(error)
-
-
-private record NameList {
-    names: List[WrittenName],
-    next: ParserState
-}
 
 
 -- The digits read so far and their negated value.
@@ -1688,22 +1677,16 @@ private record ParsedBase {
 }
 
 
-private record ParsedValues {
-    values: List[ValueExpression],
-    next: ParserState
-}
-
-
 private pure func consume_argument_list(
     state: ParserState,
     arguments: List[ValueExpression]
-) -> Result[ParsedValues, Diagnostic]:
+) -> Result[ParsedList[ValueExpression], Diagnostic]:
     value ?= state.consume_value()
     gathered = arguments.append(value.body)
 
     match value.next.list_separator():
         ListContinues(next): next.consume_argument_list(gathered)
-        ListEnds(next): Ok({ values = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
 -- `end` is where the closing parenthesis ends.
@@ -1720,8 +1703,8 @@ private pure func consume_call_arguments(state: ParserState) -> Result[ParsedArg
         .shifted(1)
         .with_enclosure(Bracketed)
 
-    listed: ParsedValues ?= if opened.at_right_paren():
-        Ok({ values = [], next = opened })
+    listed: ParsedList[ValueExpression] ?= if opened.at_right_paren():
+        Ok({ items = [], next = opened })
     else:
         opened.consume_argument_list([])
 
@@ -1732,7 +1715,7 @@ private pure func consume_call_arguments(state: ParserState) -> Result[ParsedArg
     )
 
     Ok({
-        arguments = listed.values,
+        arguments = listed.items,
         end = listed.next.parser_span().end,
         next = closed.with_enclosure(state.enclosure)
     })
@@ -3307,12 +3290,6 @@ private pure func consume_permission_list(
         None: Ok({ permissions = items, span = { first.item.span | end = end }, next = cursor })
 
 
-private record PermissionItemsResult {
-    items: List[ParsedPermissionItem],
-    next: ParserState
-}
-
-
 private pure func gateway_spelling(names: NameTable, gateway: WrittenGateway) -> String:
     match gateway.qualifier:
         Some(qualifier): "${names.spelling_of(qualifier.id)}.${names.spelling_of(gateway.name.id)}"
@@ -3622,7 +3599,7 @@ private pure func consume_permission_items(
     start: ParserState,
     kind: PermissionScopeKind,
     parenthesized: Bool
-) -> Result[PermissionItemsResult, Diagnostic]:
+) -> Result[ParsedList[ParsedPermissionItem], Diagnostic]:
     first ?= start.consume_permission_item(kind)
 
     first_domain = match first.item:
@@ -3821,13 +3798,13 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
         .with_header(False)
         .consume_block()
 
-    span = { keyword | end = body.block.span.end }
+    span = { keyword | end = body.item.span.end }
 
     form: ParsedPermissionBlock = {
         kind = kind,
         items = items,
         outer_parens = outer_parens,
-        body = body.block,
+        body = body.item,
         header_end = header_end,
         span = span
     }
@@ -4141,12 +4118,12 @@ private pure func finish_mock_block(
         .with_header(False)
         .consume_block()
 
-    span = { keyword | end = body.block.span.end }
+    span = { keyword | end = body.item.span.end }
 
     form: ParsedMockBlock = {
         bindings = header.bindings,
         close_paren = header.close_paren,
-        body = body.block,
+        body = body.item,
         header_end = header_end,
         span = span
     }
@@ -4348,7 +4325,7 @@ private pure func consume_lambda(start: ParserState) -> Result[ParsedValue, Diag
     lambda: ParsedLambda = {
         purity = purity,
         parameters = parameters.items,
-        return_type = returns.written,
+        return_type = returns.item,
         body = body.body,
         span = { keyword | end = body.end }
     }
@@ -4380,15 +4357,14 @@ private pure func consume_lambda_parameter(
     binder ?= state.consume_lambda_binder()
     annotation ?= binder.next.consume_optional_annotation("expected a parameter type")
 
-    Ok({
-        item = { binder = binder.binder, annotation = annotation.written },
-        next = annotation.next
-    })
+    Ok({ item = { binder = binder.item, annotation = annotation.item }, next = annotation.next })
 
 
 -- A reserved word reports itself; any other non-name token gets the host's
 -- lambda-parameter help.
-private pure func consume_lambda_binder(state: ParserState) -> Result[BinderResult, Diagnostic]:
+private pure func consume_lambda_binder(
+    state: ParserState
+) -> Result[ParsedItem[ParsedBinder], Diagnostic]:
     if (
         state
             .at_wildcard()
@@ -4400,28 +4376,22 @@ private pure func consume_lambda_binder(state: ParserState) -> Result[BinderResu
         Err(expected_syntax(state, "expected lambda parameter", LAMBDA_PARAMETER_HELP))
 
 
-private record OptionalReturnType {
-    written: Option[TypeSyntax],
-    next: ParserState
-}
-
-
 private pure func consume_optional_return_type(
     state: ParserState
-) -> Result[OptionalReturnType, Diagnostic]:
+) -> Result[ParsedItem[Option[TypeSyntax]], Diagnostic]:
     if (
         state
             .at_arrow()
             .not()
     ):
-        Ok({ written = None, next = state })
+        Ok({ item = None, next = state })
     else:
         match (
             state
                 .shifted(1)
                 .consume_type("expected a return type")
         ):
-            Ok(written): Ok({ written = Some(written.written), next = written.next })
+            Ok(written): Ok({ item = Some(written.item), next = written.next })
             Err(error): Err(error)
 
 
@@ -4451,8 +4421,8 @@ private pure func consume_lambda_body(
                 ):
                     Ok(block):
                         Ok({
-                            body = BlockBody(block.block),
-                            end = block.block.span.end,
+                            body = BlockBody(block.item),
+                            end = block.item.span.end,
                             ending = BlockEnding,
                             owed = 0,
                             next = block.next
@@ -4481,11 +4451,11 @@ private pure func consume_lambda_body(
 -- range continues it, and its line needs no Newline of its own.
 private pure func consume_if(start: ParserState) -> Result[ParsedValue, Diagnostic]:
     parsed ?= start.consume_if_form()
-    span = parsed.form.span
+    span = parsed.item.span
 
     Ok({
         body = {
-            base = IfExpression(parsed.form),
+            base = IfExpression(parsed.item),
             base_span = span,
             applications = [],
             parentheses = [],
@@ -4497,13 +4467,7 @@ private pure func consume_if(start: ParserState) -> Result[ParsedValue, Diagnost
     })
 
 
-private record IfResult {
-    form: ParsedIf,
-    next: ParserState
-}
-
-
-private pure func consume_if_form(start: ParserState) -> Result[IfResult, Diagnostic]:
+private pure func consume_if_form(start: ParserState) -> Result[ParsedItem[ParsedIf], Diagnostic]:
     keyword = start.parser_span()
 
     condition ?= start
@@ -4519,36 +4483,32 @@ private pure func consume_if_form(start: ParserState) -> Result[IfResult, Diagno
         .with_context(start.context)
         .consume_else_branch()
 
-    end = match otherwise.branch:
-        None: then_block.block.span.end
+    end = match otherwise.item:
+        None: then_block.item.span.end
         Some(ElseIf(nested)): nested.span.end
         Some(ElseBlock(block)): block.span.end
 
     Ok({
-        form = {
+        item = {
             condition = condition.body,
-            then_block = then_block.block,
-            else_branch = otherwise.branch,
+            then_block = then_block.item,
+            else_branch = otherwise.item,
             span = { keyword | end = end }
         },
         next = otherwise.next
     })
 
 
-private record ElseResult {
-    branch: Option[ElseBranch],
-    next: ParserState
-}
-
-
 -- Nothing, `else:` with a block, or `else if`, which nests the next if-form.
-private pure func consume_else_branch(state: ParserState) -> Result[ElseResult, Diagnostic]:
+private pure func consume_else_branch(
+    state: ParserState
+) -> Result[ParsedItem[Option[ElseBranch]], Diagnostic]:
     if (
         state
             .at_keyword(ElseKeyword)
             .not()
     ):
-        Ok({ branch = None, next = state })
+        Ok({ item = None, next = state })
     else if (
         state
             .shifted(1)
@@ -4559,7 +4519,7 @@ private pure func consume_else_branch(state: ParserState) -> Result[ElseResult, 
                 .shifted(1)
                 .consume_if_form()
         ):
-            Ok(nested): Ok({ branch = Some(ElseIf(nested.form)), next = nested.next })
+            Ok(nested): Ok({ item = Some(ElseIf(nested.item)), next = nested.next })
             Err(error): Err(error)
     else:
         match (
@@ -4571,7 +4531,7 @@ private pure func consume_else_branch(state: ParserState) -> Result[ElseResult, 
         ):
             Ok(block):
                 Ok({
-                    branch = Some(ElseBlock(block.block)),
+                    item = Some(ElseBlock(block.item)),
                     next = block.next.with_context(state.context)
                 })
             Err(error):
@@ -4607,7 +4567,7 @@ private pure func consume_block_header(
 private pure func consume_header_block(
     state: ParserState,
     colon_message: String
-) -> Result[BlockResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBlock], Diagnostic]:
     first ?= state.consume_block_header(colon_message, "expected newline before indented block")
     first.consume_block()
 
@@ -4620,8 +4580,8 @@ private pure func consume_list_literal(
 ) -> Result[ParsedBase, Diagnostic]:
     inside = start.with_enclosure(Bracketed)
 
-    listed: ParsedValues ?= if inside.at_right_bracket():
-        Ok({ values = [], next = inside })
+    listed: ParsedList[ValueExpression] ?= if inside.at_right_bracket():
+        Ok({ items = [], next = inside })
     else:
         inside.consume_argument_list([])
 
@@ -4632,7 +4592,7 @@ private pure func consume_list_literal(
     )
 
     Ok({
-        base = ListExpression(listed.values),
+        base = ListExpression(listed.items),
         span = { opening | end = listed.next.parser_span().end },
         next = closed.with_enclosure(start.enclosure)
     })
@@ -4873,27 +4833,15 @@ private pure func consume_grouped_value(
     enclosed.finish_enclosed_value()
 
 
-private record ParsedType {
-    written: TypeSyntax,
-    next: ParserState
-}
-
-
-private record ParsedTypes {
-    types: List[TypeSyntax],
-    next: ParserState
-}
-
-
 -- Rejects `a: Bound` where only a plain type is valid (parameters, type
 -- arguments, tuples, callables), without firing on `-> a:` or `func(x) -> a: x`.
 private pure func reject_inline_type_bound(
-    parsed: ParsedType,
+    parsed: ParsedItem[TypeSyntax],
     location: String,
     example: String
 ) -> Result[Void, Diagnostic]:
     if parsed.next.at_colon():
-        match parsed.written:
+        match parsed.item:
             TypeParameterSyntax(_):
                 Err(
                     diagnostic(
@@ -4912,7 +4860,7 @@ private pure func consume_types(
     state: ParserState,
     types: List[TypeSyntax],
     message: String
-) -> Result[ParsedTypes, Diagnostic]:
+) -> Result[ParsedList[TypeSyntax], Diagnostic]:
     argument ?= state.consume_type(message)
 
     _: Void ?= argument.reject_inline_type_bound(
@@ -4920,11 +4868,11 @@ private pure func consume_types(
         "func name[t: Bound](values: List[t])"
     )
 
-    gathered = types.append(argument.written)
+    gathered = types.append(argument.item)
 
     match argument.next.list_separator():
         ListContinues(next): next.consume_types(gathered, message)
-        ListEnds(next): Ok({ types = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
 -- The bracketed type arguments after a type name at `state`, or none;
@@ -4960,7 +4908,7 @@ private pure func consume_optional_type_arguments(
                 ):
                     Ok(closed):
                         Ok({
-                            types = arguments.types,
+                            types = arguments.items,
                             end = arguments.next.parser_span().end,
                             next = closed
                         })
@@ -4995,14 +4943,14 @@ private pure func consume_first_enclosed_type(
             .at_comma()
             .not()
     ):
-        Ok(UnseparatedType(first.written, first.next))
+        Ok(UnseparatedType(first.item, first.next))
     else:
         match first.next.list_separator():
             ListEnds(next):
-                Ok(SeparatedTypes([first.written], next))
+                Ok(SeparatedTypes([first.item], next))
             ListContinues(next):
-                match next.consume_types([first.written], "expected an enclosed type"):
-                    Ok(types): Ok(SeparatedTypes(types.types, types.next))
+                match next.consume_types([first.item], "expected an enclosed type"):
+                    Ok(types): Ok(SeparatedTypes(types.items, types.next))
                     Err(error): Err(error)
 
 
@@ -5012,7 +4960,7 @@ private pure func consume_enclosed_type(
     state: ParserState,
     mode: EnclosedTypeMode,
     opened_at: ParserState
-) -> Result[ParsedType, Diagnostic]:
+) -> Result[ParsedItem[TypeSyntax], Diagnostic]:
     parenthesized ?= opened_at.expect(
         opened_at.at_left_paren(),
         "expected '(' at the start of a callable type",
@@ -5026,9 +4974,9 @@ private pure func consume_enclosed_type(
     else:
         opened.consume_first_enclosed_type()
 
-    parameters: ParsedTypes = match members:
-        UnseparatedType(only, next): { types = [only], next = next }
-        SeparatedTypes(types, next): { types = types, next = next }
+    parameters: ParsedList[TypeSyntax] = match members:
+        UnseparatedType(only, next): { items = [only], next = next }
+        SeparatedTypes(types, next): { items = types, next = next }
 
     closing_message = match mode:
         PureCallable: "expected ')' after the callback parameter types"
@@ -5051,13 +4999,13 @@ private pure func consume_enclosed_type(
         TupleOrCallable: False
 
     if required.or(after.at_arrow()):
-        state.consume_callable_result(mode, parameters.types, after)
+        state.consume_callable_result(mode, parameters.items, after)
     else:
         span = { state.parser_span() | end = parameters.next.parser_span().end }
 
         match members:
             UnseparatedType(only, _):
-                Ok({ written = only, next = after })
+                Ok({ item = only, next = after })
             SeparatedTypes(types, _):
                 if types.length() < TUPLE_MINIMUM_ELEMENTS:
                     Err(
@@ -5078,7 +5026,7 @@ private pure func consume_enclosed_type(
                                 )
                             )
                         None:
-                            Ok({ written = TupleTypeSyntax(types, span), next = after })
+                            Ok({ item = TupleTypeSyntax(types, span), next = after })
 
 
 private pure func consume_callable_result(
@@ -5086,7 +5034,7 @@ private pure func consume_callable_result(
     mode: EnclosedTypeMode,
     parameters: List[TypeSyntax],
     after: ParserState
-) -> Result[ParsedType, Diagnostic]:
+) -> Result[ParsedItem[TypeSyntax], Diagnostic]:
     arrow ?= after.expect(
         after.at_arrow(),
         "expected '->' after the callback parameter types",
@@ -5094,16 +5042,13 @@ private pure func consume_callable_result(
     )
 
     returned ?= arrow.consume_type("expected a callback return type after '->'")
-    span = { state.parser_span() | end = returned.written.type_span().end }
+    span = { state.parser_span() | end = returned.item.type_span().end }
 
     purity: Purity = match mode:
         PureCallable: Pure
         TupleOrCallable: Impure
 
-    Ok({
-        written = CallableTypeSyntax(purity, parameters, returned.written, span),
-        next = returned.next
-    })
+    Ok({ item = CallableTypeSyntax(purity, parameters, returned.item, span), next = returned.next })
 
 
 private QUALIFIED_TYPE_MESSAGE: String = "only a module alias can qualify a type, and aliases are lower_snake_case"
@@ -5133,7 +5078,7 @@ private pure func reject_unqualifiable_type_qualifier(name: ParsedName) -> Resul
 private pure func consume_named_type(
     state: ParserState,
     message: String
-) -> Result[ParsedType, Diagnostic]:
+) -> Result[ParsedItem[TypeSyntax], Diagnostic]:
     name ?= state.consume_used_name(message)
     _: Void ?= name.reject_unqualifiable_type_qualifier()
 
@@ -5149,7 +5094,7 @@ private pure func consume_named_type(
                         span = { name.name.span | end = arguments.end }
 
                         Ok({
-                            written = QualifiedType(
+                            item = QualifiedType(
                                 { module = name.name, name = member.name },
                                 arguments.types,
                                 span
@@ -5172,22 +5117,19 @@ private pure func consume_named_type(
                 )
             )
         else:
-            Ok({ written = TypeParameterSyntax(name.name), next = name.next })
+            Ok({ item = TypeParameterSyntax(name.name), next = name.next })
     else if (
         name.next
             .at_left_bracket()
             .not()
     ):
-        Ok({ written = AtomicType(name.name), next = name.next })
+        Ok({ item = AtomicType(name.name), next = name.next })
     else:
         match name.next.consume_optional_type_arguments(name.name.span.end):
             Ok(arguments):
                 span = { name.name.span | end = arguments.end }
 
-                Ok({
-                    written = AppliedType(name.name, arguments.types, span),
-                    next = arguments.next
-                })
+                Ok({ item = AppliedType(name.name, arguments.types, span), next = arguments.next })
             Err(error):
                 Err(error)
 
@@ -5197,7 +5139,7 @@ private pure func consume_named_type(
 private pure func consume_type(
     state: ParserState,
     message: String
-) -> Result[ParsedType, Diagnostic]:
+) -> Result[ParsedItem[TypeSyntax], Diagnostic]:
     if state.at_pure():
         state.consume_enclosed_type(PureCallable, state.shifted(1))
     else if state.at_left_paren():
@@ -5222,17 +5164,11 @@ private pure func consume_type(
         state.consume_named_type(message)
 
 
-private record ParameterResult {
-    parameter: ParsedParameter,
-    next: ParserState
-}
-
-
 -- `name: Type` or `_: Type`.
 private pure func consume_parameter(
     state: ParserState,
     message: String
-) -> Result[ParameterResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedParameter], Diagnostic]:
     binder ?= state.consume_binder(DeclaredParameter, message)
 
     after_colon ?= binder.next.expect(
@@ -5259,45 +5195,33 @@ private pure func consume_parameter(
     )
 
     Ok({
-        parameter = {
-            binder = binder.binder,
+        item = {
+            binder = binder.item,
             scoped_qualifier = scoped_qualifier,
-            type_name = type_name.written
+            type_name = type_name.item
         },
         next = type_name.next
     })
-
-
-private record ParsedParameters {
-    parameters: List[ParsedParameter],
-    next: ParserState
-}
 
 
 private pure func consume_parameter_list(
     state: ParserState,
     message: String,
     parameters: List[ParsedParameter]
-) -> Result[ParsedParameters, Diagnostic]:
+) -> Result[ParsedList[ParsedParameter], Diagnostic]:
     parameter ?= state.consume_parameter(message)
-    gathered = parameters.append(parameter.parameter)
+    gathered = parameters.append(parameter.item)
 
     match parameter.next.list_separator():
         ListContinues(next): next.consume_parameter_list(message, gathered)
-        ListEnds(next): Ok({ parameters = gathered, next = next })
-
-
-private record ParsedFields {
-    fields: List[ParsedField],
-    next: ParserState
-}
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
 -- `name: Type { , name: Type }` in a record declaration.
 private pure func consume_field_list(
     state: ParserState,
     fields: List[ParsedField]
-) -> Result[ParsedFields, Diagnostic]:
+) -> Result[ParsedList[ParsedField], Diagnostic]:
     name ?= state.consume_declared_name(DeclaredField, "expected a record field name")
 
     after_colon ?= name.next.expect(
@@ -5307,16 +5231,18 @@ private pure func consume_field_list(
     )
 
     type_name ?= after_colon.consume_type("expected a field type")
-    gathered = fields.append({ name = name.name, type_name = type_name.written })
+    gathered = fields.append({ name = name.name, type_name = type_name.item })
 
     match type_name.next.list_separator():
         ListContinues(next): next.consume_field_list(gathered)
-        ListEnds(next): Ok({ fields = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
-private pure func consume_parameters(start: ParserState) -> Result[ParsedParameters, Diagnostic]:
-    listed: ParsedParameters ?= if start.at_right_paren():
-        empty: ParsedParameters = { parameters = [], next = start }
+private pure func consume_parameters(
+    start: ParserState
+) -> Result[ParsedList[ParsedParameter], Diagnostic]:
+    listed: ParsedList[ParsedParameter] ?= if start.at_right_paren():
+        empty: ParsedList[ParsedParameter] = { items = [], next = start }
         Ok(empty)
     else:
         start.consume_parameter_list("expected a parameter name or ')'", [])
@@ -5383,18 +5309,14 @@ private pure func consume_constructor_pattern(
 
 
 -- The spread ending a list pattern: `...rest` or `..._`, after its '...'.
-private record ParsedSpread {
-    target: SpreadTarget,
-    next: ParserState
-}
-
-
-private pure func consume_spread(state: ParserState) -> Result[ParsedSpread, Diagnostic]:
+private pure func consume_spread(
+    state: ParserState
+) -> Result[ParsedItem[SpreadTarget], Diagnostic]:
     if state.at_wildcard():
-        Ok({ target = SpreadWildcard(state.parser_span()), next = state.shifted(1) })
+        Ok({ item = SpreadWildcard(state.parser_span()), next = state.shifted(1) })
     else:
         match state.consume_declared_name(DeclaredLocal, "expected a name or '_' after '...'"):
-            Ok(name): Ok({ target = SpreadName(name.name), next = name.next })
+            Ok(name): Ok({ item = SpreadName(name.name), next = name.next })
             Err(error): Err(error)
 
 
@@ -5424,7 +5346,7 @@ private pure func consume_list_pattern(
                 Err(error):
                     failure = Some(error)
                 Ok(rest):
-                    spread = Some(rest.target)
+                    spread = Some(rest.item)
                     current = rest.next
 
                     if (
@@ -5745,12 +5667,6 @@ private pure func consume_pattern(state: ParserState) -> Result[PatternResult, D
                 Ok({ pattern = PatternOr(alternatives, span), span = span, next = current })
 
 
-private record BodyResult {
-    body: ParsedBody,
-    next: ParserState
-}
-
-
 -- One code line of a statement block, after its Newline.
 private union BlockLine:
     StatementLine(ParsedStatement, ParserState)
@@ -5900,7 +5816,7 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
     else:
         state
 
-    target: BinderResult ?= if after_keyword.at_left_paren():
+    target: ParsedItem[ParsedBinder] ?= if after_keyword.at_left_paren():
         Err(
             expected_syntax(
                 after_keyword,
@@ -5911,14 +5827,14 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
     else:
         if mutable:
             match after_keyword.consume_declared_name(DeclaredLocal, "expected a binding name"):
-                Ok(name): Ok({ binder = NamedBinder(name.name), next = name.next })
+                Ok(name): Ok({ item = NamedBinder(name.name), next = name.next })
                 Err(error): Err(error)
         else:
             after_keyword.consume_binder(DeclaredLocal, "expected a binding name")
 
     annotation ?= target.next.consume_optional_annotation("expected the binding's type after ':'")
 
-    binder_span = match target.binder:
+    binder_span = match target.item:
         NamedBinder(name): name.span
         DiscardBinder(span): span
 
@@ -5937,8 +5853,8 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                 ):
                     Ok(value):
                         propagation: ParsedPropagation = {
-                            binder = target.binder,
-                            annotation = annotation.written,
+                            binder = target.item,
+                            annotation = annotation.item,
                             value = value.body,
                             span = { binder_span | end = value.body.span.end }
                         }
@@ -5947,7 +5863,7 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                     Err(error):
                         Err(error)
             TestBody | TestLoop:
-                help = match target.binder:
+                help = match target.item:
                     NamedBinder(_):
                         "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
                     DiscardBinder(_):
@@ -5995,7 +5911,7 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                     )
                 )
     else:
-        match target.binder:
+        match target.item:
             DiscardBinder(_):
                 Err(
                     expected_syntax(
@@ -6019,7 +5935,7 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                             Ok(initializer):
                                 binding: ParsedBinding = {
                                     name = name,
-                                    annotation = annotation.written,
+                                    annotation = annotation.item,
                                     mutable = mutable,
                                     initializer = initializer.body
                                 }
@@ -6239,30 +6155,24 @@ private pure func value_line_form(value: ParsedValue) -> Result[LineForm, Diagno
         Ok(ValueForm(value))
 
 
-private record OptionalAnnotation {
-    written: Option[TypeSyntax],
-    next: ParserState
-}
-
-
 -- `: Type` after a binding or lambda parameter name, or nothing.
 private pure func consume_optional_annotation(
     state: ParserState,
     message: String
-) -> Result[OptionalAnnotation, Diagnostic]:
+) -> Result[ParsedItem[Option[TypeSyntax]], Diagnostic]:
     if (
         state
             .at_colon()
             .not()
     ):
-        Ok({ written = None, next = state })
+        Ok({ item = None, next = state })
     else:
         match (
             state
                 .shifted(1)
                 .consume_type(message)
         ):
-            Ok(written): Ok({ written = Some(written.written), next = written.next })
+            Ok(written): Ok({ item = Some(written.item), next = written.next })
             Err(error): Err(error)
 
 
@@ -6529,9 +6439,9 @@ private pure func consume_first_block(state: ParserState) -> Result[ParsedValue,
         .with_context(ConcurrentTask)
         .consume_block()
 
-    statements = match body.block.value:
-        Some(value): body.block.statements.append(ExpressionStatement(value))
-        None: body.block.statements
+    statements = match body.item.value:
+        Some(value): body.item.statements.append(ExpressionStatement(value))
+        None: body.item.statements
 
     lines ?= statements.translated_list(
         pure func(statement: ParsedStatement) -> Result[ParsedFirstLine, Diagnostic]:
@@ -6576,7 +6486,7 @@ private pure func consume_first_block(state: ParserState) -> Result[ParsedValue,
         )
 
     form: ParsedFirstBlock = { keyword = keyword, lines = lines }
-    span = { keyword | end = body.block.span.end }
+    span = { keyword | end = body.item.span.end }
 
     Ok({
         body = {
@@ -6657,9 +6567,9 @@ private pure func consume_concurrent_block(state: ParserState) -> Result[LineFor
         .with_context(ConcurrentTask)
         .consume_block()
 
-    tasks = match body.block.value:
-        Some(value): body.block.statements.append(ExpressionStatement(value))
-        None: body.block.statements
+    tasks = match body.item.value:
+        Some(value): body.item.statements.append(ExpressionStatement(value))
+        None: body.item.statements
 
     block: ParsedConcurrentBlock = { keyword = keyword, tasks = tasks }
 
@@ -6682,8 +6592,8 @@ private pure func consume_while(state: ParserState) -> Result[LineForm, Diagnost
 
     loop: ParsedWhile = {
         condition = condition.body,
-        body = body.block,
-        span = { keyword | end = body.block.span.end }
+        body = body.item,
+        span = { keyword | end = body.item.span.end }
     }
 
     Ok(StatementForm(WhileLoop(loop), body.next.with_context(state.context)))
@@ -6712,33 +6622,29 @@ private pure func consume_for(state: ParserState) -> Result[LineForm, Diagnostic
         .consume_header_block("expected `:` after for loop iterable")
 
     loop: ParsedFor = {
-        binder = binder.binder,
+        binder = binder.item,
         iterable = iterable.body,
-        body = body.block,
-        span = { keyword | end = body.block.span.end }
+        body = body.item,
+        span = { keyword | end = body.item.span.end }
     }
 
     Ok(StatementForm(ForLoop(loop), body.next.with_context(state.context)))
 
 
-private record ForBinderResult {
-    binder: ForBinder,
-    next: ParserState
-}
-
-
-private pure func consume_for_binder(state: ParserState) -> Result[ForBinderResult, Diagnostic]:
+private pure func consume_for_binder(
+    state: ParserState
+) -> Result[ParsedItem[ForBinder], Diagnostic]:
     if state.at_left_paren():
         state.consume_tuple_for_binder()
     else:
         match state.consume_binder(DeclaredLocal, "expected a loop variable after `for`"):
-            Ok(binder): Ok({ binder = SingleForBinder(binder.binder), next = binder.next })
+            Ok(binder): Ok({ item = SingleForBinder(binder.item), next = binder.next })
             Err(error): Err(error)
 
 
 private pure func consume_tuple_for_binder(
     state: ParserState
-) -> Result[ForBinderResult, Diagnostic]:
+) -> Result[ParsedItem[ForBinder], Diagnostic]:
     listed ?= state
         .shifted(1)
         .consume_parenthesized_items([], consume_tuple_binder)
@@ -6755,7 +6661,7 @@ private pure func consume_tuple_for_binder(
             )
         )
     else:
-        Ok({ binder = TupleForBinder(listed.items, span), next = closed })
+        Ok({ item = TupleForBinder(listed.items, span), next = closed })
 
 
 private pure func consume_tuple_binder(
@@ -6786,7 +6692,7 @@ private pure func consume_tuple_binder(
                         )
                     )
                 else:
-                    Ok({ item = binder.binder, next = binder.next })
+                    Ok({ item = binder.item, next = binder.next })
 
 
 -- `state` is at `break` or `continue`: a statement of its own line, valid
@@ -6844,17 +6750,11 @@ private pure func consume_loop_control(
     Ok(StatementForm(statement, next))
 
 
-private record BlockResult {
-    block: ParsedBlock,
-    next: ParserState
-}
-
-
 -- The lines of an indented block, after its Indent, in one loop: statement
 -- lines accumulate; the block's value is its last line when that line is an
 -- expression, and a block ending after a statement has none. Whether a
 -- valueless block is allowed where it stands is the checker's decision.
-private pure func consume_block(opened: ParserState) -> Result[BlockResult, Diagnostic]:
+private pure func consume_block(opened: ParserState) -> Result[ParsedItem[ParsedBlock], Diagnostic]:
     first = opened.parser_span()
     var statements: List[ParsedStatement] = []
     -- One Result carries each consumed line, or the first error.
@@ -6877,7 +6777,7 @@ private pure func consume_block(opened: ParserState) -> Result[BlockResult, Diag
     match ended:
         FinalLine(value, next):
             Ok({
-                block = {
+                item = {
                     statements = statements,
                     value = Some(value),
                     span = { first | end = value.span.end }
@@ -6886,7 +6786,7 @@ private pure func consume_block(opened: ParserState) -> Result[BlockResult, Diag
             })
         StatementLine(statement, next):
             Ok({
-                block = {
+                item = {
                     statements = statements,
                     value = None,
                     span = { first | end = statement.statement_end() }
@@ -6895,17 +6795,13 @@ private pure func consume_block(opened: ParserState) -> Result[BlockResult, Diag
             })
 
 
-private record ArmResult {
-    arm: ParsedMatchArm,
-    next: ParserState
-}
-
-
 -- `colon` follows the pattern: an indented block, or one inline line that
 -- is a value or a statement (host case_body: a match case is the one place
 -- a statement may share the line with its header). A statement arm's block
 -- holds that statement and no value.
-private pure func consume_arm_result(colon: ParserState) -> Result[BlockResult, Diagnostic]:
+private pure func consume_arm_result(
+    colon: ParserState
+) -> Result[ParsedItem[ParsedBlock], Diagnostic]:
     if colon.at_newline():
         newline = colon.shifted(1)
 
@@ -6925,7 +6821,7 @@ private pure func consume_arm_result(colon: ParserState) -> Result[BlockResult, 
                         first = colon.parser_span()
 
                         Ok({
-                            block = {
+                            item = {
                                 statements = [statement],
                                 value = None,
                                 span = { first | end = statement.statement_end() }
@@ -6936,7 +6832,7 @@ private pure func consume_arm_result(colon: ParserState) -> Result[BlockResult, 
                         match value.end_value(VALUE_LINE_MESSAGE, VALUE_LINE_HELP):
                             Ok(next):
                                 Ok({
-                                    block = {
+                                    item = {
                                         statements = [],
                                         value = Some(value.body),
                                         span = value.body.span
@@ -6949,7 +6845,7 @@ private pure func consume_arm_result(colon: ParserState) -> Result[BlockResult, 
                 Err(error)
 
 
-private pure func consume_arm(state: ParserState) -> Result[ArmResult, Diagnostic]:
+private pure func consume_arm(state: ParserState) -> Result[ParsedItem[ParsedMatchArm], Diagnostic]:
     pattern ?= state.consume_pattern()
 
     colon ?= pattern.next.expect(
@@ -6961,10 +6857,10 @@ private pure func consume_arm(state: ParserState) -> Result[ArmResult, Diagnosti
     block ?= colon.consume_arm_result()
 
     Ok({
-        arm = {
+        item = {
             pattern = pattern.pattern,
-            block = block.block,
-            span = { pattern.span | end = block.block.span.end }
+            block = block.item,
+            span = { pattern.span | end = block.item.span.end }
         },
         next = block.next
     })
@@ -6983,10 +6879,10 @@ private pure func consume_arms(
     arms: List[ParsedMatchArm]
 ) -> Result[ParsedArms, Diagnostic]:
     arm ?= state.consume_arm()
-    gathered = arms.append(arm.arm)
+    gathered = arms.append(arm.item)
 
     if arm.next.at_dedent():
-        Ok({ arms = gathered, end = arm.arm.span.end, next = arm.next.shifted(1) })
+        Ok({ arms = gathered, end = arm.item.span.end, next = arm.next.shifted(1) })
     else:
         arm.next.consume_arms(gathered)
 
@@ -6997,7 +6893,7 @@ private pure func consume_match_value(start: ParserState) -> Result[ParsedValue,
     parsed ?= start.consume_match_form()
 
     Ok({
-        body = parsed.form.match_expression(),
+        body = parsed.item.match_expression(),
         next = parsed.next,
         ending = BlockEnding,
         owed = 0
@@ -7015,14 +6911,10 @@ private pure func match_expression(form: ParsedMatch) -> ValueExpression:
     }
 
 
-private record MatchResult {
-    form: ParsedMatch,
-    next: ParserState
-}
-
-
 -- `start` is at `match`: the scrutinee, `:` and the indented arms.
-private pure func consume_match_form(start: ParserState) -> Result[MatchResult, Diagnostic]:
+private pure func consume_match_form(
+    start: ParserState
+) -> Result[ParsedItem[ParsedMatch], Diagnostic]:
     keyword = start.parser_span()
     after_keyword = start.shifted(1)
 
@@ -7050,7 +6942,7 @@ private pure func consume_match_form(start: ParserState) -> Result[MatchResult, 
         .consume_arms([])
 
     Ok({
-        form = {
+        item = {
             scrutinee = scrutinee.body,
             arms = arms.arms,
             keyword_span = keyword,
@@ -7113,18 +7005,12 @@ private pure func builtin_operation(label: String) -> Option[ParsedRuntimeOperat
                         )
 
 
-private record BuiltinOperationResult {
-    operation: ParsedRuntimeOperation,
-    next: ParserState
-}
-
-
 private pure func consume_builtin_operation(
     opened: ParserState,
     label: String
-) -> Result[BuiltinOperationResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedRuntimeOperation], Diagnostic]:
     match label.builtin_operation():
-        Some(primitive): Ok({ operation = primitive, next = opened.shifted(1) })
+        Some(primitive): Ok({ item = primitive, next = opened.shifted(1) })
         None: Err(expected_syntax(opened, "unknown builtin operation", BUILTIN_LABEL_HELP))
 
 
@@ -7231,7 +7117,7 @@ private pure func finish_builtin_body(
     outer_enclosure: Enclosure,
     close_message: String,
     close_help: String
-) -> Result[BodyResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBody], Diagnostic]:
     right_paren = cursor.parser_span()
     closed ?= cursor.expect(cursor.at_right_paren(), close_message, close_help)
 
@@ -7242,7 +7128,7 @@ private pure func finish_builtin_body(
         span = { keyword | end = right_paren.end }
     }
 
-    Ok({ body = ParsedBuiltinBody(parsed), next = closed.with_enclosure(outer_enclosure) })
+    Ok({ item = ParsedBuiltinBody(parsed), next = closed.with_enclosure(outer_enclosure) })
 
 
 private pure func finish_builtin_with_deny(
@@ -7252,7 +7138,7 @@ private pure func finish_builtin_with_deny(
     permissions: List[WrittenPermission],
     comma_state: ParserState,
     outer_enclosure: Enclosure
-) -> Result[BodyResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBody], Diagnostic]:
     deny_start = comma_state
         .shifted(3)
         .with_enclosure(Bracketed)
@@ -7280,9 +7166,9 @@ private pure func finish_builtin_with_deny(
 private pure func finish_builtin_with_authority(
     keyword: Span,
     label_span: Span,
-    operation: BuiltinOperationResult,
+    operation: ParsedItem[ParsedRuntimeOperation],
     outer_enclosure: Enclosure
-) -> Result[BodyResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBody], Diagnostic]:
     parsed_authority ?= operation.next
         .shifted(1)
         .consume_builtin_authority()
@@ -7300,7 +7186,7 @@ private pure func finish_builtin_with_authority(
             finish_builtin_with_deny(
                 keyword,
                 label_span,
-                operation.operation,
+                operation.item,
                 permissions,
                 parsed_authority.next,
                 outer_enclosure
@@ -7309,7 +7195,7 @@ private pure func finish_builtin_with_authority(
             finish_builtin_body(
                 keyword,
                 label_span,
-                operation.operation,
+                operation.item,
                 Some(parsed_authority.item),
                 parsed_authority.next,
                 outer_enclosure,
@@ -7318,7 +7204,9 @@ private pure func finish_builtin_with_authority(
             )
 
 
-private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult, Diagnostic]:
+private pure func consume_builtin_body(
+    start: ParserState
+) -> Result[ParsedItem[ParsedBody], Diagnostic]:
     keyword = start.parser_span()
     after_builtin ?= start.expect(start.at_builtin(), "expected 'builtin'", DECLARATION_WORD_HELP)
 
@@ -7367,7 +7255,7 @@ private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult,
         finish_builtin_body(
             keyword,
             label_span,
-            operation.operation,
+            operation.item,
             None,
             operation.next,
             start.enclosure,
@@ -7412,11 +7300,11 @@ private pure func consume_function_line(
                 Ok(matched):
 
                     if matched.next.at_dedent():
-                        Ok(BodyEnd(ParsedMatchBody(matched.form), matched.next.shifted(1)))
+                        Ok(BodyEnd(ParsedMatchBody(matched.item), matched.next.shifted(1)))
                     else:
                         Ok(
                             BodyStatement(
-                                ExpressionStatement(matched.form.match_expression()),
+                                ExpressionStatement(matched.item.match_expression()),
                                 matched.next
                             )
                         )
@@ -7424,7 +7312,7 @@ private pure func consume_function_line(
                     Err(error)
         Some(BuiltinKeyword):
             match state.consume_builtin_lines(statements):
-                Ok(closed): Ok(BodyEnd(closed.body, closed.next))
+                Ok(closed): Ok(BodyEnd(closed.item, closed.next))
                 Err(error): Err(error)
         _:
             match state.consume_block_line():
@@ -7486,7 +7374,7 @@ private pure func consume_function_lines(start: ParserState) -> Result[Statement
 private pure func consume_builtin_lines(
     state: ParserState,
     statements: List[ParsedStatement]
-) -> Result[BodyResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBody], Diagnostic]:
     _: Void ?= if statements.is_empty():
         Ok(void)
     else:
@@ -7496,7 +7384,7 @@ private pure func consume_builtin_lines(
     after ?= operation.next.end_value_line()
 
     if after.at_dedent():
-        Ok({ body = operation.body, next = after.shifted(1) })
+        Ok({ item = operation.item, next = after.shifted(1) })
     else:
         Err(builtin_not_alone(state))
 
@@ -7514,18 +7402,12 @@ private pure func consume_type_parameter(state: ParserState) -> Result[ParsedNam
         )
 
 
-private record TypeParameterList {
-    parameters: List[ParsedTypeParameter],
-    next: ParserState
-}
-
-
 private pure func consume_parameter_bounds(
     state: ParserState,
     bounds: List[TypeSyntax]
-) -> Result[ParsedTypes, Diagnostic]:
+) -> Result[ParsedList[TypeSyntax], Diagnostic]:
     bound ?= state.consume_type("expected a trait name after ':' or '+'")
-    gathered = bounds.append(bound.written)
+    gathered = bounds.append(bound.item)
 
     match bound.next.current_symbol():
         Some(Plus):
@@ -7533,23 +7415,23 @@ private pure func consume_parameter_bounds(
                 .shifted(1)
                 .consume_parameter_bounds(gathered)
         _:
-            Ok({ types = gathered, next = bound.next })
+            Ok({ items = gathered, next = bound.next })
 
 
 private pure func consume_type_parameter_list(
     state: ParserState,
     parameters: List[ParsedTypeParameter]
-) -> Result[TypeParameterList, Diagnostic]:
+) -> Result[ParsedList[ParsedTypeParameter], Diagnostic]:
     name ?= state.consume_type_parameter()
 
-    bounds: ParsedTypes ?= if name.next.at_colon():
+    bounds: ParsedList[TypeSyntax] ?= if name.next.at_colon():
         name.next
             .shifted(1)
             .consume_parameter_bounds([])
     else:
-        Ok({ types = [], next = name.next })
+        Ok({ items = [], next = name.next })
 
-    parameter: ParsedTypeParameter = { name = name.name, bounds = bounds.types }
+    parameter: ParsedTypeParameter = { name = name.name, bounds = bounds.items }
     gathered = parameters.append(parameter)
 
     match bounds.next.list_separator():
@@ -7557,7 +7439,7 @@ private pure func consume_type_parameter_list(
             next.consume_type_parameter_list(gathered)
         ListEnds(next):
             if next.at_right_bracket():
-                Ok({ parameters = gathered, next = next.shifted(1) })
+                Ok({ items = gathered, next = next.shifted(1) })
             else:
                 Err(
                     expected_syntax(
@@ -7570,16 +7452,18 @@ private pure func consume_type_parameter_list(
 
 private pure func consume_type_parameters(
     state: ParserState
-) -> Result[TypeParameterList, Diagnostic]:
+) -> Result[ParsedList[ParsedTypeParameter], Diagnostic]:
     if state.at_left_bracket():
         state
             .shifted(1)
             .consume_type_parameter_list([])
     else:
-        Ok({ parameters = [], next = state })
+        Ok({ items = [], next = state })
 
 
-private pure func consume_return_annotation(start: ParserState) -> Result[ParsedType, Diagnostic]:
+private pure func consume_return_annotation(
+    start: ParserState
+) -> Result[ParsedItem[TypeSyntax], Diagnostic]:
     match start.current_symbol():
         Some(Arrow):
             start
@@ -7626,18 +7510,12 @@ private pure func consume_return_annotation(start: ParserState) -> Result[Parsed
                 )
 
 
-private record HeaderResult {
-    header: FunctionHeader,
-    next: ParserState
-}
-
-
 -- The shared signature ends before its body colon or requirement newline.
 -- `for_tests` says that `test` stands before `func`.
 private pure func consume_signature(
     start: ParserState,
     for_tests: Bool
-) -> Result[HeaderResult, Diagnostic]:
+) -> Result[ParsedItem[FunctionHeader], Diagnostic]:
     (purity, unmarked) = if start.at_pure():
         (Purity.Pure, start.shifted(1))
     else:
@@ -7675,12 +7553,12 @@ private pure func consume_signature(
     return_type ?= parameters.next.consume_return_annotation()
 
     Ok({
-        header = {
+        item = {
             purity = purity,
             function_name = function.name,
-            type_parameters = type_parameters.parameters,
-            parameters = parameters.parameters,
-            return_type = return_type.written
+            type_parameters = type_parameters.items,
+            parameters = parameters.items,
+            return_type = return_type.item
         },
         next = return_type.next
     })
@@ -7690,7 +7568,7 @@ private pure func consume_signature(
 private pure func consume_header(
     start: ParserState,
     for_tests: Bool
-) -> Result[HeaderResult, Diagnostic]:
+) -> Result[ParsedItem[FunctionHeader], Diagnostic]:
     signature ?= start.consume_signature(for_tests)
 
     after_header ?= signature.next.expect(
@@ -7714,12 +7592,6 @@ private pure func consume_header(
     Ok({ signature | next = after_indent })
 
 
-private record ParsedAnnotation {
-    span: Option[Span],
-    next: ParserState
-}
-
-
 -- `@tail_recursive` takes a line of its own, directly above the function's
 -- first keyword: `private`, `pure`, `test` or `func`. `next` is at that keyword.
 -- `next_line` and `keyword` mean something only once `after_name` is the
@@ -7727,7 +7599,7 @@ private record ParsedAnnotation {
 private pure func consume_annotation_target(
     span: Span,
     after_name: ParserState
-) -> Result[ParsedAnnotation, Diagnostic]:
+) -> Result[ParsedItem[Option[Span]], Diagnostic]:
     next_line = after_name.shifted(1)
 
     keyword = if next_line.at_private():
@@ -7786,7 +7658,7 @@ private pure func consume_annotation_target(
                     .not()
             )
     ):
-        Ok({ span = Some(span), next = next_line })
+        Ok({ item = Some(span), next = next_line })
     else:
         Err(
             expected_syntax(
@@ -7797,13 +7669,15 @@ private pure func consume_annotation_target(
         )
 
 
-private pure func consume_annotation(start: ParserState) -> Result[ParsedAnnotation, Diagnostic]:
+private pure func consume_annotation(
+    start: ParserState
+) -> Result[ParsedItem[Option[Span]], Diagnostic]:
     if (
         start
             .at_at_sign()
             .not()
     ):
-        Ok({ span = None, next = start })
+        Ok({ item = None, next = start })
     else:
         after_at = start.shifted(1)
 
@@ -7839,12 +7713,6 @@ private pure func consume_annotation(start: ParserState) -> Result[ParsedAnnotat
                 )
 
 
-private record FunctionResult {
-    function: ParsedFunction,
-    next: ParserState
-}
-
-
 -- `name`, the name of the function the parse from `state` to `end` read, when
 -- its body holds the completion hole's token.
 private pure func holding_hole(
@@ -7870,7 +7738,7 @@ private pure func consume_function(
     module: ModuleId,
     visibility: Visibility,
     tail_annotation: Option[Span]
-) -> Result[FunctionResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedFunction], Diagnostic]:
     test_keyword: Option[Span] = if start.at_test_func():
         Some(
             start
@@ -7884,17 +7752,17 @@ private pure func consume_function(
     body ?= header.next.consume_function_lines()
 
     Ok({
-        function = {
+        item = {
             start = declaration_start,
             module = module,
             visibility = visibility,
             tail_annotation = tail_annotation,
-            purity = header.header.purity,
+            purity = header.item.purity,
             test_keyword = test_keyword,
-            function_name = header.header.function_name,
-            type_parameters = header.header.type_parameters,
-            parameters = header.header.parameters,
-            return_type = header.header.return_type,
+            function_name = header.item.function_name,
+            type_parameters = header.item.type_parameters,
+            parameters = header.item.parameters,
+            return_type = header.item.return_type,
             statements = body.statements,
             body = body.body
         },
@@ -7910,18 +7778,12 @@ private record ParsedTraitMethods {
 }
 
 
-private record TraitMethodResult {
-    method: ParsedTraitMethod,
-    next: ParserState
-}
-
-
 private pure func consume_default_trait_method(
     state: ParserState,
-    signature: HeaderResult,
+    signature: ParsedItem[FunctionHeader],
     module: ModuleId,
     visibility: Visibility
-) -> Result[TraitMethodResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedTraitMethod], Diagnostic]:
     after_colon = signature.next.shifted(1)
 
     newline ?= after_colon.expect(
@@ -7938,25 +7800,25 @@ private pure func consume_default_trait_method(
         module = module,
         visibility = visibility,
         tail_annotation = None,
-        purity = signature.header.purity,
+        purity = signature.item.purity,
         test_keyword = None,
-        function_name = signature.header.function_name,
-        type_parameters = signature.header.type_parameters,
-        parameters = signature.header.parameters,
-        return_type = signature.header.return_type,
+        function_name = signature.item.function_name,
+        type_parameters = signature.item.type_parameters,
+        parameters = signature.item.parameters,
+        return_type = signature.item.return_type,
         statements = body.statements,
         body = body.body
     }
 
     span = { state.parser_span() | end = signature.next.parser_span().start }
-    Ok({ method = DefaultTraitMethod(function, span), next = body.next })
+    Ok({ item = DefaultTraitMethod(function, span), next = body.next })
 
 
 private pure func consume_trait_method(
     state: ParserState,
     module: ModuleId,
     visibility: Visibility
-) -> Result[TraitMethodResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedTraitMethod], Diagnostic]:
     signature ?= state.consume_signature(False)
     span = { state.parser_span() | end = signature.next.parser_span().start }
 
@@ -7967,7 +7829,7 @@ private pure func consume_trait_method(
             "expected a newline after the trait method signature",
             "put each method signature on its own indented line"
         ):
-            Ok(next): Ok({ method = AbstractTraitMethod(signature.header, span), next = next })
+            Ok(next): Ok({ item = AbstractTraitMethod(signature.item, span), next = next })
             Err(error): Err(error)
 
 
@@ -7980,9 +7842,9 @@ private pure func consume_trait_methods(
 ) -> Result[ParsedTraitMethods, Diagnostic]:
     _: Void ?= state.refuse_method_mark(PRIVATE_TRAIT_METHOD_HELP)
     method ?= state.consume_trait_method(module, visibility)
-    gathered = methods.append(method.method)
+    gathered = methods.append(method.item)
 
-    owner = match (hole_owner, method.method):
+    owner = match (hole_owner, method.item):
         (None, DefaultTraitMethod(function, _)):
             state.holding_hole(method.next, function.function_name)
         _:
@@ -8160,8 +8022,8 @@ private pure func consume_declared_trait(
         .at_newline()
         .or(colon.at_end())
 
-    supertraits: ParsedTypes ?= if plain:
-        Ok({ types = [], next = colon })
+    supertraits: ParsedList[TypeSyntax] ?= if plain:
+        Ok({ items = [], next = colon })
     else:
         colon.consume_parameter_bounds([])
 
@@ -8177,7 +8039,7 @@ private pure func consume_declared_trait(
         after_supertraits.consume_bundle_end()
 
     Ok({
-        body = DeclaredTraitBody(supertraits.types, methods.methods),
+        body = DeclaredTraitBody(supertraits.items, methods.methods),
         hole_owner = methods.hole_owner,
         next = methods.next
     })
@@ -8234,14 +8096,14 @@ private pure func consume_implementation_methods(
         state.parser_span(),
         module,
         visibility,
-        annotation.span
+        annotation.item
     )
 
-    gathered = methods.append(method.function)
+    gathered = methods.append(method.item)
 
     owner = match hole_owner:
         Some(_): hole_owner
-        None: state.holding_hole(method.next, method.function.function_name)
+        None: state.holding_hole(method.next, method.item.function_name)
 
     if method.next.at_dedent():
         Ok({ methods = gathered, hole_owner = owner, next = method.next.shifted(1) })
@@ -8257,15 +8119,9 @@ private record ImplementationResult {
 }
 
 
-private record ReceiverHeadResult {
-    head: ParsedReceiverHead,
-    next: ParserState
-}
-
-
 private pure func consume_receiver_head(
     state: ParserState
-) -> Result[ReceiverHeadResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedReceiverHead], Diagnostic]:
     name ?= state.consume_used_name("expected a named implementation receiver")
     _: Void ?= name.reject_unqualifiable_type_qualifier()
 
@@ -8278,7 +8134,7 @@ private pure func consume_receiver_head(
             Ok(member):
                 if DeclaredType.accepts(member.form):
                     Ok({
-                        head = QualifiedReceiverName({ module = name.name, name = member.name }),
+                        item = QualifiedReceiverName({ module = name.name, name = member.name }),
                         next = member.next
                     })
                 else:
@@ -8294,7 +8150,7 @@ private pure func consume_receiver_head(
             Err(error):
                 Err(error)
     else if DeclaredType.accepts(name.form):
-        Ok({ head = ReceiverName(name.name), next = name.next })
+        Ok({ item = ReceiverName(name.name), next = name.next })
     else:
         Err(
             diagnostic(
@@ -8337,7 +8193,7 @@ private pure func consume_receiver_argument_list(
             )
         )
     else:
-        gathered = arguments.append(argument.written)
+        gathered = arguments.append(argument.item)
 
         match argument.next.list_separator():
             ListContinues(next):
@@ -8444,7 +8300,7 @@ private pure func consume_implementation(
     receiver ?= receiver_parameters.next.consume_receiver_head()
 
     receiver_args ?= receiver.next.consume_receiver_arguments(
-        receiver.head.receiver_head_span().end
+        receiver.item.receiver_head_span().end
     )
 
     methods ?= receiver_args.next.consume_implementation_body(module, visibility)
@@ -8459,9 +8315,9 @@ private pure func consume_implementation(
             start = declaration_start,
             module = module,
             visibility = visibility,
-            trait_name = requirement.written,
-            receiver = receiver.head,
-            type_parameters = receiver_parameters.parameters,
+            trait_name = requirement.item,
+            receiver = receiver.item,
+            type_parameters = receiver_parameters.items,
             receiver_arguments = receiver_args.arguments,
             span = { start.parser_span() | end = header_end }
         },
@@ -8471,15 +8327,11 @@ private pure func consume_implementation(
     })
 
 
-private record VariantResult {
-    variant: ParsedVariant,
-    next: ParserState
-}
-
-
 -- A variant may start with `private` or `private_create`, keeping the
 -- modifier's span for redundant-mark errors.
-private pure func consume_variant(state: ParserState) -> Result[VariantResult, Diagnostic]:
+private pure func consume_variant(
+    state: ParserState
+) -> Result[ParsedItem[ParsedVariant], Diagnostic]:
     marked: (VariantVisibility, ParserState) = if state.at_private():
         (HiddenVariant(state.parser_span()), state.shifted(1))
     else if state.at_word(state.recognized_words().private_create_word):
@@ -8545,7 +8397,7 @@ private pure func consume_variant(state: ParserState) -> Result[VariantResult, D
                         failure = Some(error)
                         break
                     Ok(field):
-                        fields = fields.append(field.written)
+                        fields = fields.append(field.item)
                         current = field.next
 
                 match current.list_separator():
@@ -8566,26 +8418,13 @@ private pure func consume_variant(state: ParserState) -> Result[VariantResult, D
                 ):
                     Ok(closed):
                         Ok({
-                            variant = {
-                                visibility = visibility,
-                                name = name.name,
-                                fields = fields
-                            },
+                            item = { visibility = visibility, name = name.name, fields = fields },
                             next = closed
                         })
                     Err(error):
                         Err(error)
     else:
-        Ok({
-            variant = { visibility = visibility, name = name.name, fields = [] },
-            next = name.next
-        })
-
-
-private record ParsedVariants {
-    variants: List[ParsedVariant],
-    next: ParserState
-}
+        Ok({ item = { visibility = visibility, name = name.name, fields = [] }, next = name.next })
 
 
 -- The rules one union declaration decides alone: its variants' names are
@@ -8653,27 +8492,21 @@ private pure func consume_variants(
     owner: WrittenName,
     visibility: Visibility,
     variants: List[ParsedVariant]
-) -> Result[ParsedVariants, Diagnostic]:
+) -> Result[ParsedList[ParsedVariant], Diagnostic]:
     variant ?= state.consume_variant()
-    _: Void ?= variant.variant.reject_in_union(owner, visibility, variants, state.input.lexed.names)
+    _: Void ?= variant.item.reject_in_union(owner, visibility, variants, state.input.lexed.names)
 
     next ?= variant.next.consume_line_end(
         "expected a newline after the variant name",
         "put each variant on its own indented line"
     )
 
-    gathered = variants.append(variant.variant)
+    gathered = variants.append(variant.item)
 
     if next.at_dedent():
-        Ok({ variants = gathered, next = next.shifted(1) })
+        Ok({ items = gathered, next = next.shifted(1) })
     else:
         next.consume_variants(owner, visibility, gathered)
-
-
-private record UnionResult {
-    declaration: ParsedUnion,
-    next: ParserState
-}
 
 
 -- A fixed record or union is stored inline at one known size, so it cannot
@@ -8681,12 +8514,12 @@ private record UnionResult {
 -- list is reported. `noun` is the declaration's keyword, for the message.
 private pure func reject_fixed_type_parameters(
     opening: ParserState,
-    parameters: TypeParameterList,
+    parameters: ParsedList[ParsedTypeParameter],
     fixed: Bool,
     noun: String
 ) -> Result[Void, Diagnostic]:
     if fixed.and(
-        parameters.parameters
+        parameters.items
             .is_empty()
             .not()
     ):
@@ -8731,7 +8564,7 @@ private pure func consume_union(
     module: ModuleId,
     visibility: Visibility,
     kind: UnionKind
-) -> Result[UnionResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedUnion], Diagnostic]:
     header_words = match kind:
         OrdinaryUnion: 1
         FixedUnion | ResourceUnion: 2
@@ -8769,13 +8602,13 @@ private pure func consume_union(
         module = module,
         visibility = visibility,
         type_name = name.name,
-        type_parameters = type_parameters.parameters,
-        variants = variants.variants,
+        type_parameters = type_parameters.items,
+        variants = variants.items,
         kind = kind
     }
 
     _: Void ?= declaration.check_resource_shape(start.input.lexed.names)
-    Ok({ declaration = declaration, next = variants.next })
+    Ok({ item = declaration, next = variants.next })
 
 
 -- A resource union has no type parameters and exactly one variant, private
@@ -8813,16 +8646,10 @@ private pure func check_resource_shape(
         )
 
 
-private record ParsedLiteralFields {
-    fields: List[ParsedRecordField],
-    next: ParserState
-}
-
-
 private pure func consume_literal_fields(
     state: ParserState,
     fields: List[ParsedRecordField]
-) -> Result[ParsedLiteralFields, Diagnostic]:
+) -> Result[ParsedList[ParsedRecordField], Diagnostic]:
     name ?= state.consume_used_name("expected a record field name")
 
     after_equals ?= name.next.expect(
@@ -8836,7 +8663,7 @@ private pure func consume_literal_fields(
 
     match value.next.list_separator():
         ListContinues(next): next.consume_literal_fields(gathered)
-        ListEnds(next): Ok({ fields = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
 -- `start` is at the first field name.
@@ -8853,7 +8680,7 @@ private pure func consume_record_literal(
     )
 
     Ok({
-        base = RecordExpression(listed.fields),
+        base = RecordExpression(listed.items),
         span = { opening | end = listed.next.parser_span().end },
         next = closed
     })
@@ -8926,16 +8753,10 @@ private pure func consume_record_update(
     )
 
     Ok({
-        base = RecordUpdateExpression(base, fields.fields),
+        base = RecordUpdateExpression(base, fields.items),
         span = { opening | end = fields.next.parser_span().end },
         next = closed
     })
-
-
-private record ParsedDictEntries {
-    entries: List[ParsedDictEntry],
-    next: ParserState
-}
 
 
 -- Inside braces a `=>` with nothing before it is a missing key, not a
@@ -8958,12 +8779,12 @@ private pure func consume_dict_entries(
     key: ValueExpression,
     value_start: ParserState,
     entries: List[ParsedDictEntry]
-) -> Result[ParsedDictEntries, Diagnostic]:
+) -> Result[ParsedList[ParsedDictEntry], Diagnostic]:
     value ?= value_start.consume_value()
     gathered = entries.append({ key = key, value = value.body })
 
     match value.next.list_separator():
-        ListEnds(next): Ok({ entries = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
         ListContinues(next): next.consume_dict_entry(gathered)
 
 
@@ -8971,7 +8792,7 @@ private pure func consume_dict_entries(
 private pure func consume_dict_entry(
     start: ParserState,
     entries: List[ParsedDictEntry]
-) -> Result[ParsedDictEntries, Diagnostic]:
+) -> Result[ParsedList[ParsedDictEntry], Diagnostic]:
     key ?= start.consume_dict_key()
 
     value_start ?= key.next.expect(
@@ -9004,16 +8825,10 @@ private pure func consume_dict_literal(
         )
 
     Ok({
-        base = DictExpression(listed.entries),
+        base = DictExpression(listed.items),
         span = { opening | end = listed.next.parser_span().end },
         next = closed
     })
-
-
-private record ParsedRecordResult {
-    declaration: ParsedRecord,
-    next: ParserState
-}
 
 
 -- `state` is at `record` or `fixed record`. `fixed record` promises inline
@@ -9024,7 +8839,7 @@ private pure func consume_record_declaration(
     declaration_start: Span,
     module: ModuleId,
     visibility: RecordVisibility
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     fixed = state
         .at_keyword(RecordKeyword)
         .not()
@@ -9035,7 +8850,7 @@ private pure func consume_record_declaration(
         state
 
     match keyword.consume_record(declaration_start, module, visibility, fixed):
-        Ok(parsed): Ok({ declaration = RecordDeclaration(parsed.declaration), next = parsed.next })
+        Ok(parsed): Ok({ item = RecordDeclaration(parsed.item), next = parsed.next })
         Err(error): Err(error)
 
 
@@ -9046,7 +8861,7 @@ private pure func consume_record(
     module: ModuleId,
     visibility: RecordVisibility,
     fixed: Bool
-) -> Result[ParsedRecordResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedRecord], Diagnostic]:
     name ?= start
         .shifted(1)
         .consume_declared_name(DeclaredType, "expected a record type name")
@@ -9077,23 +8892,17 @@ private pure func consume_record(
     next ?= closed.end_value_line()
 
     Ok({
-        declaration = {
+        item = {
             start = declaration_start,
             module = module,
             visibility = visibility,
             type_name = name.name,
-            type_parameters = type_parameters.parameters,
-            fields = fields.fields,
+            type_parameters = type_parameters.items,
+            fields = fields.items,
             fixed = fixed
         },
         next = next
     })
-
-
-private record BuiltinTypeResult {
-    declaration: ParsedBuiltinType,
-    next: ParserState
-}
 
 
 private BUILTIN_TYPE_HELP: String = "declare type Int = builtin, type UInt8 = builtin, type Int32 = builtin, type Float = builtin, type Float32 = builtin, type String = builtin, type Void = builtin or type List[t] = builtin"
@@ -9169,7 +8978,9 @@ private pure func unknown_builtin_type(state: ParserState) -> Diagnostic:
     expected_syntax(state, "unknown builtin type", BUILTIN_TYPE_HELP)
 
 
-private pure func consume_builtin_type(start: ParserState) -> Result[BuiltinTypeResult, Diagnostic]:
+private pure func consume_builtin_type(
+    start: ParserState
+) -> Result[ParsedItem[ParsedBuiltinType], Diagnostic]:
     after_type ?= start.expect(start.at_type_keyword(), "expected 'type'", DECLARATION_WORD_HELP)
 
     name ?= if after_type.at_identifier():
@@ -9187,7 +8998,7 @@ private pure func consume_builtin_type(start: ParserState) -> Result[BuiltinType
     )
 
     end ?= equals.expect(equals.at_builtin(), "expected 'builtin'", DECLARATION_WORD_HELP)
-    Ok({ declaration = head.declaration, next = end })
+    Ok({ item = head.item, next = end })
 
 
 -- The declared builtin, and the state after its name, or after the
@@ -9195,15 +9006,15 @@ private pure func consume_builtin_type(start: ParserState) -> Result[BuiltinType
 private pure func consume_builtin_head(
     state: ParserState,
     name: ParsedName
-) -> Result[BuiltinTypeResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBuiltinType], Diagnostic]:
     words = state.recognized_words()
 
     if state.at_word(words.list_word):
         name.next
             .consume_builtin_parameter("List", False)
             .map(
-                pure func(parameter) -> BuiltinTypeResult: {
-                    declaration = ListBuiltin(name.name, parameter.name),
+                pure func(parameter) -> ParsedItem[ParsedBuiltinType]: {
+                    item = ListBuiltin(name.name, parameter.name),
                     next = parameter.next
                 }
             )
@@ -9213,7 +9024,7 @@ private pure func consume_builtin_head(
         name.consume_channel_end(Receiving)
     else:
         match state.builtin_type(name.name):
-            Some(declared): Ok({ declaration = declared, next = name.next })
+            Some(declared): Ok({ item = declared, next = name.next })
             None: Err(unknown_builtin_type(state))
 
 
@@ -9221,12 +9032,12 @@ private pure func consume_builtin_head(
 private pure func consume_channel_end(
     name: ParsedName,
     direction: ChannelDirection
-) -> Result[BuiltinTypeResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedBuiltinType], Diagnostic]:
     name.next
         .consume_builtin_parameter(direction.channel_end_spelling(), True)
         .map(
-            pure func(parameter) -> BuiltinTypeResult: {
-                declaration = ChannelEndBuiltin(direction, name.name, parameter.name),
+            pure func(parameter) -> ParsedItem[ParsedBuiltinType]: {
+                item = ChannelEndBuiltin(direction, name.name, parameter.name),
                 next = parameter.next
             }
         )
@@ -9413,7 +9224,7 @@ private pure func unique_selection(
 private pure func consume_constructor_names(
     state: ParserState,
     names: List[WrittenName]
-) -> Result[NameList, Diagnostic]:
+) -> Result[ParsedList[WrittenName], Diagnostic]:
     name ?= state.consume_used_name("expected an imported constructor name")
 
     _: Void ?= match names.listed_at(name.name):
@@ -9434,7 +9245,7 @@ private pure func consume_constructor_names(
 
     match name.next.list_separator():
         ListContinues(next): next.consume_constructor_names(gathered)
-        ListEnds(next): Ok({ names = gathered, next = next })
+        ListEnds(next): Ok({ items = gathered, next = next })
 
 
 private METHODS_SELECTION_HELP: String = "write Foo(First) to import the type and constructors, or Foo methods to import only methods"
@@ -9445,8 +9256,8 @@ private pure func consume_constructor_selection(
 ) -> Result[ImportSelectionResult, Diagnostic]:
     opened = name.next.shifted(1)
 
-    selected: NameList ?= if opened.at_right_paren():
-        Ok({ names = [], next = opened })
+    selected: ParsedList[WrittenName] ?= if opened.at_right_paren():
+        Ok({ items = [], next = opened })
     else:
         opened.consume_constructor_names([])
 
@@ -9466,7 +9277,7 @@ private pure func consume_constructor_selection(
         )
     else:
         Ok({
-            selection = ConstructorSelection(name.name, selected.names),
+            selection = ConstructorSelection(name.name, selected.items),
             span = { name.name.span | end = selected.next.parser_span().end },
             next = closed
         })
@@ -9631,26 +9442,16 @@ private pure func consume_import_selection(colon: ParserState) -> Result[ImportS
         Err(expected_syntax(colon, "expected an imported function or type name", IDENTIFIER_HELP))
 
 
-private record ImportResult {
-    request: ParsedImport,
-    next: ParserState
-}
-
-
-private record ParsedAlias {
-    module_alias: Option[WrittenName],
-    next: ParserState
-}
-
-
 -- `path as alias` names the module; the alias joins the parser's alias set.
-private pure func consume_module_alias(state: ParserState) -> Result[ParsedAlias, Diagnostic]:
+private pure func consume_module_alias(
+    state: ParserState
+) -> Result[ParsedItem[Option[WrittenName]], Diagnostic]:
     if (
         state
             .at_as()
             .not()
     ):
-        Ok({ module_alias = None, next = state })
+        Ok({ item = None, next = state })
     else:
         match (
             state
@@ -9662,7 +9463,7 @@ private pure func consume_module_alias(state: ParserState) -> Result[ParsedAlias
         ):
             Ok(name):
                 Ok({
-                    module_alias = Some(name.name),
+                    item = Some(name.name),
                     next = { name.next |
                         input = { name.next.input |
                             aliases = name.next.input.aliases.append(name.name.id)
@@ -9686,7 +9487,9 @@ private pure func at_test_file_extension(state: ParserState) -> Bool:
 
 
 -- A row is `path: selections`, `path as alias`, or `path as alias: selections`.
-private pure func consume_import_row(start: ParserState) -> Result[ImportResult, Diagnostic]:
+private pure func consume_import_row(
+    start: ParserState
+) -> Result[ParsedItem[ParsedImport], Diagnostic]:
     path ?= start.consume_module_path()
 
     _: Void ?= if path.next.at_test_file_extension():
@@ -9718,9 +9521,9 @@ private pure func consume_import_row(start: ParserState) -> Result[ImportResult,
         ):
             Ok(symbols):
                 Ok({
-                    request = {
+                    item = {
                         path = path.path,
-                        module_alias = aliased.module_alias,
+                        module_alias = aliased.item,
                         symbols = symbols.symbols,
                         span = { path.span | end = symbols.last.end }
                     },
@@ -9729,7 +9532,7 @@ private pure func consume_import_row(start: ParserState) -> Result[ImportResult,
             Err(error):
                 Err(error)
     else:
-        match aliased.module_alias:
+        match aliased.item:
             Some(module_alias):
                 match aliased.next.consume_line_end(
                     "expected a newline after the module alias",
@@ -9737,7 +9540,7 @@ private pure func consume_import_row(start: ParserState) -> Result[ImportResult,
                 ):
                     Ok(next):
                         Ok({
-                            request = {
+                            item = {
                                 path = path.path,
                                 module_alias = Some(module_alias),
                                 symbols = [],
@@ -9757,26 +9560,22 @@ private pure func consume_import_row(start: ParserState) -> Result[ImportResult,
                 )
 
 
-private record ImportBlockResult {
-    imports: List[ParsedImport],
-    next: ParserState
-}
-
-
 private pure func consume_import_rows(
     state: ParserState,
     imports: List[ParsedImport]
-) -> Result[ImportBlockResult, Diagnostic]:
+) -> Result[ParsedList[ParsedImport], Diagnostic]:
     row ?= state.consume_import_row()
-    gathered = imports.append(row.request)
+    gathered = imports.append(row.item)
 
     if row.next.at_dedent():
-        Ok({ imports = gathered, next = row.next.shifted(1) })
+        Ok({ items = gathered, next = row.next.shifted(1) })
     else:
         row.next.consume_import_rows(gathered)
 
 
-private pure func consume_import_block(start: ParserState) -> Result[ImportBlockResult, Diagnostic]:
+private pure func consume_import_block(
+    start: ParserState
+) -> Result[ParsedList[ParsedImport], Diagnostic]:
     keyword_end = start.shifted(1)
 
     colon ?= keyword_end.expect(
@@ -9814,19 +9613,13 @@ private union Declaration:
     TestDeclaration(ParsedTest, Option[WrittenName])
 
 
-private record ParsedConstantResult {
-    declaration: ParsedConstant,
-    next: ParserState
-}
-
-
 -- `NAME: Type = value`; the value may stand alone on the next line.
 private pure func consume_constant(
     start: ParserState,
     declaration_start: Span,
     module: ModuleId,
     visibility: Visibility
-) -> Result[ParsedConstantResult, Diagnostic]:
+) -> Result[ParsedItem[ParsedConstant], Diagnostic]:
     name ?= start.consume_declared_name(DeclaredConstant, "expected a constant name")
 
     colon ?= name.next.expect(
@@ -9852,22 +9645,16 @@ private pure func consume_constant(
         )
 
     Ok({
-        declaration = {
+        item = {
             start = declaration_start,
             module = module,
             visibility = visibility,
             name = name.name,
-            type_name = type_name.written,
+            type_name = type_name.item,
             value = value.body
         },
         next = value.next.with_context(start.context)
     })
-
-
-private record DeclarationResult {
-    declaration: Declaration,
-    next: ParserState
-}
 
 
 -- `declared` says whether a non-import declaration precedes `state`.
@@ -9875,7 +9662,7 @@ private pure func consume_declaration(
     state: ParserState,
     module: ModuleId,
     declared: Bool
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     if (
         state
             .at_import()
@@ -9890,7 +9677,7 @@ private pure func consume_declaration(
         )
     else if state.at_import():
         match state.consume_import_block():
-            Ok(block): Ok({ declaration = ImportBlock(block.imports), next = block.next })
+            Ok(block): Ok({ item = ImportBlock(block.items), next = block.next })
             Err(error): Err(error)
     else if state.at_type_keyword():
         match state.consume_builtin_type():
@@ -9898,9 +9685,9 @@ private pure func consume_declaration(
                 match parsed.next.end_value_line():
                     Ok(next):
                         Ok({
-                            declaration = BuiltinTypeDeclaration({
+                            item = BuiltinTypeDeclaration({
                                 start = state.parser_span(),
-                                kind = parsed.declaration
+                                kind = parsed.item
                             }),
                             next = next
                         })
@@ -10110,7 +9897,7 @@ private pure func misread_test(state: ParserState) -> Diagnostic:
 private pure func consume_test(
     state: ParserState,
     module: ModuleId
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     start = state.parser_span()
 
     (purity, keyword) = if state.at_pure():
@@ -10129,7 +9916,7 @@ private pure func consume_test(
         .consume_header_block("expected `:` after the test's description")
 
     Ok({
-        declaration = TestDeclaration(
+        item = TestDeclaration(
             {
                 start = start,
                 module = module,
@@ -10137,7 +9924,7 @@ private pure func consume_test(
                 test_keyword = keyword.parser_span(),
                 description = description,
                 description_span = description_span,
-                body = body.block
+                body = body.item
             },
             -- Where the name stands identifies the test's function.
             state.holding_hole(body.next, {
@@ -10153,7 +9940,7 @@ private pure func consume_test(
 private pure func consume_private_declaration(
     state: ParserState,
     module: ModuleId
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     after = state.shifted(1)
 
     if (
@@ -10183,7 +9970,7 @@ private pure func consume_private_declaration(
 private pure func consume_private_create_declaration(
     state: ParserState,
     module: ModuleId
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     mark = state.parser_span()
     after = state.shifted(1)
 
@@ -10234,7 +10021,7 @@ private pure func at_private_create(state: ParserState) -> Bool:
 private pure func consume_annotated_function(
     state: ParserState,
     module: ModuleId
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     annotation ?= state.consume_annotation()
     keyword = annotation.next
 
@@ -10245,10 +10032,10 @@ private pure func consume_annotated_function(
                 state.parser_span(),
                 module,
                 Private(keyword.parser_span()),
-                annotation.span
+                annotation.item
             )
     else:
-        keyword.consume_free_function(state.parser_span(), module, Public, annotation.span)
+        keyword.consume_free_function(state.parser_span(), module, Public, annotation.item)
 
 
 private pure func consume_free_function(
@@ -10257,13 +10044,13 @@ private pure func consume_free_function(
     module: ModuleId,
     visibility: Visibility,
     tail_annotation: Option[Span]
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     parsed ?= state.consume_function(declaration_start, module, visibility, tail_annotation)
 
     Ok({
-        declaration = FunctionDeclaration(
-            FreeFunction(parsed.function),
-            state.holding_hole(parsed.next, parsed.function.function_name)
+        item = FunctionDeclaration(
+            FreeFunction(parsed.item),
+            state.holding_hole(parsed.next, parsed.item.function_name)
         ),
         next = parsed.next
     })
@@ -10274,7 +10061,7 @@ private pure func consume_visible_declaration(
     state: ParserState,
     module: ModuleId,
     visibility: Visibility
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     declaration_start = match visibility:
         Private(keyword): keyword
         Public: state.parser_span()
@@ -10283,7 +10070,7 @@ private pure func consume_visible_declaration(
         match state.consume_trait(declaration_start, module, visibility):
             Ok(parsed):
                 Ok({
-                    declaration = TraitDeclaration(parsed.declaration, parsed.hole_owner),
+                    item = TraitDeclaration(parsed.declaration, parsed.hole_owner),
                     next = parsed.next
                 })
             Err(error):
@@ -10292,7 +10079,7 @@ private pure func consume_visible_declaration(
         match state.consume_implementation(declaration_start, module, visibility):
             Ok(parsed):
                 Ok({
-                    declaration = FunctionDeclaration(
+                    item = FunctionDeclaration(
                         ImplementationGroup(parsed.header, parsed.methods),
                         parsed.hole_owner
                     ),
@@ -10326,23 +10113,16 @@ private pure func consume_visible_declaration(
             )
     ):
         match state.consume_constant(declaration_start, module, visibility):
-            Ok(parsed):
-                Ok({ declaration = ConstantDeclaration(parsed.declaration), next = parsed.next })
-            Err(error):
-                Err(error)
+            Ok(parsed): Ok({ item = ConstantDeclaration(parsed.item), next = parsed.next })
+            Err(error): Err(error)
     else:
         -- A union header is read once; `fixed union` and `resource union` win
         -- over the `fixed` and `resource` errors below it.
         match state.union_header():
             Some(kind):
                 match state.consume_union(declaration_start, module, visibility, kind):
-                    Ok(parsed):
-                        Ok({
-                            declaration = UnionDeclaration(parsed.declaration),
-                            next = parsed.next
-                        })
-                    Err(error):
-                        Err(error)
+                    Ok(parsed): Ok({ item = UnionDeclaration(parsed.item), next = parsed.next })
+                    Err(error): Err(error)
             None:
                 state.consume_remaining_declaration(declaration_start, module, visibility)
 
@@ -10357,7 +10137,7 @@ private pure func consume_template(
     declaration_start: Span,
     module: ModuleId,
     visibility: Visibility
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     words = state.recognized_words()
 
     name ?= state
@@ -10392,7 +10172,7 @@ private pure func consume_template(
     )
 
     Ok({
-        declaration = TemplateDeclaration({
+        item = TemplateDeclaration({
             start = declaration_start,
             module = module,
             visibility = visibility,
@@ -10424,7 +10204,7 @@ private pure func consume_remaining_declaration(
     declaration_start: Span,
     module: ModuleId,
     visibility: Visibility
-) -> Result[DeclarationResult, Diagnostic]:
+) -> Result[ParsedItem[Declaration], Diagnostic]:
     if state.at_keyword(ResourceKeyword):
         Err(
             expected_syntax(
@@ -10511,7 +10291,7 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
 
                 scan = match state.consume_declaration(module, declared):
                     Ok(parsed):
-                        match parsed.declaration:
+                        match parsed.item:
                             ImportBlock(rows):
                                 for row in rows:
                                     imports = imports.append(row)
