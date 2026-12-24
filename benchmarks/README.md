@@ -50,10 +50,10 @@ languages without a counterpart show `-`. Listing the workloads needs no
 compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
-`list_ops`, `compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck` and
-`dict_ops` (over the `dict` module, iterating `D.values` because a Dict has no
-`for` loop yet). They share inputs, iteration counts and result checksums with
-the C, Go, OCaml and Python counterparts. The two accumulator probes under Extra
+`list_ops`, `compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck`,
+`json` and `dict_ops` (over the `dict` module, iterating `D.values` because a
+Dict has no `for` loop yet). They share inputs, iteration counts and result
+checksums with whichever of the C, Go, OCaml and Python counterparts exist. The two accumulator probes under Extra
 Benchmarks are Blorp-only: they compare no other language. The `vs C`, `vs Go`,
 `vs OCaml` and `vs Py` notes are that language's elapsed time divided by
 Blorp's, so a value above 1.0x means Blorp was faster.
@@ -100,11 +100,16 @@ These run when the filter is omitted or set to `all`.
 | `compiler_emit` | C-like code emission and generated-text checksumming | blorp, Go, OCaml |
 | `word_count` | Read a generated 40 MB text, split on runs of space, tab and newline (the input holds no other whitespace), lowercase, count in a String-keyed hash map, rank by count then word. Python's `split`, `lower` and `Counter` run in C inside CPython | blorp, C, Go, OCaml, Python |
 | `nbody` | Float arithmetic over a List of five plain records (n-body simulation, 5M steps) | blorp, C, Go, OCaml, Python |
+| `json` | Read a generated 27 MB compact JSON document (230,000 coordinate entries), parse it into the language's generic JSON tree, sum x, y and z over the entries, render the tree back to compact JSON (byte for byte the input). Blorp's `json` module keeps each number's exact spelling, so its walk parses each float and its render writes the spelling back, where Go and Python convert floats once at parse and format them at render; Go decodes into `any` and its `Marshal` sorts keys, which the input already has sorted; Python's `json` speedups run in C. OCaml and C are left out: neither has JSON in its standard library, and a hand-written parser would compare a different thing | blorp, Go, Python |
 
 `nbody` prints its two energies as integers scaled by 10^9 and rounded to
 nearest, because Blorp has no fixed-decimal Float formatting. All ports use one
 operation order. C, Go and Blorp never fuse a multiply and an add; OCaml 4.14
 fuses on arm64, which favours it slightly and which the rounding hides.
+
+`benchmarks/python/json.py` shares its name with Python's `json` module, which
+it imports. The harness runs it from another directory, so the import finds the
+real module; run it by hand from another directory, or with `python3 -P`.
 
 ## Extra Benchmarks
 
@@ -139,12 +144,12 @@ This excludes shell overhead, process launch time, and dynamic-loader startup
 from the measured result.
 
 For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`,
-`compiler_emit`, `word_count`, `nbody`, `rbtree` and `rbtree_ck`, the sample
-runner checks exact stdout on every warmup and timed run before accepting its
-`BENCH` marker. Their expected outputs are recorded in
+`compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck` and `json`, the
+sample runner checks exact stdout on every warmup and timed run before
+accepting its `BENCH` marker. Their expected outputs are recorded in
 `benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing
-only the existing spaces-versus-tabs formatting difference. Its contract uses the
-shared depth-15 argument. Other rows do not yet have an output contract in the
+only the existing spaces-versus-tabs formatting difference. Its contract uses
+the shared depth-15 argument. Other rows do not yet have an output contract in the
 sample runner.
 
 `BENCH_ALLOC_STATS=1` builds a separate diagnostic binary for Blorp.

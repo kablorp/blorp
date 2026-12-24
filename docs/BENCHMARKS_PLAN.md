@@ -275,3 +275,83 @@ on `(color, left, right)`), not shaped around the compiler.
   dup/drop pair around borrowed pattern bindings in a read-only traversal.
   Each is Keith's to pick up. A variant of `balance` without the tuple scrutinee
   was not measured here.
+
+### json
+
+Input rules (after Kostya's JSON benchmark, smaller; every port is written afresh
+and uses only its language's standard library):
+
+- `benchmarks/inputs/json.py`, SplitMix64 with seed 20261224 and integer
+  arithmetic for every random choice. SHA-256 of the generator:
+  `aadd21b74b85c1b54570adb8e570192c9ee16fcfbbaa20d28087aa9ca733bbd4`.
+- 26,865,645 bytes of ASCII, one compact document with sorted keys:
+  `{"coordinates":[{"name":"<8 letters> <4 digits>","opts":{"1":[1,true]},"x":..,"y":..,"z":..},...],"info":"some info"}`
+  with 230,000 entries. Each float is `repr(k / 2**53)` for an integer k at least
+  `2**40`, so none is below `2**-13` and neither Python nor Go writes an
+  exponent.
+- Work: read the file, parse into the generic tree (Blorp `json.parse`; Go
+  `json.Unmarshal` into `any`; Python `json.loads`), sum x, y and z over
+  `coordinates` in document order, render the tree to compact JSON (Blorp
+  `render`; Go `json.Marshal`; Python `json.dumps(separators=(",", ":"))`), and
+  print the count, the means as `round(mean * 1e9)` and the rendered byte length
+  (`EXPECTED_OUTPUTS`). The means are 499699747, 500773651 and 500208605.
+- The rendered text equals the input byte for byte: checked with scratch
+  copies of the Python, Go and Blorp ports, each compared with `cmp`.
+- C and OCaml are left out: neither has JSON in its standard library, and a
+  hand-written parser would compare a different thing. Python's `json` uses its
+  C speedups. Go's `Marshal` also escapes `<`, `>` and `&`, which the input
+  never holds.
+
+Measurement:
+
+- Host: MacBook Air (Apple M4), shared and loaded: `uptime` showed load averages
+  `8.39 12.20 12.81` before and `8.62 11.93 12.69` after the run.
+- Revision: `564029a4b` plus this change. Clang 21.0.0, Go 1.27.1, Python 3.14.4.
+- Command: `BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh json`.
+
+| Language | Seconds | Peak RSS | Instructions retired |
+|----------|--------:|---------:|---------------------:|
+| blorp    | 0.778 | 516 MB | 8.70 G  |
+| Go       | 0.697 | 420 MB | 11.05 G |
+| Python   | 0.902 | 251 MB | 12.25 G |
+
+Blorp is about 1.1x slower than Go on elapsed time and uses 21% fewer
+instructions. Single runs under load ranged from 0.75 s to 0.79 s for Blorp and
+0.70 s to 1.06 s for Go, and Python took 0.56 s unloaded, so the elapsed times
+are provisional until the batch's quiet-host sweep; the instruction counts are
+the steadier figures.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check passed): 8,740,024
+allocations, 8,740,024 releases, 0 leaked.
+
+#### What the Blorp column shows
+
+Time split, from scratch copies of the port that stop after each phase
+(`/usr/bin/time -l`, retired instructions of the whole process):
+
+| Phase | Instructions | Share |
+|-------|-------------:|------:|
+| read and UTF-8 validation | 0.07 G | 1% |
+| `parse` | 5.07 G | 58% |
+| walk (three `field_sum` passes, 690,000 `get_object`, `get`, `number_float`) | 0.55 G | 6% |
+| `render` | 3.0 G | 34% |
+
+- Allocations: 38 per entry. `json.segment` makes 18 of them (`byte_slice` of a
+  key, string or number lexeme), the `Dict` internals 19 (`dict.entries` 8,
+  `dict.appended` 6, `dict.dict` 4 and `fresh_index` 1, for the two objects per
+  entry) and `parse_array` one. Reading allocates once.
+- Parsing costs about 1.7 times what rendering does. Blorp retires 21% fewer
+  instructions than Go but is not faster in elapsed time, and its peak RSS is
+  516 MB (about 2.2 KB per entry, tree plus input); I did not investigate whether
+  memory traffic explains the gap.
+- A `JsonNumber` keeps its exact spelling, so every float costs one String
+  allocation at parse and a `parse_float` of that String per walk; nothing
+  converts at render, which is why render is cheaper than parse. The walk costs
+  about 800 instructions per number read.
+- No library gap needed a workaround: the getters, `Dict.get` and `number_float`
+  compose as the sketch said. The only awkward spot is that `Option.and_then`
+  needs an inline `pure func` for the `Dict.get` step, because `Dict.get` takes
+  the dict first and the name is a captured argument.
+- Follow-up candidates for Keith: the 18 `byte_slice` Strings per entry (a
+  borrowed slice or one allocation per token class) and the per-object `Dict`
+  cost (20 allocations for two small objects).
