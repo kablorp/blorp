@@ -116,6 +116,48 @@ static void concat_case(const char *left_bytes, int64_t left_length,
     assert(!allocations[result_occurrence].live);
 }
 
+/* An empty operand makes the concat its other operand: no allocation, and the
+ * result is a counted alias, so it outlives the release of both operands. */
+static void concat_shares(const char *left_bytes, int64_t left_length,
+                          const char *right_bytes, int64_t right_length, int shares_left) {
+    struct blorp_string *left = blorp_string_from_bytes(left_bytes, left_length);
+    struct blorp_string *right = blorp_string_from_bytes(right_bytes, right_length);
+    const size_t calls = allocation_count;
+    struct blorp_string *result = blorp_string_concat(left, right);
+    assert(result == (shares_left ? left : right) && allocation_count == calls);
+    assert(atomic_load(&result->references) == 2);
+    blorp_string_release(left);
+    blorp_string_release(right);
+    assert(live_count == 1);
+    assert_bytes(result, shares_left ? left_bytes : right_bytes, shares_left ? left_length : right_length);
+    blorp_string_release(result);
+}
+
+/* The consumed helper keeps an empty right operand's left in place, and hands
+ * back a retained right for an empty left after releasing that left. */
+static void take_left_shares(const char *left_bytes, int64_t left_length,
+                             const char *right_bytes, int64_t right_length, int keeps_left) {
+    struct blorp_string *left = blorp_string_from_bytes(left_bytes, left_length);
+    struct blorp_string *right = blorp_string_from_bytes(right_bytes, right_length);
+    /* Only a left with another owner gives way to right: a unique one is appended to. */
+    if (!keeps_left) blorp_string_retain(left);
+    const size_t calls = allocation_count, resizes = resize_count, frees = free_count;
+    struct blorp_string *result = blorp_string_concat_take_left(left, right);
+    assert(allocation_count == calls && resize_count == resizes && free_count == frees);
+    if (keeps_left) {
+        assert(result == left);
+        assert_bytes(result, left_bytes, left_length);
+        assert_bytes(right, right_bytes, right_length);
+    } else {
+        assert(result == right && atomic_load(&right->references) == 2);
+        assert_bytes(left, left_bytes, left_length);
+        blorp_string_release(left);
+    }
+    blorp_string_release(right);
+    if (!keeps_left) assert_bytes(result, right_bytes, right_length);
+    blorp_string_release(result);
+}
+
 static void concat_alias(void) {
     const char bytes[] = {'a', '\0', (char)0xc3, (char)0xa9};
     const char expected[] = {'a', '\0', (char)0xc3, (char)0xa9,
@@ -180,9 +222,9 @@ static void take_left_shared(int same_root) {
 static void take_left_geometric_growth(void) {
     /* From the 32-byte minimum, doubling to 4096 bytes resizes 7 times. */
     enum { APPENDS = 4096, MAX_RESIZES = 7 };
-    struct blorp_string *value = blorp_string_from_bytes("", 0);
+    struct blorp_string *value = blorp_string_from_bytes("x", 1);
     struct blorp_string *suffix = blorp_string_from_bytes("x", 1);
-    for (int64_t index = 0; index < APPENDS; index++) {
+    for (int64_t index = 1; index < APPENDS; index++) {
         const size_t old_capacity = value->capacity, calls = allocation_count;
         value = blorp_string_concat_take_left(value, suffix);
         assert(value->length == index + 1);
@@ -324,17 +366,18 @@ int main(int argc, char **argv) {
     blorp_memory_start();
     assert(argc == 2);
     const char *name = argv[1];
-    if (strcmp(name, "concat_empty") == 0) concat_case("", 0, "", 0, "", 0);
-    else if (strcmp(name, "concat_left_empty") == 0) concat_case("", 0, "right", 5, "right", 5);
-    else if (strcmp(name, "concat_right_empty") == 0) concat_case("left", 4, "", 0, "left", 4);
+    if (strcmp(name, "concat_empty") == 0) concat_shares("", 0, "", 0, 0);
+    else if (strcmp(name, "concat_left_empty") == 0) concat_shares("", 0, "right", 5, 0);
+    else if (strcmp(name, "concat_right_empty") == 0) concat_shares("left", 4, "", 0, 1);
     else if (strcmp(name, "concat_ascii") == 0) concat_case("left", 4, "right", 5, "leftright", 9);
     else if (strcmp(name, "concat_utf8") == 0) concat_case("\xc3\xa9", 2, "\xf0\x9f\x98\x80", 4, "\xc3\xa9\xf0\x9f\x98\x80", 6);
     else if (strcmp(name, "concat_nul") == 0) concat_case("a\0b", 3, "\0z", 2, "a\0b\0z", 5);
     else if (strcmp(name, "concat_normalization") == 0) concat_case("\xc3\xa9", 2, "e\xcc\x81", 3, "\xc3\xa9" "e\xcc\x81", 5);
     else if (strcmp(name, "concat_alias") == 0) concat_alias();
-    else if (strcmp(name, "take_empty") == 0) take_left_bytes("", 0, "", 0, "", 0);
-    else if (strcmp(name, "take_left_empty") == 0) take_left_bytes("", 0, "right", 5, "right", 5);
-    else if (strcmp(name, "take_right_empty") == 0) take_left_bytes("left", 4, "", 0, "left", 4);
+    else if (strcmp(name, "take_empty") == 0) take_left_shares("", 0, "", 0, 1);
+    else if (strcmp(name, "take_left_empty") == 0) take_left_shares("", 0, "right", 5, 0);
+    else if (strcmp(name, "take_unique_left_empty") == 0) take_left_bytes("", 0, "right", 5, "right", 5);
+    else if (strcmp(name, "take_right_empty") == 0) take_left_shares("left", 4, "", 0, 1);
     else if (strcmp(name, "take_utf8_nul") == 0) take_left_bytes("\xc3\xa9\0", 3, "\xf0\x9f\x98\x80", 4, "\xc3\xa9\0\xf0\x9f\x98\x80", 7);
     else if (strcmp(name, "take_grows_past_minimum") == 0) take_left_bytes("0123456789012345678901234567890", 31, "abc", 3, "0123456789012345678901234567890abc", 34);
     else if (strcmp(name, "take_spare_capacity") == 0) take_left_spare_capacity();

@@ -952,10 +952,11 @@ None of these is planned yet. Each wants its own short design or brief.
     local before passing it costs an allocation that an inline lambda does
     not. Keith, 2026-11-12: not worth a change while it has one site
     (`COST_QUIRKS_PLAN.md`, decision 3).
-  - **Concatenating onto an empty list copies the other list,** as does
-    concatenating a list read out of a record that stays live. `LSP_PLAN.md`'s
-    landing 5 measured 12,523 such copies (8.0 MB) per self-compile. Returning
-    the other list shared when one side is empty would remove the first kind.
+  - **Concatenating onto a list read out of a record that stays live copies
+    it.** `LSP_PLAN.md`'s landing 5 measured 12,523 copies (8.0 MB) per
+    self-compile for this and for concatenating onto an empty list; the second
+    kind is gone, since a join with an empty operand is now the other operand,
+    shared.
   - **Namespace `ResolvedName` rows are heap records,** about 8.6k allocations
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.

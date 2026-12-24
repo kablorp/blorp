@@ -399,13 +399,13 @@ static void updates_empty(void) {
     struct blorp_l_0_i *other_empty = blorp_list_repeat_0_i(0, 0);
     blorp_list_dup_0_i(shared_empty);
     struct blorp_l_0_i *copy = blorp_list_concat_take_left_0_i(shared_empty, other_empty);
-    assert(copy != shared_empty && copy->length == 0 && copy->capacity == 0);
-    assert(atomic_load(&shared_empty->references) == 1 && atomic_load(&other_empty->references) == 1);
+    assert(copy == other_empty && copy->length == 0 && copy->capacity == 0);
+    assert(atomic_load(&shared_empty->references) == 1 && atomic_load(&other_empty->references) == 2);
     blorp_list_drop_0_i(copy); blorp_list_drop_0_i(shared_empty); blorp_list_drop_0_i(other_empty);
 }
 /* `[]` names its layout's immortal root, spelled as the literal emits it;
  * each evaluation is one counted owner. Dup and drop never touch the root,
- * consumed updates copy it, and its untouched count proves no path wrote it. */
+ * consumed updates copy it or, joined to a List, return that List, and its untouched count proves no path wrote it. */
 #define EMPTY_INTS ((struct blorp_l_0_i *)blorp_list_empty_acquire(&blorp_list_empty_0_i))
 #define EMPTY_TEXTS ((struct blorp_l_0_s *)blorp_list_empty_acquire(&blorp_list_empty_0_s))
 static void static_empty(void) {
@@ -419,19 +419,20 @@ static void static_empty(void) {
     struct blorp_l_0_i *replaced = blorp_list_set_take_left_0_i(EMPTY_INTS, 0, 5);
     assert(replaced != &blorp_list_empty_0_i && replaced->length == 0);
     struct blorp_l_0_i *joined = blorp_list_concat_take_left_0_i(EMPTY_INTS, appended);
-    assert(joined != &blorp_list_empty_0_i && joined != appended && joined->length == 1 && joined->values[0] == 11);
-    assert(allocations == before + 3 && resizes == before_resizes);
+    assert(joined == appended && joined->length == 1 && joined->values[0] == 11);
+    assert(atomic_load(&appended->references) == 2);
+    assert(allocations == before + 2 && resizes == before_resizes);
     blorp_list_drop_0_i(appended); blorp_list_drop_0_i(replaced); blorp_list_drop_0_i(joined);
 
     struct blorp_string *text = blorp_int_to_string(3);
     struct blorp_l_0_s *texts = blorp_list_append_take_left_0_s(EMPTY_TEXTS, text);
     assert(texts != &blorp_list_empty_0_s && texts->values[0] == text && atomic_load(&text->references) == 2);
     struct blorp_l_0_s *joined_texts = blorp_list_concat_take_left_0_s(EMPTY_TEXTS, texts);
-    assert(joined_texts->length == 1 && atomic_load(&text->references) == 3);
+    assert(joined_texts == texts && atomic_load(&texts->references) == 2 && atomic_load(&text->references) == 2);
     blorp_list_drop_0_s(joined_texts); blorp_list_drop_0_s(texts);
     assert(atomic_load(&text->references) == 1);
     blorp_string_release(text);
-    assert(allocations == before + 6 && releases == before_releases + 6);
+    assert(allocations == before + 4 && releases == before_releases + 4);
     assert(blorp_list_empty_0_i.length == 0 && blorp_list_empty_0_i.capacity == 0);
     assert(blorp_list_empty_0_s.length == 0 && blorp_list_empty_0_s.capacity == 0);
     assert(atomic_load(&blorp_list_empty_0_i.references) == 0 && atomic_load(&blorp_list_empty_0_s.references) == 0);
@@ -460,7 +461,7 @@ static void concat_overflow(int length_limit) {
 /* A copying append or concat result is about to be appended to again, so it
  * starts at the first-growth capacity instead of its exact length; a result
  * longer than that stays exact, and results that cannot grow by copying
- * (`[]` joins, set, suffix) keep their exact size. */
+ * (set, suffix) keep their exact size. */
 static void copy_floor(void) {
     const size_t before_allocations = allocations, before_resizes = resizes;
     struct blorp_l_0_i *grown = blorp_list_append_0_i(&blorp_list_empty_0_i, 1);
@@ -500,21 +501,10 @@ static void copy_floor(void) {
     struct blorp_l_0_i *forked = blorp_list_append_take_left_0_i(shared, 8);
     assert(forked != shared && forked->length == 2 && forked->capacity == 4 && shared->capacity == 1);
     blorp_list_drop_0_i(forked); blorp_list_drop_0_i(shared);
-    struct blorp_l_0_i *from_empty = blorp_list_concat_0_i(&blorp_list_empty_0_i, one);
-    assert(from_empty->length == 1 && from_empty->capacity == 4);
-    blorp_list_drop_0_i(from_empty);
-    struct blorp_l_0_i *to_empty = blorp_list_concat_0_i(one, &blorp_list_empty_0_i);
-    assert(to_empty->length == 1 && to_empty->capacity == 4);
-    blorp_list_drop_0_i(to_empty);
     struct blorp_l_0_i *left = blorp_list_repeat_0_i(7, 3), *right = blorp_list_repeat_0_i(9, 4);
     struct blorp_l_0_i *seven = blorp_list_concat_0_i(left, right);
     assert(seven->length == 7 && seven->capacity == 7);
     blorp_list_drop_0_i(seven); blorp_list_drop_0_i(left); blorp_list_drop_0_i(right);
-
-    const size_t before_empty = allocations;
-    struct blorp_l_0_i *nothing = blorp_list_concat_0_i(&blorp_list_empty_0_i, &blorp_list_empty_0_i);
-    assert(allocations == before_empty + 1 && nothing->length == 0 && nothing->capacity == 0);
-    blorp_list_drop_0_i(nothing);
 
     struct blorp_l_0_i *replaced = blorp_list_set_0_i(one, 0, 3);
     assert(replaced->length == 1 && replaced->capacity == 1);
@@ -533,6 +523,40 @@ static void copy_floor(void) {
     assert(suffix->length == 2 && suffix->capacity == 2);
     blorp_list_drop_0_s(suffix); blorp_list_drop_0_s(source); blorp_list_drop_0_s(texts);
     assert(atomic_load(&text->references) == 1);
+    blorp_string_release(text);
+}
+/* A concat with an empty operand is the other operand, and an empty suffix is
+ * the immortal root: none allocates. The shared result carries its own count,
+ * so a later update copies it and never writes the operand it aliases. */
+static void empty_operands_share(void) {
+    struct blorp_l_0_i *ints = blorp_list_repeat_0_i(7, 2);
+    struct blorp_l_0_i *counted_empty = blorp_list_repeat_0_i(0, 0);
+    const size_t before = allocations;
+    struct blorp_l_0_i *from_empty = blorp_list_concat_0_i(&blorp_list_empty_0_i, ints);
+    struct blorp_l_0_i *to_empty = blorp_list_concat_0_i(ints, counted_empty);
+    struct blorp_l_0_i *from_counted = blorp_list_concat_0_i(counted_empty, ints);
+    struct blorp_l_0_i *nothing = blorp_list_concat_0_i(&blorp_list_empty_0_i, &blorp_list_empty_0_i);
+    assert(from_empty == ints && to_empty == ints && from_counted == ints);
+    assert(nothing == &blorp_list_empty_0_i && allocations == before);
+    assert(atomic_load(&ints->references) == 4);
+
+    struct blorp_l_0_i *appended = blorp_list_append_take_left_0_i(from_empty, 9);
+    struct blorp_l_0_i *replaced = blorp_list_set_take_left_0_i(to_empty, 0, 1);
+    struct blorp_l_0_i *joined = blorp_list_concat_take_left_0_i(from_counted, ints);
+    assert(appended != ints && replaced != ints && joined != ints);
+    assert(ints->length == 2 && ints->values[0] == 7 && ints->values[1] == 7);
+    assert(appended->length == 3 && appended->values[2] == 9);
+    assert(replaced->length == 2 && replaced->values[0] == 1 && replaced->values[1] == 7);
+    assert(joined->length == 4 && atomic_load(&ints->references) == 1);
+    blorp_list_drop_0_i(appended); blorp_list_drop_0_i(replaced); blorp_list_drop_0_i(joined);
+    blorp_list_drop_0_i(nothing); blorp_list_drop_0_i(counted_empty); blorp_list_drop_0_i(ints);
+
+    struct blorp_string *text = blorp_int_to_string(3);
+    struct blorp_l_0_s *texts = blorp_list_repeat_0_s(text, 2);
+    const size_t before_suffix = allocations;
+    struct blorp_l_0_s *none = blorp_list_suffix_0_s(texts, 2);
+    assert(none == &blorp_list_empty_0_s && allocations == before_suffix);
+    blorp_list_drop_0_s(none); blorp_list_drop_0_s(texts);
     blorp_string_release(text);
 }
 /* Any pair of bounds is valid: both clamp to the source. An empty slice is
@@ -603,8 +627,8 @@ static void bounds(void) {
     const size_t maximum = SIZE_MAX < (uintmax_t)INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
     assert(blorp_list_capacity(maximum / 2 + 1, maximum, maximum) == maximum);
     /* A copy floors at the first-growth capacity, clamped to the byte bound
-     * for an element so large that fewer than four fit; zero stays zero. */
-    assert(blorp_list_copy_capacity(0, 9) == 0 && blorp_list_copy_capacity(0, 0) == 0);
+     * for an element so large that fewer than four fit. A join with an empty
+     * operand never copies, so no caller asks for zero. */
     assert(blorp_list_copy_capacity(1, 9) == 4 && blorp_list_copy_capacity(3, 9) == 4);
     assert(blorp_list_copy_capacity(4, 9) == 4 && blorp_list_copy_capacity(5, 9) == 5);
     assert(blorp_list_copy_capacity(1, 1) == 1 && blorp_list_copy_capacity(1, 3) == 3);
@@ -634,6 +658,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "static-empty-extra-drop") == 0) static_empty_extra_drop();
     else if (strcmp(argv[1], "static-empty-missing-drop") == 0) static_empty_missing_drop();
     else if (strcmp(argv[1], "copy-floor") == 0) copy_floor();
+    else if (strcmp(argv[1], "empty-operands-share") == 0) empty_operands_share();
     else if (strcmp(argv[1], "slices") == 0) slices();
     else if (strcmp(argv[1], "bounds") == 0) bounds();
     else if (strcmp(argv[1], "concat-length-overflow") == 0 || strcmp(argv[1], "concat-byte-overflow") == 0) {

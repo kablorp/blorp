@@ -885,3 +885,26 @@ no output. Emit suites with `direct_builtin_calls` (192) and the `mock_e2e`,
 among what they run. The attribution tool's `--stage build --stage markers`
 passes. `make -C blorp test` runs in `scripts/land`'s before-landing jobs.
 
+
+**Runtime cost: a join with an empty operand (2026-12-23).** From base
+`ab2d3f15b`. Host: Apple M4, macOS, Apple clang, load 20 to 40 throughout.
+A copying List concat with an empty operand, and a String concat with one,
+returns the other operand with its own count; an empty List suffix is the
+shared `[]`. The consuming String helper shares only when its left operand
+has another owner: a unique empty String keeps its buffer and is appended to
+in place, since sharing there made the next append copy. In a self-compile
+647k of 775k copying List concats and 734k of 1.07M copying String concats
+had an empty left operand. `self-compile-cost ab2d3f15b b4a479689 --rounds 3
+--stage2`:
+
+| row | base | candidate | change |
+|---|---|---|---|
+| stage 2 allocations | 20,736,945 | 19,386,565 | -6.51% |
+| stage 2 peak heap, bytes | 292,601,019 | 292,588,046 | -0.004% |
+| stage 2 instructions, median of 3 | 20,866 M | 20,196 M | -3.21% |
+
+The stage-2 C is identical (`defb16994b544347`); the stage-1 rows run the
+seed's runtime and do not move. Production +15 lines (`runtime/list.brp`,
+`runtime/string_concat.brp`); tests +75 net, most of them hand-kept
+allocation counts going down. Raw samples were under the session's scratch
+directory and are not kept.
