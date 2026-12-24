@@ -940,3 +940,12 @@ new index (`fresh_index`, which the compacting path uses too).
 --rounds 3` gives fixed-input allocations -0.056%, peak heap unchanged,
 instructions inside the noise, identical C. Production +18 lines
 (`standard_library/dict.brp`).
+
+**Compile cost: the emit inventory holds each type once (2026-12-23).** From
+base `ab2d3f15b`. `program_inventory` kept the type of every defined value,
+so `list_layouts` sorted 28,925 rows three times to find 465 layouts; the
+inventory's types are now a Set. `self-compile-cost ab2d3f15b 3488d247e
+--rounds 3`: fixed-input allocations 20,736,945 to 20,652,032 (-0.41%), peak
+heap unchanged, instructions -1.68% (median of 3 at load 30; two profiles put
+the function at 3% to 5% of samples), identical C (`defb16994b544347`).
+Production +3 lines (`emit/emit.brp`).
