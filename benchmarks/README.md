@@ -50,13 +50,27 @@ languages without a counterpart show `-`. Listing the workloads needs no
 compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
-`list_ops`, `compiler_emit`, `word_count`, `nbody` and `dict_ops` (over the
-`dict` module, iterating `D.values` because a Dict has no `for` loop yet). They
-share inputs, iteration counts and result checksums with the C, Go, OCaml and
-Python counterparts. The two accumulator probes under Extra Benchmarks are
-Blorp-only: they compare no other language. The `vs C`, `vs Go`, `vs OCaml` and
-`vs Py` notes are that language's elapsed time divided by Blorp's, so a value
-above 1.0x means Blorp was faster.
+`list_ops`, `compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck` and
+`dict_ops` (over the `dict` module, iterating `D.values` because a Dict has no
+`for` loop yet). They share inputs, iteration counts and result checksums with
+the C, Go, OCaml and Python counterparts. The two accumulator probes under Extra
+Benchmarks are Blorp-only: they compare no other language. The `vs C`, `vs Go`,
+`vs OCaml` and `vs Py` notes are that language's elapsed time divided by
+Blorp's, so a value above 1.0x means Blorp was faster.
+
+`rbtree` and `rbtree_ck` follow the pair of the same names in the Perceus paper
+(Reinking, Xie, de Moura, Leijen, PLDI 2021). `rbtree` inserts keys N down to 1
+into a persistent red-black tree and counts the `True` values. The tree is
+uniquely owned, so a reference-counting language can reuse each dropped node
+for the node that replaces it. `rbtree_ck` keeps every Fth version alive, so
+most nodes on a rebuilt path are shared with a kept version and cannot be
+reused: it shows what sharing costs. Reuse is Blorp's design aim here, but
+today almost none of it fires, so Blorp allocates alike in both
+(`docs/BENCHMARKS_PLAN.md` has the reading of the generated C). The `C` column
+of `rbtree` is imperative: an in-place insert with parent pointers that mutates
+one tree, the way the paper compared against C++'s `std::map`. It is a ceiling,
+not the same algorithm, and `rbtree_ck` has no C column because an imperative
+tree cannot keep old versions.
 
 The tree and AST ports declare their trees as unions that contain themselves,
 which Blorp stores on the heap, one counted node per tree node, leaves
@@ -80,6 +94,8 @@ These run when the filter is omitted or set to `all`.
 | `dict_ops` | Hash map build/lookup/remove/iterate | blorp, Go, OCaml, Python |
 | `list_ops` | List append/sort/filter/fold/reverse/concat | blorp, Go, OCaml, Python |
 | `binary_trees` | Allocation-heavy binary tree construction/checking | blorp, C, Go, OCaml, Python |
+| `rbtree` | Persistent red-black tree (Okasaki insert) of 2M keys, uniquely owned so a rebuilt path can reuse its nodes (in Blorp, almost none does yet); the C column is an imperative in-place tree, not the same algorithm | blorp, C, Go, OCaml, Python |
+| `rbtree_ck` | The same tree keeping every 10th version alive, so subtrees are shared and cannot be reused; Blorp shows no allocation difference from `rbtree` yet | blorp, Go, OCaml, Python |
 | `compiler_ast` | Recursive AST construction, immutable tree rewrites, and pattern matching | blorp, Go, OCaml |
 | `compiler_emit` | C-like code emission and generated-text checksumming | blorp, Go, OCaml |
 | `word_count` | Read a generated 40 MB text, split on runs of space, tab and newline (the input holds no other whitespace), lowercase, count in a String-keyed hash map, rank by count then word. Python's `split`, `lower` and `Counter` run in C inside CPython | blorp, C, Go, OCaml, Python |
@@ -123,10 +139,11 @@ This excludes shell overhead, process launch time, and dynamic-loader startup
 from the measured result.
 
 For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`,
-`compiler_emit`, `word_count` and `nbody`, the sample runner checks exact stdout
-on every warmup and timed run before accepting its `BENCH` marker. Their
-expected outputs are recorded in `benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing only
-the existing spaces-versus-tabs formatting difference. Its contract uses the
+`compiler_emit`, `word_count`, `nbody`, `rbtree` and `rbtree_ck`, the sample
+runner checks exact stdout on every warmup and timed run before accepting its
+`BENCH` marker. Their expected outputs are recorded in
+`benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing
+only the existing spaces-versus-tabs formatting difference. Its contract uses the
 shared depth-15 argument. Other rows do not yet have an output contract in the
 sample runner.
 

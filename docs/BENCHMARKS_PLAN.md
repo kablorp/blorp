@@ -158,3 +158,120 @@ is the per-element access cost, not the arithmetic. C updates fields of
 through a checked, refcount-tested `set`. Finding for Keith: a bounds-check
 free or in-place field update on a uniquely owned List element would remove
 most of it; this change does not touch the compiler.
+
+### rbtree and rbtree_ck
+
+The pair is from the Perceus paper (Reinking, Xie, de Moura, Leijen, PLDI
+2021). It tests Blorp's central memory claim: when a block drops the last
+reference to a node of a self-containing union and then builds a value of that
+union, the new value fills the dropped node (`docs/README.md`, Unions).
+
+Rules, as implemented in every port:
+
+- A persistent red-black tree from Int keys to Bool values with Okasaki's
+  insertion: insert red, rebalance the four red-red shapes on the way up,
+  blacken the root.
+- `rbtree N`: insert keys N down to 1 with value `key % 10 == 0`, count the
+  `True` values and print `rbtree count: <count>`.
+- `rbtree_ck N F`: the same, and after each insert where `key % F == 0` push
+  the current tree onto a list. It prints
+  `rbtree_ck count: <count> trees: <length of the list>`.
+- The C column of `rbtree` is imperative (CLRS in-place insert with parent
+  pointers, one malloc per key, freed at the end), the way the paper compared
+  against C++'s `std::map`. `rbtree_ck` has no C port.
+- Python keeps nodes as 5-tuples `(color, left, key, value, right)`; Go uses
+  structs and pointers under its collector; OCaml uses variants.
+
+Sizes: `N = 2,000,000` for both, `F = 10` for `rbtree_ck`
+(`benchmarks/args/rbtree.txt`, `rbtree_ck.txt`). The paper's 4,200,000 took
+Blorp 18 s on this loaded host (OCaml 2.5 s, Python 44 s, same load); that
+is 3.9 times Blorp's 4.6 s at 2,000,000 for 2.1 times the work, so load moved
+those numbers too. At 2,000,000 the fastest persistent port (OCaml) takes
+about 0.6 s, inside the 0.3–1.5 s target, and C about 0.2 s, below it. N
+stays at 2,000,000 rather than lifting C into the window, because a larger N
+pushes Python towards the 60 s limit and Blorp past 10 s. Python finishes in
+about 12 s.
+`F = 10` keeps 200,000 versions alive; at N = 2,000,000 the largest peak RSS is
+Python's 0.81 GB, under the 1.5 GB limit (measured at F = 10 and F = 100 for
+N = 1,000,000 first: 0.31 GB and 0.15 GB for Blorp).
+
+Measured on a shared Apple Silicon Mac under load, at revision 8f0a22c65 plus
+this change (Go 1.27.1, OCaml 4.14.2 `-O3 -unsafe`, Python 3.14.4, Apple
+clang 21, all C at `-O2 -march=native -flto`). `uptime` before the rbtree run:
+load averages 9.10 15.22 18.44; after it 12.77 14.36 17.58; after rbtree_ck
+9.40 12.27 16.24.
+
+```text
+BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh rbtree
+BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh rbtree_ck
+```
+
+(`bench.sh` takes one benchmark name, so the two run one after the other.)
+Seconds are the best of 5 timed runs; instructions are the minimum and peak
+RSS the maximum over those runs.
+
+| Benchmark | Language | Seconds | Peak RSS (MB) | Instructions (G) |
+|-----------|----------|--------:|--------------:|-----------------:|
+| rbtree | Blorp | 4.557 | 258.6 | 60.75 |
+| rbtree | C (imperative) | 0.191 | 97.9 | 1.64 |
+| rbtree | Go | 2.795 | 220.1 | 39.95 |
+| rbtree | OCaml | 0.622 | 102.6 | 4.26 |
+| rbtree | Python | 12.010 | 255.2 | 123.96 |
+| rbtree_ck | Blorp | 5.845 | 631.3 | 65.35 |
+| rbtree_ck | Go | 2.234 | 765.8 | 47.29 |
+| rbtree_ck | OCaml | 0.884 | 377.9 | 7.30 |
+| rbtree_ck | Python | 9.481 | 808.7 | 128.59 |
+
+Blorp is 7.3 times slower than OCaml, the fastest persistent port, on `rbtree`
+(6.6 times on `rbtree_ck`), 1.6 times slower than Go and 2.6 times faster than
+Python. The Python `rbtree_ck` run came out faster than its `rbtree` run, so
+the host load moved more than the mechanism here; the instruction counts are the
+steadier signal.
+
+Allocation counts, from `BENCH_ALLOC_STATS=1 BENCH_RUNS=1` (strict leak check
+passed, 0 leaked):
+
+| Benchmark | Allocations | Per insert |
+|-----------|------------:|-----------:|
+| rbtree | 121,345,673 | 60.7 |
+| rbtree_ck | 121,545,675 | 60.8 |
+
+#### What the generated C shows
+
+Read from `blorp compile benchmarks/blorp/rbtree.brp --library-root
+blorp/standard_library -o x.c`. The Blorp ports were written idiomatically
+(`fixed union` color, self-containing `union` tree, `pure` functions, `match`
+on `(color, left, right)`), not shaped around the compiler.
+
+- Reuse is nearly absent in `rbtree`. `balance` takes all five parameters
+  borrowed, so it never owns a node to drop and has no `blorp_union_reuse`; it
+  builds one or three new nodes with `blorp_union_make`. `insert_below` reuses
+  the dropped Leaf cell in its Leaf arm, but its Node arm drops the old node
+  (`blorp_union_drop`) at the head of the arm and then calls `balance` with
+  borrowed arguments, which allocates fresh nodes; the arm's own nested build,
+  a plain `make`, runs only for an equal key, which this benchmark never
+  inserts. Only `insert` reuses (the root, once per insert).
+- Because nothing reuses, `rbtree` and `rbtree_ck` allocate alike: 60.7 and
+  60.8 allocations per insert (the extra 200,002 come with the kept list). The
+  benchmark does not show reuse winning, so the paper's contrast is not
+  reproduced; the remaining gap is reuse that does not fire, not sharing.
+- `match (color, left, right)` allocates the scrutinee. The 3-tuple holds two
+  counted pointers, so it is a heap record (`blorp_record_make_0`): one
+  allocation plus two `blorp_union_dup`s and a `record_drop` on every `balance`
+  call, roughly half of the allocations per level by reading the C (not
+  measured). `balance` compiles to about 570 lines of C with 71
+  `blorp_union_dup` calls, so the match also re-reads fields and dups per arm.
+  Blorp has no or-patterns, so `balance` needs four arms where OCaml writes
+  two.
+- A new red node also needs two Leaf children, and Leaf is a heap node of the
+  self-containing union, not a shared constant: one fills the dropped Leaf cell
+  and one is a fresh allocation.
+- `count_true` borrows its tree, yet dups both children of every node before the
+  recursive calls and drops each after, so a read-only traversal pays two
+  reference-count increments and two decrements per node.
+- Findings, not fixes (compiler, runtime and library are untouched): owned
+  parameters for `balance`/`insert_below` or reuse across nested blocks of a
+  match arm; a tuple scrutinee that does not materialize; a static Leaf; no
+  dup/drop pair around borrowed pattern bindings in a read-only traversal.
+  Each is Keith's to pick up. A variant of `balance` without the tuple scrutinee
+  was not measured here.

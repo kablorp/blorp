@@ -52,6 +52,10 @@ EXPECTED_OUTPUTS = {
         "compiler_emit checksum: -4239430305840994758\n"
         "compiler_emit bytes: 263793\n"
     ),
+    # The suite's shared arguments (benchmarks/args/): rbtree inserts 2,000,000
+    # keys and 1 in 10 is True; rbtree_ck keeps every 10th version.
+    "rbtree": "rbtree count: 200000\n",
+    "rbtree_ck": "rbtree_ck count: 200000 trees: 200000\n",
     # The suite's shared binary_trees argument is 15 (benchmarks/args/).
     "binary_trees": (
         "stretch tree of depth 16 check: 6442483711\n"
