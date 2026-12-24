@@ -701,6 +701,28 @@ Keith picked this from the membership audit's adjacent findings on
     instructions −1.11%.
   - Raw samples are in `build/buckets/`.
 
+### The ceiling walk leaves the ownership verifier
+
+`verify.brp` was 7,263 lines, about 970 of them the walk that enforces a
+manifest's `restrict_to` ceiling, which is permission policy and not
+ownership.
+
+- **Change.** The walk moves unchanged to `verify/policy.brp`.
+  `verify_with_policy` is gone: `generate_c` verifies, then checks the
+  ceiling on the `VerifiedProgram` when the manifest declares one, so the
+  check cannot run on an unverified program. `payload_value` and
+  `transfer_value` move to `own`, beside the unions they read, which replaces
+  emit's private copy.
+- **Landed** 2026-12-23: production +1103 −1019 (net +84), test +39 −26;
+  `verify.brp` 7,263 to 6,262 lines. The line trigger was +60 and was
+  corrected to +85 by the coordinator: about 70 lines are the new module's
+  import block, which no cut of the walk avoids.
+  - `blorp/scripts/self-compile-cost 8b8b97631 455b03658 --rounds 5`:
+    fixed-input C, allocations and peak heap identical; instructions −0.48%
+    fixed input and −0.14% own source, which for identical work is the
+    day's noise.
+  - Raw samples are in `build/self-compile-cost/`.
+
 ## Decisions for Keith
 
 These are not routine cleanups. Each changes behaviour or a public API, or

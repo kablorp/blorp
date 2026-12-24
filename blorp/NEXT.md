@@ -845,6 +845,8 @@ done.
       are now marked `fixed`, five quadratic scans use a hash, and no
       plain function can be `pure`; specialize's instance buckets now
       split by argument.
+    - the `restrict_to` ceiling walk moved from `verify.brp` to
+      `verify/policy.brp` on 2026-12-23.
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups

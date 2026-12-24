@@ -1,6 +1,6 @@
 ---
 Tests for defense-in-depth coarse `restrict_to` verification in
-`verify_with_policy`, synthesized `_test_runner.report_event` exemption, and
+`verify_restrict_to_policy`, synthesized `_test_runner.report_event` exemption, and
 mock-stack-aware reachability (concrete, generic, trait mocks, and escaped
 closures).
 ---
@@ -17,12 +17,14 @@ import:
     ../../../../src/common/codegen/lower/lower: lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
-    ../../../../src/common/codegen/verify/verify: verify_with_policy
+    ../../../../src/common/codegen/verify/policy: verify_restrict_to_policy
+    ../../../../src/common/codegen/verify/verify: verify
     ../../../../src/common/syntax/permissions:
         EMPTY_PERMISSIONS,
         Permission(Console, FileRead),
+        PermissionSet,
         single_permission
-    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../../src/common/syntax/syntax: Diagnostic, singleton_diagnostic
     ../../../support/mock_fs:
         add_standard_library_at,
         empty_fs,
@@ -31,6 +33,17 @@ import:
 
 
 private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+-- The pipeline's two verification steps in order: ownership first, then the
+-- ceiling on the program that passed it.
+private pure func verify_under_ceiling(
+    program: own.OwnershipProgram,
+    ceiling: PermissionSet,
+    reporter: Option[specialized.FunctionInstanceId]
+) -> Result[Void, Diagnostic]:
+    verified ?= program.verify()
+    verified.verify_restrict_to_policy(ceiling, reporter)
 
 
 private test func owned_test_with_reporter(
@@ -94,7 +107,7 @@ test "verify rejects reachable runtime ops outside restrict_to and accepts allow
         None:
             assert False, "failed to build owned program"
         Some(program):
-            match verify_with_policy(program, Some(EMPTY_PERMISSIONS), None):
+            match verify_under_ceiling(program, EMPTY_PERMISSIONS, None):
                 Ok(_):
                     assert False, "expected rejection under EMPTY_PERMISSIONS"
                 Err(diag):
@@ -102,11 +115,11 @@ test "verify rejects reachable runtime ops outside restrict_to and accepts allow
                         "reachable runtime operation requires permission(s) [Console] outside manifest restrict_to ceiling"
                     )
 
-            match verify_with_policy(program, Some(single_permission(FileRead)), None):
+            match verify_under_ceiling(program, single_permission(FileRead), None):
                 Ok(_): assert False, "expected rejection under FileRead"
                 Err(diag): assert diag.message.contains("[Console]")
 
-            assert verify_with_policy(program, Some(single_permission(Console)), None).is_ok()
+            assert verify_under_ceiling(program, single_permission(Console), None).is_ok()
 
 
 test "verify exempts synthesized test harness reporter while still checking user tests":
@@ -123,9 +136,9 @@ test "verify exempts synthesized test harness reporter while still checking user
             assert False, "failed to build pure test program: ${msg}"
         Ok((owned, reporter)):
             assert reporter.is_some()
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), None):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, None):
                 Ok(_): assert False, "expected rejection when harness reporter is not exempted"
                 Err(diag): assert diag.message.contains("outside manifest restrict_to ceiling")
 
@@ -146,13 +159,13 @@ test "verify exempts synthesized test harness reporter while still checking user
         Err(msg):
             assert False, "failed to build effect test program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_):
                     assert False, "expected rejection of user Console print under EMPTY_PERMISSIONS"
                 Err(diag):
                     assert diag.message.contains("[Console]")
 
-            assert verify_with_policy(owned, Some(single_permission(Console)), reporter).is_ok()
+            assert verify_under_ceiling(owned, single_permission(Console), reporter).is_ok()
 
 
 test "verify skips mocked concrete, generic, and trait targets while checking escaped closures":
@@ -196,7 +209,7 @@ test "verify skips mocked concrete, generic, and trait targets while checking es
         Err(msg):
             assert False, "failed to build mocked test program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
     escaped_source =
         |import:
@@ -221,7 +234,7 @@ test "verify skips mocked concrete, generic, and trait targets while checking es
         Err(msg):
             assert False, "failed to build escaped closure test program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of escaped closure under EMPTY_PERMISSIONS"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -259,7 +272,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build direct_mocked program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
     -- (b) Non-escaping local closure, nested captured closure, and callable arg to mocked HOF
     local_and_hof_source =
@@ -293,7 +306,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build local_hof program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
     -- (b2) Closure escaping PopFrame in the same function is still rejected when invoked outside mock
     inline_escape_source =
@@ -320,7 +333,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build inline_escape program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of inline escaped closure"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -343,7 +356,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build uninvoked program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
     -- (c2) Invoked callable constant is rejected under EMPTY_PERMISSIONS and accepted under mock print
     invoked_const_source =
@@ -365,7 +378,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build invoked_const program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of invoked PRINTER constant"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -388,7 +401,7 @@ test "verify handles mocked DirectCallback/DirectBody, local closures, mocked HO
         Err(msg):
             assert False, "failed to build mocked_const program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
 
 test "verify propagates callables through InvokeCallable/simulate past PopFrame without tainting non-callable returns":
@@ -418,7 +431,7 @@ test "verify propagates callables through InvokeCallable/simulate past PopFrame 
         Err(msg):
             assert False, "failed to build invoke_escape program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of InvokeCallable PopFrame escape"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -448,7 +461,7 @@ test "verify propagates callables through InvokeCallable/simulate past PopFrame 
         Err(msg):
             assert False, "failed to build cap_invoke_escape program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of captured InvokeCallable PopFrame escape"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -479,7 +492,7 @@ test "verify propagates callables through InvokeCallable/simulate past PopFrame 
         Err(msg):
             assert False, "failed to build sim_escape program: ${msg}"
         Ok((owned, reporter)):
-            match verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter):
+            match verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter):
                 Ok(_): assert False, "expected rejection of simulate PopFrame escape"
                 Err(diag): assert diag.message.contains("[Console]")
 
@@ -514,7 +527,7 @@ test "verify propagates callables through InvokeCallable/simulate past PopFrame 
         Err(msg):
             assert False, "failed to build untainted_int program: ${msg}"
         Ok((owned, reporter)):
-            assert verify_with_policy(owned, Some(EMPTY_PERMISSIONS), reporter).is_ok()
+            assert verify_under_ceiling(owned, EMPTY_PERMISSIONS, reporter).is_ok()
 
 
 -- Each level's record holds the next level twice, so a walk that asked of every
@@ -568,7 +581,7 @@ test "verify answers once per type whether it holds a callable, through 2^40 sha
         own.InferredLabels
     ):
         None: assert False, "failed to build owned program"
-        Some(program): assert verify_with_policy(program, Some(EMPTY_PERMISSIONS), None).is_ok()
+        Some(program): assert verify_under_ceiling(program, EMPTY_PERMISSIONS, None).is_ok()
 
 
 test "verify follows a callable kept in a record, in a record, in a recursive union":
@@ -611,8 +624,8 @@ test "verify follows a callable kept in a record, in a record, in a recursive un
         None:
             assert False, "failed to build owned program"
         Some(program):
-            match verify_with_policy(program, Some(EMPTY_PERMISSIONS), None):
+            match verify_under_ceiling(program, EMPTY_PERMISSIONS, None):
                 Ok(_): assert False, "expected the kept callable's Console to be rejected"
                 Err(diag): assert diag.message.contains("[Console]")
 
-            assert verify_with_policy(program, Some(single_permission(Console)), None).is_ok()
+            assert verify_under_ceiling(program, single_permission(Console), None).is_ok()

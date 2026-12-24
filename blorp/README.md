@@ -2766,10 +2766,11 @@ reserved for future operations).
   must stay within `restrict_to`, every listed dependency must satisfy
   `dep.restrict_to ⊆ target.restrict_to`, every elaborated dependency function,
   lambda, and constant is checked against its `dep.restrict_to` (while still
-  allowing app callback delegation), and `verify` independently asserts that
-  every reached OS runtime primitive lies within `restrict_to` (exempting only
-  the compiler-synthesized test harness event reporter so unit tests run cleanly
-  with `restrict_to = []`).
+  allowing app callback delegation), and the ceiling check
+  ([`policy`](src/common/codegen/verify/policy.brp)), run on the verified
+  program, independently asserts that every reached OS runtime primitive lies
+  within `restrict_to` (exempting only the compiler-synthesized test harness
+  event reporter so unit tests run cleanly with `restrict_to = []`).
 - **Runtime cost only where predicates are**: permission scopes and gateway
   annotations are verified during type checking and erased before
   specialization and C emission. A predicate costs at run time only when a
@@ -4134,7 +4135,9 @@ the output may already be new.
    entrypoint conventions. It never repairs the IR. Its proof that no layouts
    form a by-value cycle also yields the aggregate order, every record and
    union after the layouts it stores by value, which the `VerifiedProgram`
-   carries.
+   carries. When the manifest declares a `restrict_to` ceiling, the ceiling check
+   ([`policy`](src/common/codegen/verify/policy.brp)) then walks the verified
+   program and rejects any reachable runtime operation outside it.
 10. **Evaluate** ([`evaluate`](src/common/codegen/evaluate/evaluate.brp)) computes
    each constant once, in the dependency order specialization proved, by
    running its initializer's verified ownership IR. Each primitive calls the
