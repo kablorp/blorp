@@ -723,6 +723,32 @@ ownership.
     day's noise.
   - Raw samples are in `build/self-compile-cost/`.
 
+### One family for the Option-returning primitives
+
+Seven pure primitives return the designated Option of a scalar or String.
+Each was its own variant of `ParsedRuntimeOperation` and `RuntimeOperation`,
+so `StringParseInt` was named in 24 places in 8 files and every phase
+repeated seven arms that differed only in the name.
+
+- **Change.** `OptionalOperation` names the seven, with one wrapper variant
+  per union (`OptionalBuiltin`, `OptionalCall`), as `SystemOperation` has. A
+  phase that treats them alike matches the wrapper once; contract, help,
+  evaluate and emit still match every member, with no default arm. An eighth
+  such primitive costs about 13 places in 5 files.
+- **Landed** 2026-12-23: production +90 −134 (net −44, ceiling −30 or
+  better), test +30 −20. Ceilings: C identical, allocations and
+  instructions within +0.3%.
+  - `blorp/scripts/self-compile-cost 8b8b97631 0c965f1fa --rounds 5`, twice
+    (the first on `4cd28603b`, the same code before a comment changed):
+    fixed-input C, allocations and peak heap identical both times;
+    fixed-input instructions −0.06% and +0.47%, own source +0.54% and
+    −0.85%. The signs disagree between runs, and a pure code move measured
+    the same day swung −0.48%, so this is noise, not a cost.
+  - Raw samples are in `build/self-compile-cost/`.
+- **Not done.** The same pattern for the 25 value-in, value-out primitives
+  (about −120 lines) waits for a shared invariant worth naming and an exact
+  `instruction-profile` measurement.
+
 ## Decisions for Keith
 
 These are not routine cleanups. Each changes behaviour or a public API, or

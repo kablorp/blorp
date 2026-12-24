@@ -847,6 +847,8 @@ done.
       split by argument.
     - the `restrict_to` ceiling walk moved from `verify.brp` to
       `verify/policy.brp` on 2026-12-23.
+    - the seven Option-returning primitives became one family,
+      `OptionalOperation`, on 2026-12-23.
   - **Next:** Keith picks among L8 to L11 and the eight decisions.
 
 ## Smaller follow-ups
