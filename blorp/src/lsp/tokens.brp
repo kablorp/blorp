@@ -91,6 +91,7 @@ import:
             Indent,
             Dedent
         ),
+        StringForm(QuotedTemplateForm, PipeTemplateForm),
         TokenKind
     ./syntax_tokens: contextual_keywords
 
@@ -112,6 +113,7 @@ fixed union TokenType:
     SemanticString
     SemanticNumber
     SemanticOperator
+    SemanticMacro
 
 
 -- The legend's token types. A token sends its type as its position here, so
@@ -131,7 +133,8 @@ private TOKEN_TYPES: List[TokenType] = [
     SemanticComment,
     SemanticString,
     SemanticNumber,
-    SemanticOperator
+    SemanticOperator,
+    SemanticMacro
 ]
 
 
@@ -152,6 +155,7 @@ private pure func type_name(token_type: TokenType) -> String:
         SemanticString: "string"
         SemanticNumber: "number"
         SemanticOperator: "operator"
+        SemanticMacro: "macro"
 
 
 -- The protocol's standard modifiers that the server uses.
@@ -293,9 +297,11 @@ private pure func classified_name(
             Some((SemanticNamespace, False))
         PermissionReferent(_):
             Some((SemanticEnumMember, False))
-        -- A template's own token kind comes with its language server support.
+        -- A literal rewrites its text and holes at compile time, as a macro
+        -- does, and themes colour the protocol's `macro` type apart from
+        -- functions.
         TemplateReferent(_):
-            Some((SemanticFunction, False))
+            Some((SemanticMacro, False))
         BindingReferent(id):
             match analysis.binding_definition(id):
                 Some(binding):
@@ -417,29 +423,50 @@ private pure func classified_tokens(
                 None:
                     break
 
-        classified: Option[Classified] = match token.kind:
+        -- The name the analysis classifies: an identifier, or the template's
+        -- name that a literal's opening holds.
+        named: Option[Span] = match token.kind:
             TokenKind.IdentifierToken(_, _):
-                identifiers
-                    .get(token.span.start)
-                    .map(
-                        pure func(name: TokenClass) -> Classified: {
-                            span = token.span,
-                            class = name
-                        }
-                    )
+                Some(token.span)
+            TokenKind.StringStart(QuotedTemplateForm(name) | PipeTemplateForm(name)):
+                Some(name.span)
+            _:
+                None
+
+        match named:
+            Some(span):
+                match identifiers.get(span.start):
+                    Some(name): tokens = tokens.append({ span = span, class = name })
+                    None: void
+            None:
+                void
+
+        -- What the lexer alone tells: a one-line literal's quote after its
+        -- template's name is a string, and a multi-line literal's opening is
+        -- only its name.
+        lexical: Option[(Span, TokenType)] = match token.kind:
+            TokenKind.StringStart(QuotedTemplateForm(name)):
+                Some(({ token.span | start = name.span.end }, SemanticString))
+            TokenKind.StringStart(PipeTemplateForm(_)):
+                None
             _:
                 token.kind
                     .lexical_type()
                     .map(
-                        pure func(token_type: TokenType) -> Classified: {
-                            span = token.span,
-                            class = { token_type = token_type, modifiers = NO_MODIFIERS }
-                        }
+                        pure func(token_type: TokenType) -> (Span, TokenType): (
+                            token.span,
+                            token_type
+                        )
                     )
 
-        match classified:
-            Some(present): tokens = tokens.append(present)
-            None: void
+        match lexical:
+            Some((span, token_type)):
+                tokens = tokens.append({
+                    span = span,
+                    class = { token_type = token_type, modifiers = NO_MODIFIERS }
+                })
+            None:
+                void
 
     for comment in lexed.comments.drop(next_comment):
         tokens = tokens.append(comment.comment_token())

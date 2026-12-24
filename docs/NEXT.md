@@ -679,11 +679,12 @@ done.
     production lines, under a ceiling Keith raised to 1,200. Landing 2, the
     multi-line form, followed at +183 against an estimate of 250.
     Landing 3 followed at +52: `raw` takes the template shape, and its
-    `PipeString` token records that `raw` opened it.
-  - **Next:** landing 4, the language server and `blorp doc`; a spike of the
-    pieces representation sets the html and sql modules' cost ceilings; the
-    formatter writes a raw block after `=` once a seed lexes that form. The
-    sql module also waits for a Postgres client.
+    `PipeString` token records that `raw` opened it. Landing 4 followed at
+    +103: definition, references and hover for templates, the `macro` token
+    type, the outline, completion and `blorp doc`'s `template` kind.
+  - **Next:** a spike of the pieces representation sets the html and sql
+    modules' cost ceilings; the formatter writes a raw block after `=` once a
+    seed lexes that form. The sql module also waits for a Postgres client.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their

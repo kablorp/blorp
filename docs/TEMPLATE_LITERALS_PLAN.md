@@ -1055,6 +1055,96 @@ word scan would split the word arm for 242 allocations in 20.7 million, so the
 coordinator corrected landing 3's allocation ceiling from +0% to +0.002%
 under the standing delegation for routine corrections.
 
+## Landing 4 results (2026-12-24)
+
+**Design.**
+- **Uses.** `PlannedInterpolation` carries a `WrittenUses` as `PlannedLeaf`
+  does: `NoUses` for a String, `OneUse(TemplateReferent)` at the literal's
+  name for a template, in either form, and the elaboration loop adds it with
+  `with_uses`. An import list already yields the template, since
+  `resolved_names` holds every entity the namespace resolved, so imports
+  needed no change. The declaration's `text` and `holes` lines are uses of
+  the function and the trait, made by `template_declaration_uses` from the
+  accepted templates and run only when `collect_uses` is set.
+- **Declarations.** `declared_referents` lists each template row, so definition,
+  references and the `declaration` token modifier follow.
+- **Token type `macro`.** A literal is a compile-time rewrite of its text and
+  holes, as Rust's `html!` and `sql!` macros are, and themes colour the
+  protocol's standard `macro` type apart from functions. It is last in
+  `TOKEN_TYPES`, so the other indices stay. A literal's name shares the lexer's
+  `StringStart` token with its quote, so `classified_tokens` takes each token
+  in two steps that append directly: the name the analysis classifies (an
+  identifier, or the name a literal's opening holds), then what the lexer
+  alone tells (a one-line literal's quote, from the name's end, is a string;
+  a multi-line literal's opening is only its name). Without an analysis the
+  name has no colour, where it was a string.
+- **Documentation.** `WrittenTemplate`, named `template`; a template's place is
+  its whole declaration, to the end of its `holes` line, as a trait's is.
+  Hover reads it through the same `written_declaration`.
+- **Outline.** `OutlinedTemplate`, SymbolKind 12 (Function) with the detail
+  `template`, as rust-analyzer lists a macro as a function.
+- **Completion.** A template is a function item (CompletionItemKind 3) at a
+  name site, inserting its name alone, and is left out after `alias.`, since a
+  template literal cannot follow a dot. Completion tells no expression
+  position from a type position, so a template is offered wherever a function
+  is.
+
+**Deviations.** None in behaviour. The brief also asked `blorp doc NAME.decl`
+to show every declaration of a spelling, for a template and a function that
+share one; the grammar forbids that in one module, so the change was dropped.
+
+**Tests.** Tokens 1 (declaration, one-line, multi-line and import-list names;
+every token of both literals' lines with and without an analysis) and the
+legend; server 5 (definition, references, hover, an import used once, outline);
+completion 1; doc 3 (page, JSON kind, `--check`); and the check suite's
+imported-template case now sees the import's use and the literal's. Probe: dropping the
+`declared_referents` loop fails only the token, definition, references and
+hover cases that start on the declaration. The `cli` end-to-end suite's two
+`initialize` replies gain `macro`; the first landing attempt failed
+`test-e2e-platform` on them, since the focused gates had left that suite out.
+
+**Review,** by a code reviewer on Sonnet: 0 blockers, 4 should-fixes, 4 nits;
+approve after the should-fixes. Fixed: the token test now asserts every token
+of both literals' lines, with and without an analysis; the import test asserts
+one use each through references; the commit subject and these records. Taken
+from the nits: the README rewrapped. Left: `template_declaration_uses` stays a
+`translated_list` with a fold, since `?=` may not stand in a loop and a hand
+loop needs a failure variable besides; the server's long or-pattern line is as
+the formatter writes it.
+
+**Lines,** against `3098f619d`: production +137 and −34, net **+103** across
+9 files, under the 250 estimate; tests +366 and −6.
+
+**Self-compile cost,** base `3098f619d`, candidate `4df4e1e73`, on an Apple
+M4, macOS 26.7.1, under a load average near 16 from other sessions.
+`blorp/scripts/self-compile-cost 3098f619d 4df4e1e73 --rounds 3`, raw samples
+under the worktree's `blorp/build/self-compile-cost/3098f619d-4df4e1e73/run-9nkwb5gj/`;
+exact counts from `blorp/scripts/instruction-profile 3098f619d 4df4e1e73`.
+
+| fixed input | base | candidate | change |
+|---|---:|---:|---:|
+| allocations | 20,810,445 | 20,810,445 | +0.0000% |
+| peak heap, bytes | 294,859,384 | 294,859,384 | +0.0000% |
+| instructions, median of 3 | 22,535,409,509 | 22,564,543,380 | +0.1293% |
+| instructions, exact (cachegrind, -O2) | 18,223,477,156 | 18,238,020,052 | +0.0798% |
+
+The emitted C is identical (`dcdb6e652d65bf37`). Own source: allocations
++0.0979%, instructions +0.34% (median of 3), from the new code compiled. In
+the exact count, `elaborate_value` takes +14,509,029 of the +14,542,896;
+`with_uses`, the only work added there, +36,919. The rest is how the C compiler
+lays out the worklist loop once its interpolation arm adds the literal's use,
+as landing 3's unrelated change moved the same function by +8.6M. The
+candidate's later edits touch only the language server's token loop, tests
+and documents, none of which the fixed input runs.
+
+**Ceiling correction.** The instruction ceiling was +0.05%; the candidate is
++0.0798% by exact count. Every way to record a literal's use adds a statement
+to `elaborate_value`'s loop, the place its name is resolved; the one that does
+not, a walk of the parsed bodies run only for the language server, would
+resolve each name a second time in an estimated 80 to 150 more lines. The
+coordinator corrected landing 4's instruction ceiling from +0.05% to +0.08%
+under the standing delegation for routine corrections.
+
 ## Reviews
 
 **Round 1, 2026-12-22, on `a5792ed0f`:**

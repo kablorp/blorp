@@ -199,7 +199,7 @@ private pure func initialized_reply(encoding: String) -> String:
 
 -- The reply with `extra` capabilities after the document symbol provider.
 private pure func initialized_reply_with(encoding: String, extra: String) -> String:
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true${extra}}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true${extra}}}}"
 
 
 private pure func error_reply(id: String, code: Int, message: String) -> String:
@@ -580,6 +580,25 @@ private test func navigated(text: String) -> DocumentAnalysis:
             EmbeddedLibrary,
             EmbeddedPackages,
             [snapshot(ROOT, text), snapshot(HELPERS, HELPERS_TEXT)],
+            None
+        )
+    )
+
+
+private SHOUTS: String = "/work/shouts.brp"
+
+private SHOUTS_URI: String = "file:///work/shouts.brp"
+
+
+-- An analysis of `text` as ROOT, beside SHOUTS holding `shouts`.
+private test func navigated_beside_shouts(text: String, shouts: String) -> DocumentAnalysis:
+    document_analysis(
+        load_program_with_sources_in_fs(
+            empty_fs(),
+            ROOT,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [snapshot(ROOT, text), snapshot(SHOUTS, shouts)],
             None
         )
     )
@@ -3990,4 +4009,141 @@ test "a root that never checked has an empty outline":
                 .outline_of(ROOT_URI)
             == result_reply(8, "[]")
         )
+    )
+
+
+-- templates
+
+-- Lines are counted from 0. `shout` is declared on line 26, `plain` on line
+-- 19 and ShoutPart on line 5.
+private TEMPLATE_DECLARATIONS: String =
+    |private_create record Shout {
+    |    text: String
+    |}
+    |
+    |
+    |trait ShoutPart:
+    |    pure func to_shout(part: Self) -> Shout
+    |
+    |
+    |implements ShoutPart for String:
+    |    pure func to_shout(part: Self) -> Shout:
+    |        { text = part }
+    |
+    |
+    |implements Addable for Shout:
+    |    pure func add(left: Self, right: Self) -> Self:
+    |        { text = left.text + right.text }
+    |
+    |
+    |pure func plain(text: String) -> Shout:
+    |    { text = text }
+    |
+    |
+    |---
+    |Shouts its holes.
+    |---
+    |template shout:
+    |    text = plain
+    |    holes = ShoutPart
+
+
+-- The declarations, then literals on lines 32 and 33.
+private TEMPLATE_PROGRAM: String = (
+    TEMPLATE_DECLARATIONS
+    + "\n\n\nfunc main() -> Int:\n    one = shout\"hi\"\n    many = shout\n        |hi\n    0\n"
+)
+
+
+-- A template is the declaration its name denotes from a one-line literal, a
+-- multi-line literal and its own name, and its text and holes lines name the
+-- function and the trait.
+test "a template's literals and declaration lines go to their declarations":
+    assert loading(func(server: Server) -> Bool:
+        ready = server.navigating(TEMPLATE_PROGRAM)
+        declared = [result_reply(7, location(ROOT_URI, 26, 9, 14))]
+
+        and(
+            and(ready.definition_at(32, 12) == declared, ready.definition_at(33, 13) == declared),
+            and(
+                ready.definition_at(26, 10) == declared,
+                and(
+                    (
+                        ready.definition_at(27, 12)
+                        == [result_reply(7, location(ROOT_URI, 19, 10, 15))]
+                    ),
+                    ready.definition_at(28, 13) == [result_reply(7, location(ROOT_URI, 5, 6, 15))]
+                )
+            )
+        )
+    )
+
+
+test "references to a template are its declaration and each literal":
+    assert loading(func(server: Server) -> Bool:
+        ready = server.navigating(TEMPLATE_PROGRAM)
+
+        expected = result_reply(
+            8,
+            "[${[location(ROOT_URI, 26, 9, 14), location(ROOT_URI, 32, 10, 15), location(ROOT_URI, 33, 11, 16)].join(",")}]"
+        )
+
+        and(
+            ready.references_at(32, 11, True) == [expected],
+            ready.references_at(26, 10, True) == [expected]
+        )
+    )
+
+
+test "hover on a template shows its declaration and documentation":
+    assert loading(func(server: Server) -> Bool:
+        ready = server.navigating(TEMPLATE_PROGRAM)
+
+        markdown = "```blorp\ntemplate shout:\n    text = plain\n    holes = ShoutPart\n```\n\nShouts its holes."
+
+        and(
+            ready
+                .hover_at(32, 11)
+                .shows(markdown),
+            ready
+                .hover_at(26, 10)
+                .shows(markdown)
+        )
+    )
+
+
+-- The template's own module is not the root, so its name is imported.
+test "a template named in an import list goes to its declaration, used once":
+    assert loading(func(server: Server) -> Bool:
+        shouts = TEMPLATE_DECLARATIONS + "\n"
+
+        text = "import:\n    ./shouts: shout\n\n\nfunc main() -> Int:\n    one = shout\"hi\"\n    0\n"
+
+        ready = server
+            .after([INITIALIZE, did_open(ROOT_URI, text.escaped())]).server
+            .analysed_root(navigated_beside_shouts(text, shouts)).server
+
+        expected = [result_reply(7, location(SHOUTS_URI, 26, 9, 14))]
+
+        -- One use each, the body's before the import list's.
+        uses = result_reply(
+            8,
+            "[${[location(ROOT_URI, 5, 10, 15), location(ROOT_URI, 1, 14, 19)].join(",")}]"
+        )
+
+        and(
+            and(ready.definition_at(1, 15) == expected, ready.definition_at(5, 11) == expected),
+            ready.references_at(1, 15, False) == [uses]
+        )
+    )
+
+
+test "an outline lists a template as a function told by its detail":
+    assert loading(func(server: Server) -> Bool:
+        sent = server
+            .after([INITIALIZE, did_open(ROOT_URI, TEMPLATE_PROGRAM.escaped())]).server
+            .analysed_root(navigated(TEMPLATE_PROGRAM)).server
+            .outline_of(ROOT_URI)
+
+        sent.has_text(symbol("shout", FUNCTION_SYMBOL, Some("template"), 26, 9, 14))
     )

@@ -248,11 +248,11 @@ blorp/build/blorp doc --json url ./src/orders/pricing   # the same facts as JSON
 Each module is lexed and parsed on its own, so a program that does not
 type-check still has documentation. A declaration is shown as written: a
 function up to its result type, a constant without its value, and a record,
-union or trait whole, with the `--` comments above its members, which is how
-members are documented. Without `--private`, a union leaves out the variants
-other modules cannot see. A library name that is not there names the modules
-that declare it (`blorp doc parse_int` suggests `blorp doc string.parse_int`),
-and a path written without `./` is shown with it.
+union, trait or template whole, with the `--` comments above its members, which
+is how members are documented. Without `--private`, a union leaves out the
+variants other modules cannot see. A library name that is not there names the
+modules that declare it (`blorp doc parse_int` suggests `blorp doc
+string.parse_int`), and a path written without `./` is shown with it.
 
 A folder's page is its `README.md` as written, then each module in it and each
 subfolder with a module or a README below it, a subfolder with `/` after its
@@ -321,9 +321,9 @@ a tool checks the status too:
 }
 ```
 
-It is printed on one line. A module's name is written as `blorp doc` reads
-it, and its imports as they are written. `kind` is `type`, `function`,
-`trait`, `union`, `record` or `constant`; `line` counts from 1, at the
+It is printed on one line. A module's name is written as `blorp doc` reads it,
+and its imports as they are written. `kind` is `type`, `function`, `trait`,
+`union`, `record`, `constant` or `template`; `line` counts from 1, at the
 declaration's name; `documentation` is `null` where there is none. `version`
 rises when a key changes meaning or goes, not when one is added.
 
@@ -3880,9 +3880,11 @@ The server ends with status 0 after `shutdown` then `exit`, and 1 for an
 
 `textDocument/definition` answers with where the name at the position is
 declared, a position at a name's end counting as inside it: a local, a
-parameter, a field, a variant, a type, a function, a trait's method, or the
-start of the module an alias names. On a declaration's own name it answers
-that declaration, and on a type built into the language, such as `Int`, the
+parameter, a field, a variant, a type, a function, a trait's method, a
+template (from its literals, and from its `text` and `holes` lines to the
+function and the trait), or the start of the module an alias names. On a
+declaration's own name it answers that declaration, and on a type built into
+the language, such as `Int`, the
 library location of the name in its `type Int = builtin` in `_base.brp`. A
 call of a trait's method, its default or an implementation's, goes to the
 trait's method. The answer is one `Location`.
@@ -3902,11 +3904,11 @@ names in `allow` and `disallow` headers have no declaration, so definition is
 `null` and references are `[]`.
 
 `textDocument/hover` shows markdown. On a function, constant, record, union,
-trait or built-in type declared at module level, it shows the declaration as
-written, from its first token after any annotation: a function up to its result
-type, a constant without its value, a record, union or trait whole, with the
-comments among its members. A union hovered from another module leaves out
-the variants that module cannot see. Then come the
+trait, template or built-in type declared at module level, it shows the
+declaration as written, from its first token after any annotation: a function
+up to its result type, a constant without its value, a record, union, trait or
+template whole, with the comments among its members. A union hovered from
+another module leaves out the variants that module cannot see. Then come the
 declaration's documentation block, if it has one, and, for a function, its
 purity, inferred required ambient permissions and internal `allow` permissions.
 A method in an `implements` block has no declaration of its own, so its hover
@@ -3916,12 +3918,13 @@ required. Built-in permission names (`Console`, `FileRead`, and so on) show
 what they are. On other names or whitespace, hover answers `null`.
 
 `textDocument/documentSymbol` answers the open file's outline: a flat list, in
-source order, of its functions, records, unions, traits and constants, private
-ones included, and of its tests, each named by its description. A `test func`
-has the detail `test func`, and a test `test` or `pure test`. Choosing an entry
-selects its name, or a test's description. No declaration's extent is recorded,
-so nothing inside a declaration is listed: no method of a trait or an
-implementation, variant or field. While the file's program fails to
+source order, of its functions, records, unions, traits, constants and
+templates, private ones included, and of its tests, each named by its
+description. A `test func` has the detail `test func`, and a test `test` or
+`pure test`. A template is listed as a function with the detail `template`.
+Choosing an entry selects its name, or a test's description. No declaration's
+extent is recorded, so nothing inside a declaration is listed: no method of a
+trait or an implementation, variant or field. While the file's program fails to
 check, the outline comes from its last analysis that checked, as definitions
 do, and leaves out the declarations on changed lines; a file whose program
 never checked has an empty outline.
@@ -3932,7 +3935,9 @@ grows, and each item replaces the word before the cursor. It holds:
 
 - at a name, first the locals and parameters that the code at the cursor can
   read, then the names the open file's module can write (its declarations,
-  its imports and aliases, and the names the prelude supplies), then the
+  its imports and aliases, and the names the prelude supplies; a template is
+  offered as a function, since the protocol has no macro kind, and the
+  quote is typed after it), then the
   keywords;
 - after a value's `.`, its record's fields and the functions and trait
   methods that a call on it can reach. A call is inserted with its
@@ -3940,7 +3945,7 @@ grows, and each item replaces the word before the cursor. It holds:
   snippets, or as `name` alone when an argument list already follows the
   word;
 - after `alias.`, the names that module offers, its types and traits among
-  them;
+  them, but no template, which a dot cannot precede;
 - after `Union.`, the variants the module may name: all of its own, and
   another module's public ones;
 - inside an `allow` or `disallow` header (before `:`, including parenthesized
@@ -4009,7 +4014,9 @@ by what it resolved to: a `function`; a `method`, of a trait or an
 implementation; a `type`; a trait, as an `interface`; a field, as a
 `property`; a variant or built-in permission name, as an `enumMember`; a
 `typeParameter`; a `parameter`;
-a local or a constant, as a `variable`; or a module alias, as a `namespace`.
+a local or a constant, as a `variable`; a module alias, as a `namespace`; or a
+template, as a `macro`, in its declaration, its literals and an import list.
+A template literal's quote is a string.
 A declaration has the modifier `declaration`, an immutable binding or a
 constant `readonly`, anything the standard library or a first-party package
 declares or the language builds in `defaultLibrary`, and a `---` block `documentation`. A string with
