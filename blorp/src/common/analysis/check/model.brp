@@ -12,6 +12,7 @@ import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
+        ChannelDirection(Sending, Receiving),
         Entrypoint,
         FunctionExecution,
         LiteralPattern,
@@ -47,7 +48,7 @@ import:
         DesignatedBoolean,
         DesignatedRace,
         DesignatedUnions
-    ../namespace/namespace: TypeHead(ListHead, PrimitiveHead, RecordHead, UnionHead)
+    ../namespace/namespace: TypeHead(ListHead, ChannelEndHead, PrimitiveHead, RecordHead, UnionHead)
 
 
 -- Check admission owns these complete per-module lookups until body checking
@@ -146,6 +147,9 @@ union TypeRef:
     FloatType(FloatFormat)
     StringType
     ListType(TypeRef)
+    -- An end of a channel carrying the element type: lent to the functions
+    -- that send or receive, never stored or returned (resource_types).
+    ChannelEndType(ChannelDirection, TypeRef)
     TupleType(List[TypeRef])
     -- A record or union applied to its type arguments, which
     -- match the declaration's arity; a nongeneric declaration has none.
@@ -165,6 +169,8 @@ private TUPLE_TYPE_HASH: Int = 6
 private NOMINAL_TYPE_HASH: Int = 7
 private PARAMETER_TYPE_HASH: Int = 8
 private CALLABLE_TYPE_HASH: Int = 9
+private CHANNEL_SENDER_TYPE_HASH: Int = 10
+private CHANNEL_RECEIVER_TYPE_HASH: Int = 11
 
 
 -- Equal types hash equally. A leaf's hash is its case alone, so integer formats and
@@ -185,6 +191,10 @@ implements Hashable for TypeRef:
                 PARAMETER_TYPE_HASH
             ListType(element):
                 combine_hash(LIST_TYPE_HASH, element.hash())
+            ChannelEndType(Sending, element):
+                combine_hash(CHANNEL_SENDER_TYPE_HASH, element.hash())
+            ChannelEndType(Receiving, element):
+                combine_hash(CHANNEL_RECEIVER_TYPE_HASH, element.hash())
             TupleType(elements):
                 combine_hash(TUPLE_TYPE_HASH, elements.hash())
             NominalType(aggregate, arguments):
@@ -202,11 +212,11 @@ implements Hashable for TypeRef:
 
 
 -- The types a type is built from, in visiting order: a callable's parameters
--- then its result, a tuple's elements, a List's element and a nominal
--- type's arguments. A leaf has none.
+-- then its result, a tuple's elements, a List's or channel end's element and
+-- a nominal type's arguments. A leaf has none.
 pure func type_children(value_type: TypeRef) -> List[TypeRef]:
     match value_type:
-        ListType(element): [element]
+        ListType(element) | ChannelEndType(_, element): [element]
         TupleType(elements): elements
         CallableType(_, parameters, result): parameters.append(result)
         NominalType(_, arguments): arguments
@@ -240,6 +250,10 @@ pure func substitute_parameters(
             element
                 .substitute_parameters(owner, values)
                 .map(pure func(value): ListType(value))
+        ChannelEndType(direction, element):
+            element
+                .substitute_parameters(owner, values)
+                .map(pure func(value): ChannelEndType(direction, value))
         NominalType(declaration, arguments):
             arguments
                 .substitute_each(owner, values)
@@ -614,7 +628,7 @@ private pure func occurs_in(
     match subst.deref_binding(value):
         ParameterType(id):
             id == target
-        ListType(element):
+        ListType(element) | ChannelEndType(_, element):
             subst.occurs_in(target, element)
         NominalType(_, arguments) | TupleType(arguments):
             arguments.any(pure func(arg): subst.occurs_in(target, arg))
@@ -697,6 +711,11 @@ pure func patterns_overlap(
                                 match (a, b):
                                     (ListType(la), ListType(lb)):
                                         work = work.append((la, lb))
+                                    (ChannelEndType(da, la), ChannelEndType(db, lb)):
+                                        if da == db:
+                                            work = work.append((la, lb))
+                                        else:
+                                            unifiable = False
                                     (NominalType(oa, aa), NominalType(ob, ab)):
                                         if (oa == ob).and(aa.length() == ab.length()):
                                             work = work.append_pairs(aa, ab)
@@ -753,6 +772,15 @@ private pure func bind_pattern(
             match concrete:
                 ListType(ce): owner.bind_pattern(pe, ce, bindings)
                 _: None
+        ChannelEndType(direction, pe):
+            match concrete:
+                ChannelEndType(concrete_direction, ce):
+                    if direction == concrete_direction:
+                        owner.bind_pattern(pe, ce, bindings)
+                    else:
+                        None
+                _:
+                    None
         NominalType(pa, pargs):
             match concrete:
                 NominalType(ca, cargs):
@@ -1275,7 +1303,7 @@ record SelectedMethodBody {
 pure func receiver_arguments(receiver: TypeRef) -> List[TypeRef]:
     match receiver:
         NominalType(_, arguments): arguments
-        ListType(element): [element]
+        ListType(element) | ChannelEndType(_, element): [element]
         TupleType(elements): elements
         _: []
 
@@ -2146,6 +2174,7 @@ pure func type_head(value_type: TypeRef) -> Option[TypeHead]:
         FloatType(format): Some(PrimitiveHead(float_primitive(format)))
         StringType: Some(PrimitiveHead(BuiltinString))
         ListType(_): Some(ListHead)
+        ChannelEndType(direction, _): Some(ChannelEndHead(direction))
         NominalType(aggregate, _): Some(aggregate.aggregate_head())
         ParameterType(_) | CallableType(_, _, _) | TupleType(_): None
 
@@ -2162,6 +2191,10 @@ pure func receiver_type(head: TypeHead, arguments: List[TypeRef]) -> Option[Type
         ListHead:
             match arguments:
                 [element]: Some(ListType(element))
+                _: None
+        ChannelEndHead(direction):
+            match arguments:
+                [element]: Some(ChannelEndType(direction, element))
                 _: None
 
 

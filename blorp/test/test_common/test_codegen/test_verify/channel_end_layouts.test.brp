@@ -1,0 +1,95 @@
+---
+Verify reads a channel end as an uncounted pointer. The environment of a
+closure or task that captured an end holds it as a field, and no List holds
+one: Check refuses a List of ends, so emission has no List runtime for one.
+---
+import:
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax:
+        ChannelDirection(Sending),
+        IntegerFormat(Int64Format),
+        Diagnostic,
+        Entrypoint(NoArguments),
+        EntryResult(IntegerExitStatus),
+        COMPILER_SPAN
+    ../../../support/list_update_inputs: placeholder_label
+    ../../../support/ownership_inputs: InputIds, input_ids, span
+
+
+private END: specialized.TypeRef = specialized.ChannelEndType(
+    Sending,
+    specialized.IntegerType(Int64Format)
+)
+
+
+-- A function declared to return `return_type` whose body returns 0: verify
+-- reads the declared type before the body.
+private pure func returning(ids: InputIds, return_type: specialized.TypeRef) -> own.OwnedFunction:
+    {
+        label = placeholder_label("main"),
+        parameters = [],
+        return_type = return_type,
+        owners = [],
+        operations = [
+            own.DefineValue({
+                id = ids.first,
+                value_type = specialized.IntegerType(Int64Format),
+                operation = own.IntegerDefinition(Int64Format, 0),
+                result = own.UnmanagedResult,
+                span = span(1)
+            })
+        ],
+        result = own.UnmanagedReturn(ids.first)
+    }
+
+
+-- A program whose one layout is a by-value record of `fields`, as a task's
+-- environment is, with a main that returns 0 and then functions declared to
+-- return each of `more`.
+private pure func verified(
+    fields: List[specialized.TypeRef],
+    more: List[specialized.TypeRef]
+) -> Result[Void, Diagnostic]:
+    ids ?= input_ids()
+    main = returning(ids, specialized.IntegerType(Int64Format))
+
+    program: own.OwnershipProgram = {
+        records = [specialized.ValueFields(fields)],
+        unions = [],
+        constants = [],
+        evaluation_order = [],
+        functions = [main].concat(
+            more.map(pure func(result) -> own.OwnedFunction: returning(ids, result))
+        ),
+        mocked_functions = [],
+        guard_tests = [],
+        entrypoint = NoArguments(ids.entrypoint, IntegerExitStatus)
+    }
+
+    verify(program).map(pure func(_) -> Void: void)
+
+
+private pure func refuses_list_of_ends(outcome: Result[Void, Diagnostic]) -> Bool:
+    match outcome:
+        Ok(_):
+            False
+        Err(error):
+            (error.message == "ownership verification failed: a List holds a channel end").and(
+                error.span == COMPILER_SPAN
+            )
+
+
+pure test "an environment holds a captured end as a field":
+    match verified([END, specialized.StringType], []):
+        Ok(_): assert True
+        Err(error): assert False, "refused: ${error.message}"
+
+
+pure test "a layout cannot store a List of channel ends":
+    assert verified([specialized.ListType(END)], []).refuses_list_of_ends()
+
+
+pure test "a function cannot return a List of channel ends":
+    assert verified([specialized.StringType], [specialized.ListType(END)]).refuses_list_of_ends()

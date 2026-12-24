@@ -159,7 +159,7 @@ import:
         ),
         Namespace,
         OfferedValue(OfferedConstant, OfferedConstructor, OfferedFunction, OfferedMethod),
-        TypeHead(ListHead, PrimitiveHead, RecordHead, UnionHead),
+        TypeHead(ListHead, ChannelEndHead, PrimitiveHead, RecordHead, UnionHead),
         entry_value,
         module_entries,
         named_trait,
@@ -199,6 +199,7 @@ import:
         type_access
     ./errors:
         CheckError,
+        LentType(DeclaredResource, ChannelEnd),
         DeclaredLiteral(DeclaredInteger, DeclaredFloat),
         CheckErrorKind(CallRejection, TraitRejection, ValueRejection, ConstructorRejection),
         CallError(
@@ -268,6 +269,7 @@ import:
         CheckerInvariant(
             InvalidConstantDeclaration,
             InvalidFunctionContract,
+            LoanInMatchRoot,
             InvalidReceiverScope,
             InvalidResolvedFunction,
             InvalidInferenceWorklist,
@@ -608,8 +610,10 @@ private pure func start_match(
 
     held ?= scrutinee_type.as_resource(context.body_types.inventory, body.scrutinee.span)
 
+    -- `supports_root` refused a channel end above.
     _: Void ?= match held:
-        Some(matched): matched.refuse_outside_module(context, body.scrutinee.span)
+        Some(DeclaredResource(matched)): matched.refuse_outside_module(context, body.scrutinee.span)
+        Some(ChannelEnd(_, _)): Err(checker_invariant(body.scrutinee.span, LoanInMatchRoot))
         None: Ok(void)
 
     subject ?= scrutinee_type.prepare_subject(context, body.scrutinee.span)
@@ -1933,7 +1937,7 @@ private pure func union_has_variant_name(
 
 private pure func type_head_is_generic(head: TypeHead, context: ResolutionContext) -> Bool:
     match head:
-        ListHead:
+        ListHead | ChannelEndHead(_):
             True
         PrimitiveHead(_):
             False
@@ -8520,6 +8524,7 @@ pure func resolve_functions(
     option: DesignatedOption[VariantId],
     race: Option[DesignatedRace[VariantId]],
     first_home: Option[ModuleId],
+    channel_home: Option[ModuleId],
     test_bodies: Option[TestBodies],
     race_safe_resources: List[FunctionId],
     entrypoint: Option[FunctionId],
@@ -8528,6 +8533,9 @@ pure func resolve_functions(
     templates: List[AcceptedTemplate]
 ) -> Result[CheckedBodies, CheckError]:
     has_resources = inventory.declares_resource_unions()
+    -- Only the channel home declares the channel ends, so a program that
+    -- loads it may lend one.
+    lends = has_resources.or(channel_home.is_some())
     designated: DesignatedUnions = { boolean = boolean, option = option, result = result }
 
     inherited: List[ResourceDefault] ?= if has_resources:
@@ -8683,7 +8691,7 @@ pure func resolve_functions(
                             value = { resolved.value | span = declaration.value.span }
                         }
 
-                        constant_admitted: Result[Void, CheckError] = if has_resources:
+                        constant_admitted: Result[Void, CheckError] = if lends:
                             admit_resource_constant(
                                 checked.value,
                                 checked.bindings,
@@ -8869,9 +8877,9 @@ pure func resolve_functions(
                                     Some(gw): declared_gateways = declared_gateways.append(gw)
                                     None: void
 
-                                -- No loan can originate without a resource declaration or a
-                                -- declared scoped input. Avoid building unused lexical facts.
-                                admitted: Result[Void, CheckError] = if has_resources.or(
+                                -- No loan can originate without a lent type or a declared
+                                -- scoped input. Avoid building unused lexical facts.
+                                admitted: Result[Void, CheckError] = if lends.or(
                                     accepted.declaration.parameters.any(
                                         pure func(parameter): parameter.scoped_qualifier.is_some()
                                     )

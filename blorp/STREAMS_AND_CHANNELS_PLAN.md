@@ -969,14 +969,14 @@ func crawl(start: Url, workers: Int) -> Result[List[Page], Deadlock]:
   C exception for runtime helpers.
 - **The programs grow with the sub-landings.** Each sub-landing adds its
   cases to the same files ("The landing sequence"), so no sub-landing adds a
-  program after 6e and 6i create them. Each sub-landing lists the breaks
+  program after 6e2 and 6i create them. Each sub-landing lists the breaks
   that make its cases fail; a missed cancel or a missed deadlock hangs, and
   the harness's time limit catches it.
 
 | New program | Created by | Cases from |
 | --- | --- | --- |
-| `fixtures/channels/streams.brp` | 6e | 6e, 6f, 6g, 6h |
-| `fixtures/channels/nesting.brp` | 6e | 6e, 6g, 6h, 6i |
+| `fixtures/channels/streams.brp` | 6e2 | 6e2, 6f, 6g, 6h |
+| `fixtures/channels/nesting.brp` | 6e2 | 6e2, 6g, 6h, 6i |
 | `fixtures/channels/channels.brp` | 6i | 6i: the channel-block programs, then every deadlock case and near miss |
 | the TU-F PTY fixture, in the terminal suite | 6j | 6j |
 
@@ -1191,29 +1191,107 @@ One line each, so no variant returns:
 ### Syntax
 
 ```ebnf
-(* `stream` and `channel` head a block only before an identifier, or before "("
-   and an identifier and ":". So `stream = 5`, `stream(5)` and `channel.sender`
-   read as before. The annotation must name Channel, which check verifies (R6). *)
+(* `stream` and `channel` head a block only outside a control header, and only
+   before a name and ":", or before "(", a name and ":". So `stream = 5`,
+   `stream: Int = 5`, `stream (5)`, `stream.next()` and `if channel:` read as
+   before. To report a header's mistakes the parser also takes a reserved word
+   as the name, a name followed by "(", "," or "=", and the word followed by
+   ":" and a line end; none of these parses today. Each line of either block is
+   a task, read as a concurrent_block's lines are, so `?=`, and `break` or
+   `continue` outside a loop the line holds, are refused. A stream_block is a
+   statement, refused in value position (S4); its last line is a task like the
+   others. A channel_block stands where a first_block does and gives its last
+   line's value as Result[t, Deadlock]. Check verifies each type resolves to
+   Channel[t] (R6). *)
 stream_block   = "stream" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
 channel_block  = "channel" required_spaces channel_header spaces ":" NEWLINE INDENT block DEDENT ;
-channel_header = channel_list | "(" spaces channel_list spaces ")" ;
+channel_header = channel_list | "(" spaces channel_list trailing_comma spaces ")" ;
 channel_list   = channel_decl { spaces "," spaces channel_decl } ;
-channel_decl   = value_name spaces ":" spaces named_type spaces "(" spaces expression spaces ")" ;
+channel_decl   = value_name spaces ":" spaces named_type spaces "(" spaces expression trailing_comma spaces ")" ;
+statement      = binding | tuple_binding | while_loop | for_loop | concurrent_block | stream_block
+               | assert_statement | "break" NEWLINE | "continue" NEWLINE | expression NEWLINE ;
+control        = if_expr | match_body | lambda | permission_block | first_block | channel_block | mock_block ;
 ```
 
-- **The parser** extends today's contextual heads (`block_head_word`,
-  `at_block_colon`, `contextual_block` in `parse.brp`) with one lookahead: the
-  keyword and an identifier, or the keyword, `(`, an identifier and `:`.
-  Blorp has no application by juxtaposition, so `stream paths` is never an
-  expression today. `stream_block` joins `statement`;
-  `channel_block` stands where `first_block` does.
-- **The formatter** keeps a header on one line within the width, and
-  otherwise puts each channel on its own line inside parentheses after the
-  keyword, as example 2's header is.
-- **The language server** colours both keywords, and `name.sender` as a
-  member.
-- **`grammar.ebnf` states what each block's last line means:** a task in a
-  stream block, and the value in a channel block.
+The lexical contracts add `stream` and `channel` to the words that stay
+names in the host, and both blocks to the places the syntax recognises
+them. A parser and ergonomics check of this header (2026-12-23) found no
+program that parses today changing meaning, and shaped the rest of this
+section.
+
+- **The head rule.** The parser reads `stream` or `channel` as a block head,
+  outside a control header, when the word is followed by a name and then
+  `:`, `(`, `,` or `=`; by `(`, a name and `:`; or by `:` and a line end. A
+  name is an identifier or a reserved word. Only the name with `:` and the
+  parenthesized form begin a valid header; the other shapes, none of which
+  parses today, exist to report mistakes, and none needs more than four
+  tokens, so a wrapped header is read from its first line. So
+  `name = channel or "general"` keeps today's binding error instead of
+  opening a block with a channel named `or`, and `if stream:` and
+  `for x in channel:` read as before, since control headers are skipped as
+  `first:` skips them (`at_race_colon`). `allow (…):` and `mock (…):` are
+  the precedents for the shape.
+- **Each line is a task,** read with `ConcurrentTask` as `concurrent:` and
+  `first:` read theirs, so `?=` and a `break` or `continue` that would leave
+  the line get today's "cannot leave a concurrent task".
+- **S4 is the parser's.** `consume_operand` applies the head rule and
+  refuses a stream block in value position with S4's message, as it refuses
+  `detach` and `select:`; check never sees the block there.
+- **The formatter** uses `emit_mock_block`'s rule. A header stays on one line
+  when it fits within the width at its position and holds no comment;
+  otherwise it prints `stream (`, one channel per line one level in, a comma
+  after each but the last, and `):` at the statement's indentation, one
+  channel included. A name and its type never break; the capacity breaks as
+  a call's one argument; a comment inside a channel gets the existing
+  header-comment refusal. A one-channel parenthesized header that fits is
+  printed bare, and a trailing comma is dropped:
+
+```blorp
+    stream (
+        lines: Channel[Result[String, ReadError]](64), -- raw lines
+        cleaned: Channel[Result[String, ReadError]](64),
+        counts: Channel[Int](16)
+    ):
+```
+
+- **The language server** colours both keywords, and `concurrent`, which
+  `syntax_tokens.brp` leaves uncoloured today, and walks each capacity and
+  body. `name.sender` is coloured as a member through its own referent,
+  since it has no field:
+
+```blorp
+-- `name.sender`: the writing end of the channel the enclosing block declares as `name`.
+ChannelSenderReferent(ScopedBindingId)
+```
+
+  A misnamed channel gets the name check's wording through a
+  `DeclaredChannel` role whose noun is "channel". After `stream ` or
+  `channel ` completion offers nothing, as after `var`; after `paths.` it
+  offers `sender` when `paths` is a channel of an enclosing block, by
+  binding identity (R5), and after `paths.sender.`, `send`. Hover for
+  locals, a channel's declared type among them, is a change of its own.
+- **The header's messages.** Each help quotes the name, type and capacity
+  the user wrote, and fills only what is missing with the example values. A
+  channel block's say "a channel block's".
+
+| Program | Phase | Message / help |
+| --- | --- | --- |
+| `stream paths = Channel[Path](0):` | parse, at `=` | `a stream block's header declares each channel with ':', not '='` / `write ':' in place of '=', as paths: Channel[Path](0)` |
+| `stream paths: Channel[Path]:`, or `(…)()` | parse, at the type | `a channel in a stream block's header needs a capacity` / `give one, as paths: Channel[Path](64), or (0) for each send to wait for a receive` |
+| `stream paths: Channel(0):` | check | `Channel requires one type argument` / `write Channel[String] for a channel of Strings`, as `List`'s |
+| `stream paths:`, `stream paths(64):` | parse, at the name | `a channel in a stream block's header names the type it carries` / `write paths: Channel[String](64)` |
+| `stream paths: Channel[Path](0)`, the line ending | parse | `expected ':' after the channels` / `separate channels with ',' and end the header with ':'` |
+| `stream paths: Channel[Path](0),:` | parse, at `,` | `an unparenthesized header does not allow a trailing comma` / `remove the trailing ',', or wrap the channels in parentheses: stream (...):` |
+| `Channel[Path](capacity = 0)`, `(0, 16)` | parse | `expected ')' after the channel's capacity` / `write the capacity alone, as paths: Channel[Path](0); Blorp has no named arguments` |
+| `stream paths, lines: Channel[Path](0):` | parse, at the first `,` | `each channel in a stream block's header gives its own type and capacity` / `write paths: Channel[Path](0), lines: Channel[Path](0)` |
+| `stream type: Channel[Int](0):` | parse | today's reserved-keyword message; `stream first:` and `stream stream:` stay valid |
+| `stream Paths: …` | parse | `a channel is written in lower_snake_case` / ``write `paths` `` |
+| `stream(paths: …):` | parse, at `(` | ``expected a space between `stream` and `(` `` / ``write `stream (...):` with a space before `(` ``, as `allow`'s |
+| `stream:` and a line end | parse | `a stream block declares its channels in its header` / `write stream paths: Channel[String](64):, then use paths in its lines; tasks without channels go in concurrent:` |
+| `total = stream counts: …:` | parse | S4's message |
+| `stream paths: Path(0):` | check | `a channel's type is Channel[t], and Path is not a Channel` / `write Channel[Path] for a channel that carries Path` |
+| `paths.send(file)` | check | `expected ChannelSender[Path], found ChannelReceiver[Path]` / `paths is the reading end; send on paths.sender` |
+| a body on the header's line | parse | `` `stream` blocks must be indented on the next line`` / ``put the body on an indented line under `stream ...:` ``, as `allow`'s |
 
 ### Load and namespace
 
@@ -1572,7 +1650,7 @@ helpers, which emit leaves out of print-only fiber programs.
 ### The library
 
 ```blorp
--- channel.brp: 6d brings the trait, 6e the ends, 6i Deadlock.
+-- channel.brp: 6d brings the trait, 6e1 the ends, 6i Deadlock.
 ---
 Channels between the lines of a stream or channel block. A channel ends when its
 writer line finishes, and its sends give False once every line that reads it
@@ -1675,8 +1753,8 @@ growth audit (root `AGENTS.md`).
 
 **Self-compile ceilings** (`scripts/self-compile-cost`, fixed-input row):
 allocations and peak heap +0.01%, and instructions ±0.15%, for every
-sub-landing but 6e, which adds two `TypeRef` variants to every phase, as 4f
-added one (ceiling ±0.5%, measured +0.19%); so 6e's is ±0.5%. The compiler
+sub-landing but 6e1, which adds two `TypeRef` variants to every phase, as 4f
+added one (ceiling ±0.5%, measured +0.19%); so 6e1's is ±0.5%. The compiler
 imports `channel` nowhere.
 
 **E2E ceilings.** Every e2e fixture compiled by the base and the candidate
@@ -1692,7 +1770,8 @@ without a later one's.
 | 6b. The unknown applied type, with an import hint | 210 | 190 |
 | 6c. The channel core, in C | 600 | 1,000 |
 | 6d. `Sendable` | 620 | 620 |
-| 6e. Stream blocks, end to end | 1,990 | 3,430 |
+| 6e1. The channel ends, through every phase | 920 | 2,400 |
+| 6e2. Stream blocks, end to end | 1,070 | 1,030 |
 | 6f. `for item in receiver:` | 330 | 500 |
 | 6g. Commits in `first:` | 820 | 1,040 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
@@ -1827,48 +1906,96 @@ the derivation, its base rows, the refused implementation and the messages.
   parameter; an error inside a matched row names the innermost type
   (`hold([run])` names `() -> Int`); and `test-target-components` does not
   rebuild the embedded library, so a new library module needs
-  `make -C blorp build/generated/embedded_library.brp` first. 6e measures
+  `make -C blorp build/generated/embedded_library.brp` first. 6e2 measures
   compile cost for a program that imports `channel`, where every record and
   union gets a row.
 
-**6e. Stream blocks, end to end.** Before it starts, the typed header, which
-Keith chose after both reviews, gets the parser and ergonomics check that
-new syntax needs. The syntax, formatter and language
-server; `Channel`, `ChannelSender` and `ChannelReceiver` through every
-phase; `send` and `receive`;
-`LentType` and the capture exception; `ChannelBlock` under `StreamKind`; R1
-to R9 and S1 to S4 with their messages, and the wiring's cycle pass that
-S1's help and C6 share; emit's descriptors, slots, rings and trampoline
-calls; the harness printing a timed-out run's stdout; the README's "Streams
-and channels" section; the plan's "Channels" marked replaced.
+**6e1. The channel ends, through every phase.** `ChannelSender[t]` and
+`ChannelReceiver[t]` through every phase, as 4f took `Guarded`; `send` and
+`receive` through specialize, own, verify and emit; `LentType` and the
+capture exception, with R2's messages; R1 on the end types; and 6b's hint
+reading builtin type declarations. `channel.brp` gains the two end types
+and the two operations. No program makes a channel yet, as 6c and 6d landed
+without a consumer; the header check split 6e here, so that each growth
+audit weighs one kind of work and review keeps the type plumbing apart from
+the blocks' semantics.
+- **Tests:** the check suite's R1 and R2 rows, each written with an end as a
+  parameter, the `simulate` and `serve` captures and the capture exception
+  through `concurrent:` and `first:` included (`concurrently`'s callbacks
+  are 6h's); 6b's
+  `ChannelReceiver[Int]` no-hint test turned into the hint; emit tests of the
+  generated C of functions that take ends, send and receive.
+- **Bites:** treat a closure that captures an end as unscoped (its
+  scoped-parameter case is refused); let an end be a field (R2's stored row
+  compiles); leave builtin declarations out of the hint (the hint test
+  fails).
+- **From 6b:** the import hint reads a module's public unions and records,
+  but `channel.brp` declares its types `= builtin`. 6e1 makes the hint read
+  builtin type declarations too, which carry no visibility, so each counts,
+  and turns 6b's `ChannelReceiver[Int]` no-hint test into the hint
+  `channel: ChannelReceiver`.
+- **Ceilings:** production 920 (4f's 630 × 1.1 = 690 for the types through
+  the phases, plus raw 160 × 1.45 = 230 for the operations, R2 and the
+  hint); tests 2,400 (4f's 1,899 × 1.1 = 2,090, plus raw 250 × 1.24 = 310);
+  self-compile instructions ±0.5%. Fixtures keep identical C.
+- **Results:** production 853 lines net, tests 913. The first build was 992,
+  over its 920: about 140 lines repeated each sender variant for the receiver,
+  and about 145 were import lists the formatter breaks once they name both.
+  The coordinator had each layer carry the direction in one variant instead,
+  as `ChannelEndType(ChannelDirection, element)`, the way Go's `types.Chan`
+  does, which also removed a direction lookup that could fail. Every fixture
+  keeps identical status, output and C; self-compile allocations are unchanged
+  and instructions −0.34% in cachegrind's exact count (`instruction-profile
+  ab2d3f15b` against 6e1), with emitted C identical: the C compiler's code for
+  the generic drop helpers fell by more than check's new work added. Review
+  found that verify refused the ends that tasks and scoped closures capture,
+  so every capture check accepts stopped the compiler: an environment now
+  holds a captured end as an uncounted pointer, and
+  `concurrency/channel_end_captures.brp` runs one in a task, a `first:` branch
+  and a scoped closure. Verify refuses an end as a union payload or a List
+  element; a declared record that holds one is check's to refuse, since
+  specialize drops a record's origin. An end cannot implement a trait, the
+  channel module declares the ends only beside its builtin `Sendable`, and a
+  task whose value is lent gets its own message.
+- **Follow-ups:** a task cannot capture a closure that holds an end, which is
+  stricter than needed and 6h revisits with `concurrently`; a `first:` branch
+  whose value is an end reads "a concurrent task's value cannot be", which 6g
+  words for branches as it reworks them; a program that imports `channel` now
+  runs body admission, about +0.3–0.7% instructions when it holds no end; the
+  formatter splits `if out.send(value).not():` over five lines; four tests
+  spell out the whole builtin-label list; `[[ ]]` span markers cannot mark a
+  span that starts right after `[`; and the import hint has no component test.
+
+**6e2. Stream blocks, end to end.** `Channel` and R7; the syntax, formatter
+and language server as "Syntax" gives them, with the header's messages;
+`ChannelBlock` under `StreamKind`; R3 to R6, R8, R9 and S1 to S4 with their
+messages, and the wiring's cycle pass that S1's help and C6 share; emit's
+descriptors, slots, rings and trampoline calls; the harness printing a
+timed-out run's stdout; the README's "Streams and channels" section; the
+plan's "Channels" marked replaced.
 - **Tests:** `streams.brp` and `nesting.brp` created, written with `while`
   and `receive` since `for` is 6f's: the rendezvous, pipeline, early-stop,
   file-pipeline, standard-input, errors, merge, competing-reader, capacity
   and chain cases, and the nesting rows for `concurrent:`, `first:` work
   branches, `simulate`, nested stream blocks and `serve`; the check suite's
-  stream half; the parser, formatter and token tests; emit tests of the
-  generated C.
+  stream half; the parser, formatter and token tests, each header message
+  among them; emit tests of the generated C. Compile cost is measured for a
+  program that imports `channel`, where every record and union gets a
+  `Sendable` row.
 - **Bites:** leave out a reader's line-done call (the early-stop case hits
   its time limit); count readers by type, not line (a pool's input is
   abandoned while workers read); let a channel name join the enclosing scope
-  (R8's refusal compiles); drop R4's check (its refusal compiles); treat a
-  closure that captures an end as unscoped (the file pipeline's
-  `fold_lines` call is refused).
+  (R8's refusal compiles); drop R4's check (its refusal compiles); read a
+  block's lines outside `ConcurrentTask` (a `?=` line compiles); drop the
+  head rule's `:` after a name (`name = channel or "general"` opens a block).
 - **From 6c:** S2's cancel assumes a writer line has started before any of
   its readers can finish, so emit starts a stream block's lines in source
   order. `struct blorp_block` takes the line tasks as an array, and
   `blorp_channel_open` treats a negative capacity as 0.
-- **From 6b:** the import hint reads a module's public unions and records,
-  but `channel.brp` declares its types `= builtin`. 6e makes the hint read
-  builtin type declarations too, which carry no visibility, so each counts,
-  and turns 6b's `ChannelReceiver[Int]` no-hint test into the hint
-  `channel: ChannelReceiver`.
-- **Ceilings:** production 1,990 (4f's 630 × 1.1 = 690 for the types through
-  the phases, plus raw 895 × 1.45 = 1,300); tests 3,430 (4f's 1,899 × 1.1 =
-  2,090, plus raw 1,080 × 1.24 = 1,340); self-compile instructions ±0.5%;
-  10,000 values through a capacity-64 channel make exactly one allocation,
-  the ring. Fixtures without blocks keep identical C. The likeliest growth
-  audit.
+- **Ceilings:** production 1,070 (raw 735 × 1.45); tests 1,030 (raw 830 ×
+  1.24); self-compile instructions ±0.15%; 10,000 values through a
+  capacity-64 channel make exactly one allocation, the ring. Fixtures
+  without blocks keep identical C. The likeliest growth audit.
 
 **6f. `for item in receiver:`.** `ChannelReceiverIteration`, lower's loop, and
 the purity message (`for value in values receives, so a pure function cannot
@@ -1947,10 +2074,10 @@ TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
 | the detector costs too much | 6a, before any production change: met with the forward exit |
 | a waiter outliving its frame or channel | 6c: a channel lives in its block's slots, which outlive every line; ASan |
 | a value lost or doubled at the end, abandonment, a cancel or a lost race | 6c, 6g: a leak-checked mode per path |
-| readers miscounted: a worker counted, or a reader missed | 6e: readers are lines, from captures; the pool case |
-| a cancel reaching a channel still read | 6e: R4; its refusal test |
-| a writer's failure read as a clean end | 6e: errors as elements; the errors case |
-| a channel operation off a fiber | 6e: a block with channels always starts fibers; 6c asserts it |
+| readers miscounted: a worker counted, or a reader missed | 6e2: readers are lines, from captures; the pool case |
+| a cancel reaching a channel still read | 6e2: R4; its refusal test |
+| a writer's failure read as a clean end | 6e2: errors as elements; the errors case |
+| a channel operation off a fiber | 6e2: a block with channels always starts fibers; 6c asserts it |
 | a false or missed deadlock under M:N | 6i: one lock per region, evaluation on every park and every task's finish; the oracle, the storm and the events modes |
 | an outcome that depends on the schedule | 6i: action on bottom components only; the hanger-on case and the oracle |
 | a lock taken twice, or two locks in opposite orders | 6c, 6g: the task lock before the block lock; shards in index order, each once; the shared-shard probe mode |
@@ -1980,6 +2107,11 @@ TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
 - **5k's console stall itself** stays possible. Removing it needs `simulate`
   to own its console admission, a fibers change of its own; the report makes
   it understandable meanwhile.
+- **A Void function ending in a block statement** (`for`, `concurrent:`,
+  and soon `stream`) gets "expected a final expression after the bindings";
+  one arm for every block statement could say "expected the function's
+  value after this block" / "end the function with `void` on its own line,
+  or with the value it returns". A change of its own.
 - **The generic "cannot infer the type parameter" help** suggests a concrete
   helper; it could name an annotation wherever a parameter appears only in
   the result.

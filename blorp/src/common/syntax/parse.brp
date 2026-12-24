@@ -157,7 +157,16 @@ import:
         WrittenGateway,
         WrittenPermission,
         ParsedBuiltinTypeDeclaration,
-        ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
+        ParsedBuiltinType(
+            IntegerBuiltin,
+            FloatBuiltin,
+            StringBuiltin,
+            VoidBuiltin,
+            ListBuiltin,
+            ChannelEndBuiltin
+        ),
+        ChannelDirection(Sending, Receiving),
+        channel_end_spelling,
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
         WrittenFloat,
@@ -9091,27 +9100,47 @@ private record BuiltinTypeResult {
 private BUILTIN_TYPE_HELP: String = "declare type Int = builtin, type UInt8 = builtin, type Int32 = builtin, type Float = builtin, type Float32 = builtin, type String = builtin, type Void = builtin or type List[t] = builtin"
 
 
--- The one parameter in `[t]` of the generic builtin `head`, List; `next`
--- follows the closing bracket.
+-- The one parameter in `[t]` of the generic builtin `head`, List, or in
+-- `[t: Sendable]` when the builtin is a channel end, which carries only
+-- Sendable values; `next` follows the closing bracket.
 private pure func consume_builtin_parameter(
     state: ParserState,
-    head: String
+    head: String,
+    sendable: Bool
 ) -> Result[ParsedName, Diagnostic]:
-    opened ?= state.expect(
-        state.at_left_bracket(),
-        "${head} requires one type parameter",
+    written = if sendable:
+        "write type ${head}[t: Sendable] = builtin"
+    else:
         "write type ${head}[t] = builtin"
-    )
+
+    opened ?= state.expect(state.at_left_bracket(), "${head} requires one type parameter", written)
 
     parameter ?= opened.consume_declared_name(
         DeclaredTypeParameter,
         "expected the ${head} type parameter"
     )
 
-    closed ?= parameter.next.expect(
-        parameter.next.at_right_bracket(),
+    bounded ?= if sendable:
+        parameter.next
+            .expect(
+                parameter.next.at_colon(),
+                "${head}'s type parameter must be bounded by Sendable",
+                written
+            )
+            .and_then(pure func(colon) -> Result[ParserState, Diagnostic]:
+                colon.expect(
+                    colon.at_word(colon.recognized_words().sendable_word),
+                    "${head}'s type parameter must be bounded by Sendable",
+                    written
+                )
+            )
+    else:
+        Ok(parameter.next)
+
+    closed ?= bounded.expect(
+        bounded.at_right_bracket(),
         "${head} requires exactly one type parameter",
-        "write type ${head}[t] = builtin"
+        written
     )
 
     Ok({ parameter | next = closed })
@@ -9163,21 +9192,45 @@ private pure func consume_builtin_type(start: ParserState) -> Result[BuiltinType
 
 
 -- The declared builtin, and the state after its name, or after the
--- bracketed parameter of List. `state` is at the declared name.
+-- bracketed parameter of List or a channel end. `state` is at the declared name.
 private pure func consume_builtin_head(
     state: ParserState,
     name: ParsedName
 ) -> Result[BuiltinTypeResult, Diagnostic]:
-    if state.at_word(state.recognized_words().list_word):
-        match name.next.consume_builtin_parameter("List"):
-            Ok(parameter):
-                Ok({ declaration = ListBuiltin(name.name, parameter.name), next = parameter.next })
-            Err(error):
-                Err(error)
+    words = state.recognized_words()
+
+    if state.at_word(words.list_word):
+        name.next
+            .consume_builtin_parameter("List", False)
+            .map(
+                pure func(parameter) -> BuiltinTypeResult: {
+                    declaration = ListBuiltin(name.name, parameter.name),
+                    next = parameter.next
+                }
+            )
+    else if state.at_word(words.channel_sender_word):
+        name.consume_channel_end(Sending)
+    else if state.at_word(words.channel_receiver_word):
+        name.consume_channel_end(Receiving)
     else:
         match state.builtin_type(name.name):
             Some(declared): Ok({ declaration = declared, next = name.next })
             None: Err(unknown_builtin_type(state))
+
+
+-- A channel end's bracketed parameter, which carries only Sendable values.
+private pure func consume_channel_end(
+    name: ParsedName,
+    direction: ChannelDirection
+) -> Result[BuiltinTypeResult, Diagnostic]:
+    name.next
+        .consume_builtin_parameter(direction.channel_end_spelling(), True)
+        .map(
+            pure func(parameter) -> BuiltinTypeResult: {
+                declaration = ChannelEndBuiltin(direction, name.name, parameter.name),
+                next = parameter.next
+            }
+        )
 
 
 private record ParsedPath {

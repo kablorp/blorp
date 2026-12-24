@@ -103,6 +103,7 @@ import:
             ConcurrencyParallelFilter,
             ConcurrencySimulate,
             ConcurrencyCancelled,
+            ChannelCall,
             ConcurrencyFiberMap,
             ConcurrencyFiberEach,
             TcpAcceptEach,
@@ -118,6 +119,7 @@ import:
             PrimitiveRuntimeType,
             ElementRuntimeType,
             ListRuntimeType,
+            ChannelEndRuntimeType,
             StringListRuntimeType,
             UInt8ListRuntimeType,
             Float32ListRuntimeType,
@@ -130,6 +132,7 @@ import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
+        ChannelDirection(Sending, Receiving),
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         DiagnosticNote(NoteLines),
@@ -289,6 +292,9 @@ union TypeRef:
     FloatType(FloatFormat)
     StringType
     ListType(TypeRef)
+    -- A channel end of this element: a pointer to the channel, lent by the
+    -- block that owns it, so never counted and never part of a layout.
+    ChannelEndType(ChannelDirection, TypeRef)
     CallableType(List[TypeRef], TypeRef)
     RecordType(RecordInstanceId)
     UnionType(UnionInstanceId)
@@ -500,6 +506,8 @@ pure func runtime_type_ref(value_type: builtins.RuntimeType[VariantInstanceId, T
             element
         ListRuntimeType(element):
             ListType(element)
+        ChannelEndRuntimeType(direction, element):
+            ChannelEndType(direction, element)
         StringListRuntimeType:
             ListType(StringType)
         UInt8ListRuntimeType:
@@ -896,8 +904,9 @@ pure func value_needs_ownership(
     records: List[ConcreteRecord]
 ) -> Result[Bool, Diagnostic]:
     match type_ref:
-        -- Every integer format is plain data and never owned.
-        VoidType | IntegerType(_) | FloatType(_):
+        -- Every integer format is plain data and never owned, and a channel
+        -- end is lent.
+        VoidType | IntegerType(_) | FloatType(_) | ChannelEndType(_, _):
             Ok(False)
         StringType | ListType(_) | CallableType(_, _):
             Ok(True)
@@ -1030,6 +1039,10 @@ private INT32_TYPE_HASH: Int = 10
 
 private FLOAT32_TYPE_HASH: Int = 11
 
+private CHANNEL_SENDER_TYPE_HASH: Int = 12
+
+private CHANNEL_RECEIVER_TYPE_HASH: Int = 13
+
 
 -- What starts the hash of each RecordOrigin case, for the same reason.
 private DECLARED_RECORD_HASH: Int = 1
@@ -1073,6 +1086,10 @@ implements Hashable for TypeRef:
                 STRING_TYPE_HASH
             ListType(element):
                 tagged_hash(LIST_TYPE_HASH, element.hash())
+            ChannelEndType(Sending, element):
+                tagged_hash(CHANNEL_SENDER_TYPE_HASH, element.hash())
+            ChannelEndType(Receiving, element):
+                tagged_hash(CHANNEL_RECEIVER_TYPE_HASH, element.hash())
             CallableType(parameters, result):
                 dict_ops.combine_hash(
                     tagged_hash(CALLABLE_TYPE_HASH, parameters.hash()),
@@ -1172,6 +1189,10 @@ private pure func known_head_digest(
             Ok(STRING_TYPE_HASH)
         ListType(_):
             Ok(LIST_TYPE_HASH)
+        ChannelEndType(Sending, _):
+            Ok(CHANNEL_SENDER_TYPE_HASH)
+        ChannelEndType(Receiving, _):
+            Ok(CHANNEL_RECEIVER_TYPE_HASH)
         CallableType(_, _):
             Ok(CALLABLE_TYPE_HASH)
         RecordType(id):
@@ -1321,6 +1342,10 @@ private pure func concrete_type(
             match concrete_type(element, substitution, unions, span, records):
                 Ok(concrete): Ok(ListType(concrete))
                 Err(error): Err(error)
+        model.ChannelEndType(direction, element):
+            concrete_type(element, substitution, unions, span, records).map(
+                pure func(concrete): ChannelEndType(direction, concrete)
+            )
         model.NominalType(model.RecordAggregate(id), arguments):
             match concrete_record(id, arguments, substitution, unions, span, records):
                 Ok(owner): Ok(RecordType(owner))
@@ -2413,8 +2438,9 @@ private pure func copy_cost(
             Ok(OneCount)
         KnownType(known):
             match known:
-                -- Every integer format is plain data and never owned.
-                VoidType | IntegerType(_) | FloatType(_):
+                -- Every integer format is plain data and never owned, and a
+                -- channel end is lent.
+                VoidType | IntegerType(_) | FloatType(_) | ChannelEndType(_, _):
                     Ok(NoCount)
                 StringType | ListType(_) | CallableType(_, _):
                     Ok(OneCount)
@@ -3319,6 +3345,16 @@ private pure func prepare_type(
             match element.prepare_type(substitution, checked, unions, span, records, in_progress):
                 Ok(prepared): Ok({ prepared | value_type = partial_list(prepared.value_type) })
                 Err(error): Err(error)
+        model.ChannelEndType(direction, element):
+            element.prepare_end(
+                direction,
+                substitution,
+                checked,
+                unions,
+                span,
+                records,
+                in_progress
+            )
         model.NominalType(model.RecordAggregate(id), arguments):
             match arguments.prepare_arguments(
                 substitution,
@@ -3359,6 +3395,23 @@ private pure func prepare_type(
                     )
                 Err(error):
                     Err(error)
+
+
+-- A channel end is lent, so it is never part of a layout (R2), and its
+-- element's layout is complete once the element is prepared.
+private pure func prepare_end(
+    element: model.TypeRef,
+    direction: ChannelDirection,
+    substitution: List[TypeSubstitution[PartialType]],
+    checked: model.CheckedFunctions,
+    unions: IndexedList[UnionSlot],
+    span: Span,
+    records: IndexedList[RecordSlot],
+    in_progress: List[InProgressLayout]
+) -> Result[PreparedType, Diagnostic]:
+    prepared ?= element.prepare_type(substitution, checked, unions, span, records, in_progress)
+    known ?= prepared.value_type.known_type(span)
+    Ok({ prepared | value_type = KnownType(ChannelEndType(direction, known)) })
 
 
 private pure func prepare_tuple_type(
@@ -6149,6 +6202,8 @@ private pure func concrete_operation(
             boolean
                 .translate_boolean(result_type, unions, span)
                 .map(pure func(translated): builtins.ConcurrencyCancelled(translated))
+        ChannelCall(channel, element):
+            channel.concrete_channel_call(element, substitution, result_type, unions, records, span)
         ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach:
             Err(internal_error(span, "a native's call names its callables"))
         DebugLog(_) | DebugToString(_):
@@ -6163,6 +6218,32 @@ private pure func concrete_operation(
                 .map(pure func(translated) -> RuntimeOperation[VariantInstanceId, TypeRef]:
                     builtins.PermissionGuardsAllow(translated)
                 )
+
+
+-- A send or receive on the end of this element, its designated result's
+-- variants from the call's concrete result, as a List operation's are.
+private pure func concrete_channel_call(
+    channel: builtins.ChannelOperation[VariantId],
+    element: model.TypeRef,
+    substitution: declarations.Substitution,
+    result_type: TypeRef,
+    unions: SealedUnions,
+    records: SealedRecords,
+    span: Span
+) -> Result[RuntimeOperation[VariantInstanceId, TypeRef], Diagnostic]:
+    concrete ?= concrete_type(element, substitution, unions, span, records)
+
+    translated ?= match channel:
+        builtins.ChannelSend(boolean):
+            boolean
+                .translate_boolean(result_type, unions, span)
+                .map(builtins.ChannelSend)
+        builtins.ChannelReceive(option):
+            option
+                .translate_option(result_type, unions, span)
+                .map(builtins.ChannelReceive)
+
+    Ok(builtins.ChannelCall(translated, concrete))
 
 
 -- A guard predicate's callable type, from the target types to the designated

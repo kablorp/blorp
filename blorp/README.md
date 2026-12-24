@@ -2419,6 +2419,44 @@ implemented: `implements Sendable for Job` is refused. The channel module
 declares it as `trait Sendable = builtin`, a form no other module may use. A
 module that does not import `channel` may declare its own `Sendable`.
 
+#### Channel ends
+
+The `channel` module's `ChannelSender[t]` writes to a channel and its
+`ChannelReceiver[t]` reads from one, for a Sendable `t`. `out.send(value)` waits
+for room and gives `True`, or `False` once every reader has finished, the
+channel has ended or the task is cancelled. `values.receive()` waits for a value
+and gives `Some(value)`, or `None` once the channel has ended and every value has
+been read, or the task is cancelled. Both are impure.
+
+```blorp
+import:
+    channel: ChannelReceiver, ChannelSender
+
+func offer_all(values: List[Int], out: ChannelSender[Int]) -> Void:
+    for value in values:
+        if out.send(value).not():
+            break
+    void
+
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    while True:
+        match values.receive():
+            Some(value):
+                total = total + value
+            None:
+                break
+    total
+```
+
+An end is lent as a resource is: it may be a whole parameter or argument of an
+impure function, and never a result, a field, a `var`, a constant or a type
+argument (`the channel end ChannelSender[Int] cannot be stored`). A closure that
+captures one is scoped. A `concurrent:` task and a `first:` branch may capture
+one, since each joins before the call that lent it returns; `simulate` and
+`serve`, which may keep their body, may not. The blocks that open channels and
+hand out their ends are not supported yet.
+
 ### Modules, imports and the prelude
 
 ```blorp
@@ -3592,7 +3630,9 @@ The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,
 `Float32`, `String`, `Void` and `List`, the unions `Bool`, `Option`, `Result`
 and `MathError`, and the `Equatable`, `Orderable`, `Hashable`, `Stringable`,
-`Bitwise` and arithmetic traits; only it may declare builtin types.
+`Bitwise` and arithmetic traits. Only it may declare builtin types, apart from
+`ChannelSender` and `ChannelReceiver`, which the `channel` module declares
+beside `trait Sendable = builtin`.
 `prelude.brp` is the implicit import of user modules, `_library_prelude.brp`
 that of library modules, and the operation modules implement the traits and
 provide functions, some with `builtin("label")` bodies that name a

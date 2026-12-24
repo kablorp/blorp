@@ -53,7 +53,8 @@ import:
         parsed_runtime_operation_label,
         ParsedBinder(NamedBinder, DiscardBinder),
         ParsedReceiverHead(ReceiverName, QualifiedReceiverName),
-        trait_methods
+        trait_methods,
+        ChannelDirection(Sending, Receiving)
     ../../utils/results: translated_list
     ../../utils/text as text_utils: concat
     ../assemble: ModuleImport, ParsedProgram
@@ -1323,6 +1324,16 @@ private pure func render_type_term_error(
                 "List requires one type argument",
                 "write List[String] for a list of Strings"
             )
+        errors.ChannelEndArgumentCount(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Ok(spelled):
+                    rendered(
+                        span,
+                        "${spelled} requires one type argument",
+                        "write ${spelled}[String] for an end that carries Strings"
+                    )
+                Err(fault):
+                    fault
 
 
 -- The declaration kind, as in "record" or "union".
@@ -4369,7 +4380,7 @@ private pure func head_spelling(
             head
                 .type_spelling(context, span)
                 .map(pure func(name): Some(name))
-        check.ListType(_) | check.IntegerType(_) | check.FloatType(_) | check.VoidType | check.StringType:
+        check.ListType(_) | check.ChannelEndType(_, _) | check.IntegerType(_) | check.FloatType(_) | check.VoidType | check.StringType:
             receiver
                 .builtin_spelling(context, span)
                 .map(pure func(name): Some(name))
@@ -5067,6 +5078,12 @@ private pure func render_trait_error(
                     )
                 Err(fault):
                     fault
+        errors.ChannelEndImplementation:
+            rendered(
+                span,
+                "a channel end cannot implement a trait: it is lent to the functions that take it",
+                "write a function that takes the end as its first parameter, and call it as a method"
+            )
 
 
 private EQUALITY_MEMBER_HELP: String = "provide the member's required trait implementation, or write an Equatable implementation for the containing type"
@@ -5538,23 +5555,18 @@ private pure func parameter_concrete_hint(
             Ok(None)
 
 
--- Where a resource cannot be, worded once for its rejection and for a note.
-private pure func misuse_message(use: errors.ResourceUse, spelled: String) -> String:
+-- Where a lent type cannot be, worded once for its rejection and for a note.
+-- `lent` names it: "the resource type File" or "the channel end ChannelSender[Int]".
+private pure func misuse_message(use: errors.ResourceUse, lent: String) -> String:
     match use:
-        errors.ResourceResult:
-            "the resource type ${spelled} cannot be returned"
-        errors.ResourceStorage:
-            "the resource type ${spelled} cannot be stored"
-        errors.ResourceTypeArgument:
-            "the resource type ${spelled} cannot be a type argument"
-        errors.ResourcePureParameter:
-            "pure functions cannot take the resource type ${spelled}"
-        errors.ResourcePureCapture:
-            "pure closures cannot capture the resource type ${spelled}"
-        errors.ResourceTaskCapture:
-            "a concurrent task cannot use the resource type ${spelled}"
-        errors.ResourceInferredType(_):
-            "generic parameters and containers cannot mention the resource type ${spelled}"
+        errors.ResourceResult: "${lent} cannot be returned"
+        errors.ResourceStorage: "${lent} cannot be stored"
+        errors.ResourceTypeArgument: "${lent} cannot be a type argument"
+        errors.ResourcePureParameter: "pure functions cannot take ${lent}"
+        errors.ResourcePureCapture: "pure closures cannot capture ${lent}"
+        errors.ResourceTaskCapture: "a concurrent task cannot use ${lent}"
+        errors.ResourceTaskValue: "a concurrent task's value cannot be ${lent}"
+        errors.ResourceInferredType(_): "generic parameters and containers cannot mention ${lent}"
 
 
 private pure func scoped_rendering(
@@ -5665,11 +5677,27 @@ private pure func capture_rendering(
     what = match binding.kind:
         errors.CapturedResource: "a resource"
         errors.CapturedScopedCallable: "a scoped callable"
+        errors.CapturedChannelEnd(direction): "a ${direction.end_noun()}"
 
-    Ok({
-        message = "this ${parameter} captures ${captured}, ${what}, but ${keeps}",
-        help = "open what the ${parameter} needs inside it, or pass it plain values"
-    })
+    help = match binding.kind:
+        errors.CapturedResource | errors.CapturedScopedCallable:
+            "open what the ${parameter} needs inside it, or pass it plain values"
+        errors.CapturedChannelEnd(direction):
+            "${direction.end_verb()} before or after the call, and pass the ${parameter} plain values"
+
+    Ok({ message = "this ${parameter} captures ${captured}, ${what}, but ${keeps}", help = help })
+
+
+private pure func end_noun(direction: ChannelDirection) -> String:
+    match direction:
+        Sending: "sender"
+        Receiving: "receiver"
+
+
+private pure func end_verb(direction: ChannelDirection) -> String:
+    match direction:
+        Sending: "send"
+        Receiving: "receive"
 
 
 private pure func scoped_argument(
@@ -5683,8 +5711,19 @@ private pure func scoped_argument(
     }
 
 
--- The resource `id` is the rejected type, or the type that holds it.
+-- The lent type is the rejected type, or the type that holds it.
 private pure func misused_resource(
+    context: RenderContext,
+    span: Span,
+    lent: errors.LentType,
+    use: errors.ResourceUse
+) -> Result[Diagnostic, Diagnostic]:
+    match lent:
+        errors.DeclaredResource(id): context.misused_declared(span, id, use)
+        errors.ChannelEnd(direction, element): context.misused_end(span, direction, element, use)
+
+
+private pure func misused_declared(
     context: RenderContext,
     span: Span,
     id: check.AggregateId,
@@ -5705,6 +5744,8 @@ private pure func misused_resource(
             Ok("remove pure and invoke the closure inside the resource scope")
         errors.ResourceTaskCapture:
             Ok("use the resource before or after the block")
+        errors.ResourceTaskValue:
+            Ok("use the resource inside the task, and bind what the call gives")
         errors.ResourceInferredType(inferred_type):
             inferred_type
                 .type_spelling(context, span)
@@ -5712,7 +5753,55 @@ private pure func misused_resource(
                     pure func(inferred): "the inferred type here is ${inferred}; call functions that take a ${spelled} directly instead"
                 )
 
-    Ok(rendered(span, use.misuse_message(spelled), help))
+    lent = "the resource type ${spelled}"
+    Ok(rendered(span, use.misuse_message(lent), help))
+
+
+-- A channel end, worded by its direction: the functions that take a sender
+-- send on it, and those that take a receiver receive from it.
+private pure func misused_end(
+    context: RenderContext,
+    span: Span,
+    direction: ChannelDirection,
+    element: check.TypeRef,
+    use: errors.ResourceUse
+) -> Result[Diagnostic, Diagnostic]:
+    spelled ?= check.ChannelEndType(direction, element).type_spelling(context, span)
+
+    noun = direction.end_noun()
+    verb = direction.end_verb()
+
+    preposition = match direction:
+        Sending: "on"
+        Receiving: "from"
+
+    help: String ?= match use:
+        errors.ResourceResult:
+            Ok(
+                "${verb} ${preposition} it inside the call, and pass it to the functions that ${verb}"
+            )
+        errors.ResourceStorage:
+            Ok("pass the ${noun} to the functions that ${verb} ${preposition} it")
+        errors.ResourceTypeArgument:
+            Ok("pass the end itself to the function that uses it")
+        errors.ResourcePureParameter:
+            Ok("remove pure from the function: ${verb}ing is impure")
+        errors.ResourcePureCapture:
+            Ok("remove pure from the closure: ${verb}ing is impure")
+        -- A task may capture an end, so only a declared resource is refused here.
+        errors.ResourceTaskCapture:
+            Err(internal_error(span, "a task's capture of a channel end was refused"))
+        errors.ResourceTaskValue:
+            Ok("use the end inside the task, and bind what the call gives")
+        errors.ResourceInferredType(inferred_type):
+            inferred_type
+                .type_spelling(context, span)
+                .map(
+                    pure func(inferred): "the inferred type here is ${inferred}; pass the end itself to the function that uses it"
+                )
+
+    lent = "the channel end ${spelled}"
+    Ok(rendered(span, use.misuse_message(lent), help))
 
 
 -- A resource is matched only where it is declared, so the fix is the module's
@@ -5741,7 +5830,7 @@ private pure func resource_matched_outside_module(
 -- What an impure method's signature must stop doing for the resource.
 private pure func lent_fix(use: errors.ResourceUse, spelled: String) -> String:
     match use:
-        errors.ResourceResult:
+        errors.ResourceResult | errors.ResourceTaskValue:
             "the ${spelled} is not its result"
         errors.ResourceStorage | errors.ResourceTypeArgument | errors.ResourceInferredType(_):
             "the ${spelled} is not part of a List, tuple, record or generic type"
@@ -5774,9 +5863,11 @@ private pure func resource_contract(
     else:
         "${method.method_name}, inherited from ${method.trait_name} via ${implemented}"
 
+    lent = "the resource type ${spelled}"
+
     note: NoteLine = {
         span = contract.at,
-        text = "in ${place}: ${contract.use.misuse_message(spelled)}"
+        text = "in ${place}: ${contract.use.misuse_message(lent)}"
     }
 
     Ok(
@@ -5799,9 +5890,11 @@ private pure func inherited_default(
     spelled ?= check.NominalType(inherited.resource_type, []).type_spelling(context, span)
     method ?= inherited.method.method_spelling(context, span)
 
+    lent = "the resource type ${spelled}"
+
     misuse: String ?= match inherited.misuse:
         errors.LentResource(use):
-            Ok(use.misuse_message(spelled))
+            Ok(use.misuse_message(lent))
         errors.LentScoped(use):
             use
                 .scoped_rendering(context, span)
@@ -5810,6 +5903,8 @@ private pure func inherited_default(
     fix = match inherited.misuse:
         errors.LentResource(errors.ResourceTaskCapture):
             "without a concurrent task that uses the ${spelled}"
+        errors.LentResource(errors.ResourceTaskValue):
+            "without a concurrent task whose value is the ${spelled}"
         errors.LentScoped(_) | errors.LentResource(errors.ResourcePureCapture):
             "without a closure that captures the ${spelled}"
         errors.LentResource(errors.ResourceInferredType(_)) | errors.LentResource(errors.ResourceTypeArgument):

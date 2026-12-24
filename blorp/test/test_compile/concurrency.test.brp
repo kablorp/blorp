@@ -12,16 +12,20 @@ a whole count of the allocations in the compiler's strict report.
 ---
 import:
     testing: TestFailure
-    ../driver/e2e: check_program, check_rejection
+    ../driver/e2e: E2eContext, check_in_context, check_program, check_rejection
+    ../driver/file_access: read_file
     ../driver/harness:
         CompileCeiling,
         NativeRun,
         Program,
         Rejection,
         StrictReport(StoppedBeforeStart),
+        exits_with,
         fixture_program,
         prints,
+        verify_program,
         with_arguments
+    ../support/text_search: find_text, has_text
 
 
 private FIRST_RACES_OUTPUT: String = (
@@ -174,11 +178,119 @@ private func run_concurrent_list(
     )
 
 
+-- Its compile's allocations, 15% over.
+private CHANNEL_ENDS_CEILING: Int = 70662
+
+-- Its compile's allocations, 15% over.
+private CHANNEL_END_CAPTURES_CEILING: Int = 107913
+
+
 private IMPURE_TASK: Rejection = {
     name = "concurrency_impure_task",
     source = "blorp/test/test_compile/fixtures/concurrency/impure_task.brp",
     diagnostic = ":8:13: error: `print` requires permission `Console`, which is not allowed here\nhelp: wrap this call in `allow Console:`\n"
 }
+
+
+-- The C of the function `label` names, from its label comment to its closing brace.
+private pure func function_text(emitted: String, label: String) -> String:
+    start = find_text(emitted, "/* ${label} */", 0).get_or(emitted.byte_length())
+    end = find_text(emitted, "\n}\n", start).get_or(emitted.byte_length())
+
+    emitted
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- Builds the fixture `name` names under -Werror and runs it, and gives its C.
+private func emitted_c(
+    context: E2eContext,
+    name: String,
+    allocations: Int
+) -> Result[String, String]:
+    program = exits_with(
+        "concurrency_${name}",
+        "concurrency/${name}",
+        { allocations = allocations },
+        0,
+        0
+    )
+
+    _ ?= verify_program(context.compiler, context.c_compiler, context.work_directory, program)
+    read_file("${context.work_directory}/${program.name}.c")
+
+
+-- The first claim about the fixture `name` whose check does not hold.
+private pure func first_failure(name: String, checks: List[(Bool, String)]) -> Result[Void, String]:
+    var failure: Result[Void, String] = Ok(void)
+
+    for (holds, claim) in checks:
+        if (
+            holds
+                .not()
+                .and(failure.is_ok())
+        ):
+            failure = Err("${name}: expected ${claim}")
+
+    failure
+
+
+-- Reads the channel ends program's C: an end is the channel core's pointer, a
+-- send's int result is its Bool, and a receive's Option is built from the flag
+-- it returns.
+private func verify_channel_ends(context: E2eContext) -> Result[Void, String]:
+    emitted ?= context.emitted_c("channel_ends", CHANNEL_ENDS_CEILING)
+    sender = emitted.function_text("channel_ends.offer_all")
+    receiver = emitted.function_text("channel_ends.sum_all")
+
+    checks: List[(Bool, String)] = [
+        (
+            emitted.has_text("\nstruct blorp_channel;\n"),
+            "the channel's tag precedes the aggregates"
+        ),
+        (sender.has_text(",struct blorp_channel* blorp_vl_1){"), "the sender is a channel pointer"),
+        (
+            sender.has_text("=blorp_channel_send(blorp_vl_1,&"),
+            "send passes the end and the value's address"
+        ),
+        (
+            receiver.has_text("(struct blorp_channel* blorp_vl_0){"),
+            "the receiver is a channel pointer"
+        ),
+        (
+            receiver.has_text("_some=blorp_channel_receive(blorp_vl_0,&"),
+            "receive writes into a slot"
+        ),
+        (receiver.has_text("_some?((struct blorp_u_"), "receive's Option is built from its flag")
+    ]
+
+    "channel_ends".first_failure(checks)
+
+
+-- Reads the C of the program whose task, race branch and scoped closure each
+-- capture an end: each environment holds it as the channel core's pointer,
+-- uncounted, and the body reads it from there to send or receive.
+private func verify_channel_end_captures(context: E2eContext) -> Result[Void, String]:
+    emitted ?= context.emitted_c("channel_end_captures", CHANNEL_END_CAPTURES_CEILING)
+    task = emitted.function_text("channel_end_captures.send_both lambda")
+    branch = emitted.function_text("channel_end_captures.receive_or_stop lambda")
+    closure = emitted.function_text("channel_end_captures.send_through lambda")
+    read = "struct blorp_channel* const blorp_vl_1=blorp_vl_0.blorp_rf_"
+
+    checks: List[(Bool, String)] = [
+        (
+            emitted.has_text("{struct blorp_channel* blorp_rf_"),
+            "an environment holds the end's pointer"
+        ),
+        (task.has_text(read), "the task reads the end from its environment"),
+        (task.has_text("=blorp_channel_send(blorp_vl_1,&"), "the task sends on it"),
+        (branch.has_text(read), "the branch reads the end from its environment"),
+        (branch.has_text("=blorp_channel_receive(blorp_vl_1,&"), "the branch receives from it"),
+        (closure.has_text(read), "the closure reads the end from its environment"),
+        (closure.has_text("=blorp_channel_send(blorp_vl_1,&"), "the closure sends on it")
+    ]
+
+    "channel_end_captures".first_failure(checks)
 
 
 test "races preserve owners, evaluate deadlines first, cancel sleepers and nested races, replay ties and run on real clocks":
@@ -288,6 +400,14 @@ test "concurrently each makes zero managed allocations across empty, sequential 
         "tick\ntick\ntick\ntick\ntick\ntick\ntick\ntick\ntick\ntick\ntick\ntick\n",
         0
     )
+
+
+test "channel ends compile to the channel core's send and receive":
+    assert check_in_context(verify_channel_ends)
+
+
+test "a concurrent task, a first branch and a scoped closure capture an end as an uncounted pointer":
+    assert check_in_context(verify_channel_end_captures)
 
 
 test "concurrently as a program's only concurrency selects the fiber and blocking runtime and rejects bad BLORP_THREADS":

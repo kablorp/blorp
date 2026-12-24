@@ -74,6 +74,7 @@ import:
             ConcurrencyParallelFilter,
             ConcurrencySimulate,
             ConcurrencyCancelled,
+            ChannelCall,
             ConcurrencyFiberMap,
             ConcurrencyFiberEach,
             TcpAcceptEach,
@@ -83,6 +84,7 @@ import:
             DebugQuoteString,
             PermissionGuardsAllow
         ),
+        ChannelOperation(ChannelSend, ChannelReceive),
         SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
         system_signature
     ../../syntax/source: label_text
@@ -173,6 +175,7 @@ import:
         AUDIO_RING_RUNTIME,
         audio_push_frames_runtime
     ../runtime/blocking: BLOCKING_RUNTIME
+    ../runtime/channel: CHANNEL_HEADER_RUNTIME, CHANNEL_RUNTIME, CHANNEL_TAG_RUNTIME
     ../runtime/connection_ceiling: connection_ceiling_runtime
     ../runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
     ../runtime/float:
@@ -288,6 +291,7 @@ import:
             FloatType,
             StringType,
             ListType,
+            ChannelEndType,
             CallableType,
             UnionType,
             RecordType
@@ -562,7 +566,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes these inline or via optional/result helpers rather than direct calls.
-                PermissionGuardsAllow(_) | ConcurrencyCancelled(_) | StringEquals(_) | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | ListGet(_, _) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
+                PermissionGuardsAllow(_) | ConcurrencyCancelled(_) | ChannelCall(_, _) | StringEquals(_) | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | ListGet(_, _) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -768,7 +772,7 @@ private pure func append_local_declaration(
     span: Span
 ) -> Result[String, Diagnostic]:
     pointer_carrier: Bool ?= match value_type:
-        StringType | ListType(_):
+        StringType | ListType(_) | ChannelEndType(_, _):
             Ok(True)
         UnionType(id):
             match unions.get(id.union_number()):
@@ -1167,6 +1171,9 @@ private pure func append_type_name(
             Ok(output.append_callable_type_name(parameters, result))
         ListType(element):
             Ok(output.append_list_c_type(element.list_element_key()))
+        -- An end is the channel itself, lent by the block that opened it.
+        ChannelEndType(_, _):
+            Ok(output.concat("struct blorp_channel*"))
         UnionType(id):
             match unions.get(id.union_number()):
                 Some(declaration): Ok(output.append_union_type_name(id, declaration))
@@ -2306,6 +2313,53 @@ private pure func append_list_get(
     prefix.append_optional_value(id, option, "${scratch}_some", scratch, unions, span)
 
 
+-- A send lends the channel its value: the channel retains its own copy when
+-- it buffers or hands one over, so the sender's value stays borrowed.
+private pure func append_channel_send(
+    output: String,
+    id: ValueId,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[String, Diagnostic]:
+    channel ?= arguments.runtime_argument(0, id, span)
+    value ?= arguments.runtime_argument(1, id, span)
+
+    condition = "blorp_channel_send("
+        .append_local_name(channel.argument_value())
+        .concat(",&")
+        .append_local_name(value.argument_value())
+        .concat(")")
+
+    output.append_boolean(id, boolean, condition, unions, span)
+
+
+-- A receive writes the value into a slot and returns whether it did, from
+-- which the Option is built, as a List's get builds its own. The value it
+-- writes is the receiver's.
+private pure func append_channel_receive(
+    output: String,
+    id: ValueId,
+    option: DesignatedOption[VariantInstanceId],
+    element: TypeRef,
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[String, Diagnostic]:
+    channel ?= arguments.runtime_argument(0, id, span)
+    scratch = "blorp_runtime_".append_int(id.value_number())
+    typed ?= output.append_type_name(element, unions, span)
+
+    prefix = typed
+        .concat(" ${scratch}={0};")
+        .concat("const uint8_t ${scratch}_some=blorp_channel_receive(")
+        .append_local_name(channel.argument_value())
+        .concat(",&${scratch})!=0;")
+
+    prefix.append_optional_value(id, option, "${scratch}_some", scratch, unions, span)
+
+
 -- A join's job, named by its two tasks' instances: its slots follow from
 -- their signatures alone, so one pair of tasks has one job.
 private pure func append_job_name(output: String, tasks: TaskJoin) -> String:
@@ -3384,6 +3438,10 @@ private pure func append_value(
                     output.append_race_start(id, value_type, race, arguments, unions, span)
                 RuntimeFunction(ConcurrencyCancelled(boolean)):
                     output.append_boolean(id, boolean, "blorp_task_cancelled()", unions, span)
+                RuntimeFunction(ChannelCall(ChannelSend(boolean), _)):
+                    output.append_channel_send(id, boolean, arguments, unions, span)
+                RuntimeFunction(ChannelCall(ChannelReceive(option), element)):
+                    output.append_channel_receive(id, option, element, arguments, unions, span)
                 RuntimeFunction(StringParseInt(option)):
                     output.append_unary_option(
                         id,
@@ -5352,7 +5410,9 @@ private fixed record RuntimeRequirements {
     connection_ceiling: Bool,
     poller: Bool,
     audio_output: Bool,
-    audio_push_frames: Bool
+    audio_push_frames: Bool,
+    -- The channel core, which a type naming an end selects with the fibers.
+    channels: Bool
 }
 
 
@@ -5436,7 +5496,8 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         -- fibers are present.
         poller = accepts_connections,
         audio_output = False,
-        audio_push_frames = False
+        audio_push_frames = False,
+        channels = False
     }
 
     for value_type in inventory.types:
@@ -5448,6 +5509,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             -- Float32 needs Float's fragment too: its checks and contraction policy.
             FloatType(Float32Format):
                 requirements = { requirements | float_types = True, float32_types = True }
+            -- An end lives only in a block's line, which runs as a fiber.
+            ChannelEndType(_, _):
+                requirements = { requirements | fibers = True, channels = True }
             _:
                 void
 
@@ -5467,6 +5531,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | int32_arithmetic = True }
             ConcurrencyCancelled(_):
                 requirements = { requirements | fibers = True }
+            -- Its end's type selected the channel core.
+            ChannelCall(_, _):
+                void
             StringPrint:
                 requirements = { requirements | string_output = True }
             StringPrintError | DebugLogLine:
@@ -5586,6 +5653,9 @@ private pure func called_native(
         -- debug.log's line stays in place on any thread: pure tasks write it off a
         -- fiber, where a `_call` would find fibers live and stop the program (choice 1).
         DebugLogLine | ConcurrencyCancelled(_):
+            None
+        -- A channel operation parks its task through the scheduler, not a helper.
+        ChannelCall(_, _):
             None
         -- Pure computations, which never wait.
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | ListSlice(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString | PermissionGuardsAllow(_):
@@ -7102,6 +7172,9 @@ pure func emit_program(
     if requirements.debug_string_quoting:
         fragments = fragments.append(DEBUG_QUOTE_STRING_RUNTIME)
 
+    if requirements.channels:
+        fragments = fragments.append(CHANNEL_TAG_RUNTIME)
+
     fragments = fragments.append(aggregates)
 
     -- These fragments follow the aggregates, whose List types they use.
@@ -7152,7 +7225,9 @@ pure func emit_program(
     -- The scheduler, which submits a fiber's blocking natives to the pool, follows
     -- the process helpers the pool calls. A program with fibers and poller-backed
     -- TCP waits sandwiches SCHEDULER_RUNTIME between POLLER_HEADER_RUNTIME and
-    -- POLLER_RUNTIME; programs without both emit zero poller C.
+    -- POLLER_RUNTIME; programs without both emit zero poller C. The channel
+    -- core does the same with its header and body, which follows the pool as
+    -- in its probe.
     if requirements.fibers:
         fragments = fragments
             .append(KERNEL_LOCK_RUNTIME)
@@ -7162,6 +7237,9 @@ pure func emit_program(
         if requirements.poller:
             fragments = fragments.append(POLLER_HEADER_RUNTIME)
 
+        if requirements.channels:
+            fragments = fragments.append(CHANNEL_HEADER_RUNTIME)
+
         fragments = fragments.append(SCHEDULER_RUNTIME)
 
         if requirements.poller:
@@ -7169,6 +7247,9 @@ pure func emit_program(
 
         if requirements.thread_pool:
             fragments = fragments.append(SCHEDULER_POOL_RUNTIME)
+
+        if requirements.channels:
+            fragments = fragments.append(CHANNEL_RUNTIME)
 
     if has_mocks.or(has_guards):
         fragments = fragments.append(

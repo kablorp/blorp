@@ -1,0 +1,541 @@
+---
+Check lends a channel's ends as it lends a declared resource
+(STREAMS_AND_CHANNELS_PLAN.md, R1 and R2), against the real standard library's
+`channel` module: an end is a whole parameter or argument of an impure
+function, never a result, a field, a `var` or a type argument, and a closure
+that captures one is scoped. A `concurrent:` task and a `first:` branch, which
+join before the call that lent the end returns, may capture one; `simulate` and
+`serve`, which may keep their body, may not.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/source: SourceFile, ROOT_MODULE_ID, module_source
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/channel-ends-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private PREFIX: String =
+    |import:
+    |    channel: ChannelReceiver, ChannelSender, Sendable
+    |
+    |func main() -> Int:
+    |    0
+    |
+    |
+
+
+private RETURNED_HELP: String = "send on it inside the call, and pass it to the functions that send"
+private STORED_HELP: String = "pass the sender to the functions that send on it"
+private ARGUMENT_HELP: String = "pass the end itself to the function that uses it"
+private CAPTURED_HELP: String = "send before or after the call, and pass the body plain values"
+
+
+-- `extra` replaces library modules, as a test channel module does.
+private test func diagnose_with(
+    source: String,
+    extra: List[SourceFile]
+) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }].concat(extra),
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private test func diagnose(source: String) -> Result[Void, Diagnostics]:
+    diagnose_with(source, [])
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose(source):
+        Ok(_): Ok(void)
+        Err(diagnostics): fail("refused: ${diagnostics.first.message} / ${diagnostics.first.help}")
+
+
+-- For a span that a `[[` marker cannot open or close because the span starts
+-- just after a `[` or ends in a `]`: the one diagnostic spans the first
+-- `spanned` after the first `anchor`.
+private test func rejects_spanning(
+    source: String,
+    anchor: String,
+    spanned: String,
+    message: String,
+    help: String
+) -> Result[Void, TestFailure]:
+    start = find_text(source, spanned, find_text(source, anchor, 0).get_or(0)).get_or(0)
+
+    match diagnose(source):
+        Ok(_):
+            fail("checked without a diagnostic")
+        Err(diagnostics):
+            first = diagnostics.first
+            spans = (first.span.start == start).and(first.span.end == start + spanned.byte_length())
+
+            if (
+                spans
+                    .and(first.message == message)
+                    .and(first.help == help)
+            ):
+                Ok(void)
+            else:
+                fail(
+                    (
+                        "expected ${start}..${start + spanned.byte_length()} ${message} / ${help}; "
+                        + "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
+                    )
+                )
+
+
+test "an end's element must be bounded by Sendable":
+    source: String =
+        |func relay(values: ChannelReceiver[t], out: ChannelSender[t]) -> Void:
+        |    void
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "ChannelReceiver[",
+        "t",
+        "ChannelReceiver[t] requires t: Sendable",
+        "add Sendable to t's bounds, importing it: channel: Sendable"
+    )
+
+
+test "an end takes one type argument":
+    marked: String = "func fill(out: [[ChannelSender]]) -> Void:\n    void\n"
+
+    assert rejects(
+        PREFIX + marked,
+        "ChannelSender requires one type argument",
+        "write ChannelSender[String] for an end that carries Strings"
+    )
+
+
+-- The lent-Self rules key a receiver by its declaration, which an end has not.
+test "an end cannot implement a trait":
+    marked: String =
+        |trait Tagged:
+        |    func tag(self: Self) -> Int
+        |
+        |implements Tagged for [[ChannelSender]]:
+        |    func tag(self: Self) -> Int:
+        |        0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a channel end cannot implement a trait: it is lent to the functions that take it",
+        "write a function that takes the end as its first parameter, and call it as a method"
+    )
+
+
+test "only the channel module declares an end":
+    assert rejects(
+        "type [[ChannelSender]][t: Sendable] = builtin\n\nfunc main() -> Int:\n    0\n",
+        "channel end types belong in the channel module",
+        "remove this declaration; ChannelSender and ChannelReceiver are supplied by channel.brp under --library-root"
+    )
+
+
+-- The second declaration is in the channel home, not the root, so its span is
+-- found there.
+test "the channel module declares each end once":
+    contents: String =
+        |trait Sendable = builtin
+        |
+        |type ChannelSender[t: Sendable] = builtin
+        |
+        |type ChannelSender[t: Sendable] = builtin
+        |
+
+    second = find_text(
+        contents,
+        "ChannelSender",
+        find_text(contents, "ChannelSender", 0).get_or(0) + 1
+    ).get_or(0)
+
+    home: SourceFile = { path = LIBRARY + "/channel.brp", contents = contents }
+
+    match diagnose_with(PREFIX, [home]):
+        Ok(_):
+            assert False, "expected the second ChannelSender to be refused"
+        Err(diagnostics):
+            first = diagnostics.first
+            assert first.message == "duplicate builtin type declaration"
+            assert first.help == "declare type ChannelSender[t: Sendable] = builtin exactly once"
+
+            assert (first.span.start == second).and(
+                first.span.end == second + "ChannelSender".byte_length()
+            )
+
+            assert first.span.source != module_source(ROOT_MODULE_ID)
+
+
+-- Without the builtin trait no end's element bound could be proved.
+test "the channel module declares an end only beside the builtin Sendable":
+    contents: String =
+        |type ChannelSender[t: Sendable] = builtin
+        |
+
+    home: SourceFile = { path = LIBRARY + "/channel.brp", contents = contents }
+    root = "import:\n    channel: ChannelSender\n\nfunc main() -> Int:\n    0\n"
+
+    match diagnose_with(root, [home]):
+        Ok(_):
+            assert False, "expected the end to be refused"
+        Err(diagnostics):
+            first = diagnostics.first
+
+            assert (
+                first.message
+                == "a channel end needs the channel module's builtin Sendable trait"
+            )
+
+            assert (
+                first.help
+                == "add trait Sendable = builtin to channel.brp: an end carries only Sendable values"
+            )
+
+            assert (first.span.start == 5).and(first.span.end == 5 + "ChannelSender".byte_length())
+            assert first.span.source != module_source(ROOT_MODULE_ID)
+
+
+test "an end with a Sendable element is a parameter":
+    assert accepts(
+        (
+            PREFIX
+            + "func relay[t: Sendable](values: ChannelReceiver[t], out: ChannelSender[t]) -> Void:\n    void\n"
+        )
+    )
+
+
+test "an end cannot be returned":
+    source: String =
+        |func keep(out: ChannelSender[String]) -> ChannelSender[String]:
+        |    out
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "]) -> ",
+        "ChannelSender[String]",
+        "the channel end ChannelSender[String] cannot be returned",
+        RETURNED_HELP
+    )
+
+
+test "a receiver cannot be returned, and the help says to receive from it":
+    source: String =
+        |func keep(values: ChannelReceiver[Int]) -> ChannelReceiver[Int]:
+        |    values
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "]) -> ",
+        "ChannelReceiver[Int]",
+        "the channel end ChannelReceiver[Int] cannot be returned",
+        "receive from it inside the call, and pass it to the functions that receive"
+    )
+
+
+test "an end cannot be a record field":
+    source: String =
+        |record Holder {
+        |    out: ChannelSender[String]
+        |}
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "out: ",
+        "ChannelSender[String]",
+        "the channel end ChannelSender[String] cannot be stored",
+        STORED_HELP
+    )
+
+
+test "an end cannot be a var":
+    marked: String =
+        |func hold(out: ChannelSender[String]) -> Void:
+        |    var kept = [[out]]
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "the channel end ChannelSender[String] cannot be stored",
+        STORED_HELP
+    )
+
+
+test "an end cannot be a constant":
+    source: String =
+        |KEPT: ChannelSender[String] = KEPT
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "KEPT: ",
+        "ChannelSender[String]",
+        "the channel end ChannelSender[String] cannot be stored",
+        STORED_HELP
+    )
+
+
+test "an end cannot be another end's type argument":
+    source: String =
+        |func nest(values: ChannelReceiver[ChannelSender[Int]]) -> Void:
+        |    void
+        |
+
+    -- As for a resource, the span is the whole written type.
+    assert rejects_spanning(
+        PREFIX + source,
+        "values: ",
+        "ChannelReceiver[ChannelSender[Int]]",
+        "the channel end ChannelSender[Int] cannot be a type argument",
+        ARGUMENT_HELP
+    )
+
+
+test "an end cannot be a List's element":
+    source: String =
+        |func many(values: List[ChannelReceiver[Int]]) -> Void:
+        |    void
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "values: ",
+        "List[ChannelReceiver[Int]]",
+        "the channel end ChannelReceiver[Int] cannot be a type argument",
+        ARGUMENT_HELP
+    )
+
+
+test "a pure function cannot take an end":
+    source: String =
+        |pure func fill(out: ChannelSender[Int]) -> Void:
+        |    void
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "out: ",
+        "ChannelSender[Int]",
+        "pure functions cannot take the channel end ChannelSender[Int]",
+        "remove pure from the function: sending is impure"
+    )
+
+
+test "a pure closure cannot capture an end":
+    marked: String =
+        |func fill(out: ChannelSender[Int]) -> Void:
+        |    probe = [[pure func() -> Int:
+        |        kept = out
+        |        0]]
+        |    void
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "pure closures cannot capture the channel end ChannelSender[Int]",
+        "remove pure from the closure: sending is impure"
+    )
+
+
+-- A pure function reaches an end only through a parameter, so the parameter's
+-- refusal comes before the impure call's.
+test "a pure function that sends is refused at its end":
+    source: String =
+        |pure func fill(out: ChannelSender[Int]) -> Bool:
+        |    out.send(1)
+        |
+
+    assert rejects_spanning(
+        PREFIX + source,
+        "out: ",
+        "ChannelSender[Int]",
+        "pure functions cannot take the channel end ChannelSender[Int]",
+        "remove pure from the function: sending is impure"
+    )
+
+
+test "simulate cannot keep a body that captures an end":
+    marked: String =
+        |import:
+        |    channel: ChannelSender
+        |    first: simulate
+        |
+        |func fill(out: ChannelSender[Int]) -> Void:
+        |    void
+        |
+        |func run(out: ChannelSender[Int]) -> Void:
+        |    simulate(0, [[func() -> Void: fill(out)]])
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        marked,
+        "this body captures out, a sender, but simulate may keep the body past this call or run it on another fiber",
+        CAPTURED_HELP
+    )
+
+
+test "serve cannot keep a handler that captures a receiver":
+    marked: String =
+        |import:
+        |    channel: ChannelReceiver
+        |    network/tcp: Connection, Listener, serve
+        |
+        |func drain(values: ChannelReceiver[Int]) -> Void:
+        |    void
+        |
+        |func relay(listener: Listener, values: ChannelReceiver[Int]) -> Void:
+        |    listener.serve(4, [[func(connection: Connection) -> Void: drain(values)]])
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        marked,
+        "this handler captures values, a receiver, but serve may keep the handler past this call or run it on another fiber",
+        "receive before or after the call, and pass the handler plain values"
+    )
+
+
+-- Nothing is returned: the task's value is what its binding names.
+test "a concurrent task's value cannot be an end":
+    marked: String =
+        |import:
+        |    channel: ChannelSender
+        |
+        |func both(out: ChannelSender[Int]) -> Void:
+        |    concurrent:
+        |        [[kept = out]]
+        |        count = 1
+        |    void
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert rejects(
+        marked,
+        "a concurrent task's value cannot be the channel end ChannelSender[Int]",
+        "use the end inside the task, and bind what the call gives"
+    )
+
+
+-- R2's exception: each joins before the call that lent the end returns.
+test "a concurrent task and a first branch may capture an end":
+    source: String =
+        |import:
+        |    channel: ChannelReceiver, ChannelSender
+        |    first: First
+        |    time: milliseconds
+        |
+        |func both(out: ChannelSender[Int]) -> Bool:
+        |    concurrent:
+        |        first_sent = out.send(1)
+        |        second_sent = out.send(2)
+        |    first_sent.and(second_sent)
+        |
+        |func race(values: ChannelReceiver[Int]) -> First[Option[Int]]:
+        |    first:
+        |        timeout(milliseconds(250))
+        |        values.receive()
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    assert accepts(source)
+
+
+test "a closure that captures an end is scoped":
+    source: String =
+        |func invoke(body: scoped () -> Bool) -> Bool:
+        |    body()
+        |
+        |func offer(out: ChannelSender[Int]) -> Bool:
+        |    invoke(func() -> Bool: out.send(1))
+        |
+
+    assert accepts(PREFIX + source)
+
+    marked: String =
+        |func keep(body: () -> Bool) -> Bool:
+        |    body()
+        |
+        |func offer(out: ChannelSender[Int]) -> Bool:
+        |    keep([[func() -> Bool: out.send(1)]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "scoped callables require a scoped parameter",
+        "declare the receiving callback parameter scoped and call the function directly"
+    )
+
+
+test "the plan's sender and receiver functions check":
+    source: String =
+        |---
+        |Sends each value, stopping at the first refusal.
+        |---
+        |func offer_all(values: List[Int], out: ChannelSender[Int]) -> Void:
+        |    for value in values:
+        |        if out.send(value).not():
+        |            break
+        |    void
+        |
+        |---
+        |Sums what arrives until the channel ends.
+        |---
+        |func sum_all(values: ChannelReceiver[Int]) -> Int:
+        |    var total = 0
+        |    while True:
+        |        match values.receive():
+        |            Some(value):
+        |                total = total + value
+        |            None:
+        |                break
+        |    total
+        |
+
+    assert accepts(PREFIX + source)

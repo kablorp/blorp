@@ -12,6 +12,7 @@ import:
         IntegerFormat(Int64Format),
         IntegerLiteral,
         FloatFormat(Float64Format),
+        ChannelDirection,
         WrittenFloat,
         InterpolationPart,
         Purity,
@@ -29,7 +30,7 @@ import:
         runtime_effect
     ../namespace/namespace:
         OfferedValue(OfferedFunction),
-        TypeHead(ListHead),
+        TypeHead(ListHead, ChannelEndHead),
         may_use_private,
         offered_value
     ./callables:
@@ -109,6 +110,7 @@ import:
             TupleType,
             CallableType,
             ListType,
+            ChannelEndType,
             NominalType,
             ParameterType,
             IntegerType,
@@ -333,7 +335,7 @@ pure func inference_complete(
                 Ok(True): result.inference_complete(slots, span)
                 Ok(False): Ok(False)
                 Err(error): Err(error)
-        InferredList(element):
+        InferredList(element) | InferredChannelEnd(_, element):
             element.inference_complete(slots, span)
         InferredTuple(arguments):
             arguments.inference_list_complete(slots, span)
@@ -410,7 +412,7 @@ pure func admit_call_type(
         Ok(written)
     else:
         match written:
-            TupleType(_) | CallableType(_, _, _):
+            TupleType(_) | CallableType(_, _, _) | ChannelEndType(_, _):
                 written
                     .inference_type(call.signature.type_parameters, call.variable_start)
                     .publish_inference_type(slots, CompleteInference, span)
@@ -558,6 +560,16 @@ private pure func merge_hint(
                                 None: Ok(Some(value.list_inference_type()))
                 Err(error):
                     Err(error)
+        ChannelEndEquality(direction, left_element, right_element):
+            left_element
+                .merge_hint(right_element, slots, span)
+                .map(
+                    pure func(merged) -> Option[InferenceType]: merged.map(
+                        pure func(value) -> InferenceType: left
+                            .retained_hint(right)
+                            .get_or(direction.end_inference_type(value))
+                    )
+                )
         TupleEquality(left_arguments, right_arguments):
             retained = left.retained_hint(right)
 
@@ -912,6 +924,10 @@ pure func apply_type_hint(
                 element
                     .apply_type_hint(parameters, hints)
                     .map(list_inference_type)
+            ChannelEndType(direction, element):
+                element
+                    .apply_type_hint(parameters, hints)
+                    .map(pure func(value): direction.end_inference_type(value))
             TupleType(arguments):
                 var values: List[InferenceType] = []
                 var complete: Bool = True
@@ -1094,6 +1110,7 @@ union InferenceType:
     InferredCallable(Purity, List[InferenceType], InferenceType)
     InferredTuple(List[InferenceType])
     InferredList(InferenceType)
+    InferredChannelEnd(ChannelDirection, InferenceType)
     InferredNominal(AggregateId, List[InferenceType])
 
 
@@ -1225,6 +1242,10 @@ pure func inference_type(
                 match element_type:
                     AcceptedType(_): AcceptedType(value_type)
                     _: InferredList(element_type)
+            ChannelEndType(direction, element):
+                direction.end_inference_type(
+                    element.inference_type(parameters_of_call, variable_start)
+                )
             TupleType(arguments):
                 var values: List[InferenceType] = []
                 var retained: Bool = True
@@ -1286,6 +1307,8 @@ pure func inference_shape(value: InferenceType) -> InferenceType:
             InferredTuple(elements.map(pure func(element): AcceptedType(element)))
         AcceptedType(ListType(element)):
             InferredList(AcceptedType(element))
+        AcceptedType(ChannelEndType(direction, element)):
+            InferredChannelEnd(direction, AcceptedType(element))
         AcceptedType(NominalType(owner, arguments)):
             var values: List[InferenceType] = []
 
@@ -1303,6 +1326,12 @@ pure func list_inference_type(element: InferenceType) -> InferenceType:
     match element:
         AcceptedType(value): AcceptedType(ListType(value))
         _: InferredList(element)
+
+
+pure func end_inference_type(direction: ChannelDirection, element: InferenceType) -> InferenceType:
+    match element:
+        AcceptedType(value): AcceptedType(ChannelEndType(direction, value))
+        _: InferredChannelEnd(direction, element)
 
 
 pure func tuple_inference_type(arguments: List[InferenceType]) -> InferenceType:
@@ -1417,7 +1446,7 @@ private pure func inference_occurs(
                                 for child in parameters.append(result):
                                     pending = pending.push_at(pending_count, child)
                                     pending_count = pending_count + 1
-                            InferredList(element):
+                            InferredList(element) | InferredChannelEnd(_, element):
                                 pending = pending.push_at(pending_count, element)
                                 pending_count = pending_count + 1
                             InferredTuple(arguments):
@@ -1510,6 +1539,10 @@ pure func publish_inference_type(
             match element.publish_inference_type(slots, publication, span):
                 Ok(value): Ok(ListType(value))
                 Err(error): Err(error)
+        InferredChannelEnd(direction, element):
+            element
+                .publish_inference_type(slots, publication, span)
+                .map(pure func(value) -> TypeRef: ChannelEndType(direction, value))
         InferredTuple(arguments):
             arguments
                 .translated_list(pure func(argument: InferenceType) -> Result[TypeRef, CheckError]:
@@ -1604,6 +1637,7 @@ private union InferenceAction:
     BindInference(InferenceVariableId, InferenceType)
     MergeInference(InferenceVariableId, InferenceVariableId)
     ListEquality(InferenceType, InferenceType)
+    ChannelEndEquality(ChannelDirection, InferenceType, InferenceType)
     NominalEquality(AggregateId, List[InferenceType], List[InferenceType])
     TupleEquality(List[InferenceType], List[InferenceType])
     CallableEquality(Purity, List[InferenceType], List[InferenceType], InferenceType, InferenceType)
@@ -1662,6 +1696,15 @@ private pure func inference_shape_action(
             match right:
                 InferredList(right_shape): ListEquality(left_shape, right_shape)
                 _: InferenceMismatch
+        InferredChannelEnd(direction, left_shape):
+            match right:
+                InferredChannelEnd(other_direction, right_shape):
+                    if direction == other_direction:
+                        ChannelEndEquality(direction, left_shape, right_shape)
+                    else:
+                        InferenceMismatch
+                _:
+                    InferenceMismatch
         InferredTuple(elements):
             match right:
                 InferredTuple(others):
@@ -1741,7 +1784,7 @@ union InferenceStep:
     IncompatibleResult
     CompleteEquality
     UpdateInferenceSlots(List[InferenceSlotUpdate])
-    -- The one child of a List.
+    -- The one child of a List or a channel end.
     ExpandInferenceChild(InferenceEquality)
     ExpandInferenceArguments(InferenceEquality, List[InferenceType], List[InferenceType])
 
@@ -1820,7 +1863,7 @@ pure func inspect_inference_equality(
                     Err(error)
         CallableEquality(purity, parameters, others, result, other):
             Ok(ExpandInferenceArguments(current, parameters.append(result), others.append(other)))
-        ListEquality(left_element, right_element):
+        ListEquality(left_element, right_element) | ChannelEndEquality(_, left_element, right_element):
             Ok(ExpandInferenceChild({ current | expected = left_element, actual = right_element }))
         NominalEquality(_, left_arguments, right_arguments):
             Ok(ExpandInferenceArguments(current, left_arguments, right_arguments))
@@ -2023,7 +2066,7 @@ pure func default_literals(
                 parameters
                     .append(result)
                     .default_literals(current, span)
-            Ok(InferredList(element)):
+            Ok(InferredList(element) | InferredChannelEnd(_, element)):
                 [element].default_literals(current, span)
             Ok(InferredTuple(elements)):
                 elements.default_literals(current, span)
@@ -2350,6 +2393,7 @@ pure func receiver_can_fit(
                 CallVariable(_): Ok(True)
                 AcceptedType(value): Ok(value.type_head() == declared_head)
                 InferredList(_): Ok(head == ListHead)
+                InferredChannelEnd(direction, _): Ok(head == ChannelEndHead(direction))
                 InferredNominal(aggregate, _): Ok(aggregate.aggregate_head() == head)
                 InferredTuple(_) | InferredCallable(_, _, _): Ok(False)
 

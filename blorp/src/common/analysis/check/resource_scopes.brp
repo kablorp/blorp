@@ -10,9 +10,15 @@ import:
     ../../syntax/names: NameId
     ../../syntax/syntax: ParsedBinder(NamedBinder, DiscardBinder), Span, Purity(Pure, Impure)
     ../ids: DeclarationInventory, FunctionId, TraitMethodId, function_number, variant_owner
-    ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, UnionHead, RecordHead)
+    ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, ChannelEndHead, UnionHead, RecordHead)
     ./declarations: Substitution, TypeRef methods
-    ./errors as errors: CheckError, ResourceUse, resource_error, scoped_error, Option methods
+    ./errors as errors:
+        CheckError,
+        LentType(DeclaredResource, ChannelEnd),
+        ResourceUse,
+        resource_error,
+        scoped_error,
+        Option methods
     ./expressions: CallTargetPurity(PureTarget, ImpureTarget), ResolvedBody, call_target_purity
     ./model as model:
         AcceptedImplementation,
@@ -30,7 +36,7 @@ import:
         fiber_block_tasks,
         method_identity,
         method_receiver
-    ./resource_types: TypeRef methods, declared_resource, first_mentioned, refuse
+    ./resource_types: TypeRef methods, declared_lent, declared_resource, first_mentioned, refuse
     ./signatures: AcceptedFunction
 
 
@@ -83,7 +89,8 @@ pure func resource_defaults(
             model.NamedHead(UnionHead(id)):
                 union_type = model.UnionAggregate(id)
                 union_type.declared_resource(inventory, implementation.span)
-            model.NamedHead(PrimitiveHead(_) | ListHead | RecordHead(_)):
+            -- Check refuses an implementation for a channel end.
+            model.NamedHead(PrimitiveHead(_) | ListHead | ChannelEndHead(_) | RecordHead(_)):
                 Ok(None)
             model.TupleHead(_):
                 Ok(None)
@@ -594,7 +601,7 @@ private pure func admit_choice(
                 .map(pure func(_): False)
         model.VariantCallable(variant, arguments):
             model.UnionAggregate(variant.variant_owner())
-                .declared_resource(admission.inventory, span)
+                .declared_lent(admission.inventory, span)
                 .refuse(span, errors.ResourceResult)
                 .and_then(pure func(_) -> Result[Bool, CheckError]:
                     admission
@@ -611,7 +618,9 @@ private pure func admit_choice(
                 .map(pure func(held) -> Bool: held.is_some())
 
 
--- The first capture that is a resource or a scoped callable, if the closure has one.
+-- The first capture that is lent or a scoped callable, if the closure has one.
+-- A block's task or rest may hold a channel end: the block joins its tasks
+-- before the call that lent the end returns.
 private pure func admit_closure(
     admission: Admission,
     id: model.LambdaId,
@@ -619,9 +628,16 @@ private pure func admit_closure(
     span: Span,
     facts: Facts
 ) -> Result[Option[errors.CapturedBinding], CheckError]:
+    lambda ?= admission.checked_lambda_row(id, span)
+
+    block_work: Bool = match lambda.origin:
+        model.BlockTask | model.BlockRest: True
+        model.WrittenLambda: False
+
     var captures: List[Bool] = []
     var first_held: Option[(Int, errors.CapturedKind)] = None
-    -- The first resource captured, and its position among the captures.
+    -- The first lent capture, and the first resource with its position among the captures.
+    var captured_lent: Option[LentType] = None
     var captured_resource: Option[(model.AggregateId, Int)] = None
     var failure: Option[CheckError] = None
 
@@ -631,7 +647,7 @@ private pure func admit_closure(
                 failure = Some(error)
                 break
             Ok(captured):
-                whole: Result[Option[model.AggregateId], CheckError] = admission
+                whole: Result[Option[LentType], CheckError] = admission
                     .viewed(value.value_type, value.span)
                     .and_then(pure func(seen): seen.as_resource(admission.inventory, value.span))
 
@@ -640,18 +656,16 @@ private pure func admit_closure(
                         failure = Some(error)
                         break
                     Ok(held):
+                        if captured_lent.is_none():
+                            captured_lent = held
+
                         match (captured_resource, held):
-                            (None, Some(nominal)):
+                            (None, Some(DeclaredResource(nominal))):
                                 captured_resource = Some((nominal, captures.length()))
                             _:
                                 void
 
-                        kind: Option[errors.CapturedKind] = match (held, captured):
-                            (Some(_), _): Some(errors.CapturedResource)
-                            (None, True): Some(errors.CapturedScopedCallable)
-                            (None, False): None
-
-                        match (first_held, kind):
+                        match (first_held, held.captured_kind(captured, block_work)):
                             (None, Some(found)): first_held = Some((captures.length(), found))
                             _: void
 
@@ -661,22 +675,29 @@ private pure func admit_closure(
         Some(error): Err(error)
         None: Ok(void)
 
-    lambda ?= admission.checked_lambda_row(id, span)
-
     -- A task may run at once with its block's code, so it captures neither a
     -- resource nor a scoped callable, each rejected at its first use. A default
     -- walked again with Self read as a resource names the type instead, and a
     -- rest of a block's tasks only forwards what its tasks' walks reject.
     _: Void ?= match (lambda.origin, lambda.purity, captured_resource, admission.lent_self):
         (model.BlockTask, _, Some((captured, _)), Some(_)):
-            Err(resource_error(span, errors.MisusedResource(captured, errors.ResourceTaskCapture)))
+            Err(
+                resource_error(
+                    span,
+                    errors.MisusedResource(DeclaredResource(captured), errors.ResourceTaskCapture)
+                )
+            )
         (model.BlockTask, _, Some((_, position)), None):
             lambda.captures.refuse_capture(Some(position), errors.TaskResource, span)
         (model.BlockTask, _, None, _):
             lambda.captures.refuse_capture(captures.index_of(True), errors.TaskScopedCallable, span)
-        (model.WrittenLambda, Pure, Some((captured, _)), _):
-            Err(resource_error(span, errors.MisusedResource(captured, errors.ResourcePureCapture)))
         (model.WrittenLambda, _, _, _) | (model.BlockRest, _, _, _):
+            Ok(void)
+
+    _: Void ?= match (lambda.origin, lambda.purity, captured_lent):
+        (model.WrittenLambda, Pure, Some(lent)):
+            Err(resource_error(span, errors.MisusedResource(lent, errors.ResourcePureCapture)))
+        _:
             Ok(void)
 
     _: Void ?= admission.admit_lambda(lambda, captures)
@@ -694,6 +715,27 @@ private pure func admit_closure(
                         kind = kind
                     })
                 )
+
+
+-- What a kept closure is reported to hold for a capture that is `held` and
+-- may be a scoped callable; None when it holds nothing lent or scoped.
+private pure func captured_kind(
+    held: Option[LentType],
+    scoped_callable: Bool,
+    block_work: Bool
+) -> Option[errors.CapturedKind]:
+    match (held, scoped_callable):
+        (Some(DeclaredResource(_)), _):
+            Some(errors.CapturedResource)
+        (Some(ChannelEnd(direction, _)), _):
+            if block_work:
+                None
+            else:
+                Some(errors.CapturedChannelEnd(direction))
+        (None, True):
+            Some(errors.CapturedScopedCallable)
+        (None, False):
+            None
 
 
 private pure func checked_lambda_row(
@@ -737,7 +779,12 @@ private pure func admit_lambda(
     result = lambda.return_type
     returned ?= admission.viewed(result.value_type, result.span)
 
-    _: Void ?= returned.refuse_resource(admission.inventory, result.span, errors.ResourceResult)
+    -- A task's value is what its binding names, not a function's result.
+    use = match lambda.origin:
+        model.BlockTask: errors.ResourceTaskValue
+        model.WrittenLambda | model.BlockRest: errors.ResourceResult
+
+    _: Void ?= returned.refuse_resource(admission.inventory, result.span, use)
 
     _: Void ?= admission.admit_lent_types(lambda.bindings, lambda.purity, result)
 
@@ -900,7 +947,7 @@ private pure func admit_race_task(
                 failure = Some(error)
                 break
             Ok(captured):
-                whole: Result[Option[model.AggregateId], CheckError] = admission
+                whole: Result[Option[LentType], CheckError] = admission
                     .viewed(value.value_type, value.span)
                     .and_then(pure func(seen): seen.as_resource(admission.inventory, value.span))
 
@@ -909,9 +956,15 @@ private pure func admit_race_task(
                         failure = Some(error)
                         break
                     Ok(held):
+                        -- A branch joins before its block returns, so it may
+                        -- hold a channel end as any work does.
+                        declared: Bool = match held:
+                            Some(DeclaredResource(_)): True
+                            Some(ChannelEnd(_, _)) | None: False
+
                         captures = captures.append(captured)
-                        resource_captures = resource_captures.append(held.is_some())
-                        any_resource = any_resource.or(held.is_some())
+                        resource_captures = resource_captures.append(declared)
+                        any_resource = any_resource.or(declared)
 
     _: Void ?= match failure:
         Some(error): Err(error)
@@ -962,7 +1015,10 @@ private pure func admit_race_task(
                 Err(
                     resource_error(
                         error.span,
-                        errors.MisusedResource(lent.resource_type, errors.ResourceTaskCapture)
+                        errors.MisusedResource(
+                            DeclaredResource(lent.resource_type),
+                            errors.ResourceTaskCapture
+                        )
                     )
                 )
             (None, Some((_, error)), None):

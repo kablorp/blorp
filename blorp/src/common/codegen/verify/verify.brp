@@ -141,6 +141,7 @@ import:
             FloatType,
             StringType,
             ListType,
+            ChannelEndType,
             CallableType,
             UnionType,
             RecordType
@@ -221,6 +222,10 @@ private pure func or_verification_error(
         None: Err(verification_error(span, message))
 
 
+-- Check refuses a List of channel ends, so emission has no List runtime for one.
+private LIST_OF_ENDS: String = "a List holds a channel end"
+
+
 -- List storage ownership is a root fact. Raw IR must also name a member of
 -- each supplied concrete catalogue; do not expand nominal fields per query.
 private pure func verify_type_membership(
@@ -230,7 +235,10 @@ private pure func verify_type_membership(
     span: Span
 ) -> Result[Void, Diagnostic]:
     match value_type:
-        ListType(element):
+        ListType(ChannelEndType(_, _)):
+            Err(verification_error(span, LIST_OF_ENDS))
+        -- A channel end is an unmanaged pointer whose element is a member.
+        ListType(element) | ChannelEndType(_, element):
             element.verify_type_membership(unions, records, span)
         CallableType(parameters, result):
             parameters
@@ -1298,6 +1306,9 @@ private pure func valid_union_layout(
                     ListType(_) | CallableType(_, _):
                         owning = True
                         True
+                    -- A channel end is lent, never stored.
+                    ChannelEndType(_, _):
+                        False
 
                 if valid.not():
                     invalid = Some(
@@ -1385,6 +1396,8 @@ private pure func list_terminal_presence(
     match terminal:
         CallableType(_, _):
             terminal.verify_type_membership(unions, records, span)
+        ChannelEndType(_, _):
+            Err(verification_error(span, LIST_OF_ENDS))
         RecordType(id):
             match records.get(id.record_number()):
                 Some(_): Ok(void)
@@ -1494,8 +1507,12 @@ private pure func verify_layout_graph(
                                 match value_type.verify_type_membership(unions, records, span):
                                     Ok(_): void
                                     Err(error): invalid = Some(error)
-                            -- Every integer format is a plain scalar in a layout.
-                            VoidType | IntegerType(_) | FloatType(_) | StringType:
+                            -- Every integer format is a plain scalar in a layout, and
+                            -- a channel end an uncounted pointer: the environment
+                            -- of a closure or task that captured it. Records carry
+                            -- no origin here, so Check alone keeps an end out of a
+                            -- declared record's fields (R2).
+                            VoidType | IntegerType(_) | FloatType(_) | StringType | ChannelEndType(_, _):
                                 void
                     VisitRecordLayout(index):
                         match record_visits.get(index):
@@ -1627,9 +1644,9 @@ private pure func verify_layout_graph(
 
                                 for field in layout.record_fields():
                                     match field:
-                                        -- Every integer format is a plain scalar in a layout, and
-                                        -- Void stores nothing.
-                                        IntegerType(_) | FloatType(_) | VoidType:
+                                        -- Every integer format is a plain scalar in a layout,
+                                        -- Void stores nothing and a channel end is uncounted.
+                                        IntegerType(_) | FloatType(_) | VoidType | ChannelEndType(_, _):
                                             void
                                         -- A PlainCases union is stored by value and needs no
                                         -- cleanup, whether or not it was declared fixed.
@@ -2864,7 +2881,7 @@ private pure func verify_definition_type(
         Ok(void)
 
     membership: Void ?= match definition.value_type:
-        ListType(_) | CallableType(_, _):
+        ListType(_) | CallableType(_, _) | ChannelEndType(_, _):
             definition.value_type.verify_type_membership(unions, records, definition.span)
         -- Every integer format is a plain scalar in a layout.
         VoidType | IntegerType(_) | FloatType(_) | StringType | RecordType(_) | UnionType(_):
@@ -3131,7 +3148,7 @@ private pure func verify_join_header(
         Err(verification_error(parameter.span, "value identity is not the next function ordinal"))
 
     membership: Void ?= match parameter.value_type:
-        ListType(_) | CallableType(_, _):
+        ListType(_) | CallableType(_, _) | ChannelEndType(_, _):
             parameter.value_type.verify_type_membership(unions, records, parameter.span)
         _:
             Ok(void)
@@ -6381,7 +6398,7 @@ private pure func type_may_hold_callable(holders: CallableHolders, value_type: T
     match value_type:
         VoidType | IntegerType(_) | FloatType(_) | StringType: False
         CallableType(_, _): True
-        ListType(element): holders.type_may_hold_callable(element)
+        ListType(element) | ChannelEndType(_, element): holders.type_may_hold_callable(element)
         RecordType(id): holders.records.get_or(id.record_number(), False)
         UnionType(id): holders.unions.get_or(id.union_number(), False)
 
