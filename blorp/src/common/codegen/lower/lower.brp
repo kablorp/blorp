@@ -308,8 +308,63 @@ union LoweredDecisionNode:
     EnterArm(SelectionEdge)
 
 
+-- One field of a tuple literal that a match does not build, and the value
+-- that stands for it.
+record UnbuiltField[operand] {
+    field: FieldInstanceId,
+    value: operand
+}
+
+
+-- What a selection's places start from: a value after lowering, and an
+-- `OwnedArgument` after ownership insertion. A tuple literal scrutinee, as in
+-- `match (left, right):`, is not built when its fields hold distinct values
+-- (`lower_unbuilt_record`): the value of each field, in written order, stands
+-- for the place `RecordField(MatchRoot, field)`. No pattern binds a whole
+-- scrutinee (the language guide's "Pattern matching"), so no place names an
+-- unbuilt record itself, and every consumer rejects one that does. OCaml's
+-- `for_multiple_match` likewise never allocates a matched tuple literal.
+union SelectionRoot[operand]:
+    ScrutineeValue(operand)
+    UnbuiltRecord(RecordInstanceId, List[UnbuiltField[operand]])
+
+
+-- Every value a selection reads at its root, in written order.
+pure func root_values(root: SelectionRoot[operand]) -> List[operand]:
+    match root:
+        ScrutineeValue(value): [value]
+        UnbuiltRecord(_, fields): fields.map(pure func(field) -> operand: field.value)
+
+
+-- The value that is `place` itself: the scrutinee for `MatchRoot`, or an
+-- unbuilt record's value for one of its fields. None for every other place,
+-- which projects from its parent, and for `MatchRoot` of an unbuilt record,
+-- which each consumer rejects.
+pure func root_place_value(
+    root: SelectionRoot[operand],
+    place: ConcretePatternPlace
+) -> Option[operand]:
+    match root:
+        ScrutineeValue(value):
+            match place.route:
+                specialized.MatchRoot: Some(value)
+                _: None
+        UnbuiltRecord(_, fields):
+            match place.route:
+                specialized.RecordField(parent, field):
+                    match parent.route:
+                        specialized.MatchRoot:
+                            fields
+                                .find(pure func(each) -> Bool: each.field == field)
+                                .map(pure func(each) -> operand: each.value)
+                        _:
+                            None
+                _:
+                    None
+
+
 record LoweredSelection {
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     nodes: List[LoweredDecisionNode],
     entry: DecisionNodeId
 }
@@ -459,11 +514,11 @@ pure func lowered_functions(program: LoweredProgram) -> LoweredFunctions:
 
 -- A join whose arms are lowered once its block is complete, so they can be
 -- numbered after it. Its value `id` is defined in the block; its arms match
--- on `scrutinee` and see `bindings`.
+-- on `root` and see `bindings`.
 private record PendingJoin {
     result: ValueParameter,
     carried: List[ValueParameter],
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     join: PreparedSelection,
     bindings: List[Option[ValueId]],
     context: Option[SourceLoopContext]
@@ -554,6 +609,14 @@ private record BuiltValue {
 private record BuiltBlockValue {
     builder: ExpressionBuilder,
     value: ValueId,
+    bindings: List[Option[ValueId]]
+}
+
+
+-- A match's scrutinee as its selection reads it, in block position.
+private record BuiltScrutinee {
+    builder: ExpressionBuilder,
+    root: SelectionRoot[ValueId],
     bindings: List[Option[ValueId]]
 }
 
@@ -1265,7 +1328,7 @@ private pure func lower_prepared_join(
     binding_facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
 ) -> Result[BuiltBlockValue, Diagnostic]:
-    scrutinee ?= builder.lower_block_value(bindings, join.scrutinee, binding_facts, None)
+    scrutinee ?= builder.lower_block_scrutinee(bindings, join.scrutinee, binding_facts)
 
     straight ?= join.straight_line_arm()
 
@@ -1277,7 +1340,7 @@ private pure func lower_prepared_join(
 -- A join whose selection has no test continues the block with its one arm,
 -- whose value is the join's.
 private pure func lower_straight_line_join(
-    scrutinee: BuiltBlockValue,
+    scrutinee: BuiltScrutinee,
     arm: PreparedArm,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
@@ -1298,7 +1361,7 @@ private pure func lower_straight_line_join(
 
 
 private pure func lower_pending_join(
-    scrutinee: BuiltBlockValue,
+    scrutinee: BuiltScrutinee,
     join: PreparedSelection,
     binding_facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
@@ -1315,7 +1378,7 @@ private pure func lower_pending_join(
     pending: PendingJoin = {
         result = reserved.result,
         carried = reserved.carried,
-        scrutinee = scrutinee.value,
+        root = scrutinee.root,
         join = join,
         bindings = scrutinee.bindings,
         context = context
@@ -1365,6 +1428,71 @@ private pure func lower_block_value(
                     Err(error)
 
 
+-- A tuple literal scrutinee's fields in written order, each a root value of
+-- its own, as building the tuple would evaluate them. Two fields that hold one
+-- value would give that value two places, which verification could not tell
+-- apart, so such a literal is built as usual.
+private pure func lower_unbuilt_record(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    owner: RecordInstanceId,
+    fields: List[ConcreteRecordField],
+    scrutinee: ConcreteExpr,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltScrutinee, Diagnostic]:
+    built ?= builder.lower_record_fields(bindings, [], fields, binding_facts)
+    var distinct: List[ValueId] = []
+
+    for field in built.values:
+        if (
+            distinct
+                .contains(field.value)
+                .not()
+        ):
+            distinct = distinct.append(field.value)
+
+    if distinct.length() == built.values.length():
+        unbuilt = built.values.map(
+            pure func(field) -> UnbuiltField[ValueId]: { field = field.field, value = field.value }
+        )
+
+        Ok({ builder = built.builder, root = UnbuiltRecord(owner, unbuilt), bindings = bindings })
+    else:
+        constructed = built.builder.define_value(
+            ConstructRecordValue(owner, built.values),
+            scrutinee.value_type,
+            scrutinee.span
+        )
+
+        Ok({
+            builder = constructed.builder,
+            root = ScrutineeValue(constructed.value),
+            bindings = bindings
+        })
+
+
+-- A join's scrutinee in block position.
+private pure func lower_block_scrutinee(
+    builder: ExpressionBuilder,
+    bindings: List[Option[ValueId]],
+    scrutinee: ConcreteExpr,
+    binding_facts: List[ConcreteBinding]
+) -> Result[BuiltScrutinee, Diagnostic]:
+    match scrutinee.form:
+        ConstructRecord(owner, fields):
+            builder.lower_unbuilt_record(bindings, owner, fields, scrutinee, binding_facts)
+        _:
+            builder
+                .lower_block_value(bindings, scrutinee, binding_facts, None)
+                .map(
+                    pure func(built) -> BuiltScrutinee: {
+                        builder = built.builder,
+                        root = ScrutineeValue(built.value),
+                        bindings = built.bindings
+                    }
+                )
+
+
 private record BuiltBlock {
     next_value: Int,
     entries: List[BlockEntry],
@@ -1380,7 +1508,7 @@ private union BlockCompletion:
 
 private record PendingLoopMatch {
     join: PreparedSelection,
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     bindings: List[Option[ValueId]],
     context: SourceLoopContext
 }
@@ -2224,12 +2352,11 @@ private pure func prepare_terminal_match(
 ) -> Result[BuiltBlock, Diagnostic]:
     loop ?= context.enclosing_loop(span, "source control has no enclosing loop")
 
-    scrutinee ?= lower_block_value(
+    scrutinee ?= lower_block_scrutinee(
         { next_value = next_value, entries = [] },
         bindings,
         join.scrutinee,
-        facts,
-        None
+        facts
     )
 
     straight ?= join.straight_line_arm()
@@ -2245,7 +2372,7 @@ private pure func prepare_terminal_match(
                 completion = Abrupt(
                     SourceMatch({
                         join = join,
-                        scrutinee = scrutinee.value,
+                        root = scrutinee.root,
                         bindings = scrutinee.bindings,
                         context = loop
                     })
@@ -2472,56 +2599,66 @@ private pure func extend_projection(
 
 private pure func project_place(
     place: ConcretePatternPlace,
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     next_value: Int,
     span: Span
-) -> ProjectedPlace:
-    match place.route:
+) -> Result[ProjectedPlace, Diagnostic]:
+    match root.root_place_value(place):
+        Some(value):
+            Ok({ next_value = next_value, definitions = [], value = value })
+        None:
+            match place.route:
+                specialized.MatchRoot:
+                    Err(internal_error(span, "a pattern place reads an unbuilt record whole"))
+                specialized.UnionField(parent, _) | specialized.RecordField(parent, _) | specialized.ListElement(parent, _):
+                    match parent.project_place(root, next_value, span):
+                        Err(error): Err(error)
+                        Ok(projected): projected.borrow_child(place, span)
+
+
+-- `place` borrowed from its parent's projection.
+private pure func borrow_child(
+    parent: ProjectedPlace,
+    place: ConcretePatternPlace,
+    span: Span
+) -> Result[ProjectedPlace, Diagnostic]:
+    parameter = parent.projection_parameter(place.value_type, span)
+
+    definition: SelectionDefinition ?= match place.route:
+        specialized.UnionField(_, field):
+            Ok(BorrowUnionField(parameter, field, parent.value))
+        specialized.RecordField(_, field):
+            Ok(BorrowRecordField(parameter, field, parent.value))
+        specialized.ListElement(_, index):
+            Ok(BorrowListElement(parameter, index, parent.value))
         specialized.MatchRoot:
-            { next_value = next_value, definitions = [], value = scrutinee }
-        specialized.UnionField(parent, field):
-            projected = parent.project_place(scrutinee, next_value, span)
-            parameter = projected.projection_parameter(place.value_type, span)
+            Err(internal_error(span, "the match root has no parent to borrow from"))
 
-            projected.extend_projection(
-                parameter,
-                BorrowUnionField(parameter, field, projected.value)
-            )
-        specialized.RecordField(parent, field):
-            projected = parent.project_place(scrutinee, next_value, span)
-            parameter = projected.projection_parameter(place.value_type, span)
-
-            projected.extend_projection(
-                parameter,
-                BorrowRecordField(parameter, field, projected.value)
-            )
-        specialized.ListElement(parent, index):
-            projected = parent.project_place(scrutinee, next_value, span)
-            parameter = projected.projection_parameter(place.value_type, span)
-
-            projected.extend_projection(
-                parameter,
-                BorrowListElement(parameter, index, projected.value)
-            )
+    Ok(parent.extend_projection(parameter, definition))
 
 
 private pure func project_argument(
     argument: specialized.ConcretePatternArgument,
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     next_value: Int,
     span: Span
-) -> ProjectedPlace:
+) -> Result[ProjectedPlace, Diagnostic]:
     match argument:
         specialized.BorrowPlace(place):
-            place.project_place(scrutinee, next_value, span)
+            place.project_place(root, next_value, span)
         specialized.CopyListSuffix(place, skipped):
-            projected = place.project_place(scrutinee, next_value, span)
-            parameter = projected.projection_parameter(place.value_type, span)
+            match place.project_place(root, next_value, span):
+                Err(error):
+                    Err(error)
+                Ok(projected):
+                    parameter = projected.projection_parameter(place.value_type, span)
 
-            projected.extend_projection(
-                parameter,
-                CopyListSuffix(parameter, projected.value, skipped)
-            )
+                    Ok(
+                        projected.extend_projection(
+                            parameter,
+                            CopyListSuffix(parameter, projected.value, skipped)
+                        )
+                    )
 
 
 private record BuiltSelection {
@@ -2532,12 +2669,13 @@ private record BuiltSelection {
 
 private pure func lower_selection(
     selection: ConcreteSelection,
-    scrutinee: ValueId,
+    root: SelectionRoot[ValueId],
     next_value: Int,
     span: Span
-) -> BuiltSelection:
+) -> Result[BuiltSelection, Diagnostic]:
     var nodes: List[LoweredDecisionNode] = []
     var cursor = next_value
+    var failure: Option[Diagnostic] = None
 
     for node in selection.nodes:
         match node:
@@ -2552,19 +2690,30 @@ private pure func lower_selection(
                 var values: List[ValueId] = []
 
                 for argument in arguments:
-                    projected = argument.project_argument(scrutinee, cursor, span)
-                    cursor = projected.next_value
-                    definitions = definitions.concat(projected.definitions)
-                    values = values.append(projected.value)
+                    match argument.project_argument(root, cursor, span):
+                        Ok(projected):
+                            cursor = projected.next_value
+                            definitions = definitions.concat(projected.definitions)
+                            values = values.append(projected.value)
+                        Err(error):
+                            failure = Some(error)
+                            break
 
                 nodes = nodes.append(
                     EnterArm({ arm = arm, definitions = definitions, arguments = values })
                 )
 
-    {
-        next_value = cursor,
-        selection = { scrutinee = scrutinee, nodes = nodes, entry = selection.entry }
-    }
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                next_value = cursor,
+                selection = { root = root, nodes = nodes, entry = selection.entry }
+            })
 
 
 -- A selection whose entry enters an arm has no test: it always enters that
@@ -2621,7 +2770,7 @@ private pure func borrows_root(argument: specialized.ConcretePatternArgument) ->
 -- The block that continues with a straight-line arm, its inputs bound to the
 -- scrutinee's value rather than to the parameters `bind_inputs` makes.
 private pure func lower_straight_line_arm(
-    scrutinee: BuiltBlockValue,
+    scrutinee: BuiltScrutinee,
     arm: PreparedArm,
     facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
@@ -2632,7 +2781,16 @@ private pure func lower_straight_line_arm(
     for id in arm.inputs:
         match values.binding_slot(id, arm.span):
             Ok(slot):
-                values = values.set(slot, Some(scrutinee.value))
+                match scrutinee.root:
+                    ScrutineeValue(value):
+                        values = values.set(slot, Some(value))
+                    -- No place of an unbuilt record's selection borrows its root.
+                    UnbuiltRecord(_, _):
+                        failure = Some(
+                            internal_error(arm.span, "a straight-line arm binds an unbuilt record")
+                        )
+
+                        break
             Err(error):
                 failure = Some(error)
                 break
@@ -2691,46 +2849,45 @@ private pure func complete_joins(
                         steps = steps.concat(completed.steps)
                         cursor = completed.next_value
             AwaitingArms(join):
-                selected = join.join.selection.lower_selection(
-                    join.scrutinee,
-                    cursor,
-                    join.result.span
-                )
+                match join.join.selection.lower_selection(join.root, cursor, join.result.span):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(selected):
+                        cursor = selected.next_value
+                        var arms: List[JoinArm] = []
+                        var reads = join.root.root_values()
 
-                cursor = selected.next_value
-                var arms: List[JoinArm] = []
-                var reads = [join.scrutinee]
+                        for arm in join.join.arms:
+                            match lower_join_arm(
+                                cursor,
+                                join.bindings,
+                                arm,
+                                join.join.carried,
+                                bindings,
+                                unions,
+                                join.context
+                            ):
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+                                Ok(lowered):
+                                    arms = arms.append(lowered.arm)
+                                    reads = reads.concat(lowered.reads)
+                                    cursor = lowered.next_value
 
-                for arm in join.join.arms:
-                    match lower_join_arm(
-                        cursor,
-                        join.bindings,
-                        arm,
-                        join.join.carried,
-                        bindings,
-                        unions,
-                        join.context
-                    ):
-                        Err(error):
-                            failure = Some(error)
+                        if failure.is_some():
                             break
-                        Ok(lowered):
-                            arms = arms.append(lowered.arm)
-                            reads = reads.concat(lowered.reads)
-                            cursor = lowered.next_value
 
-                if failure.is_some():
-                    break
-
-                steps = steps.append(
-                    Join({
-                        result = join.result,
-                        carried = join.carried,
-                        selection = selected.selection,
-                        arms = arms,
-                        reads = reads
-                    })
-                )
+                        steps = steps.append(
+                            Join({
+                                result = join.result,
+                                carried = join.carried,
+                                selection = selected.selection,
+                                arms = arms,
+                                reads = reads
+                            })
+                        )
 
     match failure:
         Some(error): Err(error)
@@ -2765,7 +2922,7 @@ private pure func boolean_selection(
     }
 
     {
-        scrutinee = scrutinee,
+        root = ScrutineeValue(scrutinee),
         nodes = [
             EnterArm({ arm = match_arm_id(0), definitions = [], arguments = [] }),
             EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
@@ -2983,7 +3140,7 @@ private pure func list_selection(list: ValueId, index: ValueId, next_value: Int)
     {
         next_value = next_value,
         selection = {
-            scrutinee = list,
+            root = ScrutineeValue(list),
             nodes = [
                 EnterArm({ arm = match_arm_id(0), definitions = [], arguments = [] }),
                 EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
@@ -3162,7 +3319,7 @@ private pure func complete_receiving_for(
     place: ConcretePatternPlace = { value_type = option_type, route = specialized.MatchRoot }
 
     selection: LoweredSelection = {
-        scrutinee = received.value,
+        root = ScrutineeValue(received.value),
         nodes = [
             EnterArm(taken.edge),
             EnterArm({ arm = match_arm_id(1), definitions = [], arguments = [] }),
@@ -3433,11 +3590,7 @@ private pure func complete_terminal_selection(
     facts: List[ConcreteBinding],
     unions: List[ConcreteUnion]
 ) -> Result[CompletedLoopTail, Diagnostic]:
-    selected = pending.join.selection.lower_selection(
-        pending.scrutinee,
-        next_value,
-        pending.join.span
-    )
+    selected ?= pending.join.selection.lower_selection(pending.root, next_value, pending.join.span)
 
     var cursor = selected.next_value
     var arms: List[LoopArm] = []
@@ -3481,9 +3634,9 @@ private pure func loop_tail_reads(tail: LoopTail) -> List[ValueId]:
             reads
 
 
--- A selection reads its scrutinee and every index a node tests.
+-- A selection reads its root values and every index a node tests.
 private pure func selection_reads(selection: LoweredSelection) -> List[ValueId]:
-    var reads = [selection.scrutinee]
+    var reads = selection.root.root_values()
 
     for node in selection.nodes:
         match node:
@@ -3620,13 +3773,25 @@ private pure func lower_match(
     bindings: List[ConcreteBinding],
     unions: List[ConcreteUnion]
 ) -> Result[BuiltMatch, Diagnostic]:
-    scrutinee ?= lower_value(
-        { next_value = block.next_value, entries = [] },
-        block.bindings,
-        [],
-        matched.scrutinee,
-        bindings
-    )
+    builder: ExpressionBuilder = { next_value = block.next_value, entries = [] }
+
+    -- `lower_block_scrutinee` without its block position: the tail arms see
+    -- `block.bindings`, and a scrutinee other than a tuple literal is lowered
+    -- by `lower_value`, as before tuple literals were left unbuilt, so a frame
+    -- scope here stays an internal error rather than a new block.
+    scrutinee ?= match matched.scrutinee.form:
+        ConstructRecord(owner, fields):
+            builder.lower_unbuilt_record(block.bindings, owner, fields, matched.scrutinee, bindings)
+        _:
+            builder
+                .lower_value(block.bindings, [], matched.scrutinee, bindings)
+                .map(
+                    pure func(built) -> BuiltScrutinee: {
+                        builder = built.builder,
+                        root = ScrutineeValue(built.value),
+                        bindings = block.bindings
+                    }
+                )
 
     var entries = block.entries
 
@@ -3635,8 +3800,8 @@ private pure func lower_match(
 
     completed ?= entries.complete_joins(scrutinee.builder.next_value, bindings, unions)
 
-    selected = matched.selection.lower_selection(
-        scrutinee.value,
+    selected ?= matched.selection.lower_selection(
+        scrutinee.root,
         completed.next_value,
         matched.scrutinee.span
     )

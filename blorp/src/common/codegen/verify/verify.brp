@@ -24,7 +24,12 @@ import:
     ../../utils/results: first_error, translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
-    ../lower/lower: LoopTarget, ValueParameter, ValueId
+    ../lower/lower:
+        LoopTarget,
+        SelectionRoot(ScrutineeValue, UnbuiltRecord),
+        UnbuiltField,
+        ValueParameter,
+        ValueId
     ../own/own:
         BorrowSource(ParameterBorrow, OwnerBorrow, PayloadBorrow, StaticBorrow),
         BorrowedValue,
@@ -344,7 +349,7 @@ private record ActiveLoop {
 
 private union ProjectionContext:
     NoProjection
-    SelectionProjection(OwnedArgument, List[PlaceFact])
+    SelectionProjection(SelectionRoot[OwnedArgument], List[PlaceFact])
 
 
 private pure func known_value(
@@ -2598,14 +2603,36 @@ private pure func value_place(
     match projection:
         NoProjection:
             Err(verification_error(span, "payload projection outside its selected match arm"))
-        SelectionProjection(root, _):
-            if value == root.argument_value():
+        SelectionProjection(ScrutineeValue(scrutinee), _):
+            if value == scrutinee.argument_value():
                 Ok({ value_type = known.value_type, route = MatchRoot })
             else:
-                known.projection_place.or_verification_error(
-                    span,
-                    "selection projection parent is not one of its verified places"
-                )
+                known.verified_place(span)
+        -- `verify_selection` proved each field's value distinct and of its field's type.
+        SelectionProjection(UnbuiltRecord(owner, fields), _):
+            match fields.find(pure func(field) -> Bool: field.value.argument_value() == value):
+                Some(field):
+                    record_root: ConcretePatternPlace = {
+                        value_type = RecordType(owner),
+                        route = MatchRoot
+                    }
+
+                    Ok({
+                        value_type = known.value_type,
+                        route = RecordField(record_root, field.field)
+                    })
+                None:
+                    known.verified_place(span)
+
+
+private pure func verified_place(
+    known: KnownValue,
+    span: Span
+) -> Result[ConcretePatternPlace, Diagnostic]:
+    known.projection_place.or_verification_error(
+        span,
+        "selection projection parent is not one of its verified places"
+    )
 
 
 -- The selected root's explicit borrow may differ from its definition result.
@@ -2633,10 +2660,18 @@ private pure func verified_projection_parent(
         NoProjection:
             Err(verification_error(span, "payload projection outside its selected match arm"))
         SelectionProjection(root, _):
-            argument = if value == root.argument_value():
-                root
-            else:
-                value.value_argument(known)
+            argument = match root:
+                ScrutineeValue(scrutinee):
+                    if value == scrutinee.argument_value():
+                        scrutinee
+                    else:
+                        value.value_argument(known)
+                UnbuiltRecord(_, fields):
+                    match fields.find(
+                        pure func(field) -> Bool: field.value.argument_value() == value
+                    ):
+                        Some(field): field.value
+                        None: value.value_argument(known)
 
             match argument.verify_match_argument(state, unions, records, span, discharged, owners):
                 Err(error): Err(error)
@@ -2646,36 +2681,122 @@ private pure func verified_projection_parent(
         NoProjection:
             Err(verification_error(span, "payload projection outside its selected match arm"))
         SelectionProjection(root, facts):
-            match state.known_value(root.argument_value(), span):
+            match root.verify_live_root(state, unions, records, span, discharged, owners):
                 Err(error):
                     Err(error)
-                Ok(root_value):
-                    match root.verify_match_argument(
+                Ok(root_type):
+                    match place.verify_pattern_place(root_type, facts, unions, span, records):
+                        Err(error):
+                            Err(error)
+                        Ok(_):
+                            borrow: Option[BorrowedValue] = match parent_argument:
+                                BorrowedArgument(parent): Some(parent)
+                                UnmanagedArgument(_) | ConsumedArgument(_, _): None
+
+                            Ok({ place = place, borrow = borrow })
+
+
+-- Each root value is borrowed and live where its selection reads it. The
+-- result is the type of the place `MatchRoot`: the scrutinee's, or the record
+-- an unbuilt record would have been.
+private pure func verify_live_root(
+    root: SelectionRoot[OwnedArgument],
+    state: VerificationFacts,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span,
+    discharged: List[Bool],
+    owners: List[OwnerState]
+) -> Result[TypeRef, Diagnostic]:
+    match root:
+        ScrutineeValue(scrutinee):
+            match state.known_value(scrutinee.argument_value(), span):
+                Err(error):
+                    Err(error)
+                Ok(known):
+                    scrutinee
+                        .verify_match_argument(state, unions, records, span, discharged, owners)
+                        .map(pure func(_) -> TypeRef: known.value_type)
+        UnbuiltRecord(owner, fields):
+            fields
+                .first_error(
+                    pure func(field) -> Result[Void, Diagnostic]: field.value.verify_match_argument(
                         state,
                         unions,
                         records,
                         span,
                         discharged,
                         owners
-                    ):
-                        Err(error):
-                            Err(error)
-                        Ok(_):
-                            match place.verify_pattern_place(
-                                root_value.value_type,
-                                facts,
-                                unions,
-                                span,
-                                records
-                            ):
-                                Err(error):
-                                    Err(error)
-                                Ok(_):
-                                    borrow: Option[BorrowedValue] = match parent_argument:
-                                        BorrowedArgument(parent): Some(parent)
-                                        UnmanagedArgument(_) | ConsumedArgument(_, _): None
+                    )
+                )
+                .map(pure func(_) -> TypeRef: RecordType(owner))
 
-                                    Ok({ place = place, borrow = borrow })
+
+-- An unbuilt record names each field of its record once, as a construction
+-- does, each holding a value of that field's type, and no two fields hold one
+-- value, so each value stands for exactly one place.
+private pure func verify_unbuilt_fields(
+    fields: List[UnbuiltField[OwnedArgument]],
+    owner: RecordInstanceId,
+    state: VerificationFacts,
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[Void, Diagnostic]:
+    layout ?= owner.record_layout(records, span)
+
+    _: Void ?= if (
+        fields.length()
+        == layout
+            .record_fields()
+            .length()
+    ):
+        Ok(void)
+    else:
+        Err(verification_error(span, "unbuilt record does not name every field"))
+
+    var named: List[FieldInstanceId] = []
+    var held: List[ValueId] = []
+    var failure: Option[Diagnostic] = None
+
+    for field in fields:
+        value = field.value.argument_value()
+
+        failure = match field.field.record_field_type(owner, layout, span):
+            Err(error):
+                Some(error)
+            Ok(expected):
+                match state.known_value(value, span):
+                    Err(error):
+                        Some(error)
+                    Ok(known):
+                        if known.value_type != expected:
+                            Some(
+                                verification_error(
+                                    span,
+                                    "unbuilt record field value does not have its field's type"
+                                )
+                            )
+                        else if named.contains(field.field):
+                            Some(verification_error(span, "unbuilt record names a field twice"))
+                        else if held.contains(value):
+                            Some(
+                                verification_error(
+                                    span,
+                                    "unbuilt record fields hold one value twice"
+                                )
+                            )
+                        else:
+                            None
+
+        if failure.is_some():
+            break
+
+        named = named.append(field.field)
+        held = held.append(value)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
 
 
 -- Ordinary record reads and selected product fields use the same layout and
@@ -3213,14 +3334,9 @@ private pure func verify_join_header(
         _:
             Ok(void)
 
-    join.selection.scrutinee.verify_match_argument(
-        state,
-        unions,
-        records,
-        parameter.span,
-        discharged,
-        owners
-    )
+    join.selection.root
+        .verify_live_root(state, unions, records, parameter.span, discharged, owners)
+        .map(pure func(_) -> Void: void)
 
 
 private pure func introduce_join_parameter(
@@ -4781,11 +4897,11 @@ private pure func fits(literal: LiteralPattern, value_type: TypeRef) -> Bool:
 -- disappear at merges; possibilities are widened, never granted by one path.
 private pure func selection_possibilities(
     selection: OwnedSelection,
-    scrutinee: KnownValue,
+    root_type: TypeRef,
+    span: Span,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
 ) -> Result[List[Option[List[PlaceFact]]], Diagnostic]:
-    span = scrutinee.span
     var incoming: List[Option[List[PlaceFact]]] = []
 
     for _ in selection.nodes:
@@ -4809,13 +4925,7 @@ private pure func selection_possibilities(
             Some(node):
                 match incoming.get(position):
                     Some(Some(facts)):
-                        match node.decision_branches(
-                            scrutinee.value_type,
-                            facts,
-                            unions,
-                            span,
-                            records
-                        ):
+                        match node.decision_branches(root_type, facts, unions, span, records):
                             Err(error):
                                 failure = Some(error)
                             Ok(branches):
@@ -4884,8 +4994,18 @@ private pure func propagate_selection(
                                 Ok(incoming.set(target, Some(existing.merge_guards(arriving))))
 
 
-private pure func edge_value_allowed(id: ValueId, root: ValueId, first_value: Int) -> Bool:
-    if id == root:
+private pure func edge_value_allowed(
+    id: ValueId,
+    root: SelectionRoot[OwnedArgument],
+    first_value: Int
+) -> Bool:
+    is_root = match root:
+        ScrutineeValue(scrutinee):
+            id == scrutinee.argument_value()
+        UnbuiltRecord(_, fields):
+            fields.any(pure func(field) -> Bool: field.value.argument_value() == id)
+
+    if is_root:
         True
     else:
         id.value_number() >= first_value
@@ -4907,7 +5027,7 @@ private pure func verify_selection_edge(
     span: Span
 ) -> Result[BlockEnd, Diagnostic]:
     var failure: Option[Diagnostic] = None
-    root = selection.scrutinee.argument_value()
+    root = selection.root
 
     for operation in edge.operations:
         allowed = match operation:
@@ -5032,19 +5152,40 @@ private pure func verify_selection(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
 ) -> Result[VerifiedSelection, Diagnostic]:
-    span: Span = COMPILER_SPAN
-    scrutinee ?= state.facts.known_value(selection.scrutinee.argument_value(), span)
+    -- Verification reports a selection at its scrutinee, or at its unbuilt
+    -- record's first field.
+    reported: Option[OwnedArgument] = match selection.root:
+        ScrutineeValue(scrutinee):
+            Some(scrutinee)
+        UnbuiltRecord(_, fields):
+            fields
+                .get(0)
+                .map(pure func(field) -> OwnedArgument: field.value)
 
-    live ?= selection.scrutinee.verify_match_argument(
+    root_span: Span ?= match reported:
+        Some(argument):
+            state.facts
+                .known_value(argument.argument_value(), COMPILER_SPAN)
+                .map(pure func(known) -> Span: known.span)
+        None:
+            Ok(COMPILER_SPAN)
+
+    _: Void ?= match selection.root:
+        ScrutineeValue(_):
+            Ok(void)
+        UnbuiltRecord(owner, fields):
+            fields.verify_unbuilt_fields(owner, state.facts, records, root_span)
+
+    root_type ?= selection.root.verify_live_root(
         state.facts,
         unions,
         records,
-        scrutinee.span,
+        root_span,
         state.discharged,
         state.owners
     )
 
-    incoming ?= selection.selection_possibilities(scrutinee, unions, records)
+    incoming ?= selection.selection_possibilities(root_type, root_span, unions, records)
     var seen: List[Int] = []
     var failure: Option[Diagnostic] = None
     var target_ordinal = 0
@@ -5054,17 +5195,14 @@ private pure func verify_selection(
 
         if seen.contains(identity):
             failure = Some(
-                verification_error(scrutinee.span, "selection arm identity appears more than once")
+                verification_error(root_span, "selection arm identity appears more than once")
             )
 
             break
 
         if identity != target_ordinal:
             failure = Some(
-                verification_error(
-                    scrutinee.span,
-                    "selection arm identity is not its source ordinal"
-                )
+                verification_error(root_span, "selection arm identity is not its source ordinal")
             )
 
             break
@@ -5075,8 +5213,7 @@ private pure func verify_selection(
     var cursor = end
     var position = 0
     var entered: List[Int] = []
-    root: ConcretePatternPlace = { value_type = scrutinee.value_type, route = MatchRoot }
-    list = selection.scrutinee.argument_value()
+    root: ConcretePatternPlace = { value_type = root_type, route = MatchRoot }
 
     -- Each arm's index pairs, None until an edge enters it. Only an index test
     -- proves a pair, so a selection without one keeps no rows.
@@ -5093,31 +5230,28 @@ private pure func verify_selection(
             TestVariant(_, _, _, _) | TestListLength(_, _, _, _) | TestLiteral(_, _, _, _):
                 void
             TestListIndex(index, _, _):
-                match state.facts.known_value(index, scrutinee.span):
+                match state.facts.known_value(index, root_span):
                     Err(error):
                         failure = Some(error)
                     Ok(known):
                         if known.value_type != IntegerType(Int64Format):
                             failure = Some(
-                                verification_error(
-                                    scrutinee.span,
-                                    "list index test must read an Int"
-                                )
+                                verification_error(root_span, "list index test must read an Int")
                             )
             EnterArm(edge):
-                match edge.arm.selection_target(targets, scrutinee.span):
+                match edge.arm.selection_target(targets, root_span):
                     Err(error):
                         failure = Some(error)
                     Ok(target):
                         match incoming.get(position):
                             None:
                                 failure = Some(
-                                    verification_error(scrutinee.span, "selection node is missing")
+                                    verification_error(root_span, "selection node is missing")
                                 )
                             Some(None):
                                 failure = Some(
                                     verification_error(
-                                        scrutinee.span,
+                                        root_span,
                                         "selection contains an unreachable node"
                                     )
                                 )
@@ -5129,9 +5263,19 @@ private pure func verify_selection(
                                     None:
                                         void
                                     Some(previous):
-                                        proved: List[BoundIndex] = root
-                                            .length_bounds(facts).indices
-                                            .map(pure func(index): { list = list, index = index })
+                                        proved: List[BoundIndex] = match selection.root:
+                                            ScrutineeValue(list):
+                                                root
+                                                    .length_bounds(facts).indices
+                                                    .map(
+                                                        pure func(index): {
+                                                            list = list.argument_value(),
+                                                            index = index
+                                                        }
+                                                    )
+                                            -- An index test needs a list root, never a record.
+                                            UnbuiltRecord(_, _):
+                                                []
 
                                         -- An arm keeps only the pairs every edge into it proved.
                                         arriving = match previous:
@@ -5145,7 +5289,7 @@ private pure func verify_selection(
                                         bounded = bounded.set(arm, Some(arriving))
 
                                 projection: ProjectionContext = SelectionProjection(
-                                    selection.scrutinee,
+                                    selection.root,
                                     facts
                                 )
 
@@ -5158,7 +5302,7 @@ private pure func verify_selection(
                                     functions,
                                     unions,
                                     records,
-                                    scrutinee.span
+                                    root_span
                                 ):
                                     Err(error):
                                         failure = Some(error)
@@ -5178,10 +5322,7 @@ private pure func verify_selection(
                         void
                     False:
                         failure = Some(
-                            verification_error(
-                                scrutinee.span,
-                                "selection arm has no incoming edge"
-                            )
+                            verification_error(root_span, "selection arm has no incoming edge")
                         )
 
                         break

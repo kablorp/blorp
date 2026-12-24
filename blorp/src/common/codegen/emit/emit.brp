@@ -129,7 +129,11 @@ import:
         ),
         constant_values
     ../links: LinkRequirements
-    ../lower/lower as lower: ValueId, LoopTarget
+    ../lower/lower as lower:
+        ValueId,
+        LoopTarget,
+        SelectionRoot(ScrutineeValue, UnbuiltRecord),
+        root_place_value
     ../own/own as own:
         OwnedArgument(UnmanagedArgument, BorrowedArgument, ConsumedArgument),
         OwnedDefinition,
@@ -342,7 +346,8 @@ import:
             ConstantValueMismatch,
             NonCallableEntry,
             MisusedReuseCell,
-            MissingParameterName
+            MissingParameterName,
+            UnrootedPlace
         ),
         render
     ./float_literal: c_float_literal, c_float32_literal
@@ -4697,12 +4702,12 @@ private pure func append_selection_arm_name(
 private pure func c_pattern_field(
     parent: ConcretePatternPlace,
     field: specialized.VariantFieldInstanceId,
-    scrutinee: ValueId,
+    root: SelectionRoot[OwnedArgument],
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span
 ) -> Result[String, Diagnostic]:
-    base ?= parent.c_pattern_place(scrutinee, unions, records, span)
+    base ?= parent.c_pattern_place(root, unions, records, span)
 
     owner = field
         .variant_field_variant()
@@ -4722,34 +4727,38 @@ private pure func c_pattern_field(
 
 private pure func c_pattern_place(
     place: ConcretePatternPlace,
-    scrutinee: ValueId,
+    root: SelectionRoot[OwnedArgument],
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span
 ) -> Result[String, Diagnostic]:
-    match place.route:
-        specialized.MatchRoot:
-            Ok("".append_local_name(scrutinee))
-        specialized.UnionField(parent, field):
-            parent.c_pattern_field(field, scrutinee, unions, records, span)
-        specialized.RecordField(parent, field):
-            place.c_pattern_record_field(parent, field, scrutinee, unions, records, span)
-        specialized.ListElement(parent, index):
-            match parent.c_pattern_place(scrutinee, unions, records, span):
-                Err(error): Err(error)
-                Ok(base): Ok("(${base})->values[${index}]")
+    match root.root_place_value(place):
+        Some(value):
+            Ok("".append_local_name(value.argument_value()))
+        None:
+            match place.route:
+                specialized.MatchRoot:
+                    Err(render(span, UnrootedPlace))
+                specialized.UnionField(parent, field):
+                    parent.c_pattern_field(field, root, unions, records, span)
+                specialized.RecordField(parent, field):
+                    place.c_pattern_record_field(parent, field, root, unions, records, span)
+                specialized.ListElement(parent, index):
+                    match parent.c_pattern_place(root, unions, records, span):
+                        Err(error): Err(error)
+                        Ok(base): Ok("(${base})->values[${index}]")
 
 
 private pure func c_pattern_record_field(
     place: ConcretePatternPlace,
     parent: ConcretePatternPlace,
     field: FieldInstanceId,
-    scrutinee: ValueId,
+    root: SelectionRoot[OwnedArgument],
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span
 ) -> Result[String, Diagnostic]:
-    base ?= parent.c_pattern_place(scrutinee, unions, records, span)
+    base ?= parent.c_pattern_place(root, unions, records, span)
 
     layout: ConcreteRecord ?= match records.get(
         field
@@ -4770,13 +4779,13 @@ private pure func c_pattern_record_field(
 
 private pure func c_variant_test(
     place: ConcretePatternPlace,
-    scrutinee: ValueId,
+    root: SelectionRoot[OwnedArgument],
     variant: VariantInstanceId,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span
 ) -> Result[String, Diagnostic]:
-    base ?= place.c_pattern_place(scrutinee, unions, records, span)
+    base ?= place.c_pattern_place(root, unions, records, span)
     owner = variant.variant_owner()
 
     layout: ConcreteUnion ?= match unions.get(owner.union_number()):
@@ -4957,7 +4966,7 @@ private pure func append_selection_node(
     match node:
         own.TestVariant(place, variant, yes, no):
             match place.c_variant_test(
-                context.selection.scrutinee.argument_value(),
+                context.selection.root,
                 variant,
                 unions,
                 records,
@@ -4966,12 +4975,7 @@ private pure func append_selection_node(
                 Err(error): Err(error)
                 Ok(test): Ok(context.c_selection_branch(test, yes, no))
         own.TestListLength(place, length, yes, no):
-            match place.c_pattern_place(
-                context.selection.scrutinee.argument_value(),
-                unions,
-                records,
-                COMPILER_SPAN
-            ):
+            match place.c_pattern_place(context.selection.root, unions, records, COMPILER_SPAN):
                 Err(error):
                     Err(error)
                 Ok(base):
@@ -4981,12 +4985,7 @@ private pure func append_selection_node(
 
                     Ok(context.c_selection_branch(test, yes, no))
         own.TestLiteral(place, literal, yes, no):
-            match place.c_pattern_place(
-                context.selection.scrutinee.argument_value(),
-                unions,
-                records,
-                COMPILER_SPAN
-            ):
+            match place.c_pattern_place(context.selection.root, unions, records, COMPILER_SPAN):
                 Err(error):
                     Err(error)
                 Ok(base):
@@ -5011,16 +5010,20 @@ private pure func append_selection_node(
         -- One unsigned comparison tests both bounds: a negative index wraps
         -- above every length.
         own.TestListIndex(index, yes, no):
-            list = "".append_local_name(context.selection.scrutinee.argument_value())
-            position = "".append_local_name(index)
+            match context.selection.root:
+                ScrutineeValue(listed):
+                    list = "".append_local_name(listed.argument_value())
+                    position = "".append_local_name(index)
 
-            Ok(
-                context.c_selection_branch(
-                    "(uint64_t)${position}<(uint64_t)(${list})->length",
-                    yes,
-                    no
-                )
-            )
+                    Ok(
+                        context.c_selection_branch(
+                            "(uint64_t)${position}<(uint64_t)(${list})->length",
+                            yes,
+                            no
+                        )
+                    )
+                UnbuiltRecord(_, _):
+                    Err(render(COMPILER_SPAN, UnrootedPlace))
         own.EnterArm(edge):
             "".append_selection_edge(
                 context.scope,

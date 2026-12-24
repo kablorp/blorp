@@ -8,6 +8,199 @@ OCaml and Python as `benchmarks/README.md` describes.
 
 ## Batch one
 
+### Batch one sweep
+
+All five on one compiler, `64d7dbcab` (main after the batch landed), measured
+together on 2026-12-24 on the MacBook Air (Apple M4) at load averages 4 to 5,
+far quieter than the per-benchmark runs below (8 to 19). Each row is
+`BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh
+<name>`: seconds are the best of five, instructions the minimum, and every run
+passed its output contract. The sections below keep each benchmark's rules,
+allocation counts and generated-C findings.
+
+Seconds:
+
+| Benchmark | Blorp | C | Go | OCaml | Python |
+|-----------|------:|--:|---:|------:|-------:|
+| `word_count` | 0.665 | 0.117 | 0.266 | 0.600 | 0.586 |
+| `nbody` | 0.411 | 0.162 | 0.172 | 0.179 | 13.36 |
+| `rbtree` | 2.427 | 0.121 | 1.133 | 0.266 | 5.602 |
+| `rbtree_ck` | 2.547 | - | 1.217 | 0.513 | 6.214 |
+| `json` | 0.435 | - | 0.446 | - | 0.543 |
+
+Retired instructions (G):
+
+| Benchmark | Blorp | C | Go | OCaml | Python |
+|-----------|------:|--:|---:|------:|-------:|
+| `word_count` | 11.34 | 1.15 | 4.43 | 9.22 | 11.07 |
+| `nbody` | 5.33 | 2.21 | 3.42 | 3.85 | 312.1 |
+| `rbtree` | 60.29 | 1.65 | 38.43 | 4.21 | 123.6 |
+| `rbtree_ck` | 60.59 | - | 45.68 | 7.55 | 128.1 |
+| `json` | 8.65 | - | 11.08 | - | 12.23 |
+
+Peak RSS (MB): `word_count` Blorp 574 (C 45, Go 176, OCaml 52, Python 440);
+`nbody` all under 17; `rbtree` Blorp 259 (C 98, Go 241, OCaml 103, Python
+273); `rbtree_ck` Blorp 632 (Go 731, OCaml 378, Python 809); `json` Blorp 515
+(Go 420, Python 251).
+
+What the batch shows, Blorp against Go in time:
+- `json` matches Go (0.97x) with 22% fewer instructions.
+- `word_count` (2.5x) loses its time in splitting and lowercasing, which
+  allocate per word, and holds every word in a List (574 MB).
+- `nbody` (2.4x) allocates nothing per step; its gap is per-element access:
+  each read is bounds-checked and copies the whole record through an Option,
+  and each update rebuilds the whole record.
+- `rbtree` (2.1x, and 9.1x OCaml) is the largest gap: node reuse almost never
+  fires, `balance`'s tuple scrutinee allocates, `Leaf` is a heap node, and a
+  read-only walk counts references. `rbtree_ck` allocates the same, so the
+  Perceus contrast is not reproduced yet.
+
+Raw logs are in the worktree's ignored `build/sweep/`.
+
+### Why rbtree and word_count are slow
+
+Keith asked on 2026-12-24 why `rbtree`'s node reuse does not fire and why
+`word_count` is slow. Every number below comes from the same MacBook Air (M4,
+macOS 26.7.1) at load averages 5 to 12, compiled by `64d7dbcab` with
+`-O2 -march=native -flto`. Allocation counts come from a
+`-DBLORP_MEMORY_DIAGNOSTICS=1` build with `BLORP_LEAK_CHECK=strict`, and
+instructions are whole-process figures from `/usr/bin/time -l`. `rbtree` runs
+with N = 2,000,000, and `word_count` reads the harness's generated input. The
+variants and the measuring scripts are in the ignored `build/diagnosis/`.
+
+**The allocator sets the price of each allocation.** A C loop over 5.5 million
+16-byte blocks measures a system `malloc` and `free` pair at about 485
+instructions, whether the blocks are freed at once or kept live (2.67 G and
+2.69 G in all). Go and OCaml allocate by moving a pointer. Keith's standing
+rules exclude pools, free lists, mimalloc and third-party code, so the
+remaining lever is making fewer allocations.
+
+#### rbtree
+
+| Variant of `balance` | Instructions | Allocations | Per insert | Peak RSS |
+|---|---:|---:|---:|---:|
+| As landed: `match (color, left, right)` | 64.3 G | 121.3 M | 60.7 | 258 MB |
+| Matched one value at a time, by hand | 33.8 G | 62.7 M | 31.3 | 258 MB |
+| The same, with one shared `EMPTY: Tree = Leaf` | 31.6 G | 60.7 M | 30.3 | 130 MB |
+| As landed, built by the tuple spike below | 33.9 G | 62.7 M | 31.3 | 258 MB |
+
+Why reuse does not fire, in order of cost:
+- **The tuple scrutinee.** Lowering builds `(color, left, right)` as a heap
+  record, with a dup for each field, on every `balance` call; each arm then
+  drops it. Matching one value at a time halves both instructions and
+  allocations, and it also lets the balancing arms reuse `left`'s or
+  `right`'s cell.
+- **The drop and the construction are in different functions.**
+  `insert_below` drops the old node and `balance` builds the new one, so each
+  level of the path frees one node and allocates another. Reuse pairs a drop
+  with a construction in the same function, as Perceus does, so this code
+  shape cannot reuse even in principle.
+- **`Leaf` is a heap node.** Payload-free variants of a self-containing union
+  are allocated. A shared constant saves one allocation per insert and halves
+  peak memory.
+- **Reuse also stops at a nested branch.** A probe
+  (`build/diagnosis/rbtree/nested_probe.brp`) shows a drop paired with a
+  construction directly in a match arm, but not with one inside an `if` in
+  that arm. `rbtree` never takes that path, so it costs this benchmark
+  nothing.
+
+A sample profile of the shared-`Leaf` variant puts about 69% of samples in
+`malloc` and `free`.
+
+**The tuple spike.** A spike (branch `worktree-agent-ad7264f4530be01fa`, commit
+`54ae3714f`, base `4a266048c`, never lands) keeps a tuple literal scrutinee
+unbuilt: lowering evaluates its fields as separate selection roots, as OCaml's
+`Matching.for_multiple_match` does, and verify checks that the roots stand for
+each field exactly once. A literal that names one value twice, or a match on a
+variable, still builds the record. Named records cannot be matched, so in the
+language this means tuple literals only. A tuple holding at most one counted value
+(a String, a List, a node) is already a C struct; only a tuple holding two or
+more is a heap record today (`docs/README.md`, how records are stored).
+
+| | Result |
+|---|---|
+| `rbtree` | allocations 121.3 M to 62.7 M (−48%), instructions 64.3 G to 33.9 G (−47%), output identical, no leaks |
+| Self-compile, stage 2 | allocations −0.58%, instructions −0.38% |
+| Self-compile, fixed input | allocations +0.33%, instructions +0.20% (the new pass's own work) |
+| Production lines | +732 / −274, net +458, across lower, own, verify, emit and evaluate |
+| Test lines | net +962, about 900 of them new suites |
+
+`blorp/scripts/self-compile-cost 4a266048c 54ae3714f --rounds 3 --stage2`
+produced the self-compile rows, and the stage-2 C is identical. After a seed
+rotation the net self-compile effect would be about −0.25% allocations, a sum
+of the two rows rather than a measurement. The smallest form the spike found
+is 330 to 360 net lines, and it gets there by dropping verify's independent
+check of the roots.
+
+**Landed.** The spike was brought to review quality and landed on 2026-12-25
+as "Match a tuple literal without building it", keeping verify's independent
+check of the roots. Net +403 production lines (lower +165, verify +141, own
++67, evaluate +22, emit +8) and +1,204 test lines. Measured on the same
+MacBook Air against base `3b5c8ad97`:
+
+| | Result |
+|---|---|
+| `rbtree`, N = 300,000 | instructions 8.37 G to 4.40 G (−47.4%), output identical |
+| `rbtree`, N = 100,000 | allocations 4,767,913 to 2,483,959 (−47.9%), no leaks |
+| Self-compile, stage 2 | allocations 20,034,039 to 19,917,651 (−0.58%), peak heap equal, instructions −0.14% |
+| Self-compile, fixed input | allocations +0.33%, peak heap +0.26%, instructions +0.19% |
+| Self-compile, own source | allocations +0.76%, peak heap +0.69%, instructions +0.55% |
+
+`blorp/scripts/self-compile-cost 3b5c8ad97 f84815ba1 --rounds 3 --stage2`
+produced the self-compile rows (`f84815ba1` is the change before its last
+structural review fixes), and the stage-2 C is identical. Instruction deltas
+under about 1% are within this host's noise. A literal that names one value
+twice, or a match on a tuple variable, still builds the tuple.
+
+**A tree over a List instead.** Keith asked what a balanced tree stored in a
+List would give. A port of the C benchmark's red-black tree to a
+`List[Node]` of `fixed record`s linked by index
+(`build/diagnosis/rbtree/list_tree.brp`) gives the same count with 1.74 G
+instructions, 5 allocations in all, 79 MB and 0.42 to 0.49 seconds. That is
+37 times fewer instructions than the persistent tree and faster than Go, but
+it keeps no old versions: keeping one, as `rbtree_ck` does, would copy the
+whole List on the next write. C's port takes 1.65 G instructions, about 1.1 G
+of them its 2 million `malloc` calls; Blorp's remaining gap is per-access cost
+(an unverified reading: bounds checks, whole-record copies through `get_or`
+and an atomic reference-count check on each `set`, as in `nbody`).
+
+#### word_count
+
+The port makes 12.8 million allocations for 5.5 million words, 2.33 per word;
+Go makes about 0.7.
+
+| Variant | Instructions | Allocations |
+|---|---:|---:|
+| As landed | 12.13 G | 12,826,614 |
+| Scan the bytes only | 0.89 G | 6 |
+| Scan, plus `byte_slice` for each word | 4.05 G | 5.5 M |
+| As landed, but lowercase the whole text once before splitting | 8.08 G | 5,498,542 |
+
+- **Making each word** costs about 575 instructions, nearly all of it the
+  `malloc` and `free` inside `byte_slice`. The scan itself is about 20
+  instructions per byte. Go's words share the input's memory.
+- **Lowercasing** costs two allocations for each word with a capital letter
+  (about two thirds of them): `to_ascii_lowercase` fills a `List[UInt8]`, then
+  copies it into a String. Lowercasing the whole text once gives the same
+  output with a third fewer instructions; it changes the port's algorithm, so
+  the port keeps lowercasing per word.
+- **Counting** hashes and probes the Dict twice per word, once in `get_or` and
+  once in `set`. Go's `counts[w]++` does one lookup.
+
+#### Options under Keith's bar
+
+Keith set the bar on 2026-12-24: bounded, safe changes; a medium or large
+refactor only for more than about 50% in allocations or instructions.
+
+| Option | Size | Measured or estimated gain | Standing |
+|---|---|---|---|
+| `to_ascii_lowercase` in C, one allocation | small, plus a seed rotation | `word_count` allocations −28% (12.8 M to 9.2 M), instructions an estimated −20 to −25% | bounded |
+| A Dict update that looks the key up once | small library function, new public API | `word_count` instructions an estimated −10% | bounded; needs an ergonomics review |
+| One shared node per payload-free variant | small runtime and emission change | `rbtree` −1 allocation per insert, −6.5% instructions, −50% RSS; self-compile allocations −1.55% | bounded; needs a parallel probe, since shared nodes' counts would be written from many threads |
+| Tuple literal scrutinees left unbuilt | net +403 production lines | `rbtree` −47% instructions, −48% allocations; self-compile stage 2 −0.58% allocations | landed 2026-12-25 |
+| Reuse across a nested branch | medium, in own | none measured | dropped: no benchmark takes the path |
+| Substring views | large runtime change | not measured | dropped: a view keeps its whole parent alive |
+
 ### word_count and generated inputs
 
 Harness: a benchmark may have a generator `benchmarks/inputs/<name>.py`. `bench.sh`

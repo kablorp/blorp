@@ -173,7 +173,11 @@ the output may already be new.
    ([`body_bindings`](src/common/analysis/check/body_bindings.brp)). A match with no test
    whose pattern binds nothing or only the scrutinee itself, as `_`, `(_, _)`,
    `Unit.Only` and any pattern on an erased union do, instead continues its
-   block with that arm, so it costs what a plain binding does.
+   block with that arm, so it costs what a plain binding does. A match on a
+   tuple literal, as in `match (left, right):`, builds no tuple when its
+   elements are distinct values: each element's value is a root of the
+   selection and stands for that field's place, as in OCaml's
+   `for_multiple_match`. A literal that names one value twice is built.
 8. **Own** ([`own`](src/common/codegen/own/own.brp)) inserts reference counting: acquisitions,
    drops, borrows and transfers, each obligation named by an `OwnerId`. Every
    stored managed occurrence gets its own obligation, and an argument stays
@@ -203,7 +207,8 @@ the output may already be new.
 9. **Verify** ([`verify`](src/common/codegen/verify/verify.brp)) checks the ownership IR
    independently and alone produces a `VerifiedProgram`. It rejects dead or
    wrong owners, invalid borrows, undischarged obligations, calls that disagree
-   with their callee's labels, malformed selection graphs and reused cells not
+   with their callee's labels, malformed selection graphs, unbuilt tuples
+   whose values do not stand for each field exactly once, and reused cells not
    filled exactly once later in the block that released them, and checks the
    entrypoint conventions. It never repairs the IR. Its proof that no layouts
    form a by-value cycle also yields the aggregate order, every record and

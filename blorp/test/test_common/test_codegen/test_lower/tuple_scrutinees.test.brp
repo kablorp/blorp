@@ -1,0 +1,273 @@
+import:
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered, UPDATE_DECLARATIONS
+    ../../../support/tuple_scrutinee_inputs: TUPLE_PROGRAM
+
+
+private pure func lowered_function(name: String) -> Option[lower.LoweredFunction]:
+    match lowered(UPDATE_DECLARATIONS + TUPLE_PROGRAM):
+        Err(_):
+            None
+        Ok(program):
+            lower.lowered_functions(program).functions.find(
+                pure func(function): label_text(function.label) == "module_0." + name
+            )
+
+
+-- Every value definition and selection of a function, in its arms and loops too.
+private record Walked {
+    definitions: List[lower.ValueDefinition],
+    selections: List[lower.LoweredSelection]
+}
+
+
+private pure func walk_steps(found: Walked, steps: List[lower.LoweredStep]) -> Walked:
+    var walked = found
+
+    for step in steps:
+        match step:
+            lower.Define(definition):
+                walked = { walked | definitions = walked.definitions.append(definition) }
+            lower.Join(join):
+                walked = { walked | selections = walked.selections.append(join.selection) }
+
+                for arm in join.arms:
+                    walked = walked.walk_steps(arm.steps)
+
+                    match arm.exit:
+                        lower.TransferLoop(_, tail): walked = walked.walk_tail(tail)
+                        lower.Yield(_): void
+            lower.Loop(loop):
+                walked = walked
+                    .walk_steps(loop.body.steps)
+                    .walk_tail(loop.body.tail)
+            lower.PushFrame(_) | lower.PopFrame(_):
+                void
+
+    walked
+
+
+private pure func walk_tail(found: Walked, tail: lower.LoopTail) -> Walked:
+    match tail:
+        lower.ExitLoop(_):
+            found
+        lower.MatchLoop(matched):
+            var walked = { found | selections = found.selections.append(matched.selection) }
+
+            for arm in matched.arms:
+                walked = walked
+                    .walk_steps(arm.body.steps)
+                    .walk_tail(arm.body.tail)
+
+            walked
+
+
+private pure func walk_function(name: String) -> Walked:
+    empty: Walked = { definitions = [], selections = [] }
+
+    match lowered_function(name):
+        Some(function): empty.walk_steps(function.steps)
+        None: empty
+
+
+private pure func parameter_values(found: Walked) -> List[lower.ValueId]:
+    var values: List[lower.ValueId] = []
+
+    for definition in found.definitions:
+        match definition.operation:
+            lower.ParameterValue(_): values = values.append(definition.id)
+            _: void
+
+    values
+
+
+private pure func builds_a_record(found: Walked) -> Bool:
+    found.definitions.any(pure func(definition) -> Bool:
+        match definition.operation:
+            lower.ConstructRecordValue(_, _): True
+            _: False
+    )
+
+
+-- The values that stand for an unbuilt tuple's elements, in written order;
+-- empty for a selection on a built scrutinee.
+private pure func unbuilt_values(selection: lower.LoweredSelection) -> List[Option[lower.ValueId]]:
+    match selection.root:
+        lower.UnbuiltRecord(_, fields):
+            fields.map(pure func(field) -> Option[lower.ValueId]: Some(field.value))
+        lower.ScrutineeValue(_):
+            []
+
+
+-- Whether each selection of the function reads its parameters at
+-- `positions` as its unbuilt tuple's elements, and it builds no record.
+private pure func reads_parameters_unbuilt(name: String, positions: List[Int]) -> Bool:
+    found = walk_function(name)
+    parameters = found.parameter_values()
+
+    expected = positions.map(pure func(position) -> Option[lower.ValueId]: parameters.get(position))
+
+    each_unbuilt = found.selections.all(
+        pure func(selection) -> Bool: selection.unbuilt_values() == expected
+    )
+
+    (found.selections.length() > 0)
+        .and(each_unbuilt)
+        .and(
+            found
+                .builds_a_record()
+                .not()
+        )
+
+
+-- Whether the function's only selection matches a value that a record
+-- construction defines.
+private pure func matches_built_tuple(name: String) -> Bool:
+    found = walk_function(name)
+
+    match found.selections:
+        [selection]:
+            match selection.root:
+                lower.ScrutineeValue(scrutinee):
+                    found.definitions.any(pure func(definition) -> Bool:
+                        match definition.operation:
+                            lower.ConstructRecordValue(_, _): definition.id == scrutinee
+                            _: False
+                    )
+                lower.UnbuiltRecord(_, _):
+                    False
+        _:
+            False
+
+
+-- The parent of every projection `mixed`'s selection edges define, by kind.
+private record ProjectionParents {
+    payload: List[lower.ValueId],
+    element: List[lower.ValueId]
+}
+
+
+private pure func projection_parents(found: Walked) -> ProjectionParents:
+    var parents: ProjectionParents = { payload = [], element = [] }
+
+    for selection in found.selections:
+        for node in selection.nodes:
+            match node:
+                lower.EnterArm(edge):
+                    for definition in edge.definitions:
+                        match definition:
+                            lower.BorrowUnionField(_, _, parent):
+                                parents = { parents | payload = parents.payload.append(parent) }
+                            lower.BorrowListElement(_, _, parent):
+                                parents = { parents | element = parents.element.append(parent) }
+                            lower.BorrowRecordField(_, _, _) | lower.CopyListSuffix(_, _, _):
+                                void
+                _:
+                    void
+
+    parents
+
+
+pure test "a tail match on a tuple of plain and counted elements reads each element in place":
+    assert reads_parameters_unbuilt("balanced", [0, 1, 3])
+
+
+pure test "a bound match and a statement match on a tuple build no tuple":
+    assert reads_parameters_unbuilt("bound", [0, 1])
+    assert reads_parameters_unbuilt("statement", [0, 1])
+
+
+pure test "a nested pattern projects from its tuple element itself":
+    found = walk_function("mixed")
+    parameters = found.parameter_values()
+    parents = found.projection_parents()
+
+    assert reads_parameters_unbuilt("mixed", [0, 1, 2, 3])
+    assert parents.payload.get(0) == parameters.get(1)
+    assert parents.element.get(0) == parameters.get(2)
+
+
+pure test "a wildcard arm on a tuple continues straight-line, building nothing":
+    found = walk_function("ignored")
+
+    assert found.selections.is_empty()
+
+    assert found
+        .builds_a_record()
+        .not()
+
+
+pure test "a loop's terminal match and a self-tail match on a tuple build no tuple":
+    in_loop = walk_function("first_node")
+    self_tail = walk_function("countdown")
+
+    assert in_loop.selections.any(pure func(selection) -> Bool:
+        (
+            selection
+                .unbuilt_values()
+                .get(1)
+            == Some(
+                in_loop
+                    .parameter_values()
+                    .get(1)
+            )
+        )
+    )
+
+    assert in_loop
+        .builds_a_record()
+        .not()
+
+    assert self_tail.selections.length() == 1
+
+    assert self_tail.selections.all(
+        pure func(selection) -> Bool: (
+            selection
+                .unbuilt_values()
+                .length()
+            == 2
+        )
+    )
+
+    assert self_tail
+        .builds_a_record()
+        .not()
+
+
+pure test "a tuple of no or one counted element reads each element in place":
+    assert reads_parameters_unbuilt("plain", [0, 1])
+    assert reads_parameters_unbuilt("one_counted", [0, 1])
+
+
+-- Each element is defined once, in written order, before the selection reads
+-- it, as building the tuple would evaluate it.
+pure test "a tuple's elements are evaluated once, in written order, as its root values":
+    found = walk_function("fresh")
+
+    calls = found.definitions.filter(pure func(definition) -> Bool:
+        match definition.operation:
+            lower.CallValue(_, _): True
+            _: False
+    )
+
+    expected = calls.map(pure func(definition) -> Option[lower.ValueId]: Some(definition.id))
+
+    assert calls.length() == 2
+    assert found.selections.length() == 1
+
+    assert found.selections.all(
+        pure func(selection) -> Bool: selection.unbuilt_values() == expected
+    )
+
+    assert found
+        .builds_a_record()
+        .not()
+
+
+pure test "a tuple holding one value twice is built and matched whole":
+    assert matches_built_tuple("twice")
+
+
+pure test "a tuple bound before its match is built and matched whole":
+    assert matches_built_tuple("whole")

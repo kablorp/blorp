@@ -33,6 +33,8 @@ import:
         LoweredStep(Define, Join, Loop),
         LoweredSelection,
         SelectionEdge,
+        SelectionRoot(ScrutineeValue, UnbuiltRecord),
+        UnbuiltField,
         SelectionDefinition(BorrowUnionField, BorrowRecordField, BorrowListElement, CopyListSuffix),
         ValueDefinition,
         ValueId,
@@ -333,7 +335,7 @@ union OwnedDecisionNode:
 
 
 record OwnedSelection {
-    scrutinee: OwnedArgument,
+    root: SelectionRoot[OwnedArgument],
     nodes: List[OwnedDecisionNode],
     entry: DecisionNodeId
 }
@@ -760,6 +762,39 @@ private pure func borrow_argument(
             Ok(BorrowedArgument({ value = value, source = OwnerBorrow(owner) }))
 
 
+-- A selection borrows each of its root values for its tests and edges.
+private pure func borrow_root(
+    root: SelectionRoot[ValueId],
+    sources: List[ResultOwnership],
+    enclosing: List[EnclosingBlock],
+    first_value: Int,
+    span: Span
+) -> Result[SelectionRoot[OwnedArgument], Diagnostic]:
+    match root:
+        ScrutineeValue(value):
+            value
+                .borrow_argument(sources, enclosing, first_value, span)
+                .map(pure func(argument) -> SelectionRoot[OwnedArgument]: ScrutineeValue(argument))
+        UnbuiltRecord(owner, fields):
+            fields
+                .translated_list(
+                    pure func(field) -> Result[UnbuiltField[OwnedArgument], Diagnostic]: field.value
+                        .borrow_argument(sources, enclosing, first_value, span)
+                        .map(
+                            pure func(argument) -> UnbuiltField[OwnedArgument]: {
+                                field = field.field,
+                                value = argument
+                            }
+                        )
+                )
+                .map(
+                    pure func(borrowed) -> SelectionRoot[OwnedArgument]: UnbuiltRecord(
+                        owner,
+                        borrowed
+                    )
+                )
+
+
 -- Stored payloads of a record, a variant, a list literal or a callable
 -- environment. Each payload asks `transfer`: one moves its owner into its
 -- slot, and every other acquires before the definition, including the second
@@ -1118,7 +1153,7 @@ private union DropSchedule:
 -- count them consumed, so its arms can discharge them.
 private record PendingOwnedJoin {
     join: LoweredJoin,
-    scrutinee: OwnedArgument,
+    root: SelectionRoot[OwnedArgument],
     result: OwnedJoinParameter,
     carried: List[OwnedJoinParameter],
     entering: List[ScheduledDrop],
@@ -2133,7 +2168,7 @@ private pure func insert_steps(
                     Err(error):
                         Err(error)
                     Ok(built):
-                        match join.selection.scrutinee.borrow_argument(
+                        match join.selection.root.borrow_root(
                             sources,
                             enclosing,
                             first_value,
@@ -2141,7 +2176,7 @@ private pure func insert_steps(
                         ):
                             Err(error):
                                 Err(error)
-                            Ok(scrutinee):
+                            Ok(root):
                                 match pre_step_drops.join_entering(
                                     loop_uses,
                                     consumed,
@@ -2156,7 +2191,7 @@ private pure func insert_steps(
                                         entries = entries.append(
                                             AwaitingArms({
                                                 join = join,
-                                                scrutinee = scrutinee,
+                                                root = root,
                                                 result = built.result,
                                                 carried = built.carried,
                                                 entering = taken,
@@ -2733,7 +2768,7 @@ private record InsertedSelection {
 
 private pure func insert_selection(
     selection: LoweredSelection,
-    scrutinee: OwnedArgument,
+    root: SelectionRoot[OwnedArgument],
     enclosing: List[EnclosingBlock],
     first_value: Int,
     initial_owner: Int,
@@ -2776,7 +2811,7 @@ private pure func insert_selection(
             Err(error)
         None:
             Ok({
-                selection = { scrutinee = scrutinee, nodes = nodes, entry = selection.entry },
+                selection = { root = root, nodes = nodes, entry = selection.entry },
                 next_value = next_value,
                 next_owner = next_owner
             })
@@ -3165,7 +3200,7 @@ private pure func complete_pending_join(
     records: List[ConcreteRecord]
 ) -> Result[CompletedOwnedJoin, Diagnostic]:
     selected ?= pending.join.selection.insert_selection(
-        pending.scrutinee,
+        pending.root,
         pending.enclosing,
         first_value,
         initial_owner,
@@ -3544,12 +3579,7 @@ private pure func insert_loop_match_block(
         records
     )
 
-    scrutinee ?= matched.selection.scrutinee.borrow_argument(
-        prefix.sources,
-        enclosing,
-        first_value,
-        span
-    )
+    root ?= matched.selection.root.borrow_root(prefix.sources, enclosing, first_value, span)
 
     completed ?= prefix.entries.complete_joins(
         first_value + prefix.sources.length(),
@@ -3568,7 +3598,7 @@ private pure func insert_loop_match_block(
     })
 
     selected ?= matched.selection.insert_selection(
-        scrutinee,
+        root,
         outer,
         completed.next_value,
         completed.next_owner,
@@ -4842,7 +4872,7 @@ private pure func carried_with(
 -- the owners the reach walk lets carry one: the parameter, its projections
 -- and constructions of it; a loop header, what its initial carries; a join
 -- or loop output, everything the join or loop reads; and an arm input, what
--- its scrutinee carries. Calls and literals carry nothing.
+-- its selection's root values carry. Calls and literals carry nothing.
 private fixed union Carried:
     CarriesNothing
     CarriesParameter(Int)
@@ -4927,12 +4957,45 @@ private fixed record CarriedValue {
 
 
 -- A block the scan visits, then its loop tail, if it ends in one, with the
--- counted parameter its join's scrutinee is, when it is a join's arm.
+-- counted parameters among its join's root values, when it is a join's arm.
 private record ScannedBlock {
     steps: List[LoweredStep],
     tail: Option[lower.LoopTail],
-    matched_parameter: Option[CountedParameter]
+    matched_parameters: List[CountedParameter]
 }
+
+
+-- The counted parameters among a selection's root values.
+private pure func root_parameters(
+    parameters: List[CountedParameter],
+    root: SelectionRoot[ValueId]
+) -> List[CountedParameter]:
+    match root:
+        ScrutineeValue(value):
+            match parameters.parameter_of(value):
+                Some(parameter): [parameter]
+                None: []
+        UnbuiltRecord(_, fields):
+            var found: List[CountedParameter] = []
+
+            for field in fields:
+                match parameters.parameter_of(field.value):
+                    Some(parameter): found = found.append(parameter)
+                    None: void
+
+            found
+
+
+-- What a selection's root values carry together.
+private pure func carried_by_root(
+    table: List[Carried],
+    root: SelectionRoot[ValueId]
+) -> Result[Carried, Diagnostic]:
+    match root:
+        ScrutineeValue(value):
+            table.row_at(value.value_number())
+        UnbuiltRecord(_, fields):
+            table.carried_by(fields.map(pure func(field) -> ValueId: field.value))
 
 
 -- What each of `values` carries, in order.
@@ -4976,7 +5039,7 @@ private pure func carried_by(
 -- those rows hold the lattice's bottom.
 --
 -- A parameter in a counted cell is nominated when a block either is an arm of
--- a join whose scrutinee is the parameter, or reads one of its fields, and
+-- a join with the parameter among its root values, or reads one of its fields, and
 -- then builds a value of its cell: owning it may let that construction refill
 -- its cell. Label solving keeps the label only where a pairing confirms it.
 private pure func call_facts(
@@ -4995,7 +5058,13 @@ private pure func call_facts(
     var taken: List[Int] = []
     var table: List[Carried] = []
     var failure: Option[Diagnostic] = None
-    start: ScannedBlock = { steps = function.steps, tail = None, matched_parameter = None }
+
+    start: ScannedBlock = {
+        steps = function.steps,
+        tail = None,
+        matched_parameters = no_parameters
+    }
+
     var blocks: List[ScannedBlock] = [start]
     var next = 0
 
@@ -5008,9 +5077,7 @@ private pure func call_facts(
                 failure = Some(internal_error(COMPILER_SPAN, "ownership scan block is missing"))
             Some(scanned):
                 -- The counted parameters this block has matched or read a field of.
-                var rebuilding: List[CountedParameter] = match scanned.matched_parameter:
-                    Some(parameter): [parameter]
-                    None: no_parameters
+                var rebuilding = scanned.matched_parameters
 
                 for step in scanned.steps:
                     match step:
@@ -5136,7 +5203,7 @@ private pure func call_facts(
                         Join(join):
                             match (
                                 table.carried_by(join.reads),
-                                table.row_at(join.selection.scrutinee.value_number())
+                                table.carried_by_root(join.selection.root)
                             ):
                                 (Ok(read), Ok(matched)):
                                     var introduced: List[CarriedValue] = [join.result]
@@ -5148,8 +5215,8 @@ private pure func call_facts(
                                             }
                                         )
 
-                                    matched_parameter = counted.parameter_of(
-                                        join.selection.scrutinee
+                                    matched_parameters = counted.root_parameters(
+                                        join.selection.root
                                     )
 
                                     for arm in join.arms:
@@ -5169,7 +5236,7 @@ private pure func call_facts(
                                         blocks = blocks.append({
                                             steps = arm.steps,
                                             tail = exit_tail,
-                                            matched_parameter = matched_parameter
+                                            matched_parameters = matched_parameters
                                         })
 
                                     for written in introduced:
@@ -5228,12 +5295,12 @@ private pure func call_facts(
                                     blocks = blocks.append({
                                         steps = loop.body.steps,
                                         tail = Some(loop.body.tail),
-                                        matched_parameter = None
+                                        matched_parameters = no_parameters
                                     })
 
                 match scanned.tail:
                     Some(lower.MatchLoop(matched)):
-                        match table.row_at(matched.selection.scrutinee.value_number()):
+                        match table.carried_by_root(matched.selection.root):
                             Err(error):
                                 failure = Some(error)
                             Ok(carried):
@@ -5247,7 +5314,7 @@ private pure func call_facts(
                                     blocks = blocks.append({
                                         steps = arm.body.steps,
                                         tail = Some(arm.body.tail),
-                                        matched_parameter = None
+                                        matched_parameters = no_parameters
                                     })
                     _:
                         void

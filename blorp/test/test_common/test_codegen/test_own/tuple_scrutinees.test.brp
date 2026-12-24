@@ -1,0 +1,243 @@
+import:
+    list: sort
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered, UPDATE_DECLARATIONS
+    ../../../support/tuple_scrutinee_inputs: TUPLE_PROGRAM
+
+
+-- The function `name` of the verified insertion, or None when insertion or
+-- verification fails.
+private pure func owned_function(name: String) -> Option[own.OwnedFunction]:
+    match lowered(UPDATE_DECLARATIONS + TUPLE_PROGRAM).and_then(own.own):
+        Err(_):
+            None
+        Ok(program):
+            match verify(program):
+                Err(_):
+                    None
+                Ok(_):
+                    program.functions.find(
+                        pure func(function): label_text(function.label) == "module_0." + name
+                    )
+
+
+private pure func owned_positions(name: String) -> List[Bool]:
+    match owned_function(name):
+        Some(function): function.parameters.map(own.parameter_owned)
+        None: []
+
+
+-- The selections of the joins at the top of a function.
+private pure func selections(function: own.OwnedFunction) -> List[own.OwnedSelection]:
+    var found: List[own.OwnedSelection] = []
+
+    for operation in function.operations:
+        match operation:
+            own.ExecuteJoin(join): found = found.append(join.selection)
+            _: void
+
+    found
+
+
+-- How many owners each edge into an arm acquires, edge by edge.
+private pure func edge_acquisitions(name: String) -> List[Int]:
+    var found: List[Int] = []
+
+    match owned_function(name):
+        None:
+            void
+        Some(function):
+            for selection in function.selections():
+                for node in selection.nodes:
+                    match node:
+                        own.EnterArm(edge):
+                            acquisitions = edge.operations.filter(pure func(operation) -> Bool:
+                                match operation:
+                                    own.AcquireOwner(_, _, _): True
+                                    _: False
+                            )
+
+                            found = found.append(acquisitions.length())
+                        _:
+                            void
+
+    found
+
+
+-- The positions of a function's parameters by the value each defines.
+private record ParameterValue {
+    value: lower.ValueId,
+    position: Int
+}
+
+
+private pure func parameter_values(function: own.OwnedFunction) -> List[ParameterValue]:
+    var found: List[ParameterValue] = []
+
+    for operation in function.operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.ParameterDefinition(position):
+                        found = found.append({ value = definition.id, position = position })
+                    _:
+                        void
+            _:
+                void
+
+    found
+
+
+-- The positions of the parameters whose cells the function's arms reuse.
+private pure func reused_parameters(name: String) -> List[Int]:
+    var found: List[Int] = []
+
+    match owned_function(name):
+        None:
+            void
+        Some(function):
+            parameters = function.parameter_values()
+
+            for block in own.ownership_blocks(function.operations):
+                for operation in block.operations:
+                    match operation:
+                        own.ReleaseForReuse(owner, _, _):
+                            held = function.owners
+                                .get(own.owner_number(owner))
+                                .map(pure func(holder) -> lower.ValueId: holder.value)
+
+                            for parameter in parameters:
+                                if Some(parameter.value) == held:
+                                    found = found.append(parameter.position)
+                        _:
+                            void
+
+    found.sort()
+
+
+-- The arguments that a function's selections borrow at their roots.
+private pure func root_arguments(name: String) -> List[own.OwnedArgument]:
+    var found: List[own.OwnedArgument] = []
+
+    match owned_function(name):
+        None:
+            void
+        Some(function):
+            for selection in function.selections():
+                found = found.concat(lower.root_values(selection.root))
+
+    found
+
+
+-- For each call result of a function, in order, how many operations
+-- discharge its owner, by drop or by release for reuse, and how many acquire it.
+private record CallOwnership {
+    discharges: Int,
+    acquisitions: Int
+}
+
+
+private pure func holds(
+    function: own.OwnedFunction,
+    owner: own.OwnerId,
+    value: lower.ValueId
+) -> Bool:
+    held = function.owners
+        .get(own.owner_number(owner))
+        .map(pure func(holder) -> lower.ValueId: holder.value)
+
+    held == Some(value)
+
+
+private pure func call_ownership(name: String) -> List[CallOwnership]:
+    var found: List[CallOwnership] = []
+
+    match owned_function(name):
+        None:
+            void
+        Some(function):
+            blocks = own.ownership_blocks(function.operations)
+
+            for operation in function.operations:
+                match operation:
+                    own.DefineValue(definition):
+                        match definition.operation:
+                            own.CallDefinition(_, _):
+
+                                var counted: CallOwnership = { discharges = 0, acquisitions = 0 }
+
+                                for block in blocks:
+                                    for step in block.operations:
+                                        match step:
+                                            own.DropOwner(owner, _) | own.ReleaseForReuse(owner, _, _):
+                                                if function.holds(owner, definition.id):
+                                                    counted = { counted |
+                                                        discharges = counted.discharges + 1
+                                                    }
+                                            own.AcquireOwner(owner, _, _):
+                                                if function.holds(owner, definition.id):
+                                                    counted = { counted |
+                                                        acquisitions = counted.acquisitions + 1
+                                                    }
+                                            _:
+                                                void
+
+                                found = found.append(counted)
+                            _:
+                                void
+                    _:
+                        void
+
+    found
+
+
+-- Only the edges that acquire anything, by how many owners each acquires.
+private pure func acquiring_edges(name: String) -> List[Int]:
+    edge_acquisitions(name).filter(pure func(count) -> Bool: count > 0)
+
+
+-- `balanced` matches `(color, left, right)`; `nested_left` matches `left` alone
+-- with the same first balancing arm. Each edge into a balancing arm acquires
+-- only the arm's three counted binders, never the tuple or its elements. The
+-- checker's decision tree reaches an arm by one edge per path, so edges are
+-- compared, not totals.
+pure test "a tuple match acquires each arm's binders as a match on one element does":
+    balanced = acquiring_edges("balanced")
+
+    assert acquiring_edges("nested_left") == [3]
+    assert balanced.length() > 1
+    assert balanced.all(pure func(count) -> Bool: count == 3)
+
+
+pure test "a tuple match takes and reuses the cell of the element each arm destructures":
+    assert owned_positions("balanced") == [False, True, False, True]
+    assert reused_parameters("balanced") == [1, 3]
+    assert reused_parameters("nested_left") == [0]
+
+
+pure test "each counted tuple element is borrowed where it is, with no acquisition":
+    arguments = root_arguments("bound")
+
+    assert arguments.length() == 2
+
+    assert arguments.all(pure func(argument) -> Bool:
+        match argument:
+            own.BorrowedArgument(_): True
+            own.UnmanagedArgument(_) | own.ConsumedArgument(_, _): False
+    )
+
+    assert edge_acquisitions("bound").length() > 0
+    assert acquiring_edges("bound").is_empty()
+
+
+-- `fresh` matches two call results and reads only the first. Each result is
+-- owned where it is defined, never acquired, and discharged once in each of
+-- the two arms, so the one no arm reads is still released.
+pure test "each fresh tuple element is discharged once in every arm, read or not":
+    assert (
+        call_ownership("fresh")
+        == [{ discharges = 2, acquisitions = 0 }, { discharges = 2, acquisitions = 0 }]
+    )

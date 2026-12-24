@@ -872,7 +872,10 @@ done.
   - **Status:** Keith started batch one on 2026-12-24. `word_count` and the
     harness's generated inputs, `nbody`, `rbtree` and `rbtree_ck`, and `json`
     landed on 2026-12-24.
-  - **Next:** one sweep of all of them on a quiet host.
+  - **Next:** the sweep and the `rbtree` and `word_count` diagnosis are done
+    (`BENCHMARKS_PLAN.md`, "Batch one sweep" and "Why rbtree and word_count
+    are slow"), and tuple literal scrutinees are no longer built. Keith picks
+    which of the remaining options to build and whether batch two follows.
 
 ## Smaller follow-ups
 

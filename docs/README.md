@@ -1235,7 +1235,11 @@ element is read with an integer literal index; a computed or out-of-range
 index is a compile error. `(a, _, c) = value` and `for (name, _) in pairs:`
 destructure flat tuples into new immutable names; nested destructuring and
 member annotations are not supported. Tuple patterns nest inside `match`, and
-`match (left, right):` matches a tuple directly. `(Int, String) -> Int` is a
+`match (left, right):` matches a tuple directly, without building it: each
+element is tested and bound where it is, so the match builds no tuple, even
+one that would be a heap object. A literal that names one value twice, as in
+`match (tree, tree):` or `other = tree` followed by `match (tree, other):`, is
+built as usual. `(Int, String) -> Int` is a
 callable with two parameters, and `((Int, String)) -> Int` takes one tuple.
 A tuple supports `==` when every element does (see Automatic equality) and has
 no ordering or other trait implementations.

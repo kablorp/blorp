@@ -1,0 +1,178 @@
+import:
+    list: take
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered, UPDATE_DECLARATIONS
+    ../../../support/tuple_scrutinee_inputs: TUPLE_PROGRAM
+
+
+-- The verifier's message for the program after `change` rewrites the
+-- selection of each join at the top of function `name`, or "accepted".
+private pure func verdict(
+    name: String,
+    change: pure (own.OwnedSelection) -> own.OwnedSelection
+) -> String:
+    match lowered(UPDATE_DECLARATIONS + TUPLE_PROGRAM).and_then(own.own):
+        Err(error):
+            "setup failed: " + error.message
+        Ok(program):
+            functions = program.functions.map(pure func(function) -> own.OwnedFunction:
+                if label_text(function.label) == "module_0." + name:
+                    { function |
+                        operations = function.operations.map(
+                            pure func(operation) -> own.OwnershipOperation:
+                                match operation:
+                                    own.ExecuteJoin(join):
+                                        own.ExecuteJoin(
+                                            { join | selection = change(join.selection) }
+                                        )
+                                    _:
+                                        operation
+                        )
+                    }
+                else:
+                    function
+            )
+
+            match verify({ program | functions = functions }):
+                Ok(_): "accepted"
+                Err(error): error.message
+
+
+-- `selection` with its unbuilt record's fields replaced by `change` of them.
+private pure func with_fields(
+    selection: own.OwnedSelection,
+    change: pure (List[lower.UnbuiltField[own.OwnedArgument]]) -> List[lower.UnbuiltField[own.OwnedArgument]]
+) -> own.OwnedSelection:
+    match selection.root:
+        lower.UnbuiltRecord(owner, fields):
+            { selection | root = lower.UnbuiltRecord(owner, change(fields)) }
+        lower.ScrutineeValue(_):
+            selection
+
+
+private pure func unchanged(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection
+
+
+-- The second field holds the first field's value.
+private pure func repeated_value(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection.with_fields(pure func(fields) -> List[lower.UnbuiltField[own.OwnedArgument]]:
+        match fields:
+            [first, second]: [first, { second | value = first.value }]
+            _: fields
+    )
+
+
+private pure func missing_field(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection.with_fields(pure func(fields) -> List[lower.UnbuiltField[own.OwnedArgument]]:
+        fields.take(1)
+    )
+
+
+-- The first field named twice, the second time with the second field's value.
+private pure func field_twice(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection.with_fields(pure func(fields) -> List[lower.UnbuiltField[own.OwnedArgument]]:
+        match fields:
+            [first, second]: [first, { first | value = second.value }]
+            _: fields
+    )
+
+
+-- The first two fields' values exchanged, so each has the other's type.
+private pure func exchanged_values(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection.with_fields(pure func(fields) -> List[lower.UnbuiltField[own.OwnedArgument]]:
+        match fields:
+            [first, second, ...rest]:
+                [{ first | value = second.value }, { second | value = first.value }].concat(rest)
+            _:
+                fields
+    )
+
+
+-- The first field's value consumed by the selection instead of borrowed.
+private pure func consumed_value(selection: own.OwnedSelection) -> own.OwnedSelection:
+    selection.with_fields(pure func(fields) -> List[lower.UnbuiltField[own.OwnedArgument]]:
+        match fields:
+            [first, ...rest]:
+                consumed = own.ConsumedArgument(own.argument_value(first.value), own.owner_id(0))
+                [{ first | value = consumed }].concat(rest)
+            _:
+                fields
+    )
+
+
+-- Each variant test of the selection reads the unbuilt record itself.
+private pure func whole_record_test(selection: own.OwnedSelection) -> own.OwnedSelection:
+    match selection.root:
+        lower.UnbuiltRecord(owner, _):
+            whole: specialized.ConcretePatternPlace = {
+                value_type = specialized.RecordType(owner),
+                route = specialized.MatchRoot
+            }
+
+            { selection |
+                nodes = selection.nodes.map(pure func(node) -> own.OwnedDecisionNode:
+                    match node:
+                        own.TestVariant(_, variant, yes, no):
+                            own.TestVariant(whole, variant, yes, no)
+                        _:
+                            node
+                )
+            }
+        lower.ScrutineeValue(_):
+            selection
+
+
+pure test "insertion's unbuilt tuples verify":
+    assert verdict("bound", unchanged) == "accepted"
+    assert verdict("mixed", unchanged) == "accepted"
+    assert verdict("fresh", unchanged) == "accepted"
+    assert verdict("one_counted", unchanged) == "accepted"
+
+
+pure test "an unbuilt record whose fields hold one value twice is rejected":
+    assert (
+        verdict("bound", repeated_value)
+        == "ownership verification failed: unbuilt record fields hold one value twice"
+    )
+
+
+pure test "an unbuilt record that leaves out a field is rejected":
+    assert (
+        verdict("bound", missing_field)
+        == "ownership verification failed: unbuilt record does not name every field"
+    )
+
+
+pure test "an unbuilt record that names a field twice is rejected":
+    assert (
+        verdict("bound", field_twice)
+        == "ownership verification failed: unbuilt record names a field twice"
+    )
+
+
+pure test "an unbuilt record field holding another type is rejected":
+    assert (
+        verdict("mixed", exchanged_values)
+        == "ownership verification failed: unbuilt record field value does not have its field's type"
+    )
+
+
+pure test "a selection that consumes an unbuilt record's field is rejected":
+    assert (
+        verdict("bound", consumed_value)
+        == "ownership verification failed: match or projection cannot consume a call argument"
+    )
+
+
+-- No pattern reads a whole scrutinee, so the only place that names an unbuilt
+-- record itself is a test of it, which its record type already rules out.
+pure test "a test of an unbuilt record itself is rejected":
+    assert (
+        verdict("bound", whole_record_test)
+        == "ownership verification failed: selection variant belongs to another union"
+    )
