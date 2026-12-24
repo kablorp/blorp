@@ -213,6 +213,7 @@ static void case_fiber_pool_leapfrog(void) {
 struct race_branch_arg {
     int64_t delay_ns;
     int64_t value;
+    ptrdiff_t index;
 };
 
 static void race_branch_entry(void *raw) {
@@ -221,7 +222,7 @@ static void race_branch_entry(void *raw) {
     assert(self != NULL);
     if (arg->delay_ns > 0) blorp_task_sleep(self, arg->delay_ns);
     int64_t v = target_a(10);
-    if (blorp_race_claim(self)) {
+    if (blorp_race_claim(self, arg->index)) {
         arg->value = v;
     }
 }
@@ -234,8 +235,8 @@ static void sim_body_entry(void *raw) {
     struct sim_arg *arg = raw;
     struct blorp_race race;
     struct blorp_task b0, b1;
-    struct race_branch_arg a0 = { 5000000, 0 };
-    struct race_branch_arg a1 = { 1000000, 0 };
+    struct race_branch_arg a0 = { 5000000, 0, 0 };
+    struct race_branch_arg a1 = { 1000000, 0, 1 };
 
     blorp_race_open(&race, NULL);
     blorp_scope_start(&race.scope, &b0, race_branch_entry, &a0);

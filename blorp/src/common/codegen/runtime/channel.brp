@@ -1,7 +1,8 @@
 -- The channel core (STREAMS_AND_CHANNELS_PLAN.md, "The C runtime"): the
 -- channels of a stream block, their queues of parked sends and receives, a
 -- line's finish, which ends the channels it writes and abandons those whose
--- last reader it was, and the cancel walk's channel case. Channel state is
+-- last reader it was, the cancel walk's channel case, and a first: block's
+-- commits, its sends and receives that transfer only if they win. Channel state is
 -- runtime C, as Go keeps hchan in its runtime, so the scheduler's cancel walk
 -- reads a waiter directly. Like the poller's, the core comes in two parts:
 -- CHANNEL_HEADER_RUNTIME right before SCHEDULER_RUNTIME, whose wait kind and
@@ -21,6 +22,7 @@ CHANNEL_HEADER_RUNTIME: String =
         |#define BLORP_CHANNEL_RUNTIME 1
         |struct blorp_task;
         |struct blorp_channel_waiter;
+        |struct blorp_race_commit;
         |static enum blorp_wait_claim blorp_channel_cancel_wait(struct blorp_task *task);
         |
 
@@ -56,16 +58,21 @@ CHANNEL_RUNTIME: String =
         |    struct blorp_channel_waiter *head;
         |    struct blorp_channel_waiter *tail;
         |};
-        |/* A parked send or receive, on its task's fiber's stack. It is linked, unlinked and claimed only under its block's
-        |   lock, and a party ends its wait only by unlinking it, so a linked waiter's wait is armed and its frame alive. */
+        |/* A parked send or receive: a plain one, on its task's fiber's stack, or a race's commit's, in its opener's frame. It
+        |   is linked, unlinked and claimed only under its block's lock. A plain waiter's wait ends only as it is unlinked, so a
+        |   linked one's wait is armed and its frame alive. A race waiter's wait is its race's, which only the party that
+        |   decides the race ends. It is linked by its offer, with that wait armed, until its opener withdraws it once the race
+        |   is decided, so its frame is alive while it is linked, but its race may be decided: it is then stale. */
         |struct blorp_channel_waiter {
         |    struct blorp_channel_waiter *next;
         |    struct blorp_channel_waiter *previous;
-        |    struct blorp_channel_waiters *queue; /* the queue it is linked in, or NULL once a claim or a cancel unlinks it */
+        |    struct blorp_channel_waiters *queue; /* the queue it is linked in, or NULL once unlinked: by a claim, a cancel,
+        |                                            blorp_channel_first_live passing it stale, or its race's withdrawal */
         |    struct blorp_channel *channel;
         |    struct blorp_task *task;
         |    void *value;                         /* a sender's value, never written through, or a receiver's slot */
-        |    uint64_t generation;                 /* the wait it parks for */
+        |    uint64_t generation;                 /* a plain waiter's wait; a race waiter's is its race's */
+        |    struct blorp_race_commit *commit;    /* NULL for a plain send or receive, else the commit it registers */
         |};
         |/* In its block's runtime slots, which outlive every line of the block, so it is lent and never counted. Opened
         |   before the block starts a line, and closed after the block's join. */
@@ -90,27 +97,78 @@ CHANNEL_RUNTIME: String =
         |   transfer; or neither yet, so that it would park. A claim ends a parked operation with one of the first two. */
         |enum blorp_channel_result {BLORP_CHANNEL_NOTHING,BLORP_CHANNEL_DONE,BLORP_CHANNEL_WOULD_PARK};
         |enum blorp_channel_direction {BLORP_CHANNEL_SEND,BLORP_CHANNEL_RECEIVE};
+        |/* One send or receive of a first: block, in its opener's frame beside the race. Emit writes the first four fields and
+        |   leaves the rest zero. */
+        |struct blorp_race_commit {
+        |    struct blorp_channel *channel;
+        |    void *value;                         /* a send's value, borrowed and never written through, or a receive's zeroed
+        |                                            slot, which a winning receive that transfers fills for the opener to own */
+        |    ptrdiff_t index;                     /* its branch's index in the race, numbered with the work branches */
+        |    enum blorp_channel_direction direction;
+        |    int done;                            /* read only once it won: 1 if it transferred, 0 if its channel had ended or
+        |                                            was abandoned, which a receive gives as None and a send as False */
+        |    struct blorp_race *race;             /* set by its offer */
+        |    struct blorp_channel_waiter waiter;  /* linked from its offer's registration until blorp_race_park withdraws it */
+        |};
         |/* A block's channels share its lock: static sharded leaf locks at the scheduler's level 8, keyed by the block's
-        |   address as blorp_task_locks are by a task's. A task that parks takes its task lock, level 7, and then its block's,
-        |   so no path holds two block locks. */
+        |   address as blorp_task_locks are by a task's. A task that parks takes its task lock, level 7, and then its block's.
+        |   Only blorp_race_offer holds two block locks: the shards of its commits' blocks, in ascending order, each once,
+        |   the one exception that level 8 of the lock order in SCHEDULER_RUNTIME names. */
         |enum {BLORP_BLOCK_LOCK_SHARDS=64};
         |_Static_assert(BLORP_BLOCK_LOCK_SHARDS==64,"blorp_block_locks initializer expects 64 shards");
         |static struct blorp_kernel_lock blorp_block_locks[BLORP_BLOCK_LOCK_SHARDS]={BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16};
-        |static struct blorp_kernel_lock *blorp_block_lock_of(const struct blorp_block *block){
-        |return &blorp_block_locks[((uintptr_t)block>>6)&(BLORP_BLOCK_LOCK_SHARDS-1)];
+        |static unsigned blorp_block_shard(const struct blorp_block *block){
+        |return (unsigned)(((uintptr_t)block>>6)&(BLORP_BLOCK_LOCK_SHARDS-1));
         |}
-        |/* Under the block's lock: unlinks `waiter` and ends its wait with `outcome`. Only an unlink ends a channel wait, so a
-        |   linked waiter's wait is armed. Its fiber may resume at once, so nothing reads the waiter after its wait ends. */
-        |static enum blorp_wait_claim blorp_channel_end_wait(struct blorp_channel_waiter *waiter,enum blorp_channel_result outcome){
+        |static struct blorp_kernel_lock *blorp_block_lock_of(const struct blorp_block *block){
+        |return &blorp_block_locks[blorp_block_shard(block)];
+        |}
+        |/* Under the block's lock: links `waiter`, whose task, value and wait are set, at the back of the queue for `direction`. */
+        |static void blorp_channel_link(struct blorp_channel *channel,enum blorp_channel_direction direction,struct blorp_channel_waiter *waiter){
+        |struct blorp_channel_waiters *const queue=direction==BLORP_CHANNEL_SEND?&channel->senders:&channel->receivers;
+        |waiter->next=NULL;
+        |waiter->previous=queue->tail;
+        |waiter->queue=queue;
+        |waiter->channel=channel;
+        |if(queue->tail==NULL)queue->head=waiter;
+        |else queue->tail->next=waiter;
+        |queue->tail=waiter;
+        |}
+        |/* Under the block's lock: takes `waiter` out of its queue, ending no wait. */
+        |static void blorp_channel_unlink(struct blorp_channel_waiter *waiter){
         |struct blorp_channel_waiters *const queue=waiter->queue;
         |if(waiter->previous==NULL)queue->head=waiter->next;
         |else waiter->previous->next=waiter->next;
         |if(waiter->next==NULL)queue->tail=waiter->previous;
         |else waiter->next->previous=waiter->previous;
         |waiter->queue=NULL;
-        |const enum blorp_wait_claim claim=blorp_wait_end(waiter->task->fiber,waiter->generation,outcome);
+        |}
+        |/* Under the block's lock: unlinks `waiter` and ends its wait with `outcome`. A race waiter's race was decided for its
+        |   commit by blorp_channel_first_live, and its commit records whether it transferred. Its fiber may resume at once, so
+        |   nothing reads the waiter after its wait ends. */
+        |static enum blorp_wait_claim blorp_channel_end_wait(struct blorp_channel_waiter *waiter,enum blorp_channel_result outcome){
+        |blorp_channel_unlink(waiter);
+        |uint64_t generation=waiter->generation;
+        |if(waiter->commit!=NULL){
+        |waiter->commit->done=outcome==BLORP_CHANNEL_DONE;
+        |generation=waiter->commit->race->generation;
+        |}
+        |const enum blorp_wait_claim claim=blorp_wait_end(waiter->task->fiber,generation,outcome);
         |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a linked channel waiter's wait was ended by another party");
         |return claim;
+        |}
+        |/* Under the block's lock: the first live waiter in `queue`, or NULL. A plain waiter is live. A race waiter is live
+        |   only if this wins its race for its commit, by the race's compare-and-swap, before any byte of a value moves, so a
+        |   losing commit transfers nothing; the caller then transfers and claims it. A race waiter whose race is decided is
+        |   stale and is unlinked, ending no wait, so a stale waiter never hides a live one, and live ones keep their order. */
+        |static struct blorp_channel_waiter *blorp_channel_first_live(struct blorp_channel_waiters *queue){
+        |for(struct blorp_channel_waiter *waiter=queue->head;waiter!=NULL;waiter=queue->head){
+        |if(waiter->commit==NULL)return waiter;
+        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
+        |if(atomic_compare_exchange_strong_explicit(&waiter->commit->race->winner,&expected,waiter->commit->index,memory_order_acq_rel,memory_order_acquire))return waiter;
+        |blorp_channel_unlink(waiter);
+        |}
+        |return NULL;
         |}
         |/* Under the block's lock: ends `waiter`'s wait with `outcome`, adding its task to `woken` when it is parked, to be
         |   made ready once the locks are released. */
@@ -136,14 +194,14 @@ CHANNEL_RUNTIME: String =
         |channel->count++;
         |}
         |/* Under the block's lock: a send of *value or a receive into it, without parking. A send hands its value to the first
-        |   parked receiver, or else buffers it. A receive takes the oldest buffered value and refills the ring from the first
-        |   parked sender, or else takes that sender's value. The channel keeps its own reference to each value it buffers or
+        |   live receiver, or else buffers it. A receive takes the oldest buffered value and refills the ring from the first
+        |   live sender, or else takes that sender's value. The channel keeps its own reference to each value it buffers or
         |   hands over, so a sender keeps its own, and a received value is the receiver's. */
         |static enum blorp_channel_result blorp_channel_try(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,struct blorp_task_queue *woken){
         |const struct blorp_channel_type *const type=channel->type;
         |if(direction==BLORP_CHANNEL_SEND){
         |if(channel->ended||channel->open_readers==0)return BLORP_CHANNEL_NOTHING;
-        |struct blorp_channel_waiter *const receiver=channel->receivers.head;
+        |struct blorp_channel_waiter *const receiver=blorp_channel_first_live(&channel->receivers);
         |if(receiver!=NULL){
         |memcpy(receiver->value,value,type->size);
         |if(type->retain!=NULL)type->retain(receiver->value);
@@ -154,17 +212,18 @@ CHANNEL_RUNTIME: String =
         |blorp_channel_buffer(channel,value);
         |return BLORP_CHANNEL_DONE;
         |}
-        |struct blorp_channel_waiter *const sender=channel->senders.head;
         |if(channel->count!=0){
         |memcpy(value,channel->ring+channel->head*type->size,type->size);
         |channel->head=channel->head+1==channel->capacity?0:channel->head+1;
         |channel->count--;
+        |struct blorp_channel_waiter *const sender=blorp_channel_first_live(&channel->senders);
         |if(sender!=NULL){
         |blorp_channel_buffer(channel,sender->value);
         |blorp_channel_claim(sender,BLORP_CHANNEL_DONE,woken);
         |}
         |return BLORP_CHANNEL_DONE;
         |}
+        |struct blorp_channel_waiter *const sender=blorp_channel_first_live(&channel->senders);
         |if(sender==NULL)return channel->ended?BLORP_CHANNEL_NOTHING:BLORP_CHANNEL_WOULD_PARK;
         |memcpy(value,sender->value,type->size);
         |if(type->retain!=NULL)type->retain(value);
@@ -183,12 +242,8 @@ CHANNEL_RUNTIME: String =
         |blorp_task_yield(self);
         |return 0;
         |}
-        |struct blorp_channel_waiters *const queue=direction==BLORP_CHANNEL_SEND?&channel->senders:&channel->receivers;
-        |struct blorp_channel_waiter waiter={.previous=queue->tail,.queue=queue,.channel=channel,.task=self,.value=value,
-        |.generation=blorp_wait_arm(self->fiber)};
-        |if(queue->tail==NULL)queue->head=&waiter;
-        |else queue->tail->next=&waiter;
-        |queue->tail=&waiter;
+        |struct blorp_channel_waiter waiter={.task=self,.value=value,.generation=blorp_wait_arm(self->fiber)};
+        |blorp_channel_link(channel,direction,&waiter);
         |self->wait=BLORP_TASK_WAIT_CHANNEL;
         |self->channel_waiter=&waiter;
         |/* 6i: in a channel block, the park records the wait in its region and evaluates here. */
@@ -282,10 +337,10 @@ CHANNEL_RUNTIME: String =
         |}
         |}
         |/* On a line's fiber as its work returns: ends the channels the line writes and counts down those it reads. The end
-        |   gives each parked receiver nothing, since a receiver parks only on an empty ring. A count that reaches zero gives
-        |   each parked sender nothing and takes what the ring holds from it. Once the lock is released, those values are
+        |   gives each live receiver nothing, since a receiver parks only on an empty ring. A count that reaches zero gives
+        |   each live sender nothing and takes what the ring holds from it. Once the lock is released, those values are
         |   dropped, and S2 cancels the writer line and every task under it, since the cancel walk takes blorp_tree_lock.
-        |   Each queue's head is read again after each claim. The writer is not this line, which reads its channel (S1); it
+        |   Each queue's first live waiter is found again after each claim, under the one lock. The writer is not this line, which reads its channel (S1); it
         |   has started, since a stream block's lines read only channels written above them and emit starts lines in order;
         |   and its record outlives the walk, since the block cannot join before this line finishes. 6i: a channel block has
         |   no S2. */
@@ -300,13 +355,13 @@ CHANNEL_RUNTIME: String =
         |struct blorp_channel *const channel=&block->channels[index];
         |if(channel->lines->writer==line){
         |channel->ended=1;
-        |while(channel->receivers.head!=NULL)blorp_channel_claim(channel->receivers.head,BLORP_CHANNEL_NOTHING,&woken);
+        |for(struct blorp_channel_waiter *waiter;(waiter=blorp_channel_first_live(&channel->receivers))!=NULL;)blorp_channel_claim(waiter,BLORP_CHANNEL_NOTHING,&woken);
         |}
         |for(size_t reader=0;reader<channel->lines->reader_count;reader++){
         |if(channel->lines->readers[reader]!=line)continue;
         |channel->open_readers--;
         |if(channel->open_readers!=0)continue;
-        |while(channel->senders.head!=NULL)blorp_channel_claim(channel->senders.head,BLORP_CHANNEL_NOTHING,&woken);
+        |for(struct blorp_channel_waiter *waiter;(waiter=blorp_channel_first_live(&channel->senders))!=NULL;)blorp_channel_claim(waiter,BLORP_CHANNEL_NOTHING,&woken);
         |channel->dropped=channel->count;
         |channel->count=0;
         |blorp_ptr_array_push(&abandoned,channel);
@@ -320,5 +375,105 @@ CHANNEL_RUNTIME: String =
         |for(size_t index=0;index<writers.count;index++)blorp_task_cancel_tree(writers.items[index]);
         |blorp_ptr_array_free(&abandoned);
         |blorp_ptr_array_free(&writers);
+        |}
+        |/* ---- races with commits ---- */
+        |/* The commit an offer tries first, so that none is favoured by its place. On a carrier of the real scheduler it is
+        |   drawn from that carrier's own generator, which only its thread touches, with no lock. The real scheduler on one
+        |   carrier has no carrier record, so there, and under simulate, it is drawn from the scheduler's, under
+        |   blorp_ready_lock, so a seeded run repeats. */
+        |static size_t blorp_race_draw(struct blorp_scheduler *scheduler,size_t count){
+        |if(count<2)return 0;
+        |struct blorp_carrier *const carrier=blorp_carrier_self_get();
+        |if(scheduler==&blorp_scheduler&&carrier!=NULL)return (size_t)(blorp_splitmix64(&carrier->random)%count);
+        |blorp_kernel_lock(&blorp_ready_lock);
+        |const size_t first=(size_t)(blorp_scheduler_random(scheduler)%count);
+        |blorp_kernel_unlock(&blorp_ready_lock);
+        |return first;
+        |}
+        |/* On the opener's fiber, after blorp_race_open(race,NULL): tries the commits in turn from a drawn one, and the first
+        |   that is ready decides the race for itself; with none ready, it arms the opener's race wait and links a waiter per
+        |   commit. Trying and linking are one critical section, under blorp_tree_lock, the opener's task lock and every shard
+        |   its commits' blocks use, in ascending order, each once, so nothing else can decide the race meanwhile: the cancel
+        |   walk decides under blorp_tree_lock, the branches and the deadline start after the offer, and a counterpart finds the
+        |   race only through a linked waiter. Returns the winner, or BLORP_RACE_UNDECIDED when the race parked, when emit then
+        |   starts its branches and arms its deadline. Only a cancel decides a race before its offer, which then takes nothing
+        |   and yields once, as a cancelled send or receive does, so a loop of them cannot hold a carrier. */
+        |ptrdiff_t blorp_race_offer(struct blorp_race *race,struct blorp_race_commit *commits,size_t count){
+        |struct blorp_task *const self=blorp_task_running_get();
+        |if(self==NULL||self!=race->scope.parent)blorp_scheduler_broken("a race offered its commits off its opener's fiber");
+        |const size_t first=blorp_race_draw(self->scope->scheduler,count);
+        |uint64_t shards=0;
+        |for(size_t index=0;index<count;index++){
+        |commits[index].race=race;
+        |shards|=UINT64_C(1)<<blorp_block_shard(commits[index].channel->block);
+        |}
+        |struct blorp_task_queue woken={NULL,NULL};
+        |blorp_kernel_lock(&blorp_tree_lock);
+        |ptrdiff_t winner=atomic_load_explicit(&race->winner,memory_order_acquire);
+        |if(winner!=BLORP_RACE_UNDECIDED){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_task_yield(self);
+        |return winner;
+        |}
+        |/* A branch or a deadline already counted among the scope's children could decide the race unordered with `armed`. */
+        |if(race->scope.children!=0){
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_scheduler_broken("a race offered its commits after starting a branch or arming its deadline; the offer comes first");
+        |}
+        |race->commits=commits;
+        |race->commit_count=count;
+        |blorp_task_lock(self);
+        |for(unsigned shard=0;shard<BLORP_BLOCK_LOCK_SHARDS;shard++)if(shards>>shard&1)blorp_kernel_lock(&blorp_block_locks[shard]);
+        |for(size_t tried=0;tried<count&&winner==BLORP_RACE_UNDECIDED;tried++){
+        |struct blorp_race_commit *const commit=&commits[(first+tried)%count];
+        |const enum blorp_channel_result result=blorp_channel_try(commit->channel,commit->direction,commit->value,&woken);
+        |if(result==BLORP_CHANNEL_WOULD_PARK)continue;
+        |/* A bare compare-and-swap, which nothing can beat here; blorp_race_decide's cancel would take blorp_tree_lock. */
+        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
+        |if(!atomic_compare_exchange_strong_explicit(&race->winner,&expected,commit->index,memory_order_acq_rel,memory_order_acquire))blorp_scheduler_broken("a race was decided during its offer");
+        |commit->done=result==BLORP_CHANNEL_DONE;
+        |winner=commit->index;
+        |}
+        |if(winner==BLORP_RACE_UNDECIDED){
+        |race->generation=blorp_wait_arm(self->fiber);
+        |race->armed=1;
+        |self->wait=BLORP_TASK_WAIT_RACE;
+        |for(size_t index=0;index<count;index++){
+        |commits[index].waiter=(struct blorp_channel_waiter){.task=self,.value=commits[index].value,.commit=&commits[index]};
+        |blorp_channel_link(commits[index].channel,commits[index].direction,&commits[index].waiter);
+        |}
+        |}
+        |for(unsigned shard=0;shard<BLORP_BLOCK_LOCK_SHARDS;shard++)if(shards>>shard&1)blorp_kernel_unlock(&blorp_block_locks[shard]);
+        |blorp_task_unlock(self);
+        |blorp_kernel_unlock(&blorp_tree_lock);
+        |blorp_channel_wake(woken);
+        |return winner;
+        |}
+        |/* On the opener's fiber, after the offer and, when it parked, the branches' starts and blorp_race_arm: parks until
+        |   the race is decided, then withdraws its commits' waiters, one shard at a time, as a decided race's waiters are
+        |   never claimed, and, when a commit won, cancels the branches and the deadline, which its claimer could not, holding
+        |   a block lock. A race decided by or before its offer linked nothing. Withdrawal ends before blorp_race_wait, so
+        |   before the frame that holds the waiters can be left. */
+        |void blorp_race_park(struct blorp_race *race){
+        |if(!race->armed)return;
+        |struct blorp_task *const self=race->scope.parent;
+        |blorp_fiber_park(self->fiber);
+        |(void)blorp_wait_outcome(self->fiber,race->generation);
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_task_unlock(self);
+        |for(size_t index=0;index<race->commit_count;index++){
+        |struct blorp_channel_waiter *const waiter=&race->commits[index].waiter;
+        |struct blorp_kernel_lock *const lock=blorp_block_lock_of(waiter->channel->block);
+        |blorp_kernel_lock(lock);
+        |if(waiter->queue!=NULL)blorp_channel_unlink(waiter);
+        |blorp_kernel_unlock(lock);
+        |}
+        |const ptrdiff_t winner=atomic_load_explicit(&race->winner,memory_order_acquire);
+        |for(size_t index=0;index<race->commit_count;index++){
+        |if(race->commits[index].index!=winner)continue;
+        |blorp_scope_cancel(&race->scope);
+        |break;
+        |}
         |}
         |

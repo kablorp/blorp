@@ -125,8 +125,9 @@ done.
     the forward exit (2026-12-23); 6b, the import hint for a library type
     used without its import, 6c, the channel core in C, 6d, `Sendable`, and
     6e1, the channel ends, 6e2, stream blocks, and 6f, `for item in
-    receiver:`, have landed. Next is 6g, commits in `first:`, whose estimate
-    is re-made from 6e2's actuals first.
+    receiver:`, have landed, and 6g1, the runtime half of commits in
+    `first:`. Next is 6g2, the compiler half, whose ceilings Keith sets from
+    the sizing in the plan's 6g entry.
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its

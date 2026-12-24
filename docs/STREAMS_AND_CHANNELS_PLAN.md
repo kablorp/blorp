@@ -1542,11 +1542,13 @@ takes a lock. Each block's channels use one lock: its region's when it is in
 a channel block, else its own stream block's. Block locks are static sharded
 leaf locks, keyed by the block's address, as `blorp_task_locks` are, and
 join the scheduler's lock order at its level 8 ("never nest two"), with one
-exception: a race over channels of several blocks, and the cancel walk's
-race case, take the shards those blocks map to in index order, each once.
-Two blocks can share a shard, so an order by nesting would not do: it could
-take one lock twice, which `blorp_kernel_lock` cannot, or two shards in
-opposite orders.
+exception: a race's offer of its commits takes the tree lock, its own task
+lock, and then the shards its commits' blocks map to, in index order, each
+once. Two blocks can share a shard, so an order by nesting would not do: it
+could take one lock twice, which `blorp_kernel_lock` cannot, or two shards
+in opposite orders. Every other path holds at most one shard: a counterpart
+that decides a race holds only its own channel's, and the cancel walk takes
+none for a race.
 
 A task that parks takes its task lock (level 7) and then the block lock, as
 console admission does, since parking writes the task's wait, which the task
@@ -1591,13 +1593,34 @@ return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value);  /* 
 - **Cancelling a writer line** is `blorp_scope_cancel`'s worklist rooted at
   one task, never the running one: only a reader's finish cancels, and no
   reader runs under its writer. It runs after the block lock is released.
-- **A race** (`blorp_race_offer`) tries its commits before it arms its
-  deadline, in an order drawn from the scheduler's generator, seeded under
-  `simulate`. For the first ready commit it decides its own race, then claims
-  the counterpart. With none ready, it registers a waiter per commit, then
-  arms the deadline. Losing takes nothing: the decision unlinks the race's
-  other waiters. A branch's index is emit's, passed to `blorp_race_claim`,
-  since commits sit among the work branches and are not tasks.
+- **A race** (`blorp_race_offer`) tries its commits before any work branch
+  starts and before its deadline is armed, in an order drawn from the
+  carrier's generator, or the scheduler's seeded one under `simulate`. The
+  try and the registration are one section under the tree lock, the
+  opener's task lock and the race's shards, so nothing else can decide the
+  race during it: a ready commit decides the race by a compare-and-swap
+  that cannot fail, and with none ready the offer arms the opener's race
+  wait and links a waiter per commit. After that the race is passive.
+  Whoever moves its winner off undecided (a counterpart under its one
+  shard, a work branch, the deadline or the cancel walk) ends that wait,
+  once.
+  - **Losing takes nothing,** because a counterpart wins the race's
+    compare-and-swap before it copies a byte (`blorp_channel_first_live`),
+    in both directions.
+  - **A decided race's waiters stay queued** until the woken opener
+    withdraws them, one shard at a time, in `blorp_race_park`; until then
+    every scan unlinks them as stale and goes on to the next live waiter,
+    so first in, first out holds among live waiters and no wake is lost.
+    Unlinking them at the decision instead would have a decider take other
+    shards out of order, or split one transfer over two sections.
+  - **A counterpart does not cancel the race's scope,** since it holds a
+    shard; the opener does when it wakes. A work branch added to a decided
+    race therefore starts cancelled, and one already running runs until
+    the opener's cancel, about one scheduling round.
+  - **A branch's index is emit's,** passed to `blorp_race_claim`, since
+    commits sit among the work branches and are not tasks. Emit writes a
+    `blorp_race_commit` for each commit: its channel, the address of the
+    send's value or of the receive's slot, its index and its direction.
 
 **The detector.** A region keeps, under its lock, a record per task: moving,
 parked on a wait it names, or finished, and per line its counts of
@@ -1773,7 +1796,8 @@ without a later one's.
 | 6e1. The channel ends, through every phase | 920 | 2,400 |
 | 6e2. Stream blocks, end to end | 1,070 | 1,030 |
 | 6f. `for item in receiver:` | 330 | 500 |
-| 6g. Commits in `first:` | 820 | 1,040 |
+| 6g1. A race's commits, in C | 275 | 600 |
+| 6g2. Commits in `first:`, through the compiler | 545 | 440 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
 | 6j. TU-F | 0 | 80 |
@@ -2125,7 +2149,21 @@ use it` / `remove pure from the function`).
 **6g. Commits in `first:`.** `RaceBranch`, the hidden-operation rule and its
 messages, emit's waiters and wraps, the explicit index, `blorp_race_offer`
 with its commits tried before the deadline is armed, and race waiters in the
-cancel walk.
+cancel walk. It lands in two parts, as the channel core did before its
+users: **6g1,** the runtime and the explicit index, driven by the probe, and
+**6g2,** check through emit.
+- **Sized against the code** before either part (2026-12-24), since this
+  entry's ceilings were multiplied up from a sketch, as 6e2's were:
+  production about 935 (6g1 250, 6g2 690) and tests about 1,130, against 820
+  and 1,040. The table above gives 6g2 what 6g1 leaves of those; 6g2's own
+  ceilings are Keith's to set from the sizing before it starts.
+- **The hidden-operation rule is a teaching rule** (Keith, 2026-12-24): it
+  refuses a `send`, a `receive` or a `for` over a receiver written directly
+  in a branch that is more than that operation, with fixed text. A work
+  branch that sends or receives through a function it calls stays legal,
+  as `sum_all(values)` under a deadline is today, and loses what it took
+  when it loses; the README says so. Refusing every channel end in a work
+  branch would make it a guarantee, and would refuse that program.
 - **Tests:** `streams.brp`'s commit, polling and game-loop cases;
   `nesting.brp`'s race rows, the race over an inner and an outer block's
   channels included; the probe's race modes, the shared-shard mode included.
@@ -2137,6 +2175,61 @@ cancel walk.
 - **Ceilings:** production 820 (raw 430 × 1.45, plus raw 180 × 1.1), tests
   1,040 (raw 840 × 1.24). 10,000 selections over two channels allocate
   nothing; race fixtures' C changes only by the index argument.
+- **6g1 results:** production 217 lines net, tests 588.
+  - **The protocol** is "The C runtime"'s race paragraph, which this
+    landing rewrote. It was written down and attacked before it was built:
+    a model of its steps explored every interleaving of 14 small
+    configurations, about 590,000 states (two races crossing two channels
+    with two cancel walks the largest, 181,952), and held nine invariants:
+    one winner, losers transfer nothing, each value copied and released
+    once, no waiter outlives its race, the race wait ended once, no lost
+    wake, first in, first out among live waiters, the lock order, and a
+    cancelled opener's race decided. Eleven mutations, this entry's bites
+    among them, each broke one.
+  - **What the model changed.** Registering one shard at a time is unsound:
+    once a race has linked a waiter, a retry that meets another race's
+    waiter must change two visible winners at once. So the offer takes
+    every shard, in index order, under the tree lock, which shuts out the
+    cancel walk. A branch started after a counterpart decided would have
+    run uncancelled, so `blorp_scope_add` starts it cancelled. An offer
+    after a branch has started or the deadline is armed stops the program.
+  - **Tests.** Fourteen probe modes and a stop case, under the strict leak
+    check, and six storms under ThreadSanitizer at 2, 4 and 8 carriers; the
+    storm modes passed 20 runs in a row, sanitized and at `-O2`. The test
+    ceiling was 420, from a sizing that counted seven modes; the
+    coordinator corrected it to 520, 545 and then 600 as the brief's
+    twelve modes and the two reviews' cases came in.
+  - **Bites.** Each failed its mode: counting siblings for the index;
+    arming the deadline first, in the probe's hand-written sequence, since
+    emit decides that order; an end loop that drops its lock while holding
+    the next waiter (the sanitizer reports the withdrawn waiter's use);
+    shards taken by nesting (8 modes hang); stopping at the first stale
+    waiter; copying before the compare-and-swap; starting a late branch
+    uncancelled; and preferring plain waiters to a race's.
+  - **Fixtures.** Of 374 compiled by the base and the candidate, 209 emit
+    the same C, 55 differ only inside the runtime sections and by
+    `blorp_race_claim`'s index (23 have a race), and 110 are refused alike.
+    `blorp_race_arm` is the deadline half of `blorp_race_open`, in
+    `SCHEDULER_RUNTIME`, so a fiber program's runtime text changes though
+    its behaviour does not. Self-compile allocations and peak heap are
+    unchanged; that tool runs the seed's runtime, so it sees emit's index
+    only.
+  - **The tree lock's cost,** measured and not gated (an Apple M4 MacBook
+    Air, `-O2`, medians of 5, two scope loops beside two pairs offering a
+    million commits each): at 4 carriers the scope loops run 928,000
+    operations a second alone, 873,000 beside plain receives and 416,000
+    beside the offers, and offers alone run 909,000 a second against plain
+    receives' 1,860,000. At 8 carriers the figures are noisy. A `first:`
+    under a frame deadline offers a few times a second.
+- **6g1 follow-ups:** if a polling loop makes the tree lock's cost matter,
+  the offer can decide itself first and undo on failure, publishing
+  `armed` only in a re-check under the tree lock (sound in the model; as
+  first sketched, without that re-check, it parks an opener forever); the
+  probe suites delete their runtime directory, so one probe cannot be
+  rebuilt while iterating; under the nesting bite, a mode without an alarm
+  waits out the harness's 300 s; 6i must choose which region records an
+  opener whose race spans two, and must not count a decided race's queued
+  waiters as waiting.
 
 **6h. Ends in `concurrently`'s callbacks.** `each` and `map` become
 builtin operations over the `ConcurrentList`, and check applies the task

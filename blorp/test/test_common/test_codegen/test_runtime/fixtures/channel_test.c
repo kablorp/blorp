@@ -586,6 +586,446 @@ static int cancel_race(const char *carriers) {
     return blorp_memory_finish(0);
 }
 
+/* ---- races with commits (sub-landing 6g1) ---------------------------------------------------- */
+
+/* A commit, as 6g2's emit will write one: a receive into a zeroed slot, or a send of a box the racer owns. */
+#define RECEIVE(channel_, slot, index_)                                                                                \
+    { .channel = (channel_), .value = (slot), .index = (index_), .direction = BLORP_CHANNEL_RECEIVE }
+#define SEND(channel_, box, index_) { .channel = (channel_), .value = (box), .index = (index_), .direction = BLORP_CHANNEL_SEND }
+static const size_t READER_0[] = {0};
+static const size_t READER_2[] = {2};
+static const struct channel_plan RENDEZVOUS[] = {{&BOXES, {0, READER_1, 1}, 0}};
+static atomic_int race_over;
+/* A race's work branch, as emit's trampoline: its work, then its claim with emit's index. */
+struct branch {
+    struct blorp_task task;
+    void (*work)(void);
+    ptrdiff_t index;
+    int cancelled; /* whether its task was cancelled as it began */
+    atomic_int began;
+};
+static void branch_entry(void *argument) {
+    struct branch *const branch = argument;
+    branch->cancelled = blorp_task_cancelled();
+    atomic_store(&branch->began, 1);
+    if (branch->work != NULL) branch->work();
+    (void)blorp_race_claim(&branch->task, branch->index);
+}
+/* Races `commits` and, unless the offer decides the race, `branch` and a deadline of `timeout`, as 6g2's emit will, and
+ * returns the winner. */
+static ptrdiff_t run_race(struct blorp_race_commit *commits, size_t count, struct branch *branch, const int64_t *timeout) {
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    if (blorp_race_offer(&race, commits, count) == BLORP_RACE_UNDECIDED) {
+        if (branch != NULL) blorp_scope_start(&race.scope, &branch->task, branch_entry, branch);
+        if (timeout != NULL) blorp_race_arm(&race, timeout);
+    }
+    blorp_race_park(&race);
+    return blorp_race_wait(&race);
+}
+/* The value of the box a receive commit took, which is then released and its slot emptied, or NOTHING. */
+static int64_t taken(struct box **slot) {
+    if (*slot == NULL) return NOTHING;
+    const int64_t value = (*slot)->value;
+    box_release(slot);
+    *slot = NULL;
+    return value;
+}
+static void finish_after_race(size_t line) {
+    (void)line;
+    while (!atomic_load(&race_over)) yield();
+}
+
+/* A branch at index 1 wins over a receive commit at 0, which takes nothing and leaves no waiter, so the writer's next
+ * send reaches the reader's plain receive. */
+static void send_after_race(size_t line) {
+    finish_after_race(line);
+    assert(send_box(FIRST, 7) == 1);
+}
+static void lose_a_receive(size_t line) {
+    (void)line;
+    struct box *slot = NULL;
+    struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+    struct branch branch = {.index = 1};
+    assert(run_race(commit, 1, &branch, NULL) == 1 && slot == NULL && parked(&FIRST->receivers) == 0);
+    atomic_store(&race_over, 1);
+    assert(receive_box(FIRST) == 7 && receive_box(FIRST) == NOTHING);
+}
+static int race_losing_receive(void) {
+    run_stream(2, (void (*const[])(size_t)){send_after_race, lose_a_receive}, 1, RENDEZVOUS);
+    return blorp_memory_finish(0);
+}
+
+/* A ready receive commit wins over a send commit, in either try order, and the send delivers nothing: its box keeps its
+ * one reference, and the reader takes the writer's next value. */
+static void buffer_one(size_t line) {
+    (void)line;
+    assert(send_box(FIRST, 1) == 1);
+}
+static void receive_over_send(size_t line) {
+    (void)line;
+    while (!ended()) yield();
+    struct box *box = box_new(99), *slot = NULL;
+    struct blorp_race_commit commits[] = {SEND(&stream.channels[1], &box, 0), RECEIVE(FIRST, &slot, 1)};
+    assert(run_race(commits, 2, NULL, NULL) == 1 && commits[1].done && taken(&slot) == 1);
+    assert(atomic_load(&box->count) == 1);
+    box_release(&box);
+    atomic_store(&race_over, 1);
+    assert(send_box(&stream.channels[1], 2) == 1);
+}
+static void receive_after_race(size_t line) {
+    finish_after_race(line);
+    assert(receive_box(&stream.channels[1]) == 2 && receive_box(&stream.channels[1]) == NOTHING);
+}
+static int race_losing_send(void) {
+    static const struct channel_plan plans[] = {{&BOXES, {0, READER_1, 1}, 1}, {&BOXES, {1, READER_2, 1}, 0}};
+    run_stream(3, (void (*const[])(size_t)){buffer_one, receive_over_send, receive_after_race}, 2, plans);
+    return blorp_memory_finish(0);
+}
+
+/* Each round a value is buffered before a race with a zero deadline begins, and the racer stalls between the race's
+ * open and its offer, long enough for a deadline armed at the open to fire on another carrier: the value wins. */
+enum { ZERO_DEADLINE_ROUNDS = 10000, STALL_SPINS = 20000 };
+static const int64_t ZERO_DEADLINE = 0;
+static void send_rounds(size_t line) {
+    (void)line;
+    for (int64_t value = 0; value < ZERO_DEADLINE_ROUNDS; value++) assert(send_box(FIRST, value) == 1);
+}
+static void race_zero_deadlines(size_t line) {
+    (void)line;
+    for (int64_t value = 0; value < ZERO_DEADLINE_ROUNDS; value++) {
+        while (buffered() == 0) yield();
+        struct box *slot = NULL;
+        struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+        struct blorp_race race;
+        blorp_race_open(&race, NULL);
+        for (volatile int spin = 0; spin < STALL_SPINS; spin++) {}
+        if (blorp_race_offer(&race, commit, 1) == BLORP_RACE_UNDECIDED) blorp_race_arm(&race, &ZERO_DEADLINE);
+        blorp_race_park(&race);
+        assert(blorp_race_wait(&race) == 0 && commit[0].done && taken(&slot) == value);
+    }
+}
+static int race_ready_beats_zero_deadline(void) {
+    setenv("BLORP_THREADS", "8", 1);
+    static const struct channel_plan plan[] = {{&BOXES, {0, READER_1, 1}, 1}};
+    run_stream(2, (void (*const[])(size_t)){send_rounds, race_zero_deadlines}, 1, plan);
+    return blorp_memory_finish(0);
+}
+
+/* A task races a receive commit, a branch that runs until cancelled and a long deadline, and its scope is cancelled once
+ * the race has parked, or after a random spin, before, during or after the offer registers: the race ends Timeout and
+ * leaves no waiter. First, tasks of a cancelled scope race a ready receive commit on one carrier until a sibling sets
+ * a flag, so each race must yield; each is Timeout and takes nothing. */
+static atomic_int sibling_ran;
+static void run_until_cancelled(void) {
+    while (!blorp_task_cancelled()) yield();
+}
+static void race_to_cancel(void *argument) {
+    struct box *slot = NULL;
+    struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+    struct branch branch = {.work = run_until_cancelled, .index = 1};
+    *(ptrdiff_t *)argument = run_race(commit, 1, &branch, &SLEEP_NANOSECONDS);
+    assert(slot == NULL);
+}
+static void race_while_cancelled(void *argument) {
+    (void)argument;
+    while (!atomic_load(&sibling_ran)) {
+        struct box *slot = NULL;
+        struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+        assert(run_race(commit, 1, NULL, NULL) == BLORP_RACE_TIMEOUT && slot == NULL);
+    }
+}
+static void set_sibling_ran(void *argument) { atomic_store((atomic_int *)argument, 1); }
+static int race_cancel_rounds;
+static void cancel_races(size_t line) {
+    (void)line;
+    struct blorp_task tasks[2];
+    struct blorp_scope scope;
+    while (buffered() == 0) yield();
+    blorp_scope_open(&scope);
+    blorp_scope_cancel(&scope);
+    blorp_scope_start(&scope, &tasks[0], race_while_cancelled, NULL);
+    blorp_scope_start(&scope, &tasks[1], set_sibling_ran, &sibling_ran);
+    blorp_scope_wait(&scope);
+    assert(receive_box(FIRST) == 1);
+    for (int round = 0; round < race_cancel_rounds; round++) {
+        ptrdiff_t winner = 0;
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &tasks[0], race_to_cancel, &winner);
+        if (cancel_timing == CANCEL_ONCE_PARKED) yield_until_parked(&FIRST->receivers, 1);
+        else random_spin(PARK_RACE_SPIN_MASK);
+        blorp_scope_cancel(&scope);
+        blorp_scope_wait(&scope);
+        assert(winner == BLORP_RACE_TIMEOUT && parked(&FIRST->receivers) == 0);
+    }
+    atomic_store(&race_over, 1);
+}
+static void buffer_then_finish(size_t line) {
+    buffer_one(line);
+    finish_after_race(line);
+}
+static int race_cancelled(const char *carriers, int rounds, int timing) {
+    setenv("BLORP_THREADS", carriers, 1);
+    alarm(ALARM_SECONDS);
+    cancel_timing = timing;
+    race_cancel_rounds = rounds;
+    static const struct channel_plan plan[] = {{&BOXES, {0, READER_1, 1}, 1}};
+    run_stream(2, (void (*const[])(size_t)){buffer_then_finish, cancel_races}, 1, plan);
+    return blorp_memory_finish(0);
+}
+
+/* A race over the channels of two blocks whose addresses map to one lock shard takes that shard once: a ready commit
+ * wins, and then both commits register and a branch wins. */
+static struct {
+    struct blorp_block block;
+    struct blorp_channel channel;
+    char gap[BLORP_BLOCK_LOCK_SHARDS * 64 - sizeof(struct blorp_block) - sizeof(struct blorp_channel)];
+} shared[2];
+static void race_on_one_shard(void *argument) {
+    (void)argument;
+    static const struct blorp_channel_lines lines = {0, READER_1, 1};
+    for (size_t index = 0; index < 2; index++) {
+        shared[index].block = (struct blorp_block){.channels = &shared[index].channel, .channel_count = 1};
+        blorp_channel_open(&shared[index].channel, &BOXES, &lines, &shared[index].block, 1);
+    }
+    assert(blorp_block_lock_of(&shared[0].block) == blorp_block_lock_of(&shared[1].block));
+    assert(send_box(&shared[1].channel, 5) == 1);
+    struct box *slots[2] = {NULL, NULL};
+    struct blorp_race_commit ready[] = {RECEIVE(&shared[0].channel, &slots[0], 0),
+                                        RECEIVE(&shared[1].channel, &slots[1], 1)};
+    assert(run_race(ready, 2, NULL, NULL) == 1 && taken(&slots[1]) == 5);
+    struct blorp_race_commit parking[] = {RECEIVE(&shared[0].channel, &slots[0], 0),
+                                          RECEIVE(&shared[1].channel, &slots[1], 1)};
+    struct branch branch = {.index = 2};
+    assert(run_race(parking, 2, &branch, NULL) == 2 && slots[0] == NULL && slots[1] == NULL);
+    for (size_t index = 0; index < 2; index++) {
+        for (size_t line = 0; line < 2; line++) blorp_block_line_done(&shared[index].block, line);
+        blorp_channel_close(&shared[index].channel);
+    }
+}
+static int race_shared_shard(void) {
+    alarm(ALARM_SECONDS);
+    run_nested(race_on_one_shard, 1);
+    return blorp_memory_finish(0);
+}
+
+/* Each round two writers send at once to a race parked on both their channels: one value is delivered, and the other,
+ * whose writer finds the race's waiter stale or gone, goes to the reader's next receive. */
+enum { COUNTERPART_ROUNDS = 500 };
+static atomic_int both_parked;
+static void send_once_both_parked(size_t line) {
+    while (!atomic_load(&both_parked)) {
+        if (parked(&stream.channels[0].receivers) == 1 && parked(&stream.channels[1].receivers) == 1)
+            atomic_store(&both_parked, 1);
+        else
+            yield();
+    }
+    assert(send_box(&stream.channels[line], (int64_t)line) == 1);
+}
+static void race_two_writers(size_t line) {
+    (void)line;
+    struct box *slots[2] = {NULL, NULL};
+    struct blorp_race_commit commits[] = {RECEIVE(&stream.channels[0], &slots[0], 0),
+                                          RECEIVE(&stream.channels[1], &slots[1], 1)};
+    const ptrdiff_t winner = run_race(commits, 2, NULL, NULL);
+    assert((winner == 0 || winner == 1) && taken(&slots[winner]) == winner && slots[1 - winner] == NULL);
+    assert(receive_box(&stream.channels[1 - winner]) == 1 - winner);
+    for (size_t index = 0; index < 2; index++) assert(receive_box(&stream.channels[index]) == NOTHING);
+}
+static int race_two_counterparts(const char *carriers) {
+    setenv("BLORP_THREADS", carriers, 1);
+    static const struct channel_plan plans[] = {{&BOXES, {0, READER_2, 1}, 0}, {&BOXES, {1, READER_2, 1}, 0}};
+    for (int round = 0; round < COUNTERPART_ROUNDS; round++) {
+        alarm(ALARM_SECONDS);
+        atomic_store(&both_parked, 0);
+        run_stream(3, (void (*const[])(size_t)){send_once_both_parked, send_once_both_parked, race_two_writers}, 2, plans);
+    }
+    return blorp_memory_finish(0);
+}
+
+/* Two lines race each other over two rendezvous, each a send of its next value on the channel it writes and a receive
+ * on the other, so every transfer is an offer meeting the other line's parked commit. Each race transfers once, and
+ * each line receives the other's values in order. */
+enum { RACE_AGAINST_RACE_ROUNDS = 2000 };
+static int64_t line_sent[2], line_taken[2];
+static void race_the_other_line(size_t line) {
+    struct blorp_channel *const out = &stream.channels[line], *const in = &stream.channels[1 - line];
+    for (int round = 0; round < RACE_AGAINST_RACE_ROUNDS; round++) {
+        struct box *box = box_new(line_sent[line]), *slot = NULL;
+        struct blorp_race_commit commits[] = {SEND(out, &box, 0), RECEIVE(in, &slot, 1)};
+        const ptrdiff_t winner = run_race(commits, 2, NULL, NULL);
+        assert((winner == 0 || winner == 1) && commits[winner].done);
+        if (winner == 0) line_sent[line]++;
+        else assert(taken(&slot) == line_taken[line]++);
+        box_release(&box);
+    }
+}
+static int race_against_race(const char *carriers) {
+    setenv("BLORP_THREADS", carriers, 1);
+    static const struct channel_plan plans[] = {{&BOXES, {0, READER_1, 1}, 0}, {&BOXES, {1, READER_0, 1}, 0}};
+    run_stream(2, (void (*const[])(size_t)){race_the_other_line, race_the_other_line}, 2, plans);
+    assert(line_sent[0] == line_taken[1] && line_sent[1] == line_taken[0]);
+    return blorp_memory_finish(0);
+}
+
+/* A race with a send and a receive commit on one channel never pairs them: a plain receiver takes the send, from the
+ * race's parked waiter at capacity 0 and from the ring at capacity 1. */
+static void race_both_ways(size_t line) {
+    (void)line;
+    struct box *box = box_new(4), *slot = NULL;
+    struct blorp_race_commit commits[] = {RECEIVE(FIRST, &slot, 0), SEND(FIRST, &box, 1)};
+    assert(run_race(commits, 2, NULL, NULL) == 1 && commits[1].done && slot == NULL);
+    box_release(&box);
+}
+static void receive_the_race_send(size_t line) {
+    (void)line;
+    if (FIRST->capacity == 0) yield_until_parked(&FIRST->senders, 1);
+    assert(receive_box(FIRST) == 4 && receive_box(FIRST) == NOTHING);
+}
+static int race_same_channel(void) {
+    alarm(ALARM_SECONDS);
+    for (int64_t capacity = 0; capacity <= 1; capacity++) {
+        const struct channel_plan plan[] = {{&BOXES, {0, READER_1, 1}, capacity}};
+        run_stream(2, (void (*const[])(size_t)){race_both_ways, receive_the_race_send}, 1, plan);
+    }
+    return blorp_memory_finish(0);
+}
+
+/* On one carrier, a race parks on C and D, and a plain receive parks on C behind it. The writer's send on D decides the
+ * race, whose waiter on C is then stale until the race runs, and its send on C passes the stale waiter to reach the
+ * plain receive. */
+static void send_past_a_stale_waiter(size_t line) {
+    (void)line;
+    while (parked(&FIRST->receivers) != 2 || parked(&stream.channels[1].receivers) != 1) yield();
+    assert(send_box(&stream.channels[1], 1) == 1 && send_box(FIRST, 2) == 1);
+}
+static void race_ahead_of_a_receive(size_t line) {
+    (void)line;
+    struct box *slots[2] = {NULL, NULL};
+    struct blorp_race_commit commits[] = {RECEIVE(FIRST, &slots[0], 0), RECEIVE(&stream.channels[1], &slots[1], 1)};
+    assert(run_race(commits, 2, NULL, NULL) == 1 && slots[0] == NULL && taken(&slots[1]) == 1);
+    assert(receive_box(FIRST) == NOTHING && receive_box(&stream.channels[1]) == NOTHING);
+}
+static void receive_behind_a_race(size_t line) {
+    (void)line;
+    yield_until_parked(&FIRST->receivers, 1);
+    assert(receive_box(FIRST) == 2 && receive_box(FIRST) == NOTHING);
+}
+static int race_stale_ahead_of_live(void) {
+    setenv("BLORP_THREADS", "1", 1);
+    alarm(ALARM_SECONDS);
+    static const size_t readers[] = {1, 2};
+    static const struct channel_plan plans[] = {{&BOXES, {0, readers, 2}, 0}, {&BOXES, {0, READER_1, 1}, 0}};
+    run_stream(3, (void (*const[])(size_t)){send_past_a_stale_waiter, race_ahead_of_a_receive, receive_behind_a_race}, 2,
+               plans);
+    return blorp_memory_finish(0);
+}
+
+/* A race parked with two receive commits on a channel whose writer finishes, with a plain receive parked behind them,
+ * wins the first with None, and the plain receive gets nothing too; a race parked with two send commits on a channel
+ * whose reader finishes wins the first with False; neither send's box is kept. */
+static void finish_once_receives_park(size_t line) {
+    (void)line;
+    yield_until_parked(&FIRST->receivers, 3);
+}
+static void receive_nothing_behind_the_race(size_t line) {
+    yield_until_parked(&FIRST->receivers, 2);
+    receive_nothing(line);
+}
+static void race_the_end_and_abandonment(size_t line) {
+    (void)line;
+    struct box *slots[2] = {NULL, NULL}, *boxes[2] = {box_new(1), box_new(2)};
+    struct blorp_race_commit receives[] = {RECEIVE(FIRST, &slots[0], 0), RECEIVE(FIRST, &slots[1], 1)};
+    assert(run_race(receives, 2, NULL, NULL) == 0 && !receives[0].done && slots[0] == NULL && slots[1] == NULL);
+    struct blorp_race_commit sends[] = {SEND(&stream.channels[1], &boxes[0], 0), SEND(&stream.channels[1], &boxes[1], 1)};
+    assert(run_race(sends, 2, NULL, NULL) == 0 && !sends[0].done);
+    for (size_t index = 0; index < 2; index++) {
+        assert(atomic_load(&boxes[index]->count) == 1);
+        box_release(&boxes[index]);
+    }
+}
+static void finish_once_sends_park(size_t line) {
+    (void)line;
+    yield_until_parked(&stream.channels[1].senders, 2);
+}
+static int race_end_and_abandon(void) {
+    alarm(ALARM_SECONDS);
+    static const size_t readers[] = {1, 3};
+    static const struct channel_plan plans[] = {{&BOXES, {0, readers, 2}, 0}, {&BOXES, {1, READER_2, 1}, 0}};
+    void (*const work[])(size_t) = {finish_once_receives_park, race_the_end_and_abandonment, finish_once_sends_park,
+                                    receive_nothing_behind_the_race};
+    run_stream(4, work, 2, plans);
+    return blorp_memory_finish(0);
+}
+
+/* A race parks on a channel, and a plain receive parks behind it: the writer's send goes to the race, the first live
+ * waiter, and the plain receive gets the end's nothing. */
+static void send_once_both_receive(size_t line) {
+    (void)line;
+    yield_until_parked(&FIRST->receivers, 2);
+    assert(send_box(FIRST, 8) == 1);
+}
+static void race_ahead_of_a_plain_receive(size_t line) {
+    (void)line;
+    struct box *slot = NULL;
+    struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+    assert(run_race(commit, 1, NULL, NULL) == 0 && commit[0].done && taken(&slot) == 8);
+}
+static void receive_nothing_behind_one(size_t line) {
+    yield_until_parked(&FIRST->receivers, 1);
+    receive_nothing(line);
+}
+static int race_live_ahead_of_plain(void) {
+    alarm(ALARM_SECONDS);
+    static const size_t readers[] = {1, 2};
+    static const struct channel_plan plan[] = {{&BOXES, {0, readers, 2}, 0}};
+    run_stream(3, (void (*const[])(size_t)){send_once_both_receive, race_ahead_of_a_plain_receive,
+                                            receive_nothing_behind_one},
+               1, plan);
+    return blorp_memory_finish(0);
+}
+
+/* A branch at index 1, between receive commits at 0 and 2, wins as 1. */
+static void win_between_commits(size_t line) {
+    (void)line;
+    struct box *slots[2] = {NULL, NULL};
+    struct blorp_race_commit commits[] = {RECEIVE(FIRST, &slots[0], 0), RECEIVE(&stream.channels[1], &slots[1], 2)};
+    struct branch branch = {.index = 1};
+    assert(run_race(commits, 2, &branch, NULL) == 1 && slots[0] == NULL && slots[1] == NULL);
+}
+static int race_mixed_index(void) {
+    static const struct channel_plan plans[] = {{&BOXES, {0, READER_0, 1}, 0}, {&BOXES, {0, READER_0, 1}, 0}};
+    run_stream(1, (void (*const[])(size_t)){win_between_commits}, 2, plans);
+    return blorp_memory_finish(0);
+}
+
+/* A send decides a parked race before the racer starts its branch, which starts cancelled. */
+static void send_to_parked_race(size_t line) {
+    (void)line;
+    yield_until_parked(&FIRST->receivers, 1);
+    assert(send_box(FIRST, 6) == 1);
+}
+static void start_branch_once_decided(size_t line) {
+    (void)line;
+    struct box *slot = NULL;
+    struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+    struct branch branch = {.index = 1};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    assert(blorp_race_offer(&race, commit, 1) == BLORP_RACE_UNDECIDED);
+    while (atomic_load(&race.winner) == BLORP_RACE_UNDECIDED) sched_yield();
+    blorp_scope_start(&race.scope, &branch.task, branch_entry, &branch);
+    while (!atomic_load(&branch.began)) sched_yield();
+    blorp_race_park(&race);
+    assert(blorp_race_wait(&race) == 0 && branch.cancelled && taken(&slot) == 6);
+}
+static int race_late_branch(const char *carriers) {
+    setenv("BLORP_THREADS", carriers, 1);
+    alarm(ALARM_SECONDS);
+    run_stream(2, (void (*const[])(size_t)){send_to_parked_race, start_branch_once_decided}, 1, RENDEZVOUS);
+    return blorp_memory_finish(0);
+}
+
 /* ---- refusals -------------------------------------------------------------------------------- */
 
 /* Opens the first channel of a block of one, off a fiber. */
@@ -605,6 +1045,21 @@ static int off_fiber(void) {
 static int huge_capacity(void) {
     static const struct channel_plan plan = {&BOXES, {0, READER_1, 1}, INT64_MAX};
     open_alone(&plan);
+    return 1;
+}
+/* A race that arms its deadline before its offer stops the program at the offer. */
+static void offer_after_the_deadline(void *argument) {
+    (void)argument;
+    int64_t slot = 0;
+    struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
+    struct blorp_race race;
+    blorp_race_open(&race, &SLEEP_NANOSECONDS);
+    (void)blorp_race_offer(&race, commit, 1);
+}
+static int late_offer(void) {
+    static const struct channel_plan plan = {&INTEGERS, {0, READER_1, 1}, 0};
+    open_alone(&plan);
+    run_nested(offer_after_the_deadline, 1);
     return 1;
 }
 
@@ -674,8 +1129,23 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "storm") == 0 && argc == 3) return storm(argv[2]);
     if (strcmp(mode, "cancel_race") == 0 && argc == 3) return cancel_race(argv[2]);
     if (strcmp(mode, "park_cancel_race") == 0 && argc == 3) return park_cancel_race(argv[2]);
+    if (strcmp(mode, "race_losing_receive") == 0) return race_losing_receive();
+    if (strcmp(mode, "race_losing_send") == 0) return race_losing_send();
+    if (strcmp(mode, "race_ready_beats_zero_deadline") == 0) return race_ready_beats_zero_deadline();
+    if (strcmp(mode, "race_cancelled") == 0) return race_cancelled("1", 1, CANCEL_ONCE_PARKED);
+    if (strcmp(mode, "race_cancel_storm") == 0 && argc == 3) return race_cancelled(argv[2], PARK_RACE_ROUNDS, CANCEL_AT_RANDOM);
+    if (strcmp(mode, "race_shared_shard") == 0) return race_shared_shard();
+    if (strcmp(mode, "race_two_counterparts") == 0 && argc == 3) return race_two_counterparts(argv[2]);
+    if (strcmp(mode, "race_against_race") == 0 && argc == 3) return race_against_race(argv[2]);
+    if (strcmp(mode, "race_same_channel") == 0) return race_same_channel();
+    if (strcmp(mode, "race_stale_ahead_of_live") == 0) return race_stale_ahead_of_live();
+    if (strcmp(mode, "race_end_and_abandon") == 0) return race_end_and_abandon();
+    if (strcmp(mode, "race_live_ahead_of_plain") == 0) return race_live_ahead_of_plain();
+    if (strcmp(mode, "race_mixed_index") == 0) return race_mixed_index();
+    if (strcmp(mode, "race_late_branch") == 0 && argc == 3) return race_late_branch(argv[2]);
     if (strcmp(mode, "off_fiber") == 0) return off_fiber();
     if (strcmp(mode, "huge_capacity") == 0) return huge_capacity();
+    if (strcmp(mode, "late_offer") == 0) return late_offer();
     if (strcmp(mode, "console_stall") == 0) return console_stall();
     return 2;
 }

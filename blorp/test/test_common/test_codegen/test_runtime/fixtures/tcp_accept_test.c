@@ -232,11 +232,12 @@ struct branch {
     struct blorp_task task;
     void (*work)(struct branch *self);
     int won;
+    ptrdiff_t index; /* its index in its race, which emit passes to the claim */
 };
 static void branch_entry(void *argument) {
     struct branch *const self = argument;
     self->work(self);
-    self->won = blorp_race_claim(&self->task);
+    self->won = blorp_race_claim(&self->task, self->index);
 }
 /* One serve: its listener and limit, what its handlers saw, and whether it returned. A case has one, or two with
  * `other`. */
@@ -277,7 +278,7 @@ static void serve_other(struct branch *self) {
         serve_other_now(self);
         return;
     }
-    struct branch inner[2] = {{.work = serve_other_now}, {.work = cancel_other}};
+    struct branch inner[2] = {{.work = serve_other_now}, {.work = cancel_other, .index = 1}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &inner[index].task, branch_entry, &inner[index]);
@@ -296,7 +297,7 @@ static int64_t ended;
 static void (*serve_work)(struct branch *self) = serve;
 static void race_serve(void *argument) {
     (void)argument;
-    struct branch branches[2] = {{.work = serve_work}, {.work = claim_when_ready}};
+    struct branch branches[2] = {{.work = serve_work}, {.work = claim_when_ready, .index = 1}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);
@@ -307,7 +308,8 @@ static void race_serve(void *argument) {
 /* Both serves against claim_when_ready, which wins: on the claim's win, the race cancels both, which must return. */
 static void race_two_serves(void *argument) {
     (void)argument;
-    struct branch branches[3] = {{.work = serve}, {.work = serve_other}, {.work = claim_when_ready}};
+    struct branch branches[3] = {
+        {.work = serve}, {.work = serve_other, .index = 1}, {.work = claim_when_ready, .index = 2}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     for (int index = 0; index < 3; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);
@@ -872,7 +874,7 @@ static void claim_after_calls(struct branch *self) {
 }
 static void race_inner(void *argument) {
     (void)argument;
-    struct branch branches[2] = {{.work = serve_inner}, {.work = claim_after_calls}};
+    struct branch branches[2] = {{.work = serve_inner}, {.work = claim_after_calls, .index = 1}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &branches[index].task, branch_entry, &branches[index]);

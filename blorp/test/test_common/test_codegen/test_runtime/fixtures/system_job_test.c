@@ -983,7 +983,7 @@ static void cancelled_send_canceller(void *argument) {
     struct cancelled_send_state *const state = argument;
     struct blorp_task *const self = blorp_task_current();
     while (atomic_load(&blorp_poller.waiter_count) == 0) blorp_task_sleep(self, 1000000);
-    assert(blorp_race_claim(self) == 1);
+    assert(blorp_race_claim(self, 1) == 1);
     /* Drain the filled buffer so the non-cancellable send resumes and delivers "ping". */
     uint8_t chunk[4096];
     size_t drained = 0;
@@ -1039,7 +1039,7 @@ static void cancelled_discard_canceller(void *argument) {
     struct cancelled_discard_state *const state = argument;
     struct blorp_task *const self = blorp_task_current();
     while (atomic_load(&blorp_poller.waiter_count) == 0) blorp_task_sleep(self, 1000000);
-    assert(blorp_race_claim(self) == 1);
+    assert(blorp_race_claim(self, 1) == 1);
     assert(send(state->peer, "trailing", 8, 0) == 8 && shutdown(state->peer, SHUT_WR) == 0);
 }
 static void cancelled_discard_input(void *argument) {
@@ -1096,14 +1096,14 @@ static void console_branch(void *argument) {
     while (self->which == READ_LINE && !atomic_load(&holder_read)) blorp_task_sleep(&self->task, 0);
     if (self->which == READ_LINE) assert(blorp_console_read_line_call(&self->buffered, &error));
     if (self->which != CANCELLER) {
-        assert(!blorp_race_claim(&self->task));
+        assert(!blorp_race_claim(&self->task, self->which));
         return;
     }
     size_t waiting = 0;
     blorp_kernel_lock(&blorp_admission.lock);
     for (const struct blorp_task *task = blorp_admission.waiting.head; task != NULL; task = task->next) waiting++;
     blorp_kernel_unlock(&blorp_admission.lock);
-    assert(waiting == CANCELLER && blorp_race_claim(&self->task));
+    assert(waiting == CANCELLER && blorp_race_claim(&self->task, self->which));
     assert(write(input_writer, WRITTEN, strlen(WRITTEN)) == (ssize_t)strlen(WRITTEN));
 }
 static void race_console_reads(void *argument) {
@@ -1154,7 +1154,7 @@ static void discard_branch_run(void *argument) {
     if (self->reader) {
         int64_t error = 0;
         self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
-        assert(!blorp_race_claim(&self->task));
+        assert(!blorp_race_claim(&self->task, 0));
         return;
     }
     assert(write(discard_writer, "hello", 5) == 5);
@@ -1166,7 +1166,7 @@ static void discard_branch_run(void *argument) {
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
         nanosleep(&pause, NULL);
     }
-    assert(blorp_race_claim(&self->task));
+    assert(blorp_race_claim(&self->task, 1));
 }
 static int read_input_completed_then_cancelled(void) {
     setenv("BLORP_THREADS", "1", 1);
@@ -1213,7 +1213,7 @@ static void discard_order_reader(void *argument) {
     struct discard_branch *const self = argument;
     int64_t error = 0;
     self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
-    assert(!blorp_race_claim(&self->task));
+    assert(!blorp_race_claim(&self->task, 0));
 }
 static void discard_order_canceller(void *argument) {
     struct discard_order_race *const state = argument;
@@ -1250,7 +1250,7 @@ static void discard_order_canceller(void *argument) {
     assert(blorp_admission.waiting.head == &state->waiter->task);
     blorp_kernel_unlock(&blorp_admission.lock);
     assert(write(discard_writer, "cd\n", 3) == 3);
-    assert(blorp_race_claim(&state->branches[1].task));
+    assert(blorp_race_claim(&state->branches[1].task, 1));
 }
 static void discard_order_run_race(void *argument) {
     struct discard_order_race *const state = argument;

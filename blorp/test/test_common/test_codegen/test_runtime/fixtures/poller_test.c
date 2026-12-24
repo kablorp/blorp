@@ -494,7 +494,7 @@ static void heap_grow_claimer(void *argument) {
         if (atomic_load(&blorp_poller.waiter_count) == HEAP_GROW_WAITERS) atomic_store(&grow->all_parked, 1);
         else blorp_task_sleep(self, PARKED_LOOK_NS);
     }
-    assert(blorp_race_claim(self) == 1);
+    assert(blorp_race_claim(self, 1) == 1);
 }
 
 static void heap_grow_cancel_host(void *argument) {
@@ -608,14 +608,14 @@ static void immediate_winner(void *argument) {
     (void)argument;
     struct blorp_task *const self = blorp_task_current();
     blorp_task_sleep(self, 5000000);
-    (void)blorp_race_claim(self);
+    (void)blorp_race_claim(self, 1);
 }
 
 /* Wins the race, cancelling the parked non-cancellable waiter, then sends its byte if it sends one. */
 static void parked_winner_then_sender(void *argument) {
     struct cancel_context *const context = argument;
     assert(await_parked_waiters(1));
-    assert(blorp_race_claim(blorp_task_current()) == 1);
+    assert(blorp_race_claim(blorp_task_current(), 1) == 1);
     if (context->send_byte) {
         const char byte = 'K';
         assert(send(context->fds[1], &byte, 1, 0) == 1);
@@ -716,7 +716,7 @@ static void shared_writer_once_parked(void *argument) {
 static void shared_cancel_then_send(void *argument) {
     struct two_waiters_context *const context = argument;
     assert(await_parked_waiters(2));
-    assert(blorp_race_claim(blorp_task_current()) == 1);
+    assert(blorp_race_claim(blorp_task_current(), 1) == 1);
     assert(await_parked_waiters(1));
     const char byte = 'S';
     assert(send(context->fds[1], &byte, 1, 0) == 1);

@@ -34,6 +34,8 @@ SCHEDULER_RUNTIME: String =
         |   8. Leaf locks (never nest two): blorp_timers_lock, blorp_poller.lock, blorp_admission.lock,
         |      blorp_tcp_places.lock, blorp_serving_locks[16], blorp_block_locks[64] (CHANNEL_RUNTIME),
         |      carrier->queue_lock, blorp_ready_lock, blorp_inbox.lock, blorp_blocking_pool.lock, blorp_fiber_cache_lock.
+        |      The one exception: blorp_race_offer (CHANNEL_RUNTIME) holds blorp_tree_lock and its own task lock while it takes
+        |      the shards of its commits' blocks in ascending order, each once, since two blocks can share a shard.
         |   9. blorp_carrier_idle.mutex (pure leaf: never acquires any lock 1-8 inside it). */
         |#define BLORP_LOCK_4 BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER
         |#define BLORP_LOCK_16 BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4
@@ -52,7 +54,8 @@ SCHEDULER_RUNTIME: String =
         |   (BLORP_TASK_WAIT_INPUT_JOB) passes admission on without running. A wait for a place is one in a queue that the
         |   waiter's own fragment keeps, as serve's acceptors queue at the connection ceiling (TCP_ACCEPT_RUNTIME): a cancel
         |   ends it, and the waiter leaves its queue as it resumes. A channel wait is a send or a receive parked in its
-        |   channel's queue (CHANNEL_RUNTIME), which a cancel unlinks. */
+        |   channel's queue (CHANNEL_RUNTIME), which a cancel unlinks. A race wait is a race's opener parked until something
+        |   decides its race (blorp_race_park); the cancel walk decides it through the race's scope, not through the task. */
         |enum blorp_task_wait {
         |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_INPUT_JOB,
         |    BLORP_TASK_WAIT_INPUT_FINISH,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER,
@@ -61,7 +64,7 @@ SCHEDULER_RUNTIME: String =
         |    ,BLORP_TASK_WAIT_POLLER
         |#endif
         |#ifdef BLORP_CHANNEL_RUNTIME
-        |    ,BLORP_TASK_WAIT_CHANNEL
+        |    ,BLORP_TASK_WAIT_CHANNEL,BLORP_TASK_WAIT_RACE
         |#endif
         |};
         |/* A place on a scheduler's clock. It is in its scheduler's heap from its arming until the carrier fires it, or a cancel
@@ -138,7 +141,7 @@ SCHEDULER_RUNTIME: String =
         |    BLORP_DEADLINE_SPENT           /* none was armed, a decision took it out of the heap, or it took its turn */
         |};
         |/* A race's outcome where no branch won: none yet, or the deadline came first or the block was cancelled. A branch's
-        |   win is its index among the race's starts, from 0. */
+        |   win is its index in the race, from 0, which emit numbers across its commits and its work branches. */
         |enum {BLORP_RACE_UNDECIDED=-1,BLORP_RACE_TIMEOUT=-2};
         |/* A first: block, in the frame that opened it: a scope whose tasks are its branches, and an optional deadline. The first
         |   branch to claim it, or its deadline's turn, or a cancel from above, decides it once, which cancels the branches; its
@@ -148,6 +151,12 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_scope scope;
         |    enum blorp_deadline_place deadline_place;
         |    _Atomic ptrdiff_t winner;      /* BLORP_RACE_UNDECIDED, the winning branch's index, or BLORP_RACE_TIMEOUT */
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |    struct blorp_race_commit *commits; /* set by blorp_race_offer under blorp_tree_lock; none in a race of work only */
+        |    size_t commit_count;
+        |    uint64_t generation;           /* its opener's race wait, once armed */
+        |    int armed;                     /* 1 once the offer armed that wait and linked every commit's waiter */
+        |#endif
         |};
         |_Static_assert(offsetof(struct blorp_race,deadline)==0,"a race's record starts with its deadline's turn");
         |/* Tasks linked through `next`, oldest first: the inbox, and the users waiting for admission. */
@@ -692,7 +701,16 @@ SCHEDULER_RUNTIME: String =
         |atomic_fetch_add_explicit(&blorp_fibers_live,1,memory_order_relaxed);
         |blorp_kernel_lock(&blorp_tree_lock);
         |task->sibling=scope->last;
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |/* A commit's claimer decides a race without cancelling its scope, since it holds a block lock; its opener cancels it
+        |   once it wakes. A branch started in between starts cancelled, as in a cancelled scope. One already running runs on
+        |   until that cancel, about one scheduling round, as a branch runs on today between another's claim and its cancel
+        |   walk: a loser's work is never promised to stop at once, only that its result is dropped. */
+        |const int decided=scope->race!=NULL&&atomic_load_explicit(&scope->race->winner,memory_order_acquire)!=BLORP_RACE_UNDECIDED;
+        |atomic_init(&task->cancelled,scope->cancelled||decided);
+        |#else
         |atomic_init(&task->cancelled,scope->cancelled);
+        |#endif
         |scope->last=task;
         |scope->children++;
         |blorp_kernel_unlock(&blorp_tree_lock);
@@ -911,6 +929,8 @@ SCHEDULER_RUNTIME: String =
         |case BLORP_TASK_WAIT_CHANNEL:
         |claim=blorp_channel_cancel_wait(task);
         |break;
+        |case BLORP_TASK_WAIT_RACE:
+        |break;
         |#endif
         |case BLORP_TASK_WAIT_POOL:
         |case BLORP_TASK_WAIT_INPUT_FINISH:
@@ -926,6 +946,20 @@ SCHEDULER_RUNTIME: String =
         |blorp_carriers_wake();
         |}
         |}
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |/* With no lock held, by the party whose compare-and-swap decided `race` once its offer armed the wait: a branch, the
+        |   deadline or the cancel walk. Ends the opener's race wait and makes it ready, as a claimer's woken list does. The
+        |   race's frame is alive, as a branch and the deadline are its scope's children and the walk pins its scope. Returns
+        |   whether it queued the opener. */
+        |static int blorp_race_end_wait(struct blorp_race *race){
+        |struct blorp_task *const opener=race->scope.parent;
+        |const enum blorp_wait_claim claim=blorp_wait_end(opener->fiber,race->generation,0);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a race's wait was ended by a party that did not decide it");
+        |if(claim!=BLORP_WAIT_QUEUE)return 0;
+        |blorp_scheduler_enqueue_turn(race->scope.scheduler,&opener->turn);
+        |return 1;
+        |}
+        |#endif
         |/* Disarms a race's deadline if still armed under blorp_timers_lock, then counts it out of its scope. */
         |static void blorp_race_disarm_deadline(struct blorp_race *race){
         |int removed=0;
@@ -945,6 +979,9 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_task *self;       /* the running task, which the walk never marks */
         |    struct blorp_scheduler *scheduler;
         |    struct blorp_ptr_array scopes,pinned,races,tasks;
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |    struct blorp_ptr_array openers; /* races it decided whose offer armed their wait, which it ends after unlocking */
+        |#endif
         |};
         |/* Starts a walk of `scheduler`'s scopes, taking blorp_tree_lock. */
         |static void blorp_cancel_walk_start(struct blorp_cancel_walk *walk,struct blorp_scheduler *scheduler){
@@ -954,6 +991,9 @@ SCHEDULER_RUNTIME: String =
         |blorp_ptr_array_init(&walk->pinned);
         |blorp_ptr_array_init(&walk->races);
         |blorp_ptr_array_init(&walk->tasks);
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |blorp_ptr_array_init(&walk->openers);
+        |#endif
         |blorp_kernel_lock(&blorp_tree_lock);
         |}
         |/* Under blorp_tree_lock: marks `scope` cancelled, pins it and queues it to visit, unless it is cancelled or done. */
@@ -986,7 +1026,13 @@ SCHEDULER_RUNTIME: String =
         |}
         |if(visited->race!=NULL){
         |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
-        |(void)atomic_compare_exchange_strong_explicit(&visited->race->winner,&expected,BLORP_RACE_TIMEOUT,memory_order_acq_rel,memory_order_acquire);
+        |const int decided=atomic_compare_exchange_strong_explicit(&visited->race->winner,&expected,BLORP_RACE_TIMEOUT,memory_order_acq_rel,memory_order_acquire);
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |/* The offer sets `armed` under blorp_tree_lock, which the walk holds, so it is read here in order. */
+        |if(decided&&visited->race->armed)blorp_ptr_array_push(&walk->openers,visited->race);
+        |#else
+        |(void)decided;
+        |#endif
         |blorp_ptr_array_push(&walk->races,visited->race);
         |}
         |for(struct blorp_task *task=visited->last;task!=NULL;task=task->sibling)blorp_cancel_walk_task(walk,task);
@@ -994,6 +1040,13 @@ SCHEDULER_RUNTIME: String =
         |blorp_kernel_unlock(&blorp_tree_lock);
         |blorp_ptr_array_free(&walk->scopes);
         |for(size_t index=0;index<walk->races.count;index++)blorp_race_disarm_deadline(walk->races.items[index]);
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |int queued=0;
+        |for(size_t index=0;index<walk->openers.count;index++)queued|=blorp_race_end_wait(walk->openers.items[index]);
+        |/* The walk may run off a carrier, and on one carrier the enqueue alone wakes nothing. */
+        |if(queued)blorp_carriers_wake();
+        |blorp_ptr_array_free(&walk->openers);
+        |#endif
         |for(size_t index=0;index<walk->tasks.count;index++)blorp_task_cancel_locked(walk->tasks.items[index]);
         |for(size_t index=0;index<walk->pinned.count;index++)blorp_scope_unpin(walk->pinned.items[index]);
         |blorp_ptr_array_free(&walk->races);
@@ -1018,11 +1071,17 @@ SCHEDULER_RUNTIME: String =
         |}
         |#endif
         |/* ---- deciding races ---- */
-        |/* Decides `race` for `winner` unless it is decided, and cancels its branches. Returns whether this decided it. */
+        |/* For a branch or the deadline: decides `race` for `winner` unless it is decided, cancels its branches and ends its
+        |   opener's race wait. Returns whether this decided it. */
         |static int blorp_race_decide(struct blorp_race *race,ptrdiff_t winner){
         |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
         |if(!atomic_compare_exchange_strong_explicit(&race->winner,&expected,winner,memory_order_acq_rel,memory_order_acquire))return 0;
         |blorp_scope_cancel(&race->scope);
+        |#ifdef BLORP_CHANNEL_RUNTIME
+        |/* Read with no lock: the offer set it under blorp_tree_lock before the branches' starts take that lock, and before
+        |   blorp_race_arm takes it and blorp_timers_lock, which the deadline's firing takes. */
+        |if(race->armed)(void)blorp_race_end_wait(race);
+        |#endif
         |return 1;
         |}
         |/* A race's deadline's turn, in its pass's drawn order: it decides the race as Timeout unless a branch has. */
@@ -1567,17 +1626,13 @@ SCHEDULER_RUNTIME: String =
         |}
         |}
         |/* ---- races ---- */
-        |void blorp_race_open(struct blorp_race *race,const int64_t *timeout){
-        |*race=(struct blorp_race){.deadline={.kind=BLORP_TURN_DEADLINE},.deadline_place=BLORP_DEADLINE_SPENT};
-        |atomic_init(&race->winner,BLORP_RACE_UNDECIDED);
-        |blorp_scope_open_inner(&race->scope,race);
-        |if(timeout==NULL)return;
+        |/* Arms `race`'s deadline, `timeout` from now, unless the race is decided: by a cancel, which marks its scope and
+        |   decides it in one blorp_tree_lock section, or, in a race with commits, which arms after its offer, by anything. */
+        |void blorp_race_arm(struct blorp_race *race,const int64_t *timeout){
         |struct blorp_scheduler *const scheduler=race->scope.scheduler;
         |int tightened=0;
         |blorp_kernel_lock(&blorp_tree_lock);
-        |if(race->scope.cancelled){
-        |ptrdiff_t expected=BLORP_RACE_UNDECIDED;
-        |(void)atomic_compare_exchange_strong_explicit(&race->winner,&expected,BLORP_RACE_TIMEOUT,memory_order_acq_rel,memory_order_acquire);
+        |if(atomic_load_explicit(&race->winner,memory_order_acquire)!=BLORP_RACE_UNDECIDED){
         |blorp_kernel_unlock(&blorp_tree_lock);
         |return;
         |}
@@ -1596,14 +1651,21 @@ SCHEDULER_RUNTIME: String =
         |#endif
         |}
         |}
-        |/* On a branch's fiber, after its work returns: 1 if this branch decided the race, so the trampoline keeps its result,
-        |   or 0 if the race was decided already, so the trampoline drops it. Deciding it cancels the other branches. */
-        |int blorp_race_claim(struct blorp_task *self){
+        |/* Opens a first: block's race. A race of work branches arms its deadline here; one with commits passes NULL and arms
+        |   it after its offer, so that a commit ready before the race begins wins over any deadline. */
+        |void blorp_race_open(struct blorp_race *race,const int64_t *timeout){
+        |*race=(struct blorp_race){.deadline={.kind=BLORP_TURN_DEADLINE},.deadline_place=BLORP_DEADLINE_SPENT};
+        |atomic_init(&race->winner,BLORP_RACE_UNDECIDED);
+        |blorp_scope_open_inner(&race->scope,race);
+        |if(timeout!=NULL)blorp_race_arm(race,timeout);
+        |}
+        |/* On a branch's fiber, after its work returns, with the branch's index in its race, which emit numbers: 1 if this
+        |   branch decided the race, so the trampoline keeps its result, or 0 if the race was decided already, so the trampoline
+        |   drops it. Deciding it cancels the other branches. */
+        |int blorp_race_claim(struct blorp_task *self,ptrdiff_t index){
         |if(blorp_task_running_get()!=self)blorp_scheduler_broken("a branch claimed its race off its own fiber");
         |if(self->scope->race==NULL)blorp_scheduler_broken("a task of a concurrent: block claimed a race");
-        |size_t index=0;
-        |for(const struct blorp_task *before=self->sibling;before!=NULL;before=before->sibling)index++;
-        |return blorp_race_decide(self->scope->race,(ptrdiff_t)index);
+        |return blorp_race_decide(self->scope->race,index);
         |}
         |/* Waits until every branch has finished, losers included, and the deadline has left the heap and the queues. Returns
         |   the winner's index, or BLORP_RACE_TIMEOUT. */

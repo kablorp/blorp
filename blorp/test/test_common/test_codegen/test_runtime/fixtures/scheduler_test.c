@@ -1066,13 +1066,14 @@ struct racer {
     int cancelled;    /* cancelled() once its work returned */
     int64_t ended;    /* its clock's reading then: virtual under simulate */
     int won;          /* its claim's result */
+    ptrdiff_t index;  /* its index in its race, which emit passes to the claim */
 };
 static void racer_entry(void *argument) {
     struct racer *const self = argument;
     self->work(self);
     self->cancelled = blorp_task_cancelled();
     if (!blorp_task_virtual_time(&self->task, &self->ended)) self->ended = -1;
-    self->won = blorp_race_claim(&self->task);
+    self->won = blorp_race_claim(&self->task, self->index);
 }
 static void sleep_for_duration(struct racer *self) { blorp_task_sleep(&self->task, self->duration); }
 /* Seconds of a sleep that a cancel always ends first, so no case waits it out. */
@@ -1092,8 +1093,10 @@ static void run_race(void *argument) {
     struct race_run *const run = argument;
     struct blorp_race race;
     blorp_race_open(&race, run->timeout);
-    for (int index = 0; index < run->count; index++)
+    for (int index = 0; index < run->count; index++) {
+        run->racers[index].index = index;
         blorp_scope_start(&race.scope, &run->racers[index].task, racer_entry, &run->racers[index]);
+    }
     run->result = blorp_race_wait(&race);
     run->timers_left = race.scope.scheduler->timers.count;
     struct blorp_task *const self = blorp_task_current();
@@ -1154,7 +1157,8 @@ static int zero_deadline(void) {
  * outer race's second branch claims once the inner race is decided, while the inner race's loser still runs. */
 static struct blorp_race *inner_race;
 static void run_inner_race(struct racer *self) {
-    struct racer two[2] = {{.work = finish_at_once}, {.work = sleep_for_duration, .duration = LONG_SLEEP * SECOND}};
+    struct racer two[2] = {{.work = finish_at_once},
+                           {.work = sleep_for_duration, .duration = LONG_SLEEP * SECOND, .index = 1}};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
     inner_race = &race;
@@ -1853,8 +1857,8 @@ static void simulate_holding(void *argument) {
 
 /* A race's branch that claims for its sibling, a concurrent: block's task that claims, and a task that waits on its
  * outer scope before its inner one. */
-static void claim_for(void *argument) { (void)blorp_race_claim(argument); }
-static void claim_without_race(void *argument) { (void)blorp_race_claim(argument); }
+static void claim_for(void *argument) { (void)blorp_race_claim(argument, 1); }
+static void claim_without_race(void *argument) { (void)blorp_race_claim(argument, 0); }
 static void wait_outer_first(void *argument) {
     (void)argument;
     struct blorp_scope outer_scope, inner_scope;
@@ -2110,12 +2114,12 @@ static void pool_cancel_parked(void *argument) {
     struct pool_cancel_state *const state = argument;
     blorp_join_range(pool_cancel_piece, state, 4);
     state->saw_cancelled = blorp_task_cancelled();
-    state->parked_claimed = blorp_race_claim(&state->parked);
+    state->parked_claimed = blorp_race_claim(&state->parked, 0);
 }
 static void pool_cancel_winner(void *argument) {
     struct pool_cancel_state *const state = argument;
     while (!atomic_load(&state->entered)) blorp_task_sleep(&state->winner, MILLISECOND);
-    state->winner_claimed = blorp_race_claim(&state->winner);
+    state->winner_claimed = blorp_race_claim(&state->winner, 1);
     atomic_store(&state->decided, 1);
 }
 struct pool_5k_state {
@@ -2140,7 +2144,7 @@ static void pool_5k_sibling_entry(void *argument) {
     struct pool_5k_state *const state = argument;
     state->sibling_job = (struct blorp_blocking_job){.run = pool_5k_sibling_work, .kind = BLORP_JOB_UNBOUNDED};
     (void)blorp_task_run_job(&state->sibling, &state->sibling_job);
-    state->sibling_claimed = blorp_race_claim(&state->sibling);
+    state->sibling_claimed = blorp_race_claim(&state->sibling, 1);
 }
 static void pool_5k_piece(void *argument, int64_t low, int64_t high) {
     struct pool_5k_state *const state = argument;
@@ -2168,7 +2172,7 @@ static void pool_5k_reader(void *argument) {
     state->carrier = pthread_self();
     blorp_join_range(pool_5k_piece, state, 4);
     blorp_join(pool_5k_left, pool_5k_right, state);
-    state->reader_claimed = blorp_race_claim(&state->reader);
+    state->reader_claimed = blorp_race_claim(&state->reader, 0);
 }
 static int pool_fiber_cancel_and_5k(void) {
     setenv("BLORP_THREADS", "4", 1);
@@ -2210,7 +2214,7 @@ static void concurrent_cancel_branch(void *argument) {
     struct blorp_task *const self = argument;
     struct concurrent_cancel_round *const round = (struct concurrent_cancel_round *)self->scope->race;
     blorp_task_sleep(self, round->branch_sleep_ns);
-    (void)blorp_race_claim(self);
+    (void)blorp_race_claim(self, self - round->branches);
 }
 static void *concurrent_canceller(void *argument) {
     struct concurrent_cancel_round *const round = argument;
@@ -2353,7 +2357,7 @@ static void mc_race_branch_run(void *argument) {
         for (volatile int spin = 0; spin < 5000; spin++) {}
         blorp_task_yield(&self->task);
     }
-    (void)blorp_race_claim(&self->task);
+    (void)blorp_race_claim(&self->task, self->index);
     atomic_store(&self->finished, 1);
 }
 static void mc_race_body(void *argument) {
