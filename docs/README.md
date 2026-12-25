@@ -2881,8 +2881,13 @@ automatic); `Hashable` requires `Equatable`, so nothing else is needed.
 is rejected with "an empty Dict needs its type". `{k => v, ...}` builds a Dict
 in written order, each key before its value, so a repeated key keeps its first
 position and its last value. `set` keeps an existing key's position, and
-`keys`, `values` and `entries` list in insertion order. There is no `for` over
-a Dict. The full contract is in the
+`keys`, `values` and `entries` list in insertion order. `update` changes a
+key's value from its old one in one lookup:
+`counts.update(word, 0, pure func(count: Int) -> Int: count + 1)` stores 1 for
+a new word, because `default` is what the function receives for an absent key
+and not the value stored.
+
+There is no `for` over a Dict. The full contract is in the
 [standard library README](../blorp/standard_library/README.md#dict).
 
 For unique `Hashable` values without associated entries, import `set` for

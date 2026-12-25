@@ -186,6 +186,14 @@ Go makes about 0.7.
   the port keeps lowercasing per word.
 - **Counting** hashes and probes the Dict twice per word, once in `get_or` and
   once in `set`. Go's `counts[w]++` does one lookup.
+  `Dict.update` (2026-12-25) looks the key up once, and the port now counts
+  with it: 11.69 G instructions to 10.70 G (−8.5%) by
+  `BENCH_RUNS=3 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh
+  word_count`, the old and new counting line on one compiler, same output.
+  `blorp/scripts/self-compile-cost db16d4bd6 9f23fa474 --rounds 3 --stage2`
+  shows no cost from `set` sharing its store with `update`: fixed-input and
+  stage-2 allocations and peak heap are equal, instructions within +0.2%
+  (noise), and the C is identical.
 
 #### Options under Keith's bar
 
@@ -195,7 +203,7 @@ refactor only for more than about 50% in allocations or instructions.
 | Option | Size | Measured or estimated gain | Standing |
 |---|---|---|---|
 | `to_ascii_lowercase` in C, one allocation | small, plus a seed rotation | `word_count` allocations −28% (12.8 M to 9.2 M), instructions an estimated −20 to −25% | bounded |
-| A Dict update that looks the key up once | small library function, new public API | `word_count` instructions an estimated −10% | bounded; needs an ergonomics review |
+| A Dict update that looks the key up once | `Dict.update`, about 20 library lines | `word_count` instructions −8.5% | landed 2026-12-25 |
 | One shared node per payload-free variant | small runtime and emission change | `rbtree` −1 allocation per insert, −6.5% instructions, −50% RSS; self-compile allocations −1.55% | bounded; needs a parallel probe, since shared nodes' counts would be written from many threads |
 | Tuple literal scrutinees left unbuilt | net +403 production lines | `rbtree` −47% instructions, −48% allocations; self-compile stage 2 −0.58% allocations | landed 2026-12-25 |
 | Reuse across a nested branch | medium, in own | none measured | dropped: no benchmark takes the path |

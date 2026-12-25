@@ -422,6 +422,7 @@ module's private `debug_text` for it, found as a literal's functions are.
 | `dict[k: Hashable](initial_capacity) -> Dict[k, v]` | Room for `initial_capacity` entries before the index grows; at most 1,048,576 are reserved, a larger or negative count is only a hint. |
 | `get(self, key) -> Option[v]`, `get_or(self, key, default) -> v`, `contains(self, key) -> Bool` | O(1) average lookups; a missing key is `None` or the eagerly evaluated default. |
 | `set(self, key, value) -> Dict[k, v]` | Insert, or replace the value and keep the key's position. O(1) amortized. |
+| `update(self, key, default, change) -> Dict[k, v]` | `set` with `change` applied to the key's value, or to `default` when the key is absent, in one lookup. `change` is pure and runs once. O(1) amortized. |
 | `remove(self, key) -> Dict[k, v]` | Without the key, order of the rest kept; unchanged when absent. O(1) amortized. |
 | `keys(self) -> List[k]`, `values(self) -> List[v]`, `entries(self) -> List[(k, v)]` | Live entries in first-insertion order; a key removed and set again goes last. |
 | `length(self) -> Int`, `is_empty(self) -> Bool` | The live entry count, in O(1). |
