@@ -270,8 +270,8 @@ impure seeds: `random_seed` (getentropy), `random_generator`, and
 stops the program through `fault` if the OS entropy source fails.
 
 `time.brp` has `Duration`, never negative and saturating: `nanoseconds`,
-`milliseconds`, `seconds`, `minutes`, `hours`, `to_nanoseconds`, `to_seconds`,
-`+`, `-` and comparison. It also has the impure clock: `elapsed()`, a monotonic
+`microseconds`, `milliseconds`, `seconds`, `minutes`, `hours`,
+`to_nanoseconds`, `to_seconds`, `+`, `-` and comparison. It also has the impure clock: `elapsed()`, a monotonic
 Duration counted from program start, `sleep(duration)` and
 `sleep_until(deadline)`; and the calendar: `Instant`, the civil `Date`,
 `TimeOfDay` and `TimeOffset`, `Weekday`, and RFC 3339 (see [Time](#time)).

@@ -2969,9 +2969,9 @@ program would stop with a message, as it does when memory runs out.
 
 The `time` module's `Duration` is a length of time, a whole number of
 nanoseconds that is never negative. `nanoseconds(count)`,
-`milliseconds(count)` and `seconds(count)` make one, saturating at `INT_MAX`
-nanoseconds (about 292 years) and giving zero for a negative count;
-`to_nanoseconds` and `to_seconds` (a Float) read one. `+` saturates, `-` stops
+`microseconds(count)`, `milliseconds(count)` and `seconds(count)` make one,
+saturating at `INT_MAX` nanoseconds (about 292 years) and giving zero for a
+negative count; `to_nanoseconds` and `to_seconds` (a Float) read one. `+` saturates, `-` stops
 at zero, and Durations compare with `==` and `<`. Duration is pure; the clock
 functions below are not.
 
