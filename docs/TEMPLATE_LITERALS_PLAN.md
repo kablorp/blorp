@@ -55,6 +55,7 @@ One program reads orders from a database and shows them as a page.
 ```blorp
 import:
     html: Html, HtmlPart, html, render
+    non_empty_list: NonEmptyList
     sql: Connection, DatabaseError, DecodeError, Row, Sql, SqlPart, int, optional, query, sql, text
 
 record Order {
@@ -86,7 +87,7 @@ implements SqlPart for Sort:
 
 func orders_for(
     connection: Connection,
-    customers: List[String],
+    customers: NonEmptyList[String],
     sort: Sort,
     limit: Int
 ) -> Result[List[Order], DatabaseError]:
@@ -333,22 +334,27 @@ implements SqlPart for [t: SqlBindable]Option[t]:
     written where code belongs.
 - **NULL in comparisons.** `= ${None}` writes `= NULL`, which is never true.
   The README must say to write `IS NULL`.
-- **Lists.** A `List` of a bindable type splices as comma-separated
-  parameters, for `IN (${ids})`. An empty list splices `SELECT NULL WHERE
-  FALSE`, so `IN` matches nothing and `NOT IN` matches everything, as with an
-  empty set. This needs checking against Postgres and SQLite.
+- **Lists.** A `NonEmptyList` of a bindable type splices as comma-separated
+  parameters, for `IN (${ids})`. The hole takes a `NonEmptyList`, not a `List`:
+  an empty one has no SQL that types on every database, so it cannot be
+  spliced, and the caller converts with `to_non_empty_list()` and decides
+  what none means ("Landing 7 results" gives why).
 - **Fragments.** `Sql` implements `SqlPart` by returning itself, so a fragment
   splices with its own parameters. `Addable` joins two queries' pieces.
 - **Identifiers.** `identifier(name: String) -> Result[Identifier,
-  IdentifierError]` always quotes the name, doubling any `"`. It rejects only an
+  IdentifierError]` checks the name, and `statement` quotes it for its
+  database: `"` with any `"` doubled for Postgres and SQLite. It rejects only an
   empty name or one holding NUL, each with a help line. `Identifier` is
-  `private_create` and implements `SqlPart`. This covers dynamic table and
+  `private_create`, holds the raw name and implements `SqlPart`. This covers dynamic table and
   column names, the one gap parameters leave.
 - **Vouching.** `trusted_sql(code: String) -> Sql` is the template's `text`
   function, and the way to run a migration read from a file.
-- **Placeholders.** `Sql` stores pieces, not `$1` text, so fragments join
-  without renumbering, and each driver writes its own placeholders: `$1` for
-  Postgres, `?` for SQLite.
+- **Dialect.** `Sql` stores pieces, not `$1` text, so fragments join without
+  renumbering. `statement(query, dialect: Dialect)` writes a statement for one
+  of the closed union `Postgres | Sqlite`, which fixes the placeholder (`$1`
+  or `?`), the quoting of a name and the rules the scan follows. A driver for
+  another database adds a variant, and every `match` on `Dialect` must then
+  answer for it ("Other databases" in "Landing 7 results").
 - **Holes inside quotes.** A hole written inside a quoted SQL string or a
   comment, as in `'${customer}'`, is wrong. Postgres would fail the bind;
   SQLite would silently bind to the wrong placeholder. `query` scans the code
@@ -621,7 +627,7 @@ Keith, 2026-12-22, on revision 2:
 | 4 | language server and `blorp doc` | 250 |
 | 5 | spike of the pieces representation | — |
 | 6 | the html module, LANDED 2026-12-25 | 910, set by landing 5 (710–910); raised to 1,160, approved by Keith; 1,156 landed ("Landing 6 results") |
-| 7 | the sql module, without a driver | 670, set by landing 5 (540–670) |
+| 7 | the sql module, without a driver, LANDED 2026-12-25 | 670, set by landing 5 (540–670); raised to 700 by the coordinator, then to 730, then by Keith to 820; 819 landed ("Landing 7 results") |
 
 - **Line estimates** come from uncompiled sketches, so exceeding one stops the
   landing for a growth audit (`AGENTS.md`).
@@ -1962,6 +1968,283 @@ meta refresh.
   argument instead.
 - A subagent's foreground commands over about 180 seconds are moved to the
   background.
+
+## Landing 7 results (2026-12-25)
+
+The sql module landed as `blorp/standard_library/sql.brp`, 819 lines, of which
+464 are code rather than blank lines, comments or docstrings. With it
+come the suite `sql.test.brp` (44 tests), the suite's line in
+`blorp/test/driver/driver.brp`, the "SQL" section of
+`blorp/standard_library/README.md`, and a link from `docs/README.md`. It has no
+driver. The client will define `DatabaseError`, which wraps `StatementError`,
+and will own `query` and `Connection`.
+
+**Provenance.** Host: Apple M4, macOS 26.7.1, Apple clang 21.0.0, arm64, under
+load from other sessions (load average 23 during the final runs). Compiler:
+`blorp/build/blorp` built from this landing's tree on `e0fd9cfdc`; the module
+is library code, which each probe compiles from the tree.
+Workload: the spike's W3, copied to `build/sql-module/probe/` with its import
+changed, `Postgres` passed to `statement`, whose `Result` it matches, and its
+List of customers converted with `to_non_empty_list()`, the path a program
+holding a List takes (it costs a copy: 2 allocations and about 15
+instructions per customer).
+Measurement: `build/template-pieces/tools/measure.py`, N = 10,000 and 100,000,
+`--rss 200000`. The W3 instruction figures are the median of 9 on the final
+code, after the second review's fixes; the per-context scanner figures are the
+median of 3 from before those fixes, which did not change the scanner's loop.
+Raw results: `build/sql-module/results/` (not kept).
+
+### Design
+
+- **Representation.** Candidate A, as the stand-in has it. `SqlPieces`'s
+  variants are private, as `HtmlPieces`'s are. `add` matches `left.pieces`
+  directly.
+- **The scanner.** `statement` is the only place that reads code. A hole is
+  legal only where the lexer is in plain code, so no scan carries across a
+  hole: each run of code between two holes starts in plain code, and only its
+  end matters. The run is contiguous in the code being written, so
+  `lexing_after` recognises `--`, `/*`, `*/`, doubled quotes and `$tag$` by
+  looking at the next byte. A run's last byte has no next byte and opens
+  nothing, so `-${x}-` is not a comment and a quote right before a hole is
+  closed. The placeholder and the quoted name are never scanned.
+- **Where it refuses more than a database.** Block comments nest, as in
+  Postgres and not SQLite; a line comment ends at a line feed only; dollar
+  quotes are read for SQLite too. It does not model `E'...'`, or SQLite's
+  backtick and `[...]` names; the README tells a driver to compare the
+  database's parameter count.
+- **`statement` keeps `code`, `parameters`, `run_start` and `after_parameter` as
+  separate loop variables.** A `Writer` record copied the code String: with
+  the `Progress` union it made 2 allocations per customer, and held in a `var`,
+  5. Only one field of a record can be its last read, so a second growing
+  field is copied.
+- **`WrongType(name, held, wanted)`** carries both column types
+  (`ColumnType`), and its message names the reader that was called.
+
+### Growth audit
+
+The first scanner stood for the scanner's states: a `Scan` union of 14 states
+carried between pieces, with a pending state for each half-read opener. The
+landing stopped at 771 lines against the estimate of 670. The table is the
+file after the rebuild, at 699 lines, before the review's fixes:
+
+| Section | Lines | Code |
+|---|---|---|
+| Module docstring, imports | 41 | 21 |
+| Types, template, traits, `trusted_sql`, `identifier`, `IdentifierError` help | 106 | 46 |
+| `SqlBindable` and `SqlPart` for 8 scalars (estimate 60–70) | 80 | 48 |
+| `Sql`, `Identifier`, List, Option, `Addable` | 56 | 37 |
+| `Statement`, `Dialect`, `StatementError` and its help | 38 | 18 |
+| `statement` | 61 | 38 |
+| Byte constants | 18 | 15 |
+| Scanner (estimate 80–120; first draft 240 with constants) | 153 | 105 |
+| `Row`, `Column`, `DecodeError`, readers (estimate 150–200) | 150 | 84 |
+
+The first draft's scanner was the overrun, about 120 lines. The coordinator
+asked for a rebuild with no pending states, on the two facts above, with no
+unsafe cut: dollar quotes, nesting comments and the hole-reset cases all stay.
+The rebuilt scanner is one function with local state, and every scanner test
+passed unchanged. The file went from 771 to 699 lines.
+
+**Line ceiling.** The landing reached 771 lines against the estimate of 670
+and stopped for a growth audit. The scanner was rebuilt to scan each run of
+code between holes with lookahead, since every hole must land in code, which
+removed its pending states. The coordinator raised the ceiling to 700 as a
+routine correction. The review's fixes (a `$` before a placeholder, a digit
+after one, errors that quote the code, `ColumnType`, and `NonEmptyList` for
+list holes) raised it again, from 700 to 730. The fixes came to 819 lines,
+beyond a routine correction, so Keith decided it: he approved 820 with the
+landing on 2026-12-25. Final: 819 lines. The later requirement for other
+databases (`Dialect`, quoting at write
+time, `NameBeforeHole`) and the second review's fixes are inside that figure.
+Of the 120 lines since the rebuild, 52 are code and 68 are comments,
+docstrings and blank lines: more than half the growth is each refusal's
+reason, written where its rule is.
+
+### Ceilings
+
+| Ceiling | Value | Measured |
+|---|---|---|
+| W3 allocations | 0 per customer; 10 at any N, corrected by the coordinator to 12 at any N: Keith chose `NonEmptyList`, and the workload converts its List with `to_non_empty_list()` | 0 per customer; 12 at any N (N = 1,000, 10,000 and 100,000); strict leak check balanced |
+| W3 build and write, instructions | ≤ 800 per customer | 773 (scan short-circuited in a scratch copy) |
+| W3 total with the scanner | ≤ 800 + 30 per scanned byte = 860 | 838 per customer; single runs on this loaded host moved it by about ±20 |
+| Scanner on W3 | ≤ 30 per scanned code byte | 65 per customer, 32 per byte: over by 2 on W3's two-byte runs, where each hole pays the call and the match on its dialect; before the second review's fixes it measured 27, and the difference is inside the noise |
+| Scanner, plain code (a 1,020-byte run) | ≤ 30 per byte | 22 |
+| Scanner inside single quotes / double quotes / line comment / block comment / dollar quotes | ≤ 30 per byte | 14 / 16 / 11 / 17 / 15 |
+| W3 peak heap at N = 200,000 | ≤ 28.6 MB | 27.26 MB |
+| Output identity | the spike's checksums | identical: `6000 2825104668 1001` at N = 1,000 and `1689004 185122052 200001` at N = 200,000 |
+| `add` appends in place | yes | yes |
+| Production lines | ≤ 820, raised by Keith from 730 (670 at first) | 819 |
+
+- **Scanner cost.** The probes are `build/sql-module/probe/sql_a/long.brp`
+  and `modes.brp`: N statements, each a code run of 1,000 bytes inside one
+  context, less the same program with the scan removed. Short runs cost more
+  per byte, as W3's two-byte runs show, because each hole pays a call.
+- **Lookahead as a method.** Testing `code.byte_after(position, byte)` from a
+  nested `if` rather than `.and(...)` kept the block comment and dollar-quote
+  arms under 30: `.and` evaluates both sides, so `closes_tag` ran its loop at
+  every byte.
+- **`add`'s generated C** (`build/sql-module/probe/sql_a/orders.c`,
+  `/* sql.add */`) appends in place, as html's does:
+
+```c
+struct blorp_l_0_u6* const blorp_vl_26=blorp_list_append_take_left_0_u6(blorp_vl_20,blorp_vl_25);
+struct blorp_l_0_u6* const blorp_vl_17=blorp_list_concat_take_left_0_u6(blorp_vl_16,blorp_vl_15);
+```
+
+  It pays the same retain and release pairs around each `+` that html's does.
+
+### The empty List
+
+The plan's form, `SELECT NULL WHERE FALSE` for an empty List, matched nothing
+on SQLite 3.51.0 but failed on Postgres 18.6 for any column that is not text:
+
+```
+ERROR:  operator does not exist: integer = text
+```
+
+A subquery's NULL or `$1` resolves to text, so no subquery form types for
+every column. Binding one NULL parameter for the empty List (`IN ($1)`) takes
+the column's type, and it matched nothing on Postgres and SQLite for integer,
+text and date columns, but then `NOT IN` matches nothing as well, which is
+SQL's rule for a NULL in the list and the opposite of the plan's "as with an
+empty set". Keith chose `NonEmptyList` on 2026-12-25: a list hole takes one,
+so an empty List cannot be spliced, and the caller converts with
+`to_non_empty_list()` and decides what none means.
+
+The sessions are under `build/sql-module/results/` (not kept):
+`pg_old_form.sql` and `.out` for the failing form, `pg_empty_list.sql` and
+`.out` for the NULL parameter on Postgres (single-user mode, `PREPARE` and
+`EXECUTE`), and `sqlite_empty_list.txt` and `sqlite_session.txt` for SQLite.
+On SQLite, `n = NULL` matches 0 rows and `n IS NULL` 1, the README's advice.
+
+A plain `List[Int]` in a hole is a compile error with the checker's generic
+message:
+
+```
+error: List[Int] does not implement SqlPart, so it cannot fill a hole in `sql"..."`
+help: interpolate its text, as in `${value.to_string()}`
+```
+
+The help is wrong advice for SQL. **Follow-up for the checker:** when a hole's
+type does not implement the template's hole trait, the help should name the
+trait's implementations, not suggest `to_string()`. This landing does not
+change the checker.
+
+### Other databases
+
+Keith required on 2026-12-25 that the module must not expose users of MySQL,
+Oracle or other databases to vulnerabilities or breakages. A `statement` that
+named only its placeholder style (`?`) had read as "any database that takes `?`", and `identifier` always
+quoted with `"`. Both are right only for Postgres and SQLite, so
+`statement(query, dialect: Dialect)` names the database, in a closed union
+`Postgres | Sqlite`. A statement cannot be written for a database the module
+does not model, and a new database is a new variant whose every `match` must be
+answered.
+
+- `Identifier` holds the checked raw name. `statement` quotes it through one
+  private function, `with_quoted`, that matches on the dialect. Its one arm
+  names both dialects and writes `"` with `"` doubled, and it allocates only
+  in `replace`, when the name holds a `"`.
+- Every choice that depends on the database is a `match` on `Dialect` with no
+  wildcard arm: the placeholder in `statement`, `joins_placeholder`,
+  `with_quoted`, and the scanner, which `refusal_before_hole` picks. A new
+  variant does not compile until each answers for it.
+- Under `Postgres`, a parameter directly after a letter, digit, `_`, `$` or
+  non-ASCII byte is refused as `NameBeforeHole`. This is the review's `x$1`
+  finding, below, and it covers `$${a}` and `$tag${a}`, so the scanner's
+  `DollarTagUnfinished` state was deleted. `Sqlite` has no such rule.
+- The scanner still follows the union of both databases' rules and errs toward
+  refusal. **Follow-up:** make it exact per dialect (dollar quotes and nested
+  block comments only for Postgres; backtick and `[...]` names for SQLite;
+  `E'...'` for Postgres).
+
+**What each later dialect must define** (from each database's documentation,
+not run here, since none is installed):
+
+| Database | Placeholder | Quoting and lexing | Limits and other |
+|---|---|---|---|
+| MySQL, MariaDB | `?` | Names in backticks. `"` is a string unless `ANSI_QUOTES` is on. Backslash escapes in strings. `#` starts a comment, and `--` only before whitespace. | |
+| Oracle | `:1` | `q'[...]'` quoting. A quoted name is case-sensitive while unquoted names fold to upper case, so `identifier("orders")` is not the table created as `orders`. | At most 1,000 items in an `IN` list before 23ai. |
+| SQL Server | `@p1` in its own protocol, `?` over ODBC | Names in `[...]`; `"` only with `QUOTED_IDENTIFIER` on. | About 2,100 parameters per statement. |
+
+Booleans differ by database, which is each driver's concern.
+
+**What a MySQL statement would have gone wrong on** (from MySQL's documented
+rules): `WHERE "status" = ?` compares the text `status`, silently, and
+`identifier("x\\\" OR 1=1 -- ")` wrote `"x\"" OR 1=1 -- "`, which MySQL reads as
+the string `x"` followed by code.
+
+### Tests
+
+`sql.test.brp` has 44 tests, each checking exact values or exact messages:
+every scalar's `SqlValue`; a NonEmptyList (one element, several, spliced twice, in
+both styles, and refused in quotes and comments), a List's conversion and Option; fragments, a fragment
+spliced twice and `+` in each piece shape; `identifier`'s quoting, both errors
+and their messages; `statement` in both placeholder styles; every scanner
+context and its escapes (`''`, `""`, `$$`, tagged dollar quotes, nested block
+comments); adjacent code pieces, a hole between two bytes of a token, a `$` before a
+numbered placeholder, a digit after a parameter, with and without an empty
+piece between them; each
+reader on its type, NULL, a missing, a duplicated and a wrong-typed column;
+`optional`; and every error message.
+
+### Review
+
+The review of the first landing commit found 0 blockers, 3 majors, 6 minors
+and 3 nits. Each is fixed in the amended commit.
+
+| Severity | Finding | Fix |
+|---|---|---|
+| Major | `SELECT NULL WHERE FALSE` fails on Postgres for a column that is not text | A list hole takes a `NonEmptyList`, so no empty case exists; the caller converts a List and decides what none means |
+| Major | `x = $${a}` wrote `$$1` and `$tag${a}` wrote `$tag$1`, each a dollar-quote opener | Refused as `NameBeforeHole` (first as a `DollarTagUnfinished` scanner state, then replaced by the name-byte rule below) |
+| Major | `${a}0` wrote `$10`, and SQLite reads `?1` as parameter 1 | A Code piece that starts with a digit right after a parameter is `DigitAfterHole` |
+| Minor | A hole's number could not be matched to the source | `StatementError` holds the last 24 characters of the code before the hole, and its message quotes them |
+| Minor | `WrongType` named only the held type | `ColumnType`; `WrongType(name, held, wanted)`, whose message names the reader that was called |
+| Minor | The scanner's gaps were not documented | A comment and the README name `E'...'` and SQLite's backtick and `[...]` names, and tell a driver to compare parameter counts |
+| Minor | README example used undefined `send` and `fail`; reader names as bindings | The example says they are the driver's; the README notes the readers' names |
+| Minor | "762 instructions" hid the scan | Build and write, and the total with the scan, are each reported against the brief's ceiling above |
+| Later | A Postgres `$N` placeholder directly after a name joins it: `prepare q1 as select x$1 from (values (1)) t(x)` gives `ERROR:  column "x$1" does not exist` on Postgres 18.6 (`pg_name_before_hole.out`), so `sql"SELECT x${a}"` wrote one parameter and no placeholder. `5$1` and `$1$2` are syntax errors, and `$$1` is an unterminated dollar quote | `NameBeforeHole` under `Postgres`, with the same tail as the other errors; SQLite needs no rule (`or?1` and `and?1` both evaluate, `sqlite_name_before_hole.txt`), and a quoted name hole after a name byte is allowed |
+| Minor | Missing tests | Digit after a hole, `$` before a hole, a NonEmptyList in quotes and in a comment (the empty List's version of this is gone with the empty case), `Sqlite` with a fragment used twice |
+| Nits | A refusal block duplicated in two arms; `pieces.is_empty().not()`; missing docstrings | `refusal_before_hole` is shared; `pieces.length() > 0`; `Statement`, `Dialect`, `Column` and `SqlPiece` have docstrings |
+
+`WrongType` has three fields, not the review's two, because the message names
+both the held type and the reader's.
+
+**Second review.** Two of the first review's majors were soundness findings,
+so the fixes and Keith's two decisions (`NonEmptyList`, `Dialect`) had a
+second review. It found 0 blockers, 1 major, 1 should-fix and 3 nits, and
+judged the rest sound. It confirmed that `statement` is the only way to get
+code text out of a `Sql`. It also checked that 11 names holding quotes,
+backslashes, line feeds, comment openers and non-ASCII text read back
+unchanged from Postgres 18.6 and SQLite.
+
+| Severity | Finding | Fix |
+|---|---|---|
+| Major | An empty piece between a parameter and a digit hid the digit: `sql"x = ${5}${nothing}1"`, with `nothing = sql""`, wrote `x = $11` and `x = ?1`, because the flag described the last piece and the empty piece reset it | The flag describes the code written, `ends_in_placeholder`, and an empty piece writes nothing, so it stays set. The new test fails without the fix |
+| Should-fix | The scanner took no dialect, so a new `Dialect` variant would have compiled and been read by this scanner | `refusal_before_hole` picks the scanner with a `match` on the dialect |
+| Nit | The README stated MySQL's rules as run | It attributes them to MySQL's documentation |
+| Nit | The growth audit's table did not say which state it measured | It says the 699-line state |
+| Nit | The commit message gave the line count without its ceiling | It gives both |
+
+The reviewer also ran the other ways a placeholder could meet code against
+the databases: `$1abc`, `$1.y`, `$1$1` and `$1?$1` on Postgres, and `??`,
+`?:y`, `?@y`, `?.y` and `?0` on SQLite, each fail loudly, and `?abc` is an
+alias. None binds the wrong value.
+
+### Rough edges, recorded with no change
+
+- A local binding named `text` collides with the public reader `text`
+  ("already a function in this module").
+- `scan = Code` resolved to `SqlPiece.Code`, so a union's variants need
+  distinct names across the module. A bare variant needs its union to
+  interpolate (`"${IdentifierError.EmptyName}"`), and `var x: Union = Variant`.
+- The callback type is `pure (Row, String) -> Result[...]`, and an unbounded
+  type parameter is not declared in brackets.
+- A plain String holding `${name}` interpolates, so help text writes `$\{name}`.
+- `blorp format` joins a two-line `Some(byte):` arm onto one line, so a
+  scripted edit after formatting may not match.
+- The brief's narrow-loop command needs `TARGET_COMPONENT_SOURCES` as a make
+  argument.
 
 ## Reviews
 

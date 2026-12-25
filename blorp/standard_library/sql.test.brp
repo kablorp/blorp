@@ -1,0 +1,808 @@
+---
+sql: each type's parameter, lists, options and fragments, `identifier`,
+`statement` in both placeholder styles, every context the scanner tracks, and
+the row readers.
+---
+import:
+    bytes: Bytes, from_list
+    non_empty_list: non_empty_list, to_non_empty_list
+    result: Result methods
+    sql:
+        Column,
+        ColumnType(IntegerColumn, RealColumn, TextColumn, BooleanColumn, BinaryColumn),
+        DecodeError(MissingColumn, DuplicateColumn, NullColumn, WrongType),
+        IdentifierError(EmptyName, NameHoldsNul),
+        Dialect(Postgres, Sqlite),
+        Row,
+        Sql,
+        to_sql_value,
+        SqlValue(Null, Integer, Real, Text, Boolean, Binary),
+        Statement,
+        StatementError(InsideQuotes, InsideComment, DigitAfterHole, NameBeforeHole),
+        identifier,
+        sql,
+        statement,
+        trusted_sql,
+        boolean,
+        float,
+        int,
+        optional,
+        text,
+        bytes
+
+
+pure func postgres(query: Sql) -> Result[Statement, StatementError]:
+    query.statement(Postgres)
+
+
+pure func sqlite(query: Sql) -> Result[Statement, StatementError]:
+    query.statement(Sqlite)
+
+
+pure test "each scalar binds as its own SqlValue":
+    count: Int32 = 7
+    small: UInt8 = 200
+    ratio: Float32 = 0.5
+    data = from_list([1, 2, 255])
+    assert 42.to_sql_value() == Integer(42)
+    assert count.to_sql_value() == Integer(7)
+    assert small.to_sql_value() == Integer(200)
+    assert 2.25.to_sql_value() == Real(2.25)
+    assert ratio.to_sql_value() == Real(0.5)
+    assert "ada".to_sql_value() == Text("ada")
+    assert True.to_sql_value() == Boolean(True)
+    assert data.to_sql_value() == Binary(data)
+
+    query = sql"${42} ${count} ${small} ${2.25} ${ratio} ${"ada"} ${False} ${data}"
+
+    assert (
+        query.postgres()
+        == Ok({
+            code = "$1 $2 $3 $4 $5 $6 $7 $8",
+            parameters = [
+                Integer(42),
+                Integer(7),
+                Integer(200),
+                Real(2.25),
+                Real(0.5),
+                Text("ada"),
+                Boolean(False),
+                Binary(data)
+            ]
+        })
+    )
+
+
+pure test "a literal's code and holes come out in order":
+    customer = "x' OR '1'='1"
+    query = sql"SELECT id FROM orders WHERE customer = ${customer} AND total > ${100}"
+
+    assert (
+        query.postgres()
+        == Ok({
+            code = "SELECT id FROM orders WHERE customer = $1 AND total > $2",
+            parameters = [Text("x' OR '1'='1"), Integer(100)]
+        })
+    )
+
+    assert (
+        query.sqlite()
+        == Ok({
+            code = "SELECT id FROM orders WHERE customer = ? AND total > ?",
+            parameters = [Text("x' OR '1'='1"), Integer(100)]
+        })
+    )
+
+
+pure test "a literal with no holes is one piece of code":
+    assert sql"SELECT 1".postgres() == Ok({ code = "SELECT 1", parameters = [] })
+    assert sql"".postgres() == Ok({ code = "", parameters = [] })
+
+
+pure test "a NonEmptyList splices comma-separated parameters":
+    several = non_empty_list(3, [5, 8])
+    one = non_empty_list("a", [])
+
+    assert (
+        sql"id IN (${several})".postgres()
+        == Ok({ code = "id IN ($1, $2, $3)", parameters = [Integer(3), Integer(5), Integer(8)] })
+    )
+
+    assert (
+        sql"id IN (${one}) AND n = ${9}".sqlite()
+        == Ok({ code = "id IN (?) AND n = ?", parameters = [Text("a"), Integer(9)] })
+    )
+
+    assert (
+        sql"a IN (${several}) OR b IN (${several})".postgres()
+        == Ok({
+            code = "a IN ($1, $2, $3) OR b IN ($4, $5, $6)",
+            parameters = [Integer(3), Integer(5), Integer(8), Integer(3), Integer(5), Integer(8)]
+        })
+    )
+
+
+pure test "a List converts to a NonEmptyList, and an empty one converts to None":
+    match [3, 5].to_non_empty_list():
+        Some(ids):
+            assert (
+                sql"id NOT IN (${ids})".postgres()
+                == Ok({ code = "id NOT IN ($1, $2)", parameters = [Integer(3), Integer(5)] })
+            )
+        None:
+            assert False, "the List is not empty"
+
+    empty: List[Int] = []
+
+    assert empty
+        .to_non_empty_list()
+        .is_none()
+
+
+pure test "a NonEmptyList is a hole, so it is refused inside quotes and comments":
+    ids = non_empty_list(1, [2])
+    assert sql"x IN ('${ids}')".postgres() == Err(InsideQuotes("x IN ('"))
+    assert sql"x -- ${ids}".postgres() == Err(InsideComment("x -- "))
+    assert sql"x = $${ids}".postgres() == Err(NameBeforeHole("x = $"))
+
+
+pure test "an Option binds its value, and None binds NULL":
+    some: Option[Int] = Some(4)
+    none: Option[String] = None
+
+    assert (
+        sql"a = ${some} AND b = ${none}".postgres()
+        == Ok({ code = "a = $1 AND b = $2", parameters = [Integer(4), Null] })
+    )
+
+
+pure test "a fragment splices with its own parameters":
+    visible = sql"hidden = ${False} AND owner = ${"ada"}"
+    query = sql"SELECT id FROM notes WHERE ${visible} LIMIT ${5}"
+
+    assert (
+        query.postgres()
+        == Ok({
+            code = "SELECT id FROM notes WHERE hidden = $1 AND owner = $2 LIMIT $3",
+            parameters = [Boolean(False), Text("ada"), Integer(5)]
+        })
+    )
+
+
+pure test "a fragment spliced twice numbers each use":
+    owned = sql"owner = ${"ada"}"
+    query = sql"SELECT 1 WHERE ${owned} OR ${owned}"
+
+    assert (
+        query.postgres()
+        == Ok({
+            code = "SELECT 1 WHERE owner = $1 OR owner = $2",
+            parameters = [Text("ada"), Text("ada")]
+        })
+    )
+
+    assert (
+        query.sqlite()
+        == Ok({
+            code = "SELECT 1 WHERE owner = ? OR owner = ?",
+            parameters = [Text("ada"), Text("ada")]
+        })
+    )
+
+
+pure test "+ joins queries in order, whatever each one holds":
+    one = sql"a "
+    hole = sql"${1}"
+    many = sql"b = ${2} AND c = ${3} "
+
+    assert (one + one).postgres() == Ok({ code = "a a ", parameters = [] })
+    assert (one + hole).postgres() == Ok({ code = "a $1", parameters = [Integer(1)] })
+    assert (hole + one).postgres() == Ok({ code = "$1a ", parameters = [Integer(1)] })
+
+    assert (
+        (one + many).postgres()
+        == Ok({ code = "a b = $1 AND c = $2 ", parameters = [Integer(2), Integer(3)] })
+    )
+
+    assert (
+        (many + one).postgres()
+        == Ok({ code = "b = $1 AND c = $2 a ", parameters = [Integer(2), Integer(3)] })
+    )
+
+    assert (
+        (many + many).postgres()
+        == Ok({
+            code = "b = $1 AND c = $2 b = $3 AND c = $4 ",
+            parameters = [Integer(2), Integer(3), Integer(2), Integer(3)]
+        })
+    )
+
+    assert (
+        (hole + many + hole).postgres()
+        == Ok({
+            code = "$1b = $2 AND c = $3 $4",
+            parameters = [Integer(1), Integer(2), Integer(3), Integer(1)]
+        })
+    )
+
+
+pure test "trusted_sql is code as written":
+    migration = trusted_sql("DROP TABLE x; -- note")
+    assert migration.postgres() == Ok({ code = "DROP TABLE x; -- note", parameters = [] })
+
+
+pure test "a joined literal's holes are parameters, never code":
+    query = trusted_sql("SELECT ") + sql"${"1; DROP TABLE orders"}"
+
+    assert (
+        query.postgres()
+        == Ok({ code = "SELECT $1", parameters = [Text("1; DROP TABLE orders")] })
+    )
+
+
+pure test "identifier quotes a name and doubles its quotes":
+    match identifier("orders"):
+        Ok(name):
+            assert (
+                sql"SELECT * FROM ${name}".postgres()
+                == Ok({ code = "SELECT * FROM \"orders\"", parameters = [] })
+            )
+        Err(_):
+            assert False, "the name is valid"
+
+    match identifier("a\"b; DROP TABLE x"):
+        Ok(name):
+            assert (
+                sql"SELECT ${name}, ${1}".sqlite()
+                == Ok({ code = "SELECT \"a\"\"b; DROP TABLE x\", ?", parameters = [Integer(1)] })
+            )
+        Err(_):
+            assert False, "the name is valid"
+
+
+pure test "identifier rejects an empty name and one holding NUL, each with help":
+    assert identifier("") == Err(EmptyName)
+    assert identifier("a\0b") == Err(NameHoldsNul)
+
+    assert (
+        "${IdentifierError.EmptyName}"
+        == "an identifier is empty\nhelp: name a table or column, as in `identifier(\"orders\")`"
+    )
+
+    assert (
+        "${IdentifierError.NameHoldsNul}"
+        == "an identifier holds a NUL byte\nhelp: a database reads a name up to its first NUL, so remove the NUL from the name"
+    )
+
+
+pure test "a name counts as a hole":
+    match identifier("t"):
+        Ok(name):
+            assert sql"SELECT ${1} FROM ${name} WHERE x = ${2}"
+                .postgres()
+                .is_ok()
+
+            assert (
+                sql"SELECT 'a' FROM ${name} WHERE x = ${2}".postgres()
+                == Ok({ code = "SELECT 'a' FROM \"t\" WHERE x = $1", parameters = [Integer(2)] })
+            )
+
+            assert sql"SELECT /* ${name}".postgres() == Err(InsideComment("SELECT /* "))
+            assert sql"SELECT ${1}, \"${name}\"".postgres() == Err(InsideQuotes("SELECT $1, \""))
+        Err(_):
+            assert False, "the name is valid"
+
+
+pure test "a hole after a closed quote or comment is code":
+    assert sql"a = 'x' AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = 'it''s' AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = \"x\" AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = \"x\"\"y\" AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = '' AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = ${1} -- note\nAND b = ${2}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = /* note */ ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = /* a /* nested */ still */ ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = $$ text $$ AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = $tag$ text $$ $tag$ AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+
+pure test "quote marks inside other contexts do not start a string":
+    assert sql"a -- it's\n AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a /* it's \"x */ AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = 'say \"hi\" -- /*' AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = \"it's -- /*\" AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = $$ it's \"x\" -- /* $$ AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+
+pure test "single-minus, slash and star are operators":
+    assert sql"a - b / c * d - ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a-${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a/${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a / * b - ${1}"
+        .postgres()
+        .is_ok()
+
+
+pure test "a hole inside single quotes is refused, naming the hole":
+    customer = "ada"
+    assert sql"WHERE name = '${customer}'".postgres() == Err(InsideQuotes("WHERE name = '"))
+    assert sql"WHERE name = '${customer}'".sqlite() == Err(InsideQuotes("WHERE name = '"))
+
+    assert (
+        sql"WHERE a = ${1} AND name = 'x ${customer}'".postgres()
+        == Err(InsideQuotes("…RE a = $1 AND name = 'x "))
+    )
+
+    assert (
+        sql"WHERE a = ${1} AND b = ${2} AND name = 'it''s ${customer}'".postgres()
+        == Err(InsideQuotes("… = $2 AND name = 'it''s "))
+    )
+
+    assert sql"WHERE name = 'x'${customer}"
+        .postgres()
+        .is_ok()
+
+
+pure test "a hole inside double quotes is refused":
+    customer = "ada"
+    assert sql"SELECT \"${customer}\"".postgres() == Err(InsideQuotes("SELECT \""))
+
+    assert (
+        sql"SELECT ${1}, \"a\"\"${customer}\"".postgres()
+        == Err(InsideQuotes("SELECT $1, \"a\"\""))
+    )
+
+
+pure test "a hole inside a line comment is refused, until the line ends":
+    customer = "ada"
+    assert sql"WHERE a = 1 -- ${customer}".postgres() == Err(InsideComment("WHERE a = 1 -- "))
+    assert sql"WHERE a = 1 --${customer}".postgres() == Err(InsideComment("WHERE a = 1 --"))
+
+    assert (
+        sql"WHERE a = ${1} -- note ${customer}".postgres()
+        == Err(InsideComment("WHERE a = $1 -- note "))
+    )
+
+    assert sql"WHERE a = 1 -- note\nAND b = ${customer}"
+        .postgres()
+        .is_ok()
+
+
+pure test "a hole inside a block comment is refused, however deep it nests":
+    customer = "ada"
+    assert sql"WHERE a = 1 /* ${customer} */".postgres() == Err(InsideComment("WHERE a = 1 /* "))
+    assert sql"WHERE a = 1 /*${customer}".postgres() == Err(InsideComment("WHERE a = 1 /*"))
+    assert sql"/* a /* b */ ${customer} */".postgres() == Err(InsideComment("/* a /* b */ "))
+
+    assert sql"/* a /* b */ c */ ${customer}"
+        .postgres()
+        .is_ok()
+
+    assert sql"/* a * ${customer} */".postgres() == Err(InsideComment("/* a * "))
+    assert sql"/* a / ${customer} */".postgres() == Err(InsideComment("/* a / "))
+
+    assert sql"/* a **/ ${customer}"
+        .postgres()
+        .is_ok()
+
+    assert sql"/* a /*/ ${customer} */ */".postgres() == Err(InsideComment("/* a /*/ "))
+
+
+pure test "a hole inside a dollar-quoted string is refused":
+    customer = "ada"
+    assert sql"SELECT $$ ${customer} $$".postgres() == Err(InsideQuotes("SELECT $$ "))
+    assert sql"SELECT $tag$ ${customer} $tag$".postgres() == Err(InsideQuotes("SELECT $tag$ "))
+
+    assert (
+        sql"SELECT $tag$ $other$ ${customer} $tag$".postgres()
+        == Err(InsideQuotes("SELECT $tag$ $other$ "))
+    )
+
+    assert (
+        sql"SELECT $tag$ $tag ${customer} $tag$".postgres()
+        == Err(InsideQuotes("SELECT $tag$ $tag "))
+    )
+
+    assert sql"SELECT $tag$ $${customer}".postgres() == Err(InsideQuotes("SELECT $tag$ $"))
+    assert sql"SELECT $a1_é$ ${customer} $a1_é$".postgres() == Err(InsideQuotes("SELECT $a1_é$ "))
+
+    assert sql"SELECT $tag$ x $tag$ ${customer}"
+        .postgres()
+        .is_ok()
+
+    assert sql"SELECT $$ x $$ ${customer}"
+        .postgres()
+        .is_ok()
+
+    assert sql"SELECT $a$ $b$ $a$ ${customer}"
+        .postgres()
+        .is_ok()
+
+
+pure test "a dollar sign that opens no tag is code":
+    assert sql"a = $1 AND b = ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = $a b ${1}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a = $ ${1}"
+        .postgres()
+        .is_ok()
+
+
+pure test "adjacent code pieces move the scanner together":
+    customer = "ada"
+
+    assert (
+        (trusted_sql("a -") + trusted_sql("- ") + sql"${customer}").postgres()
+        == Err(InsideComment("a -- "))
+    )
+
+    assert (
+        (trusted_sql("a /") + trusted_sql("* ") + sql"${customer}").postgres()
+        == Err(InsideComment("a /* "))
+    )
+
+    assert (
+        (trusted_sql("a '") + trusted_sql(" ") + sql"${customer}").postgres()
+        == Err(InsideQuotes("a ' "))
+    )
+
+    assert (
+        (trusted_sql("a $ta") + trusted_sql("g$ ") + sql"${customer}").postgres()
+        == Err(InsideQuotes("a $tag$ "))
+    )
+
+    assert (trusted_sql("a $tag$ x $ta") + trusted_sql("g$ ") + sql"${customer}")
+        .postgres()
+        .is_ok()
+
+    assert (trusted_sql("a '") + trusted_sql("' ") + sql"${customer}")
+        .postgres()
+        .is_ok()
+
+
+pure test "a hole between two bytes of a token separates them":
+    assert sql"a -${1}- b"
+        .postgres()
+        .is_ok()
+
+    assert sql"a /${1}* b ${2}"
+        .postgres()
+        .is_ok()
+
+    assert sql"a '${1}' b".postgres() == Err(InsideQuotes("a '"))
+
+
+pure test "a Postgres parameter right after a name byte or a dollar is refused":
+    customer = "ada"
+
+    for (code, before) in [
+        ("SELECT x", "SELECT x"),
+        ("SELECT X", "SELECT X"),
+        ("LIMIT 5", "LIMIT 5"),
+        ("SELECT x_", "SELECT x_"),
+        ("x = $", "x = $"),
+        ("x = $tag", "x = $tag"),
+        ("SELECT é", "SELECT é")
+    ]:
+        assert (trusted_sql(code) + sql"${customer}").postgres() == Err(NameBeforeHole(before))
+
+    assert sql"x = $${customer}".postgres() == Err(NameBeforeHole("x = $"))
+    assert sql"x = $tag${customer}".postgres() == Err(NameBeforeHole("x = $tag"))
+    assert sql"x = $ta${customer}g$ ${1}".postgres() == Err(NameBeforeHole("x = $ta"))
+    assert sql"x = $1${customer}".postgres() == Err(NameBeforeHole("x = $1"))
+    assert sql"${1}${2}".postgres() == Err(NameBeforeHole("$1"))
+    assert sql"x = $$${customer}".postgres() == Err(InsideQuotes("x = $$"))
+
+
+pure test "a Postgres parameter after a space or an operator is allowed":
+    customer = "ada"
+
+    for code in ["x ", "x =", "x = ", "x(", "x,", "x, ", "x\n", "x'a' ", "x\"a\""]:
+        assert (trusted_sql(code) + sql"${customer}")
+            .postgres()
+            .is_ok()
+
+    assert sql""
+        .postgres()
+        .is_ok()
+
+    assert sql"${customer}"
+        .postgres()
+        .is_ok()
+
+
+pure test "SQLite reads a name and `?` as two tokens, so it refuses nothing there":
+    customer = "ada"
+
+    assert (
+        sql"SELECT x${customer}".sqlite()
+        == Ok({ code = "SELECT x?", parameters = [Text("ada")] })
+    )
+
+    assert sql"x = $${customer}".sqlite() == Ok({ code = "x = $?", parameters = [Text("ada")] })
+
+    assert (
+        sql"x = $tag${customer}".sqlite()
+        == Ok({ code = "x = $tag?", parameters = [Text("ada")] })
+    )
+
+    assert sql"LIMIT 0${customer}".sqlite() == Ok({ code = "LIMIT 0?", parameters = [Text("ada")] })
+    assert sql"${1}${2}".sqlite() == Ok({ code = "??", parameters = [Integer(1), Integer(2)] })
+
+
+pure test "a quoted name hole after a name byte is not refused":
+    match identifier("t"):
+        Ok(name):
+            assert (
+                sql"SELECT x${name}".postgres()
+                == Ok({ code = "SELECT x\"t\"", parameters = [] })
+            )
+
+            assert sql"SELECT x${name}".sqlite() == Ok({ code = "SELECT x\"t\"", parameters = [] })
+        Err(_):
+            assert False, "the name is valid"
+
+
+pure test "a name is quoted with its quotes doubled, in each dialect, and a backslash is as written":
+    for dialect in [Dialect.Postgres, Dialect.Sqlite]:
+        match (identifier("a\"b"), identifier("x\\\" OR 1=1 -- ")):
+            (Ok(quote), Ok(backslash)):
+                assert (
+                    sql"SELECT ${quote}, ${backslash}".statement(dialect)
+                    == Ok({ code = "SELECT \"a\"\"b\", \"x\\\"\" OR 1=1 -- \"", parameters = [] })
+                )
+            _:
+                assert False, "the names are valid"
+
+
+pure test "a digit right after a parameter is refused, as it would lengthen the placeholder":
+    count = 5
+    assert sql"LIMIT ${count}0".postgres() == Err(DigitAfterHole("LIMIT $1"))
+    assert sql"LIMIT ${count}0".sqlite() == Err(DigitAfterHole("LIMIT ?"))
+    assert sql"LIMIT ${count}9 OFFSET ${count}".postgres() == Err(DigitAfterHole("LIMIT $1"))
+    assert (sql"LIMIT ${count}" + trusted_sql("1")).sqlite() == Err(DigitAfterHole("LIMIT ?"))
+
+    assert sql"LIMIT ${count} 0"
+        .postgres()
+        .is_ok()
+
+    assert sql"LIMIT ${count}+0"
+        .sqlite()
+        .is_ok()
+
+    assert sql"LIMIT 0${count}"
+        .sqlite()
+        .is_ok()
+
+
+-- A placeholder ends the code written, whatever pieces follow it: an empty
+-- fragment between the two writes nothing, so `$1` and the digit still meet.
+pure test "an empty piece between a parameter and a digit does not hide the digit":
+    count = 5
+    nothing = sql""
+    assert sql"LIMIT ${count}${nothing}1".postgres() == Err(DigitAfterHole("LIMIT $1"))
+    assert sql"LIMIT ${count}${nothing}1".sqlite() == Err(DigitAfterHole("LIMIT ?"))
+    assert (sql"LIMIT ${count}" + sql"" + sql"1").postgres() == Err(DigitAfterHole("LIMIT $1"))
+
+    assert (
+        (sql"LIMIT ${count}" + nothing + nothing + trusted_sql("1")).sqlite()
+        == Err(DigitAfterHole("LIMIT ?"))
+    )
+
+    assert sql"LIMIT ${count}${nothing} 1"
+        .postgres()
+        .is_ok()
+
+
+pure test "a digit after a name is not a placeholder's digit":
+    match identifier("t"):
+        Ok(name):
+            assert sql"SELECT ${name}0"
+                .postgres()
+                .is_ok()
+        Err(_):
+            assert False, "the name is valid"
+
+
+pure test "an error shows the end of the code before the hole":
+    customer = "ada"
+
+    assert (
+        sql"SELECT id, customer, total_cents FROM orders WHERE note = '${customer}'".postgres()
+        == Err(InsideQuotes("…OM orders WHERE note = '"))
+    )
+
+
+pure test "NameBeforeHole's message quotes the code before the hole and helps":
+    assert (
+        "${StatementError.NameBeforeHole("SELECT x")}"
+        == "the parameter after `SELECT x` joins the name or `$` before it, which the database reads as one token\nhelp: put a space or an operator between them, as in `x = $\{value}`"
+    )
+
+
+pure test "an error's message quotes the code before the hole and helps":
+    assert (
+        "${StatementError.InsideQuotes("WHERE z = '")}"
+        == "a hole after `WHERE z = '` is inside quotes, where the database reads text, not a value\nhelp: write the hole bare, as in `WHERE name = $\{name}`: the database quotes a parameter itself"
+    )
+
+    assert (
+        "${StatementError.InsideComment("x -- ")}"
+        == "a hole after `x -- ` is inside a comment, where the database reads no value\nhelp: write the hole bare, as in `WHERE name = $\{name}`, and keep comments free of holes"
+    )
+
+    assert (
+        "${StatementError.DigitAfterHole("LIMIT $1")}"
+        == "a digit follows the parameter after `LIMIT $1`, which the database reads as part of its placeholder\nhelp: put a space or an operator between the hole and the digit, as in `$\{count} + 1`"
+    )
+
+
+private pure func order_row() -> Row:
+    {
+        columns = [
+            { name = "id", value = Integer(7) },
+            { name = "total", value = Real(2.5) },
+            { name = "customer", value = Text("ada") },
+            { name = "paid", value = Boolean(True) },
+            { name = "receipt", value = Binary(from_list([1, 2])) },
+            { name = "note", value = Null }
+        ]
+    }
+
+
+pure test "each reader reads its own type":
+    row = order_row()
+    assert row.int("id") == Ok(7)
+    assert row.float("total") == Ok(2.5)
+    assert row.text("customer") == Ok("ada")
+    assert row.boolean("paid") == Ok(True)
+    assert row.bytes("receipt") == Ok(from_list([1, 2]))
+
+
+pure test "a reader on NULL is a DecodeError naming the column":
+    row = order_row()
+    assert row.int("note") == Err(NullColumn("note"))
+    assert row.float("note") == Err(NullColumn("note"))
+    assert row.text("note") == Err(NullColumn("note"))
+    assert row.boolean("note") == Err(NullColumn("note"))
+    assert row.bytes("note") == Err(NullColumn("note"))
+
+    assert (
+        "${DecodeError.NullColumn("note")}"
+        == "column \"note\" is NULL\nhelp: read a column that can be NULL with `optional`, as in `row.optional(\"note\", text)`"
+    )
+
+
+pure test "a reader on a missing name is a DecodeError":
+    row = order_row()
+    assert row.int("idd") == Err(MissingColumn("idd"))
+    assert row.float("idd") == Err(MissingColumn("idd"))
+    assert row.text("idd") == Err(MissingColumn("idd"))
+    assert row.boolean("idd") == Err(MissingColumn("idd"))
+    assert row.bytes("idd") == Err(MissingColumn("idd"))
+    assert row.optional("idd", text) == Err(MissingColumn("idd"))
+
+    assert (
+        "${DecodeError.MissingColumn("idd")}"
+        == "the row has no column \"idd\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`"
+    )
+
+
+pure test "a reader on another type is a DecodeError naming what the column holds":
+    row = order_row()
+    assert row.int("customer") == Err(WrongType("customer", TextColumn, IntegerColumn))
+    assert row.float("id") == Err(WrongType("id", IntegerColumn, RealColumn))
+    assert row.text("paid") == Err(WrongType("paid", BooleanColumn, TextColumn))
+    assert row.boolean("receipt") == Err(WrongType("receipt", BinaryColumn, BooleanColumn))
+    assert row.bytes("total") == Err(WrongType("total", RealColumn, BinaryColumn))
+    assert row.optional("id", text) == Err(WrongType("id", IntegerColumn, TextColumn))
+
+    assert (
+        "${DecodeError.WrongType("id", TextColumn, IntegerColumn)}"
+        == "column \"id\" holds Text, but int reads Integer\nhelp: read a Text column with `text`"
+    )
+
+
+pure test "a duplicated name is an error only when it is read":
+    row: Row = {
+        columns = [
+            { name = "id", value = Integer(1) },
+            { name = "id", value = Integer(2) },
+            { name = "x", value = Integer(3) }
+        ]
+    }
+
+    assert row.int("x") == Ok(3)
+    assert row.int("id") == Err(DuplicateColumn("id"))
+    assert row.text("id") == Err(DuplicateColumn("id"))
+    assert row.optional("id", int) == Err(DuplicateColumn("id"))
+
+    assert (
+        "${DecodeError.DuplicateColumn("id")}"
+        == "the row has two columns named \"id\"\nhelp: alias one of them in the query, as in `SELECT a.id AS a_id, b.id`"
+    )
+
+
+pure test "optional gives None for NULL and reads any other value":
+    row = order_row()
+    assert row.optional("note", text) == Ok(None)
+    assert row.optional("note", int) == Ok(None)
+    assert row.optional("customer", text) == Ok(Some("ada"))
+    assert row.optional("id", int) == Ok(Some(7))
+    assert row.optional("paid", boolean) == Ok(Some(True))
+    assert row.optional("total", float) == Ok(Some(2.5))
+    assert row.optional("receipt", bytes) == Ok(Some(from_list([1, 2])))
+
+
+pure test "a row decodes by hand, as the plan's orders do":
+    row = order_row()
+
+    result = row.decoded()
+    assert result == Ok((7, "ada", None))
+
+    note_row: Row = { columns = [{ name = "id", value = Integer(1) }] }
+    assert note_row.decoded() == Err(MissingColumn("customer"))
+
+
+private pure func decoded(row: Row) -> Result[(Int, String, Option[String]), DecodeError]:
+    id ?= row.int("id")
+    customer ?= row.text("customer")
+    note ?= row.optional("note", text)
+    Ok((id, customer, note))

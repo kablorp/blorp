@@ -1,0 +1,819 @@
+---
+SQL built from `sql"..."` literals, which keep each spliced value apart from
+the query's code as a parameter, so that
+`sql"SELECT id FROM orders WHERE customer = ${customer}"` binds a customer and
+never runs one. Only `trusted_sql` turns a String into code, and `identifier`
+quotes a table or column name.
+
+A database driver calls `statement` to get the code, with a placeholder for
+each parameter, and the parameters in order. It builds a `Row` from each row of
+the result, and a program reads one with `int`, `text` and the other readers.
+This module holds no connection.
+
+Import it as `sql: Sql, SqlPart, sql, int, text`, naming what a program uses.
+---
+import:
+    _base:
+        Int,
+        Int32,
+        UInt8,
+        Float,
+        Float32,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Addable,
+        Stringable
+    bytes: Bytes
+    float32: Float32 methods
+    int32: Int32 methods
+    list: List methods
+    non_empty_list: NonEmptyList
+    option: Option methods
+    string: String methods
+    uint8: UInt8 methods
+
+
+---
+A query: SQL code written by programmers, with every value kept apart as a
+parameter. Only `sql"..."` literals and `trusted_sql` build one.
+---
+private_create record Sql {
+    pieces: SqlPieces
+}
+
+
+---
+A query's pieces, in order. Only this module reads them.
+---
+union SqlPieces:
+    -- One piece inline, so that a literal's code or a single hole allocates
+    -- nothing.
+    private OnePiece(SqlPiece)
+    -- Any number of pieces.
+    private Pieces(List[SqlPiece])
+
+
+---
+One piece of a query. A driver reads them through `statement`, which writes
+code and placeholders from them.
+---
+union SqlPiece:
+    -- SQL code from a literal or `trusted_sql`.
+    Code(String)
+    -- A bound value, which a driver writes as `$1` or `?`.
+    Parameter(SqlValue)
+    -- A table or column name, which `statement` quotes for its database.
+    Name(Identifier)
+
+
+---
+A value a query binds. Dates, decimals and UUIDs travel as `Text`, and the
+database infers their type from the query.
+---
+union SqlValue:
+    Null
+    Integer(Int)
+    Real(Float)
+    Text(String)
+    Boolean(Bool)
+    Binary(Bytes)
+
+
+---
+A table or column name, made by `identifier`. It holds the checked name, and
+`statement` quotes it for the database it writes for.
+---
+private_create record Identifier {
+    name: String
+}
+
+
+union IdentifierError:
+    EmptyName
+    NameHoldsNul
+
+
+template sql:
+    text = trusted_sql
+    holes = SqlPart
+
+
+---
+A value that can fill a hole in `sql"..."`. A number, a String, a Bool or
+Bytes binds as a parameter; a `Sql` splices as code with its own parameters;
+an `Identifier` splices as a quoted name; a NonEmptyList of bindable values
+splices as comma-separated parameters, and a bindable Option binds a value or
+NULL. A plain List does not fill a hole: convert it with `to_non_empty_list()`.
+---
+trait SqlPart:
+    pure func to_sql(part: Self) -> Sql
+
+
+---
+A type that binds as one value. Only these may be optional or listed, so that
+an optional fragment or name is a compile error rather than a NULL written
+where code belongs.
+---
+trait SqlBindable:
+    pure func to_sql_value(value: Self) -> SqlValue
+
+
+---
+`code` as it is, with nothing bound: the caller vouches that it is safe SQL. A
+literal's own text comes through here too.
+---
+pure func trusted_sql(code: String) -> Sql:
+    { pieces = OnePiece(Code(code)) }
+
+
+---
+A name that a database reads as a table or column, which `statement` always
+quotes. It rejects an empty name and one holding NUL, which no database
+accepts.
+---
+pure func identifier(name: String) -> Result[Identifier, IdentifierError]:
+    if name.byte_length() == 0:
+        Err(EmptyName)
+    else if name.contains("\0"):
+        Err(NameHoldsNul)
+    else:
+        Ok({ name = name })
+
+
+implements Stringable for IdentifierError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            EmptyName:
+                "an identifier is empty\nhelp: name a table or column, as in `identifier(\"orders\")`"
+            NameHoldsNul:
+                "an identifier holds a NUL byte\nhelp: a database reads a name up to its first NUL, so remove the NUL from the name"
+
+
+implements SqlBindable for Int:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Integer(value)
+
+
+implements SqlBindable for Int32:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Integer(value.to_int())
+
+
+implements SqlBindable for UInt8:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Integer(value.to_int())
+
+
+implements SqlBindable for Float:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Real(value)
+
+
+implements SqlBindable for Float32:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Real(value.to_float())
+
+
+implements SqlBindable for String:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Text(value)
+
+
+implements SqlBindable for Bool:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Boolean(value)
+
+
+implements SqlBindable for Bytes:
+    pure func to_sql_value(value: Self) -> SqlValue:
+        Binary(value)
+
+
+implements SqlPart for Int:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Integer(part))) }
+
+
+implements SqlPart for Int32:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Integer(part.to_int()))) }
+
+
+implements SqlPart for UInt8:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Integer(part.to_int()))) }
+
+
+implements SqlPart for Float:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Real(part))) }
+
+
+implements SqlPart for Float32:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Real(part.to_float()))) }
+
+
+implements SqlPart for String:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Text(part))) }
+
+
+implements SqlPart for Bool:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Boolean(part))) }
+
+
+implements SqlPart for Bytes:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Parameter(Binary(part))) }
+
+
+implements SqlPart for Sql:
+    pure func to_sql(part: Self) -> Sql:
+        part
+
+
+implements SqlPart for Identifier:
+    pure func to_sql(part: Self) -> Sql:
+        { pieces = OnePiece(Name(part)) }
+
+
+-- Comma-separated parameters, for `IN (${ids})`. A NonEmptyList, so `IN ()`
+-- cannot be written: a caller holding a List converts it and decides what none
+-- means.
+implements SqlPart for [t: SqlBindable]NonEmptyList[t]:
+    pure func to_sql(part: Self) -> Sql:
+        var pieces: List[SqlPiece] = [Parameter(part.head.to_sql_value())]
+
+        for value in part.tail:
+            pieces = pieces
+                .append(Code(", "))
+                .append(Parameter(value.to_sql_value()))
+
+        { pieces = Pieces(pieces) }
+
+
+-- `None` binds NULL, which no `=` matches: write `IS NULL` to test for it.
+implements SqlPart for [t: SqlBindable]Option[t]:
+    pure func to_sql(part: Self) -> Sql:
+        match part:
+            Some(value): { pieces = OnePiece(Parameter(value.to_sql_value())) }
+            None: { pieces = OnePiece(Parameter(Null)) }
+
+
+-- Each arm drops `left` before it appends, so a List that only `left` held
+-- grows in place and a chain of `+` is linear.
+implements Addable for Sql:
+    pure func add(left: Self, right: Self) -> Self:
+        match left.pieces:
+            OnePiece(first):
+                match right.pieces:
+                    OnePiece(second): { pieces = Pieces([first, second]) }
+                    Pieces(rest): { pieces = Pieces([first].concat(rest)) }
+            Pieces(pieces):
+                match right.pieces:
+                    OnePiece(second): { pieces = Pieces(pieces.append(second)) }
+                    Pieces(rest): { pieces = Pieces(pieces.concat(rest)) }
+
+
+---
+What a driver sends: the code, with a placeholder for each parameter, and the
+parameters in order.
+---
+record Statement {
+    code: String,
+    parameters: List[SqlValue]
+}
+
+
+---
+The database a statement is written for. It fixes how a placeholder is spelled,
+how a name is quoted and which rules the scan follows, and each database reads
+all three its own way, so this module writes a statement only for the ones
+listed: a driver for another database adds its variant here first, and every
+`match` on it then has to answer for it.
+---
+union Dialect:
+    -- `$1`, `$2`, ... placeholders.
+    Postgres
+    -- `?` placeholders.
+    Sqlite
+
+
+---
+A parameter or name written where the database would not read it as a value.
+Each case holds the end of the code written before the hole, so that the
+message shows where it lands.
+---
+union StatementError:
+    -- In a quoted string, a quoted identifier or a dollar-quoted string.
+    InsideQuotes(String)
+    InsideComment(String)
+    -- A digit right after a parameter, which the database reads as part of
+    -- the placeholder: `$1` then `0` is `$10`, and SQLite numbers `?1`.
+    DigitAfterHole(String)
+    -- A Postgres parameter directly after a name byte or `$`, so that `x` and
+    -- `$1` would read as one name, `x$1`, and `$$` or `$tag$` as a dollar
+    -- quote.
+    NameBeforeHole(String)
+
+
+implements Stringable for StatementError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InsideQuotes(before):
+                "a hole after `${before}` is inside quotes, where the database reads text, not a value\nhelp: write the hole bare, as in `WHERE name = $\{name}`: the database quotes a parameter itself"
+            InsideComment(before):
+                "a hole after `${before}` is inside a comment, where the database reads no value\nhelp: write the hole bare, as in `WHERE name = $\{name}`, and keep comments free of holes"
+            NameBeforeHole(before):
+                "the parameter after `${before}` joins the name or `$` before it, which the database reads as one token\nhelp: put a space or an operator between them, as in `x = $\{value}`"
+            DigitAfterHole(before):
+                "a digit follows the parameter after `${before}`, which the database reads as part of its placeholder\nhelp: put a space or an operator between the hole and the digit, as in `$\{count} + 1`"
+
+
+---
+`query` as a driver sends it to `dialect`'s database: its code with a
+placeholder for each parameter and each name quoted, and the parameters in
+order. It refuses a parameter or a name that lands inside a quoted string, a
+quoted identifier or a comment, where the database would read it as text and
+bind the wrong value or none, and a placeholder that would join the code next
+to it.
+---
+pure func statement(query: Sql, dialect: Dialect) -> Result[Statement, StatementError]:
+    var code = ""
+    var parameters: List[SqlValue] = []
+    -- Where the run of code since the last hole starts. A hole is only legal
+    -- where the lexer is in plain code, so no scan carries over a hole.
+    var run_start = 0
+    -- Whether `code` ends in a placeholder, which a digit would lengthen. It
+    -- describes the code written, not the last piece: an empty piece writes
+    -- nothing, so the placeholder still ends the code after it.
+    var ends_in_placeholder = False
+    var stopped: Option[StatementError] = None
+
+    for piece in query.pieces_in_order():
+        match piece:
+            Code(literal):
+                if ends_in_placeholder.and(literal.starts_with_digit()):
+                    stopped = Some(DigitAfterHole(code.tail()))
+                    break
+
+                if literal.byte_length() > 0:
+                    code = code + literal
+                    ends_in_placeholder = False
+            Parameter(value):
+                stopped = code.refusal_before_hole(run_start, dialect)
+
+                if stopped.is_none():
+                    if code.joins_placeholder(dialect):
+                        stopped = Some(NameBeforeHole(code.tail()))
+
+                if stopped.is_some():
+                    break
+
+                parameters = parameters.append(value)
+
+                code = match dialect:
+                    Postgres: (code + "$").append_int(parameters.length())
+                    Sqlite: code + "?"
+
+                run_start = code.byte_length()
+                ends_in_placeholder = True
+            Name(name):
+                stopped = code.refusal_before_hole(run_start, dialect)
+
+                if stopped.is_some():
+                    break
+
+                code = code.with_quoted(name.name, dialect)
+                run_start = code.byte_length()
+                ends_in_placeholder = False
+
+    match stopped:
+        Some(error): Err(error)
+        None: Ok({ code = code, parameters = parameters })
+
+
+private pure func pieces_in_order(query: Sql) -> List[SqlPiece]:
+    match query.pieces:
+        OnePiece(piece): [piece]
+        Pieces(pieces): pieces
+
+
+private DASH: UInt8 = 45
+private SLASH: UInt8 = 47
+private STAR: UInt8 = 42
+private DOLLAR: UInt8 = 36
+private UNDERSCORE: UInt8 = 95
+private SINGLE_QUOTE: UInt8 = 39
+private DOUBLE_QUOTE: UInt8 = 34
+private LINE_FEED: UInt8 = 10
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private LOWER_A: UInt8 = 97
+private LOWER_Z: UInt8 = 122
+-- The first byte of a multi-byte UTF-8 character, which a dollar-quote tag may hold.
+private FIRST_NON_ASCII: UInt8 = 128
+
+
+-- What the database's lexer is reading at the end of a run of code. It
+-- follows Postgres's lexer, and SQLite's where the two agree. A run is the
+-- code between two holes, which is contiguous in the code written, so each
+-- opener is recognised by looking at the next byte. A run's last byte has no
+-- next byte and opens nothing: a hole between two bytes separates them.
+--
+-- It refuses where either database could read a hole as text, and models
+-- these differences between them on the refusing side: block comments nest as
+-- in Postgres (SQLite's end at the first `*/`), a line comment ends at a line
+-- feed only (Postgres also ends it at a carriage return), and SQLite reads no
+-- dollar-quoted strings.
+--
+-- It does not model three quotings, which a literal can still use to hide a
+-- hole from it: Postgres's `E'...'` strings, whose `\'` does not end the
+-- string, and SQLite's backtick and `[...]` names. In each, the database
+-- counts fewer placeholders than the Statement has parameters and fails the
+-- bind, so a driver compares the two (the README says so).
+private fixed union Lexing:
+    PlainCode
+    SingleQuoted
+    DoubleQuoted
+    LineComment
+    BlockComment
+    DollarQuoted
+
+
+-- How much code before a hole an error shows.
+private TAIL_LENGTH: Int = 24
+
+
+-- The end of `code`, to show where a hole lands.
+private pure func tail(code: String) -> String:
+    length = code.length()
+
+    if length > TAIL_LENGTH:
+        "…" + code.slice(length - TAIL_LENGTH, length)
+    else:
+        code
+
+
+-- Whether a placeholder written after `code` would join its last byte. A
+-- Postgres `$1` joins a letter, digit, `_`, `$` or byte of a multi-byte
+-- character: `x$1` is one name, and `$$1` and `$tag$1` open a dollar quote.
+-- SQLite's `?` is its own token.
+private pure func joins_placeholder(code: String, dialect: Dialect) -> Bool:
+    match dialect:
+        Postgres:
+            match code.byte_at(code.byte_length() - 1):
+                Some(byte): (byte == DOLLAR).or(byte.is_tag_byte(True))
+                None: False
+        Sqlite:
+            False
+
+
+-- `code` with `name` appended, quoted for `dialect`. A name is quoted here and
+-- not when it is made, because each database quotes its own way: MySQL reads
+-- `"` as a string and escapes in it with a backslash, SQL Server and Oracle
+-- differ again, so a later dialect has to choose. Postgres and SQLite both
+-- quote with `"` and double any `"` inside. It allocates once, in `replace`,
+-- when the name holds a `"`.
+private pure func with_quoted(code: String, name: String, dialect: Dialect) -> String:
+    match dialect:
+        Postgres | Sqlite: code + "\"" + name.replace("\"", "\"\"") + "\""
+
+
+-- Whether a literal begins with a digit.
+private pure func starts_with_digit(literal: String) -> Bool:
+    match literal.byte_at(0):
+        Some(byte): (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE)
+        None: False
+
+
+-- The error for a hole after the run of `code` from `run_start`, if the lexer
+-- is not in plain code there.
+private pure func refusal_before_hole(
+    code: String,
+    run_start: Int,
+    dialect: Dialect
+) -> Option[StatementError]:
+    -- One scanner reads both databases: it follows the rules of each and
+    -- refuses where they differ. A later dialect names its own scanner here,
+    -- because this one does not read, say, MySQL's `#` comments, backslash
+    -- escapes or backtick names.
+    lexing = match dialect:
+        Postgres | Sqlite: code.lexing_after(run_start)
+
+    match lexing:
+        PlainCode: None
+        SingleQuoted | DoubleQuoted | DollarQuoted: Some(InsideQuotes(code.tail()))
+        LineComment | BlockComment: Some(InsideComment(code.tail()))
+
+
+-- Where the lexer is after the bytes of `code` from offset `start` on, which
+-- it reads from plain code. A dollar-quoted string's tag is the bytes at
+-- `tag_start` up to `tag_end`, compared where they lie.
+private pure func lexing_after(code: String, start: Int) -> Lexing:
+    var lexing: Lexing = PlainCode
+    var depth = 0
+    var tag_start = 0
+    var tag_end = 0
+    var position = start
+
+    while True:
+        match code.byte_at(position):
+            None:
+                break
+            Some(byte):
+                match lexing:
+                    PlainCode:
+                        if (byte == DASH).and(code.byte_after(position, DASH)):
+                            lexing = LineComment
+                            position = position + 1
+                        else if (byte == SLASH).and(code.byte_after(position, STAR)):
+                            lexing = BlockComment
+                            depth = 1
+                            position = position + 1
+                        else if byte == SINGLE_QUOTE:
+                            lexing = SingleQuoted
+                        else if byte == DOUBLE_QUOTE:
+                            lexing = DoubleQuoted
+                        else if byte == DOLLAR:
+                            tag_start = position + 1
+                            tag_end = code.tag_stop(tag_start)
+
+                            if code.byte_at(tag_end) == Some(DOLLAR):
+                                lexing = DollarQuoted
+                                position = tag_end
+                    SingleQuoted:
+                        if byte == SINGLE_QUOTE:
+                            if code.byte_after(position, SINGLE_QUOTE):
+                                position = position + 1
+                            else:
+                                lexing = PlainCode
+                    DoubleQuoted:
+                        if byte == DOUBLE_QUOTE:
+                            if code.byte_after(position, DOUBLE_QUOTE):
+                                position = position + 1
+                            else:
+                                lexing = PlainCode
+                    LineComment:
+                        if byte == LINE_FEED:
+                            lexing = PlainCode
+                    BlockComment:
+                        if byte == STAR:
+                            if code.byte_after(position, SLASH):
+                                depth = depth - 1
+                                position = position + 1
+
+                                if depth == 0:
+                                    lexing = PlainCode
+                        else if byte == SLASH:
+                            if code.byte_after(position, STAR):
+                                depth = depth + 1
+                                position = position + 1
+                    DollarQuoted:
+                        if byte == DOLLAR:
+                            if code.closes_tag(tag_start, tag_end, position + 1):
+                                lexing = PlainCode
+                                position = position + tag_end - tag_start + 1
+
+        position = position + 1
+
+    lexing
+
+
+-- Whether the byte after `position` is `byte`.
+private pure func byte_after(code: String, position: Int, byte: UInt8) -> Bool:
+    code.byte_at(position + 1) == Some(byte)
+
+
+-- Where a dollar-quote tag that starts at `start` ends: after its letters,
+-- underscores, digits (but not first) and multi-byte characters.
+private pure func tag_stop(code: String, start: Int) -> Int:
+    var end = start
+
+    while True:
+        match code.byte_at(end):
+            None:
+                break
+            Some(byte):
+                if byte.is_tag_byte(end > start):
+                    end = end + 1
+                else:
+                    break
+
+    end
+
+
+-- Whether the bytes from `position` are the tag, then `$`.
+private pure func closes_tag(code: String, tag_start: Int, tag_end: Int, position: Int) -> Bool:
+    var matches = code.byte_at(position + tag_end - tag_start) == Some(DOLLAR)
+    var offset = 0
+
+    while matches.and(offset < tag_end - tag_start):
+        matches = code.byte_at(position + offset) == code.byte_at(tag_start + offset)
+        offset = offset + 1
+
+    matches
+
+
+-- Whether a dollar-quote tag may hold `byte`: a letter or underscore, a digit
+-- unless it is first, or part of a multi-byte character.
+private pure func is_tag_byte(byte: UInt8, after_first: Bool) -> Bool:
+    if byte >= FIRST_NON_ASCII:
+        True
+    else if byte >= LOWER_A:
+        byte <= LOWER_Z
+    else if byte >= UPPER_A:
+        (byte <= UPPER_Z).or(byte == UNDERSCORE)
+    else:
+        after_first.and((byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE))
+
+
+---
+One column of a result row: its name and its value.
+---
+record Column {
+    name: String,
+    value: SqlValue
+}
+
+
+---
+One row of a query's result, in the database's column order. A driver builds
+it from the names and values the result carries, and a program reads it with
+`int`, `text` and the other readers.
+---
+record Row {
+    columns: List[Column]
+}
+
+
+---
+Why a column could not be read. Each case names the column.
+---
+union DecodeError:
+    -- No column has this name.
+    MissingColumn(String)
+    -- Two columns have this name, as `SELECT a.id, b.id` gives.
+    DuplicateColumn(String)
+    -- The column is NULL, and the read did not use `optional`.
+    NullColumn(String)
+    -- The column holds the first type, and the read wants the second.
+    WrongType(String, ColumnType, ColumnType)
+
+
+---
+The type of a column's value, one case for each `SqlValue` but `Null`.
+---
+union ColumnType:
+    IntegerColumn
+    RealColumn
+    TextColumn
+    BooleanColumn
+    BinaryColumn
+
+
+implements Stringable for ColumnType:
+    pure func to_string(value: Self) -> String:
+        match value:
+            IntegerColumn: "Integer"
+            RealColumn: "Real"
+            TextColumn: "Text"
+            BooleanColumn: "Boolean"
+            BinaryColumn: "Binary"
+
+
+implements Stringable for DecodeError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            MissingColumn(name):
+                "the row has no column \"${name}\"\nhelp: check the name against the query's SELECT list, where `SELECT total AS total_cents` names it `total_cents`"
+            DuplicateColumn(name):
+                "the row has two columns named \"${name}\"\nhelp: alias one of them in the query, as in `SELECT a.id AS a_id, b.id`"
+            NullColumn(name):
+                "column \"${name}\" is NULL\nhelp: read a column that can be NULL with `optional`, as in `row.optional(\"${name}\", text)`"
+            WrongType(name, held, wanted):
+                "column \"${name}\" holds ${held}, but ${wanted.reader_name()} reads ${wanted}\nhelp: read a ${held} column with `${held.reader_name()}`"
+
+
+---
+The Int in column `name`.
+---
+pure func int(row: Row, name: String) -> Result[Int, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Integer(number): Ok(number)
+        _: Err(value.mismatch(name, IntegerColumn))
+
+
+---
+The Float in column `name`.
+---
+pure func float(row: Row, name: String) -> Result[Float, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Real(number): Ok(number)
+        _: Err(value.mismatch(name, RealColumn))
+
+
+---
+The String in column `name`. Dates, decimals and UUIDs are read here too.
+---
+pure func text(row: Row, name: String) -> Result[String, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Text(content): Ok(content)
+        _: Err(value.mismatch(name, TextColumn))
+
+
+---
+The Bool in column `name`.
+---
+pure func boolean(row: Row, name: String) -> Result[Bool, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Boolean(flag): Ok(flag)
+        _: Err(value.mismatch(name, BooleanColumn))
+
+
+---
+The Bytes in column `name`.
+---
+pure func bytes(row: Row, name: String) -> Result[Bytes, DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Binary(content): Ok(content)
+        _: Err(value.mismatch(name, BinaryColumn))
+
+
+---
+Reads column `name` with `reader`, or gives None when it is NULL. A missing or
+duplicated column is still an error.
+---
+pure func optional(
+    row: Row,
+    name: String,
+    reader: pure (Row, String) -> Result[t, DecodeError]
+) -> Result[Option[t], DecodeError]:
+    value ?= row.value_of(name)
+
+    match value:
+        Null:
+            Ok(None)
+        _:
+            match reader(row, name):
+                Ok(read): Ok(Some(read))
+                Err(error): Err(error)
+
+
+-- The value of the one column called `name`.
+private pure func value_of(row: Row, name: String) -> Result[SqlValue, DecodeError]:
+    var found: Option[SqlValue] = None
+    var duplicated = False
+
+    for column in row.columns:
+        if column.name == name:
+            duplicated = found.is_some()
+            found = Some(column.value)
+
+    match found:
+        None:
+            Err(MissingColumn(name))
+        Some(value):
+            if duplicated:
+                Err(DuplicateColumn(name))
+            else:
+                Ok(value)
+
+
+-- Why a reader that wants `wanted` refused `value`. A reader never calls
+-- this with its own type.
+private pure func mismatch(value: SqlValue, name: String, wanted: ColumnType) -> DecodeError:
+    match value:
+        Null: NullColumn(name)
+        Integer(_): WrongType(name, IntegerColumn, wanted)
+        Real(_): WrongType(name, RealColumn, wanted)
+        Text(_): WrongType(name, TextColumn, wanted)
+        Boolean(_): WrongType(name, BooleanColumn, wanted)
+        Binary(_): WrongType(name, BinaryColumn, wanted)
+
+
+-- The reader function for a column type.
+private pure func reader_name(column_type: ColumnType) -> String:
+    match column_type:
+        IntegerColumn: "int"
+        RealColumn: "float"
+        TextColumn: "text"
+        BooleanColumn: "boolean"
+        BinaryColumn: "bytes"

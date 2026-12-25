@@ -925,7 +925,8 @@ evaluation computes.
 
 The standard library's [`html` module](../blorp/standard_library/README.md#html)
 declares `html"..."`, whose holes `render` escapes for the place in the markup
-where each lands.
+where each lands, and the [`sql` module](../blorp/standard_library/README.md#sql)
+declares `sql"..."`, whose holes are always bound parameters.
 
 #### String operations
 

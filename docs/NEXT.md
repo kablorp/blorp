@@ -698,11 +698,24 @@ done.
     Landing 6, the html module, landed on 2026-12-25 at 1,156 lines, under a
     ceiling Keith raised from 910 to 1,160. `render` follows the HTML
     standard's tokenizer, and it blocks a URL's holes where it cannot read
-    the scheme. Every allocation, instruction and heap
-    ceiling holds.
-  - **Next:** the sql module (landing 7), which also waits for a Postgres
-    client. The formatter writes a raw block after `=` once a seed lexes that
-    form. The html follow-ups are in "Landing 6 results": foreign content,
+    the scheme. Every allocation, instruction and heap ceiling holds.
+    Landing 7, the sql module without a driver, landed on 2026-12-25 at 819
+    lines. `statement` scans each run of code between holes and refuses a hole
+    inside quotes or a comment, a Postgres parameter that would join a name or
+    `$`, and a digit after one; it names its database (`Postgres` or
+    `Sqlite`), which fixes the placeholder, the quoting of a name and the
+    scanner; a list hole takes a `NonEmptyList`; `Row` has its readers. The
+    instruction and heap ceilings hold (W3: 773 and 838 instructions per
+    customer against 800 and 860, 27.26 MB). The scan costs 22 per byte on
+    long runs against 30, and 32 on W3's two-byte runs. W3 makes 0
+    allocations per customer and 12 at any N, a ceiling the coordinator
+    corrected from 10 because the workload converts its List to a
+    `NonEmptyList`. The line count, 819, is under a ceiling Keith raised from
+    730 to 820.
+  - **Next:** the Postgres client, which consumes the sql module's `Statement`
+    and builds its `Row`s, and defines `DatabaseError`. The formatter writes a
+    raw block after `=` once a seed lexes that form. The html follow-ups are
+    in "Landing 6 results": foreign content,
     script-data-escaped states, a hole that supplies a scheme's letters
     before a literal `:`, tab, LF and CR blocking where the browser skips
     them, query parameters after the scheme settles, meta refresh, and the

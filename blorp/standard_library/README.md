@@ -48,6 +48,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `html` | markup from `html"..."` literals (`Html`, `HtmlPart`, `trusted_html`, `render`), each hole escaped, checked or blocked for where it lands; an explicit import, not in the prelude | pure | none |
+| `sql` | queries from `sql"..."` literals (`Sql`, `SqlPart`, `trusted_sql`, `identifier`), each hole kept as a parameter; `statement` for a driver; `Row` and its readers; an explicit import, not in the prelude | pure | none |
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/_clock` | wall-clock time for HTTP dates and certificate validity | internal, mixed | `Clock` |
@@ -1507,6 +1508,145 @@ error, because a fragment's context is known only once fragments are joined.
 Build a page left to right, or splice a `List` of rows: `page + row` appends
 in place when `page` is not shared, so a loop of them is linear, but
 `row + page` copies the page each time, so prepending in a loop is quadratic.
+
+### SQL
+
+Explicitly import `sql` to build queries in which a spliced value is a
+parameter and never code:
+
+```blorp
+import:
+    non_empty_list: NonEmptyList
+    sql: DecodeError, Row, Sql, SqlPart, int, optional, sql, text
+
+
+record Order {
+    id: Int,
+    customer: String,
+    note: Option[String]
+}
+
+
+-- A NULL `note` is None; a NULL anywhere else is a DecodeError naming its column.
+pure func decode_order(row: Row) -> Result[Order, DecodeError]:
+    id ?= row.int("id")
+    customer ?= row.text("customer")
+    note ?= row.optional("note", text)
+    Ok({ id = id, customer = customer, note = note })
+
+
+pure func orders_for(customers: NonEmptyList[String], limit: Int) -> Sql:
+    sql
+        |SELECT id, customer, note
+        |FROM orders
+        |WHERE customer IN (${customers})
+        |LIMIT ${limit}
+```
+
+`orders_for(non_empty_list("x' OR '1'='1", []), 20)` is the code `SELECT ... WHERE customer IN
+($1) LIMIT $2` with the parameters `Text("x' OR '1'='1")` and `Integer(20)`.
+A `Sql` keeps each hole apart from the code, so no value becomes SQL.
+`sql"..."` is a template literal
+([language README](../../docs/README.md#template-literals)).
+
+| Function | Result |
+| --- | --- |
+| `sql"..."` | a `Sql`: the literal's text as code, each hole by `SqlPart` |
+| `value.to_sql()` | `SqlPart`: an `Int`, `Int32`, `UInt8`, `Float`, `Float32`, `String`, `Bool` or `Bytes` is a parameter; a `Sql` is itself; an `Identifier` is a quoted name; a `NonEmptyList` or `Option` of those types splices as below |
+| `trusted_sql(code)` | `code` as SQL, with nothing bound: the caller vouches for it, as for a migration read from a file |
+| `identifier(name)` | `Ok(Identifier)`, for a dynamic table or column name, which `statement` writes quoted with `"` doubled; `Err(EmptyName)` or `Err(NameHoldsNul)` |
+| `left + right` | the two in order |
+| `query.statement(dialect)` | `Ok(Statement)` of the code and the parameters in order for `Postgres` (`$1`) or `Sqlite` (`?`), or `Err(StatementError)` |
+
+A hole of any other type, an optional fragment or an optional identifier
+included, is a compile error. So is a plain `List`, because an empty one would
+write `IN ()`, which no database accepts. Its message is "`List[Int]` does not
+implement SqlPart", and its help suggests `to_string()`: ignore that, and
+convert the List with `to_non_empty_list()` as below. `trusted_sql` is the only
+way from a String to code, so a search for it finds every place a program
+vouches for text.
+
+- **NULL.** `None` binds NULL, and `= NULL` is never true. Write `IS NULL`,
+  not `= ${None}`.
+- **Lists.** A list hole takes a `NonEmptyList`, so `IN ()` can never be
+  written. It splices comma-separated parameters, for `IN (${ids})`. Convert a
+  List with `to_non_empty_list()` and handle `None` yourself:
+
+  ```blorp
+  match excluded.to_non_empty_list():
+      Some(ids): sql"SELECT id FROM orders WHERE id NOT IN (${ids})"
+      None: sql"SELECT id FROM orders"
+  ```
+
+- **Fragments.** A `Sql` splices with its own parameters, and the parameters
+  are numbered when `statement` writes them, so a fragment can be used twice.
+- **Holes inside quotes.** `WHERE name = '${name}'` is wrong: the database
+  quotes a parameter itself. `statement` scans the code and refuses a hole in
+  a single-quoted string, a quoted identifier or a dollar-quoted string
+  (`InsideQuotes`), or in a line or block comment (`InsideComment`). Where
+  Postgres and SQLite differ it refuses: block comments nest, a line comment
+  ends at a line feed only, and dollar quotes are read for both.
+- **Holes that join the code beside them.** A digit right after a parameter is
+  `DigitAfterHole`: `${a}0` would write `$10`, and SQLite reads `?1` as
+  parameter 1. Under `Postgres`, a parameter right after a letter, digit, `_`,
+  `$` or non-ASCII byte is `NameBeforeHole`: `x${a}` would write `x$1`, which
+  is one name, and `x = $${a}` would write `$$1`, which opens a dollar quote.
+  SQLite's `?` is its own token, so `Sqlite` has no such rule. Each
+  `StatementError` holds the end of the code before the hole, and its message
+  shows that code.
+- **What the scanner does not read.** Postgres's `E'...'` strings, whose `\'`
+  does not end the string, and SQLite's backtick and `[...]` names. A hole
+  after one of those can hide inside a quote from the scanner, and the
+  database then counts fewer placeholders than the `Statement` has parameters
+  and fails the bind. A driver compares the database's parameter count with
+  `statement.parameters.length()` and fails when they differ.
+- **Dates, decimals and UUIDs** travel as `Text`, and the database infers
+  their type from the query. This is unverified against Postgres.
+
+A driver writes a statement for its database with `statement(dialect)` and
+sends `code` with `parameters`:
+
+```blorp
+-- send and fail stand for the driver's own.
+match query.statement(Postgres):
+    Ok(written): send(written.code, written.parameters)
+    Err(error): fail("${error}")
+```
+
+A driver builds a `Row` from each result row, a record of `Column`s of name
+and `SqlValue` in the database's column order: `Null`, `Integer`, `Real`,
+`Text`, `Boolean` or `Binary`. A program reads one with `int`, `float`, `text`,
+`boolean` and `bytes`, each `Result[_, DecodeError]`, and
+`optional(row, name, reader)`, which turns NULL into None. A `DecodeError`
+names the column: `MissingColumn`, `DuplicateColumn` (alias one of them, as
+`SELECT a.id AS a_id`), `NullColumn` (read it with `optional`) and
+`WrongType(name, held, wanted)`, whose message reads `column "id" holds Text,
+but int reads Integer`. A duplicated name is an error only when it is read.
+A module that imports the readers cannot use `int`, `text` and the rest as
+local binding names.
+
+#### Databases
+
+The module writes statements for Postgres and SQLite, and for no other
+database. Each database reads placeholders, quoted names, strings and comments
+its own way, so a statement is right only for the database it was written for.
+MySQL's documentation, for one, says it reads `"status"` as a string by
+default, so `WHERE "status" = ?` compares the text `status`, and that a
+backslash escapes inside it, which lets a name such as `x\" OR 1=1 -- ` end
+the string and run as code. `Dialect` is a closed union for that reason: a
+driver for another database adds its variant, and every `match` on `Dialect`
+then has to say how that database quotes a name, spells a placeholder and is
+scanned.
+
+- A driver takes a `Sql` and calls `statement` itself with its own dialect. It
+  never accepts a `Statement` from a program, whose code and parameters could
+  disagree.
+- The database's parameter limit applies to the whole statement: Postgres
+  accepts 65,535 (its protocol counts them in 16 bits), and SQLite 32,766
+  unless its build sets another limit. A large `NonEmptyList` can pass them,
+  so check `statement.parameters.length()`.
+- Decide how a `Bool` binds and reads back: databases differ, and `Boolean` is
+  one `SqlValue` for all of them.
 
 ### IP addresses
 
