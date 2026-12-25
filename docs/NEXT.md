@@ -693,9 +693,18 @@ done.
     makes 5 allocations rather than 21. It set the html and sql modules'
     ceilings. `own` then learned that a parameter whose matched field an arm
     updates in place is owned, so the html module's `add` needs no helper.
-  - **Next:** the html module (landing 6), then the sql module, which also
-    waits for a Postgres client. The formatter writes a raw block after `=`
-    once a seed lexes that form.
+    Landing 6, the html module, landed on 2026-12-25 at 1,156 lines, under a
+    ceiling Keith raised from 910 to 1,160. `render` follows the HTML
+    standard's tokenizer, and it blocks a URL's holes where it cannot read
+    the scheme. Every allocation, instruction and heap
+    ceiling holds.
+  - **Next:** the sql module (landing 7), which also waits for a Postgres
+    client. The formatter writes a raw block after `=` once a seed lexes that
+    form. The html follow-ups are in "Landing 6 results": foreign content,
+    script-data-escaped states, a hole that supplies a scheme's letters
+    before a literal `:`, tab, LF and CR blocking where the browser skips
+    them, query parameters after the scheme settles, meta refresh, and the
+    cost of comparing with a literal name.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their

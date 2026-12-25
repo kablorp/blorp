@@ -1,0 +1,1156 @@
+---
+HTML built from `html"..."` literals, which keep each spliced value apart from
+the markup until `render` escapes it for where it lands, so that
+`html"<p>${name}</p>"` shows a name and never runs one.
+
+`render` follows the markup by the HTML standard's tokenizer (section 13.2.5),
+less the parts the standard library README lists, then escapes each hole for
+its context, checks a URL's scheme, or blocks a hole where no escaping is
+safe. Only `trusted_html` turns a String into markup.
+
+Import it as `html: Html, HtmlPart, html, render`.
+---
+import:
+    _base:
+        Int,
+        Int32,
+        UInt8,
+        Float,
+        Float32,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Addable,
+        Stringable
+    bytes: Bytes, from_list, String methods
+    float32: Float32 methods
+    float64: Float methods
+    int32: Int32 methods
+    int64: Int methods
+    list: List methods, repeat
+    string: String methods
+    uint8: UInt8 methods
+    url: Url, percent_encode_bytes
+
+
+---
+Markup from `html"..."` literals, or from a caller who vouches for it with
+`trusted_html`. Each value spliced into a literal stays apart until `render`
+escapes it for where it lands.
+---
+private_create record Html {
+    pieces: HtmlPieces
+}
+
+
+---
+An `Html`'s pieces, in order. Only this module reads them.
+---
+union HtmlPieces:
+    -- One piece inline, so that a literal's text run or a single hole
+    -- allocates nothing.
+    private OnePiece(HtmlPiece)
+    -- Any number of pieces. An empty List or None splices as none.
+    private Pieces(List[HtmlPiece])
+
+
+private union HtmlPiece:
+    -- Markup from a literal or trusted_html.
+    Markup(String)
+    -- A hole's text, escaped by render for where it lands.
+    Hole(String)
+
+
+template html:
+    text = trusted_html
+    holes = HtmlPart
+
+
+---
+A value that can fill a hole in `html"..."`. A String, a number, a Bool or a
+`Url` becomes text that `render` escapes; an `Html` splices as markup; a List
+or Option splices each element in order.
+---
+trait HtmlPart:
+    pure func to_html(part: Self) -> Html
+
+
+---
+`markup` as it is, with nothing escaped: the caller vouches that it is safe
+HTML. A literal's own text comes through here too.
+---
+pure func trusted_html(markup: String) -> Html:
+    { pieces = OnePiece(Markup(markup)) }
+
+
+---
+The text a hole renders as where no escaping is safe (rule 4 in the standard
+library README). It is plain letters, so that it is inert in every context,
+and visible, so that a blocked hole shows up in testing.
+---
+BLOCKED_HOLE: String = "BlorpBlockedHole"
+
+
+implements HtmlPart for String:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part)) }
+
+
+implements HtmlPart for Int:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for Int32:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for UInt8:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for Float:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for Float32:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for Bool:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+-- A Url is checked like any other text: it accepts every scheme, `javascript`
+-- among them.
+implements HtmlPart for Url:
+    pure func to_html(part: Self) -> Html:
+        { pieces = OnePiece(Hole(part.to_string())) }
+
+
+implements HtmlPart for Html:
+    pure func to_html(part: Self) -> Html:
+        part
+
+
+implements HtmlPart for [t: HtmlPart]List[t]:
+    pure func to_html(part: Self) -> Html:
+        var joined: Html = { pieces = Pieces([]) }
+
+        for element in part:
+            joined = joined + element.to_html()
+
+        joined
+
+
+implements HtmlPart for [t: HtmlPart]Option[t]:
+    pure func to_html(part: Self) -> Html:
+        match part:
+            Some(value): value.to_html()
+            None: { pieces = Pieces([]) }
+
+
+-- Each arm drops `left` before it appends, so a List that only `left` held
+-- grows in place and a chain of `+` is linear.
+implements Addable for Html:
+    pure func add(left: Self, right: Self) -> Self:
+        match left.pieces:
+            OnePiece(first):
+                match right.pieces:
+                    OnePiece(second): { pieces = Pieces([first, second]) }
+                    Pieces(rest): { pieces = Pieces([first].concat(rest)) }
+            Pieces(pieces):
+                match right.pieces:
+                    OnePiece(second): { pieces = Pieces(pieces.append(second)) }
+                    Pieces(rest): { pieces = Pieces(pieces.concat(rest)) }
+
+
+implements Stringable for Html:
+    pure func to_string(value: Self) -> String:
+        value.render()
+
+
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private FORM_FEED: UInt8 = 12
+private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
+private EXCLAMATION: UInt8 = 33
+private DOUBLE_QUOTE: UInt8 = 34
+private HASH: UInt8 = 35
+private AMPERSAND: UInt8 = 38
+private SINGLE_QUOTE: UInt8 = 39
+private PLUS: UInt8 = 43
+private HYPHEN: UInt8 = 45
+private PERIOD: UInt8 = 46
+private SLASH: UInt8 = 47
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private COLON: UInt8 = 58
+private LESS_THAN: UInt8 = 60
+private EQUALS: UInt8 = 61
+private GREATER_THAN: UInt8 = 62
+private QUESTION: UInt8 = 63
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private BACKTICK: UInt8 = 96
+private LOWER_A: UInt8 = 97
+private LOWER_Z: UInt8 = 122
+private DELETE: UInt8 = 127
+-- An ASCII capital letter's distance from its small letter.
+private CASE_DISTANCE: UInt8 = 32
+private BYTE_VALUES: Int = 256
+private CLOSE_TAG_OPEN: String = "</"
+private EVENT_HANDLER_PREFIX: String = "on"
+
+
+-- Rule 1's entity for each byte that could end a value or start markup.
+private ENTITIES: List[(UInt8, String)] = [
+    (AMPERSAND, "&amp;"),
+    (LESS_THAN, "&lt;"),
+    (GREATER_THAN, "&gt;"),
+    (DOUBLE_QUOTE, "&#34;"),
+    (SINGLE_QUOTE, "&#39;"),
+    (EQUALS, "&#61;"),
+    (BACKTICK, "&#96;")
+]
+
+
+-- The whitespace that would end an unquoted attribute value.
+private WHITESPACE_ENTITIES: List[(UInt8, String)] = [
+    (TAB, "&#9;"),
+    (LINE_FEED, "&#10;"),
+    (FORM_FEED, "&#12;"),
+    (CARRIAGE_RETURN, "&#13;"),
+    (SPACE, "&#32;")
+]
+
+
+-- Rule 3's bytes that may not appear in a URL, besides controls and every
+-- byte above 0x7F.
+private URL_UNSAFE: String = " \"<>\\^`{|}"
+-- RFC 3986's unreserved bytes, the only ones rule 3's query case keeps.
+private UNRESERVED: String = "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+-- What each byte of a hole becomes, indexed by the byte: None keeps it. In
+-- element text, quoted attribute values, `title` and `textarea` (rule 1):
+private TEXT_ESCAPES: List[Option[String]] = escape_table(ENTITIES)
+-- In an unquoted attribute value:
+private UNQUOTED_ESCAPES: List[Option[String]] = escape_table(ENTITIES.concat(WHITESPACE_ENTITIES))
+-- In a URL before any `?` or `#`, then rule 1 for what remains:
+private URL_PATH_ESCAPES: List[Option[String]] = url_path_table()
+-- In a URL after a `?` or `#`, where only url's unreserved bytes are kept:
+private URL_QUERY_ESCAPES: List[Option[String]] = url_query_table()
+
+
+-- The attributes whose value the HTML standard defines as a URL, which Go's
+-- html/template also treats as URLs.
+private URL_ATTRIBUTES: List[String] = [
+    "action",
+    "archive",
+    "background",
+    "cite",
+    "classid",
+    "codebase",
+    "data",
+    "formaction",
+    "href",
+    "icon",
+    "longdesc",
+    "manifest",
+    "ping",
+    "poster",
+    "profile",
+    "src",
+    "srcset",
+    "usemap",
+    "xmlns",
+    "xlink:href"
+]
+
+
+-- The schemes a URL hole may start with (rule 3), in lowercase.
+private SAFE_SCHEMES: List[String] = ["http:", "https:", "mailto:"]
+-- The scheme whose literal text blocks the rest of a URL (rule 4).
+private JAVASCRIPT_SCHEME: String = "javascript"
+
+
+-- Where render is in the markup: a state of the HTML standard's tokenizer,
+-- with what rules 3 and 4 need to know about the tag and attribute it is in.
+-- Output offsets mark where a name starts, so that a name is compared where
+-- it ends without being copied, even when it spans pieces. Plain data, so
+-- stepping it allocates nothing.
+private fixed union Context:
+    -- Element text: the data state.
+    InText
+    -- After `<`, and after `</`.
+    InTagOpen
+    InEndTagOpen
+    -- In a start tag's name, which starts at that output offset.
+    InTagName(Int)
+    -- In an end tag's name, which nothing reads.
+    InEndTagName
+    -- After a tag's name or one of its attributes. An end tag's attributes
+    -- are read as an OtherElement's: browsers drop them, and its `>` leads
+    -- back to text.
+    BeforeAttributeName(Element)
+    InAttributeName(AttributeName)
+    AfterAttributeName(Attribute)
+    BeforeAttributeValue(Attribute)
+    InAttributeValue(AttributeValue)
+    -- In a raw-text element's text, which only its own close tag ends.
+    InRawText(RawText)
+    -- In `<!--...-->`, `<!...>` or `<?...>`.
+    InComment(CommentState)
+
+
+-- The elements whose start tag changes how render reads what follows.
+private fixed union Element:
+    RawTextElement(RawTextElement)
+    -- `href` on `base` sets the URL every relative link resolves against.
+    Base
+    OtherElement
+
+
+private fixed union RawTextElement:
+    -- Code, or text whose holes the browser would never show: every hole is
+    -- blocked.
+    Script
+    Style
+    Iframe
+    Noembed
+    Noframes
+    Noscript
+    Xmp
+    -- Raw text that no close tag ends: every hole after it is blocked.
+    Plaintext
+    -- Text, where holes are escaped as in element text.
+    Title
+    Textarea
+
+
+private fixed record RawText {
+    element: RawTextElement,
+    -- How many bytes of `</` and the element's name were just read.
+    matched: Int
+}
+
+
+private fixed record AttributeName {
+    element: Element,
+    -- The output offset where the name starts.
+    start: Int
+}
+
+
+private fixed record Attribute {
+    element: Element,
+    kind: AttributeKind
+}
+
+
+private fixed record AttributeValue {
+    attribute: Attribute,
+    quote: Quote
+}
+
+
+private fixed union Quote:
+    DoubleQuoted
+    SingleQuoted
+    Unquoted
+
+
+-- What a hole in an attribute's value becomes, decided when its name ends.
+private fixed union AttributeKind:
+    -- Escaped by rule 1.
+    TextAttribute
+    -- A URL, checked or percent-encoded by how far it has come.
+    UrlAttribute(UrlPart)
+    -- An `on*`, `style` or `srcdoc` value, a URL that loads code, or a URL
+    -- whose scheme render cannot read as safe: holes are blocked.
+    CodeAttribute
+
+
+-- How far a URL value has come. A hole moves it only while its scheme
+-- forms, in the first three parts, where the hole is checked (rule 3).
+private fixed union UrlPart:
+    -- Nothing yet but leading spaces and controls, which browsers strip.
+    UrlStart
+    -- Scheme bytes from that output offset on, all of them literal text.
+    LiteralScheme(Int)
+    -- Scheme bytes from that output offset on, some of them a hole's.
+    HoleScheme(Int)
+    -- Before any `?` or `#`: rule 3's path case.
+    UrlPath
+    -- After a `?` or `#`: rule 3's query case.
+    UrlQuery
+
+
+-- The `<!` declarations and comments, in the HTML standard's states.
+private fixed union CommentState:
+    -- After `<!` and `<!-`: `--` next starts a comment, anything else a
+    -- bogus one.
+    Declaration
+    DeclarationDash
+    -- `<!x`, `<?x` or `</1`, which ends at the next `>`.
+    Bogus
+    -- Just after `<!--`, and `<!---`, where `>` already ends the comment.
+    CommentStart
+    CommentStartDash
+    -- Inside, then the `-`, `--` and `--!` that may close it.
+    CommentBody
+    CommentEndDash
+    CommentEnd
+    CommentEndBang
+
+
+-- render's output so far, and where its markup leaves the next byte.
+private record Rendered {
+    output: String,
+    context: Context
+}
+
+
+---
+The page's markup, with each hole escaped for where it lands: as text, as a
+checked or percent-encoded URL, or as `BLOCKED_HOLE` where no escaping is
+safe. A spliced `Html` is markup like any other, so its context is where it
+is spliced.
+---
+pure func render(page: Html) -> String:
+    start: Rendered = { output = "", context = InText }
+
+    match page.pieces:
+        OnePiece(piece):
+            render_piece(start, piece).output
+        Pieces(pieces):
+            var rendered = start
+
+            for piece in pieces:
+                rendered = render_piece(rendered, piece)
+
+            rendered.output
+
+
+-- Appends `piece`, then moves the context past what it appended. The context
+-- and the length are read before the output, so that appending is the last
+-- read of `rendered.output` and grows it in place.
+private pure func render_piece(rendered: Rendered, piece: HtmlPiece) -> Rendered:
+    context = rendered.context
+    start = rendered.output.byte_length()
+
+    match piece:
+        Markup(markup):
+            output = rendered.output + markup
+            { context = step(context, output, start), output = output }
+        Hole(text):
+            rendered.output.render_hole(text, context)
+
+
+-- Appends a hole's text, escaped for where it lands or blocked, then moves
+-- the context past what it appended. In text and attribute values, every
+-- escape table rewrites the bytes that would end them. Elsewhere the hole's
+-- text moves the tokenizer as the browser will read it.
+private pure func render_hole(output: String, text: String, context: Context) -> Rendered:
+    start = output.byte_length()
+
+    match context:
+        InText:
+            { output = output.append_escaped(text, TEXT_ESCAPES), context = context }
+        InAttributeValue(value):
+            output.value_hole(text, value)
+        -- A hole directly after `=` starts an unquoted value if it is not empty.
+        BeforeAttributeValue(attribute):
+            hole = output.value_hole(text, { attribute = attribute, quote = Unquoted })
+
+            if hole.output.byte_length() > start:
+                hole
+            else:
+                { output = hole.output, context = context }
+        InRawText(raw):
+            appended = match raw.element:
+                -- Escaped, unless the hole would follow part of a close tag
+                -- and could finish it.
+                Title | Textarea:
+                    if raw.matched == 0:
+                        output.append_escaped(text, TEXT_ESCAPES)
+                    else:
+                        output + BLOCKED_HOLE
+                Script | Style | Iframe | Noembed | Noframes | Noscript | Xmp | Plaintext:
+                    output + BLOCKED_HOLE
+
+            { context = step(context, appended, start), output = appended }
+        -- Blocked in a tag, a name or a comment (rule 4). The next arm is the
+        -- same rule, split only because a pattern must fit on one line.
+        InTagOpen | InEndTagOpen | InTagName(_) | InEndTagName | InComment(_):
+            blocked = output + BLOCKED_HOLE
+            { context = step(context, blocked, start), output = blocked }
+        BeforeAttributeName(_) | InAttributeName(_) | AfterAttributeName(_):
+            blocked = output + BLOCKED_HOLE
+            { context = step(context, blocked, start), output = blocked }
+
+
+private pure func value_hole(output: String, text: String, value: AttributeValue) -> Rendered:
+    end = output.byte_length()
+
+    match value.attribute.kind:
+        UrlAttribute(UrlStart):
+            output.scheme_hole(text, value, end)
+        UrlAttribute(LiteralScheme(scheme_start)) | UrlAttribute(HoleScheme(scheme_start)):
+            output.scheme_hole(text, value, scheme_start)
+        TextAttribute | UrlAttribute(UrlPath) | UrlAttribute(UrlQuery) | CodeAttribute:
+            { output = output.append_value(text, value), context = InAttributeValue(value) }
+
+
+private pure func append_value(output: String, text: String, value: AttributeValue) -> String:
+    match value.attribute.kind:
+        TextAttribute:
+            match value.quote:
+                Unquoted: output.append_escaped(text, UNQUOTED_ESCAPES)
+                DoubleQuoted | SingleQuoted: output.append_escaped(text, TEXT_ESCAPES)
+        UrlAttribute(part):
+            match part:
+                UrlQuery:
+                    output.append_escaped(text, URL_QUERY_ESCAPES)
+                -- A hole that passed rule 3's check is encoded as a path too.
+                UrlStart | LiteralScheme(_) | HoleScheme(_) | UrlPath:
+                    output.append_escaped(text, URL_PATH_ESCAPES)
+        CodeAttribute:
+            output + BLOCKED_HOLE
+
+
+-- Rule 3: a URL hole while the scheme forms is checked with the value so
+-- far, the scheme bytes from offset `scheme_start` of `output`. One that
+-- passes is encoded as a path, and its bytes go on with the scheme. One that
+-- fails is blocked, and so is every later hole in the value. An empty hole
+-- changes nothing.
+private pure func scheme_hole(
+    output: String,
+    text: String,
+    value: AttributeValue,
+    scheme_start: Int
+) -> Rendered:
+    if text.byte_length() == 0:
+        { output = output, context = InAttributeValue(value) }
+    else if output.is_safe_url(scheme_start, text):
+        appended = output.append_value(text, value)
+        attribute = { value.attribute | kind = UrlAttribute(appended.scheme_from(scheme_start)) }
+        { context = InAttributeValue({ value | attribute = attribute }), output = appended }
+    else:
+        blocked = { value.attribute | kind = CodeAttribute }
+        marked = output + BLOCKED_HOLE
+        { context = InAttributeValue({ value | attribute = blocked }), output = marked }
+
+
+-- A URL's part after a hole that passed rule 3's check and wrote a byte: a
+-- scheme a hole wrote some of while the bytes from `scheme_start` are a
+-- letter and then scheme bytes, which no escaped byte is, and settled
+-- otherwise. A hole's own `?` or `#` does not start the query case.
+private pure func scheme_from(output: String, scheme_start: Int) -> UrlPart:
+    var scheme = True
+    var position = scheme_start
+
+    while scheme.and(position < output.byte_length()):
+        scheme = match output.byte_at(position):
+            Some(byte): (byte.is_letter()).or((position > scheme_start).and(byte.is_scheme_byte()))
+            None: False
+
+        position = position + 1
+
+    if scheme:
+        HoleScheme(scheme_start)
+    else:
+        UrlPath
+
+
+-- Rule 3, for a hole while a URL's scheme forms: the value so far, the
+-- output from `start` on, then `text`, passes as a relative reference, with
+-- no `:` before its first `/`, `?` or `#`, or with a scheme in SAFE_SCHEMES.
+-- The value so far holds only scheme bytes, so the first test reads `text`.
+private pure func is_safe_url(output: String, start: Int, text: String) -> Bool:
+    var relative = True
+    var position = 0
+
+    while True:
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if (
+                    (byte == SLASH)
+                        .or(byte == QUESTION)
+                        .or(byte == HASH)
+                ):
+                    break
+                else if byte == COLON:
+                    relative = False
+                    break
+
+        position = position + 1
+
+    var safe = relative
+
+    for scheme in SAFE_SCHEMES:
+        if output.opens_with(start, text, scheme):
+            safe = True
+
+    safe
+
+
+-- Whether the output from `start` on, then `text`, starts with `prefix`,
+-- which is lowercase, in any case.
+private pure func opens_with(output: String, start: Int, text: String, prefix: String) -> Bool:
+    var same = True
+
+    for offset in 0..prefix.byte_length():
+        position = start + offset
+
+        byte = if position < output.byte_length():
+            output.byte_at(position)
+        else:
+            text.byte_at(position - output.byte_length())
+
+        matches = match byte:
+            Some(found): prefix.byte_at(offset) == Some(found.lowercase())
+            None: False
+
+        same = same.and(matches)
+
+    same
+
+
+-- `output` with `text` appended, each byte that `escapes` names replaced by
+-- its spelling. A text with nothing to replace is appended whole.
+private pure func append_escaped(
+    output: String,
+    text: String,
+    escapes: List[Option[String]]
+) -> String:
+    var rendered = output
+    var kept_from = 0
+    var position = 0
+
+    while True:
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                match escapes.get_or(byte.to_int(), None):
+                    None:
+                        void
+                    Some(spelling):
+                        if position > kept_from:
+                            rendered = rendered + text.segment(kept_from, position)
+
+                        rendered = rendered + spelling
+                        kept_from = position + 1
+
+        position = position + 1
+
+    if kept_from == 0:
+        rendered + text
+    else:
+        rendered + text.segment(kept_from, text.byte_length())
+
+
+-- The bytes of `text` from `start` up to `end`, a run no escape table
+-- rewrites. Every table rewrites each byte above 0x7F or none, so the run's
+-- ends never cut a character.
+private pure func segment(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- The context after the bytes of `output` from offset `start` on.
+private pure func step(context: Context, output: String, start: Int) -> Context:
+    var current = context
+    var position = start
+
+    while True:
+        match output.byte_at(position):
+            None:
+                break
+            Some(byte):
+                current = match current:
+                    InText:
+                        if byte == LESS_THAN:
+                            InTagOpen
+                        else:
+                            InText
+                    InTagOpen:
+                        if byte.is_letter():
+                            InTagName(position)
+                        else if byte == SLASH:
+                            InEndTagOpen
+                        else if byte == EXCLAMATION:
+                            InComment(Declaration)
+                        else if byte == QUESTION:
+                            InComment(Bogus)
+                        else if byte == LESS_THAN:
+                            InTagOpen
+                        else:
+                            InText
+                    InEndTagOpen:
+                        if byte.is_letter():
+                            InEndTagName
+                        else if byte == GREATER_THAN:
+                            InText
+                        else:
+                            InComment(Bogus)
+                    InTagName(name_start):
+                        if byte.ends_name():
+                            element_named(output, name_start, position).after_name(byte)
+                        else:
+                            current
+                    InEndTagName:
+                        if byte.ends_name():
+                            OtherElement.after_name(byte)
+                        else:
+                            current
+                    BeforeAttributeName(element):
+                        if (byte.is_space()).or(byte == SLASH):
+                            current
+                        else if byte == GREATER_THAN:
+                            element.after_tag()
+                        else:
+                            InAttributeName({ element = element, start = position })
+                    InAttributeName(name):
+                        if byte == EQUALS:
+                            BeforeAttributeValue(name.named(output, position))
+                        else if byte.is_space():
+                            AfterAttributeName(name.named(output, position))
+                        else if byte.ends_name():
+                            name.element.after_name(byte)
+                        else:
+                            current
+                    AfterAttributeName(attribute):
+                        if byte.is_space():
+                            current
+                        else if byte == EQUALS:
+                            BeforeAttributeValue(attribute)
+                        else if byte.ends_name():
+                            attribute.element.after_name(byte)
+                        else:
+                            InAttributeName({ element = attribute.element, start = position })
+                    BeforeAttributeValue(attribute):
+                        if byte.is_space():
+                            current
+                        else if byte == DOUBLE_QUOTE:
+                            InAttributeValue({ attribute = attribute, quote = DoubleQuoted })
+                        else if byte == SINGLE_QUOTE:
+                            InAttributeValue({ attribute = attribute, quote = SingleQuoted })
+                        else if byte == GREATER_THAN:
+                            attribute.element.after_tag()
+                        else:
+                            InAttributeValue({
+                                attribute = attribute.advanced(output, position, byte),
+                                quote = Unquoted
+                            })
+                    InAttributeValue(value):
+                        if value.quote.closed_by(byte):
+                            value.attribute.element.after_name(byte)
+                        else:
+                            attribute = value.attribute.advanced(output, position, byte)
+                            InAttributeValue({ value | attribute = attribute })
+                    InRawText(raw):
+                        raw.after_raw_text(byte)
+                    InComment(state):
+                        state.after_comment(byte)
+
+        position = position + 1
+
+    current
+
+
+private pure func is_letter(byte: UInt8) -> Bool:
+    (byte.lowercase() >= LOWER_A).and(byte.lowercase() <= LOWER_Z)
+
+
+private pure func lowercase(byte: UInt8) -> UInt8:
+    if (byte >= UPPER_A).and(byte <= UPPER_Z):
+        byte + CASE_DISTANCE
+    else:
+        byte
+
+
+-- ASCII whitespace, as the HTML standard defines it.
+private pure func is_space(byte: UInt8) -> Bool:
+    (byte == SPACE)
+        .or(byte == TAB)
+        .or(byte == LINE_FEED)
+        .or(byte == FORM_FEED)
+        .or(byte == CARRIAGE_RETURN)
+
+
+-- Whether `byte` ends a tag's or an attribute's name.
+private pure func ends_name(byte: UInt8) -> Bool:
+    (byte.is_space())
+        .or(byte == SLASH)
+        .or(byte == GREATER_THAN)
+
+
+-- The context after a name or a value in a tag for `element` ends at `byte`,
+-- whitespace, `/` or `>`. A `/` before `>` does not make a non-void element
+-- empty, so it reads as whitespace does.
+private pure func after_name(element: Element, byte: UInt8) -> Context:
+    if byte == GREATER_THAN:
+        element.after_tag()
+    else:
+        BeforeAttributeName(element)
+
+
+-- The context after a start tag's `>`.
+private pure func after_tag(element: Element) -> Context:
+    match element:
+        RawTextElement(raw): InRawText({ element = raw, matched = 0 })
+        Base | OtherElement: InText
+
+
+private pure func closed_by(quote: Quote, byte: UInt8) -> Bool:
+    match quote:
+        DoubleQuoted: byte == DOUBLE_QUOTE
+        SingleQuoted: byte == SINGLE_QUOTE
+        Unquoted: (byte.is_space()).or(byte == GREATER_THAN)
+
+
+-- The element a start tag's name, the output from `start` to `end`, opens.
+-- The name's length picks the names it can be, so a tag like `td` compares
+-- none; each element's test catches a name filed under the wrong length.
+private pure func element_named(output: String, start: Int, end: Int) -> Element:
+    match end - start:
+        3:
+            output.opened(start, Xmp, OtherElement)
+        4:
+            if output.spells_from(start, "base"):
+                Base
+            else:
+                OtherElement
+        5:
+            output.opened(start, Style, output.opened(start, Title, OtherElement))
+        6:
+            output.opened(start, Script, output.opened(start, Iframe, OtherElement))
+        7:
+            output.opened(start, Noembed, OtherElement)
+        8:
+            output.opened(
+                start,
+                Noframes,
+                output.opened(start, Noscript, output.opened(start, Textarea, OtherElement))
+            )
+        9:
+            output.opened(start, Plaintext, OtherElement)
+        _:
+            OtherElement
+
+
+-- `element` if the output from `start` spells its name, otherwise `otherwise`.
+private pure func opened(
+    output: String,
+    start: Int,
+    element: RawTextElement,
+    otherwise: Element
+) -> Element:
+    if output.spells_from(start, element.tag_name()):
+        RawTextElement(element)
+    else:
+        otherwise
+
+
+private pure func tag_name(element: RawTextElement) -> String:
+    match element:
+        Script: "script"
+        Style: "style"
+        Iframe: "iframe"
+        Noembed: "noembed"
+        Noframes: "noframes"
+        Noscript: "noscript"
+        Xmp: "xmp"
+        Plaintext: "plaintext"
+        Title: "title"
+        Textarea: "textarea"
+
+
+-- The attribute named by the output from `name.start` to `end`.
+private pure func named(name: AttributeName, output: String, end: Int) -> Attribute:
+    start = name.start
+
+    prefix_end = start + EVENT_HANDLER_PREFIX.byte_length()
+
+    kind: AttributeKind = if (end >= prefix_end).and(
+        output.spells(start, prefix_end, EVENT_HANDLER_PREFIX)
+    ):
+        CodeAttribute
+    else if (
+        output
+            .spells(start, end, "style")
+            .or(output.spells(start, end, "srcdoc"))
+    ):
+        CodeAttribute
+    else if name.element.loads_code(output, start, end):
+        CodeAttribute
+    else:
+        var url = False
+
+        for attribute in URL_ATTRIBUTES:
+            if output.spells(start, end, attribute):
+                url = True
+
+        if url:
+            UrlAttribute(UrlStart)
+        else:
+            TextAttribute
+
+    { element = name.element, kind = kind }
+
+
+-- Rule 4's URLs that load code: `src` on `script`, `href` on `base`, and
+-- `href` or `xlink:href` on any `script`. An HTML `script` has no `href`, so
+-- this also covers SVG's `script` without tracking `<svg>`.
+private pure func loads_code(element: Element, output: String, start: Int, end: Int) -> Bool:
+    match element:
+        RawTextElement(Script):
+            output
+                .spells(start, end, "src")
+                .or(output.spells(start, end, "href"))
+                .or(output.spells(start, end, "xlink:href"))
+        Base:
+            output.spells(start, end, "href")
+        RawTextElement(_) | OtherElement:
+            False
+
+
+-- Whether the bytes of `text` from `start` up to `end` spell `name`, which is
+-- lowercase, in any ASCII case. Most names differ in length, so the lengths
+-- are compared here, where the C compiler inlines it, before the bytes are.
+private pure func spells(text: String, start: Int, end: Int, name: String) -> Bool:
+    if end - start == name.byte_length():
+        text.spells_from(start, name)
+    else:
+        False
+
+
+private pure func spells_from(text: String, start: Int, name: String) -> Bool:
+    var same = True
+    var offset = 0
+
+    while same.and(offset < name.byte_length()):
+        same = match text.byte_at(start + offset):
+            Some(byte): name.byte_at(offset) == Some(byte.lowercase())
+            None: False
+
+        offset = offset + 1
+
+    same
+
+
+-- `attribute` after a literal `byte` at offset `position` of `output`. Only a
+-- URL moves on, in `url_after`, kept apart so that this inlines into `step`.
+private pure func advanced(
+    attribute: Attribute,
+    output: String,
+    position: Int,
+    byte: UInt8
+) -> Attribute:
+    match attribute.kind:
+        UrlAttribute(part): { attribute | kind = part.url_after(output, position, byte) }
+        TextAttribute | CodeAttribute: attribute
+
+
+-- A URL's kind after a literal `byte` at offset `position` of `output`: a
+-- literal `javascript:` makes it code (rule 4), and any other literal scheme
+-- is the author's, so holes after it follow rule 3.
+private pure func url_after(
+    part: UrlPart,
+    output: String,
+    position: Int,
+    byte: UInt8
+) -> AttributeKind:
+    match part:
+        UrlStart:
+            if byte <= SPACE:
+                UrlAttribute(part)
+            else if byte.is_letter():
+                UrlAttribute(LiteralScheme(position))
+            else:
+                byte.ends_scheme()
+        LiteralScheme(start):
+            if byte.is_scheme_byte():
+                UrlAttribute(part)
+            else if byte != COLON:
+                byte.ends_scheme()
+            else if output.spells(start, position, JAVASCRIPT_SCHEME):
+                CodeAttribute
+            else:
+                UrlAttribute(UrlPath)
+        -- A scheme a hole wrote some of stays a URL at its `:` only if rule 3's
+        -- check passes it with that `:`, which the output already holds.
+        HoleScheme(start):
+            if byte.is_scheme_byte():
+                UrlAttribute(part)
+            else if byte != COLON:
+                byte.ends_scheme()
+            else if output.is_safe_url(start, ":"):
+                UrlAttribute(UrlPath)
+            else:
+                CodeAttribute
+        UrlPath:
+            if (byte == QUESTION).or(byte == HASH):
+                UrlAttribute(UrlQuery)
+            else:
+                UrlAttribute(part)
+        UrlQuery:
+            UrlAttribute(part)
+
+
+-- A literal byte that ends a scheme before its `:`. A `&` may start a
+-- character reference, and the URL parser removes tabs and line breaks, so
+-- either could hide a scheme: rather than decode them, they make the value
+-- code, which blocks its holes. Any other byte makes the URL relative.
+private pure func ends_scheme(byte: UInt8) -> AttributeKind:
+    if (
+        (byte == AMPERSAND)
+            .or(byte == TAB)
+            .or(byte == LINE_FEED)
+            .or(byte == CARRIAGE_RETURN)
+    ):
+        CodeAttribute
+    else if (byte == QUESTION).or(byte == HASH):
+        UrlAttribute(UrlQuery)
+    else:
+        UrlAttribute(UrlPath)
+
+
+-- A scheme's bytes after its first letter, as the URL standard defines them.
+private pure func is_scheme_byte(byte: UInt8) -> Bool:
+    (byte.is_letter())
+        .or((byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE))
+        .or(byte == PLUS)
+        .or(byte == HYPHEN)
+        .or(byte == PERIOD)
+
+
+-- Raw text ends at `</`, the element's name in any case, then whitespace,
+-- `/` or `>`.
+private pure func after_raw_text(raw: RawText, byte: UInt8) -> Context:
+    name = raw.element.tag_name()
+    opener = CLOSE_TAG_OPEN.byte_length()
+
+    if raw.matched == opener + name.byte_length():
+        if byte.ends_name():
+            OtherElement.after_name(byte)
+        else:
+            raw.restarted(byte)
+    else if raw.matched >= opener:
+        if name.byte_at(raw.matched - opener) == Some(byte.lowercase()):
+            InRawText({ raw | matched = raw.matched + 1 })
+        else:
+            raw.restarted(byte)
+    else if (raw.matched == 1).and(byte == SLASH):
+        InRawText({ raw | matched = opener })
+    else:
+        raw.restarted(byte)
+
+
+-- A close tag can only start again at `<`, and none ends `plaintext`.
+private pure func restarted(raw: RawText, byte: UInt8) -> Context:
+    if (byte == LESS_THAN).and(raw.element != Plaintext):
+        InRawText({ raw | matched = 1 })
+    else:
+        InRawText({ raw | matched = 0 })
+
+
+-- The HTML standard's comment states, one row each: the state after `-`,
+-- whether `>` closes the comment, and the state after any other byte.
+private pure func after_comment(state: CommentState, byte: UInt8) -> Context:
+    match state:
+        Declaration: byte.comment_after(DeclarationDash, True, Bogus)
+        DeclarationDash: byte.comment_after(CommentStart, True, Bogus)
+        Bogus: byte.comment_after(Bogus, True, Bogus)
+        CommentStart: byte.comment_after(CommentStartDash, True, CommentBody)
+        CommentStartDash: byte.comment_after(CommentEnd, True, CommentBody)
+        CommentBody: byte.comment_after(CommentEndDash, False, CommentBody)
+        CommentEndDash: byte.comment_after(CommentEnd, False, CommentBody)
+        CommentEnd: byte.comment_end_after()
+        CommentEndBang: byte.comment_after(CommentEndDash, True, CommentBody)
+
+
+-- `--` ends a comment at `>`, and may start `--!>`.
+private pure func comment_end_after(byte: UInt8) -> Context:
+    if byte == EXCLAMATION:
+        InComment(CommentEndBang)
+    else:
+        byte.comment_after(CommentEnd, True, CommentBody)
+
+
+-- `after_hyphen` after `-`; text after `>` where `>` `closes` the comment;
+-- and `otherwise` after any other byte.
+private pure func comment_after(
+    byte: UInt8,
+    after_hyphen: CommentState,
+    closes: Bool,
+    otherwise: CommentState
+) -> Context:
+    if byte == HYPHEN:
+        InComment(after_hyphen)
+    else if closes.and(byte == GREATER_THAN):
+        InText
+    else:
+        InComment(otherwise)
+
+
+private pure func escape_table(entities: List[(UInt8, String)]) -> List[Option[String]]:
+    var table: List[Option[String]] = repeat(None, BYTE_VALUES)
+
+    for (byte, spelling) in entities:
+        table = table.set(byte.to_int(), Some(spelling))
+
+    table
+
+
+-- Rule 3's path case, then rule 1 for what it keeps.
+private pure func url_path_table() -> List[Option[String]]:
+    var table = TEXT_ESCAPES
+
+    for byte in 0..BYTE_VALUES:
+        if (byte <= SPACE.to_int()).or(byte >= DELETE.to_int()):
+            table = table.set(byte, Some(percent_encoded(byte)))
+
+    for byte in (
+        URL_UNSAFE
+            .to_bytes()
+            .to_list()
+    ):
+        table = table.set(byte.to_int(), Some(percent_encoded(byte.to_int())))
+
+    table
+
+
+-- Rule 3's query case: every byte encoded, then UNRESERVED kept.
+private pure func url_query_table() -> List[Option[String]]:
+    var table: List[Option[String]] = repeat(None, BYTE_VALUES)
+
+    for byte in 0..BYTE_VALUES:
+        table = table.set(byte, Some(percent_encoded(byte)))
+
+    for byte in (
+        UNRESERVED
+            .to_bytes()
+            .to_list()
+    ):
+        table = table.set(byte.to_int(), None)
+
+    table
+
+
+-- `byte` as url's percent-encoding writes it: itself when it is unreserved,
+-- otherwise `%` and two uppercase hex digits.
+private pure func percent_encoded(byte: Int) -> String:
+    from_list([byte.wrapped_to_uint8()]).percent_encode_bytes()

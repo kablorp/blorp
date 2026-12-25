@@ -1,0 +1,819 @@
+---
+html: rule 1's escaping in each context, the tokenizer states that decide
+where a hole lands (rule 2), rule 3's URL check and percent-encoding, every
+context rule 4 blocks, fragments spliced into each context, and the values
+that fill holes.
+---
+import:
+    html: Html, BLOCKED_HOLE, html, render, trusted_html
+    url: to_url
+
+
+private NAME: String = "<b>Ada & 'Bob'</b>"
+
+
+pure test "the brief's expected outputs":
+    name = NAME
+    assert html"<p>${name}</p>".render() == "<p>&lt;b&gt;Ada &amp; &#39;Bob&#39;&lt;/b&gt;</p>"
+
+    assert (
+        html"<p title=${name}>".render()
+        == "<p title=&lt;b&gt;Ada&#32;&amp;&#32;&#39;Bob&#39;&lt;/b&gt;>"
+    )
+
+    assert (
+        html"<title>${name}</title>".render()
+        == "<title>&lt;b&gt;Ada &amp; &#39;Bob&#39;&lt;/b&gt;</title>"
+    )
+
+    assert (
+        html"<SCRIPT>a</sCrIpT><p>${name}</p>".render()
+        == "<SCRIPT>a</sCrIpT><p>&lt;b&gt;Ada &amp; &#39;Bob&#39;&lt;/b&gt;</p>"
+    )
+
+
+pure test "a URL hole before literal text is checked, then encoded as a path":
+    for (x, want) in [
+        ("/orders/7?a=1", "<a href=\"/orders/7?a&#61;1\">"),
+        ("HTTPS://e.com/", "<a href=\"HTTPS://e.com/\">"),
+        ("javascript:go()", "<a href=\"BlorpBlockedHole\">")
+    ]:
+        assert html"<a href=\"${x}\">".render() == want
+
+
+pure test "the leading whitespace of a URL is not literal text, so the hole after it is checked":
+    x = "javascript:go()"
+    assert html"<a href=\" ${x}\">".render() == "<a href=\" BlorpBlockedHole\">"
+    assert html"<a href=\"\n\t${x}\">".render() == "<a href=\"\n\tBlorpBlockedHole\">"
+
+
+pure test "a URL hole after a literal `?` is encoded as a query":
+    x = "a b&c"
+    assert html"<a href=\"/q?s=${x}\">".render() == "<a href=\"/q?s=a%20b%26c\">"
+
+
+pure test "a URL hole after literal path text is encoded as a path":
+    x = "a b&c"
+    assert html"<a href=\"/p/${x}\">".render() == "<a href=\"/p/a%20b&amp;c\">"
+
+
+pure test "rule 3: a relative reference passes the check":
+    for x in [
+        "orders/7",
+        "/orders/7",
+        "//cdn.example/a.png",
+        "a/b:c",
+        "?q",
+        "?a:b",
+        "#top",
+        "#a:b",
+        "https",
+        ""
+    ]:
+        assert html"<a href=\"${x}\">".render() == "<a href=\"${x}\">"
+
+
+pure test "rule 3: http, https and mailto pass in any case":
+    for x in [
+        "http://example.com/",
+        "https://example.com/a",
+        "mailto:ada@example.com",
+        "HtTp://e.com/",
+        "MAILTO:a@e.com"
+    ]:
+        assert html"<a href=\"${x}\">".render() == "<a href=\"${x}\">"
+
+
+pure test "rule 3: any other scheme is blocked":
+    for x in [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        " javascript:alert(1)",
+        "java\nscript:alert(1)",
+        "vbscript:msgbox(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "tel:+15550100",
+        "javascript://%0Aalert(1)"
+    ]:
+        assert html"<a href=\"${x}\">".render() == "<a href=\"${BLOCKED_HOLE}\">", x
+
+
+pure test "rule 3: holes that form a scheme together are checked together":
+    a = "java"
+    b = "script:alert(1)"
+    assert html"<a href=\"${a}${b}\">".render() == "<a href=\"javaBlorpBlockedHole\">"
+
+
+pure test "rule 3: a hole that ends a scheme its literal text began is checked":
+    x = "script:alert(1)"
+    assert html"<a href=\"java${x}\">".render() == "<a href=\"javaBlorpBlockedHole\">"
+    n = "2"
+    assert html"<a href=\"page${n}\">".render() == "<a href=\"page2\">"
+    scheme = "x:y"
+    assert html"<a href=\"page${scheme}\">".render() == "<a href=\"pageBlorpBlockedHole\">"
+    secure = "s://example.com/"
+    assert html"<a href=\"http${secure}\">".render() == "<a href=\"https://example.com/\">"
+
+
+pure test "rule 3: a hole that ends a scheme blocks every later hole in its value":
+    a = "x:"
+    b = "/ok"
+    assert html"<a href=\"${a}${b}\">".render() == "<a href=\"BlorpBlockedHoleBlorpBlockedHole\">"
+
+
+pure test "rule 3: a scheme a hole wrote, ended by a literal `:`, must be safe":
+    scheme = "data"
+    body = "text/html,<script>alert(document.domain)</script>"
+
+    assert (
+        html"<iframe src=\"${scheme}:${body}\"></iframe>".render()
+        == "<iframe src=\"data:BlorpBlockedHole\"></iframe>"
+    )
+
+    assert (
+        html"<object data=\"${scheme}:${body}\">".render()
+        == "<object data=\"data:BlorpBlockedHole\">"
+    )
+
+    assert html"<a href=\"${scheme}:${body}\">".render() == "<a href=\"data:BlorpBlockedHole\">"
+    first = "da"
+    second = "ta"
+
+    assert (
+        html"<iframe src=\"${first}${second}:${body}\">".render()
+        == "<iframe src=\"data:BlorpBlockedHole\">"
+    )
+
+    secure = "https"
+    path = "a b"
+
+    assert (
+        html"<a href=\"${secure}://example.com/${path}\">".render()
+        == "<a href=\"https://example.com/a%20b\">"
+    )
+
+
+pure test "rule 3: a hole may supply scheme letters before a literal `:`, and the rest is the author's":
+    s = "javascript"
+    y = "alert(1)"
+    -- The known gap: what follows the `:` is the author's literal text.
+    assert html"<a href=\"${s}:x\">".render() == "<a href=\"javascript:x\">"
+    assert html"<a href=\"${s}:${y}\">".render() == "<a href=\"javascript:BlorpBlockedHole\">"
+
+
+pure test "rule 4: a literal `&` before a hole blocks it, so a hole cannot finish a reference":
+    named = "colon;alert(1)"
+
+    assert (
+        html"<a href=\"javascript&${named}\">".render()
+        == "<a href=\"javascript&BlorpBlockedHole\">"
+    )
+
+    digits = "58;alert(1)"
+
+    assert (
+        html"<a href=\"javascript&#${digits}\">".render()
+        == "<a href=\"javascript&#BlorpBlockedHole\">"
+    )
+
+
+pure test "rule 3: a checked hole that passes is percent-encoded as a path":
+    x = "/a b\"<>?c=d&e"
+    assert html"<a href=\"${x}\">".render() == "<a href=\"/a%20b%22%3C%3E?c&#61;d&amp;e\">"
+
+
+pure test "rule 3: a URL hole directly after `=` starts an unquoted value and is checked":
+    good = "/a b"
+    bad = "javascript:alert(1)"
+    assert html"<a href=${good}>".render() == "<a href=/a%20b>"
+    assert html"<a href=${bad}>".render() == "<a href=BlorpBlockedHole>"
+    assert html"<img src = ${bad}>".render() == "<img src = BlorpBlockedHole>"
+
+
+pure test "rule 3: the path case encodes controls, space, `\"<>\\^` and the backtick, braces, bar and non-ASCII bytes":
+    x = "\u{1}\u{1F}\u{7F} \"<>\\^`{|}é"
+
+    assert (
+        html"<a href=\"/p/${x}\">".render()
+        == "<a href=\"/p/%01%1F%7F%20%22%3C%3E%5C%5E%60%7B%7C%7D%C3%A9\">"
+    )
+
+
+pure test "rule 3: the path case keeps the rest of a URL, then rule 1 escapes `&`, `'` and `=`":
+    x = "a/b?c#d:e@f!$()*+,;[]~%2F-._"
+    assert html"<a href=\"/p/${x}\">".render() == "<a href=\"/p/${x}\">"
+    y = "&'="
+    assert html"<a href=\"/p/${y}\">".render() == "<a href=\"/p/&amp;&#39;&#61;\">"
+
+
+pure test "rule 3: the query case encodes every byte but letters, digits and `-._~`, in uppercase hex":
+    x = "Az09-._~ /?#&=+%:é"
+
+    assert (
+        html"<a href=\"/q?s=${x}\">".render()
+        == "<a href=\"/q?s=Az09-._~%20%2F%3F%23%26%3D%2B%25%3A%C3%A9\">"
+    )
+
+    marks = "\"'<>`!*()"
+
+    assert (
+        html"<a href=\"/q?s=${marks}\">".render()
+        == "<a href=\"/q?s=%22%27%3C%3E%60%21%2A%28%29\">"
+    )
+
+
+pure test "rule 3: a literal `#` starts the query case too":
+    x = "a b/c"
+    assert html"<a href=\"/p#${x}\">".render() == "<a href=\"/p#a%20b%2Fc\">"
+
+
+pure test "rule 3: a hole's own `?` does not start the query case":
+    a = "/p?q"
+    b = "a b&c"
+    assert html"<a href=\"/x${a}${b}\">".render() == "<a href=\"/x/p?qa%20b&amp;c\">"
+
+
+pure test "rule 3: single-quoted and unquoted URL values are encoded the same way":
+    x = "a b'c"
+    assert html"<a href='/p/${x}'>".render() == "<a href='/p/a%20b&#39;c'>"
+    assert html"<a href=/p/${x}>".render() == "<a href=/p/a%20b&#39;c>"
+
+
+pure test "rule 4: a hole in a script or style element is blocked":
+    x = "alert(1)"
+    assert html"<script>${x}</script>".render() == "<script>BlorpBlockedHole</script>"
+
+    assert (
+        html"<script type=\"module\">let a = ${x};</script>".render()
+        == "<script type=\"module\">let a = BlorpBlockedHole;</script>"
+    )
+
+    assert (
+        html"<style>p { color: ${x} }</style>".render()
+        == "<style>p { color: BlorpBlockedHole }</style>"
+    )
+
+    assert html"<ScRiPt>${x}</script>".render() == "<ScRiPt>BlorpBlockedHole</script>"
+    assert html"<script/>${x}</script>".render() == "<script/>BlorpBlockedHole</script>"
+
+
+pure test "rule 4: a hole in an on* attribute value is blocked":
+    x = "alert(1)"
+    assert html"<div onclick=\"${x}\">".render() == "<div onclick=\"BlorpBlockedHole\">"
+    assert html"<body ONLOAD='${x}'>".render() == "<body ONLOAD='BlorpBlockedHole'>"
+    assert html"<div onclick=${x}>".render() == "<div onclick=BlorpBlockedHole>"
+
+    assert (
+        html"<div onmouseover = \"go(${x})\">".render()
+        == "<div onmouseover = \"go(BlorpBlockedHole)\">"
+    )
+
+    assert html"<div onanything=\"${x}\">".render() == "<div onanything=\"BlorpBlockedHole\">"
+
+
+pure test "rule 4: a hole in a style or srcdoc attribute value is blocked":
+    x = "red"
+    assert html"<p style=\"color: ${x}\">".render() == "<p style=\"color: BlorpBlockedHole\">"
+    assert html"<p STYLE=${x}>".render() == "<p STYLE=BlorpBlockedHole>"
+    assert html"<iframe srcdoc=\"${x}\">".render() == "<iframe srcdoc=\"BlorpBlockedHole\">"
+
+
+pure test "rule 4: a hole in a comment is blocked":
+    x = "-->"
+    assert html"<!-- ${x} -->".render() == "<!-- BlorpBlockedHole -->"
+    assert html"<!${x}>".render() == "<!BlorpBlockedHole>"
+    assert html"<!DOCTYPE ${x}>".render() == "<!DOCTYPE BlorpBlockedHole>"
+    assert html"<?xml ${x}?>".render() == "<?xml BlorpBlockedHole?>"
+    assert html"</ ${x}>".render() == "</ BlorpBlockedHole>"
+
+
+pure test "rule 4: a hole in a tag name is blocked":
+    x = "script"
+    assert html"<${x}>".render() == "<BlorpBlockedHole>"
+    assert html"<p${x}>".render() == "<pBlorpBlockedHole>"
+    assert html"</${x}>".render() == "</BlorpBlockedHole>"
+    assert html"</p${x}>".render() == "</pBlorpBlockedHole>"
+
+
+pure test "rule 4: a hole in an attribute name, or where one would start, is blocked":
+    x = "onclick=alert(1)"
+    assert html"<div ${x}>".render() == "<div BlorpBlockedHole>"
+    assert html"<div ${x}=\"a\">".render() == "<div BlorpBlockedHole=\"a\">"
+    assert html"<p title${x}>".render() == "<p titleBlorpBlockedHole>"
+    assert html"<p title ${x}>".render() == "<p title BlorpBlockedHole>"
+    assert html"<p title=\"a\"${x}>".render() == "<p title=\"a\"BlorpBlockedHole>"
+    assert html"<p title=\"a\" ${x}>".render() == "<p title=\"a\" BlorpBlockedHole>"
+
+
+pure test "rule 4: a URL hole after a literal `javascript:` is blocked":
+    x = "/ok"
+    assert html"<a href=\"javascript:${x}\">".render() == "<a href=\"javascript:BlorpBlockedHole\">"
+
+    assert (
+        html"<a href=\"JavaScript:go(${x})\">".render()
+        == "<a href=\"JavaScript:go(BlorpBlockedHole)\">"
+    )
+
+    assert (
+        html"<a href=\" javascript:${x}\">".render()
+        == "<a href=\" javascript:BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<a href=\"java\tscr\nipt:${x}\">".render()
+        == "<a href=\"java\tscr\nipt:BlorpBlockedHole\">"
+    )
+
+    assert html"<a href=javascript:${x}>".render() == "<a href=javascript:BlorpBlockedHole>"
+
+
+pure test "rule 4: literal text that only resembles `javascript:` leaves the URL encoded":
+    x = "a b"
+    assert html"<a href=\"javascripts:${x}\">".render() == "<a href=\"javascripts:a%20b\">"
+    assert html"<a href=\"/javascript:${x}\">".render() == "<a href=\"/javascript:a%20b\">"
+    assert html"<a href=\"x javascript:${x}\">".render() == "<a href=\"x javascript:a%20b\">"
+
+
+pure test "rule 4: a literal `&`, tab or line break before the scheme settles blocks the holes":
+    x = "alert(1)"
+
+    assert (
+        html"<a href=\"javascript&#58;${x}\">".render()
+        == "<a href=\"javascript&#58;BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<a href=\"&#106;avascript:${x}\">".render()
+        == "<a href=\"&#106;avascript:BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<a href=\"java&Tab;script:${x}\">".render()
+        == "<a href=\"java&Tab;script:BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<a href=\"java\tscript:${x}\">".render()
+        == "<a href=\"java\tscript:BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<a href=\"\u{1}javascript:${x}\">".render()
+        == "<a href=\"\u{1}javascript:BlorpBlockedHole\">"
+    )
+
+    for literal in [
+        "javascript&#58",
+        "javascript&#x3a;",
+        "&#X6A;avascript:",
+        "&#106avascript:",
+        "&#0000106;avascript:",
+        "javascript&colon;",
+        "java&NewLine;script:",
+        "&#32;javascript:"
+    ]:
+        page = html"<a href=\"" + trusted_html(literal) + html"${x}\">"
+        assert page.render() == "<a href=\"${literal}BlorpBlockedHole\">", literal
+
+
+pure test "the conservative rule: a literal `&` blocks even a reference to no scheme character":
+    x = "b:c"
+
+    -- The browser reads each of these as relative, but render does not
+    -- decode references, so it blocks the holes after them.
+    for literal in ["&#47;a/", "&amp;", "&lt;", "&colon", "&#0;", "&#;"]:
+        page = html"<a href=\"" + trusted_html(literal) + html"${x}\">"
+        assert page.render() == "<a href=\"${literal}BlorpBlockedHole\">", literal
+
+
+pure test "a literal `&` after the scheme settles is only text":
+    x = "a b"
+    assert html"<a href=\"/q?a=1&amp;s=${x}\">".render() == "<a href=\"/q?a=1&amp;s=a%20b\">"
+
+
+pure test "a hole's `&` is escaped, so it makes the URL relative":
+    a = "a&b"
+    b = "c:d"
+    assert html"<a href=\"${a}${b}\">".render() == "<a href=\"a&amp;bc:d\">"
+
+
+pure test "a scheme literal text ends, other than `javascript`, is the author's":
+    x = "+1 555 0100"
+    assert html"<a href=\"tel:${x}\">".render() == "<a href=\"tel:+1%20555%200100\">"
+
+    assert (
+        html"<a href=\"data:text/plain,${x}\">".render()
+        == "<a href=\"data:text/plain,+1%20555%200100\">"
+    )
+
+
+pure test "rule 4: a URL that loads code is blocked, even an https one":
+    x = "https://example.com/a.js"
+    assert html"<script src=\"${x}\">".render() == "<script src=\"BlorpBlockedHole\">"
+    assert html"<SCRIPT SRC=${x}>".render() == "<SCRIPT SRC=BlorpBlockedHole>"
+    assert html"<base href=\"${x}\">".render() == "<base href=\"BlorpBlockedHole\">"
+    assert html"<script href=\"${x}\">".render() == "<script href=\"BlorpBlockedHole\">"
+    assert html"<script xlink:href=\"${x}\">".render() == "<script xlink:href=\"BlorpBlockedHole\">"
+
+
+pure test "rule 4: the same URL elsewhere is only checked":
+    x = "https://example.com/a.js"
+    assert html"<img src=\"${x}\">".render() == "<img src=\"${x}\">"
+    assert html"<a href=\"${x}\">".render() == "<a href=\"${x}\">"
+    assert html"<link href=\"${x}\">".render() == "<link href=\"${x}\">"
+
+
+pure test "rule 1 escapes each of its bytes with its own entity":
+    x = "&<>\"'=`"
+    assert html"<p>${x}</p>".render() == "<p>&amp;&lt;&gt;&#34;&#39;&#61;&#96;</p>"
+    assert html"<p title=\"${x}\">".render() == "<p title=\"&amp;&lt;&gt;&#34;&#39;&#61;&#96;\">"
+
+
+pure test "rule 1 leaves whitespace alone in text and quoted values":
+    x = "a\tb\nc\u{C}d\re f"
+    assert html"<p>${x}</p>".render() == "<p>${x}</p>"
+    assert html"<p title='${x}'>".render() == "<p title='${x}'>"
+
+
+pure test "rule 1 gives each whitespace byte its own entity in an unquoted value":
+    x = "a\tb\nc\u{C}d\re f"
+    assert html"<input value=${x}>".render() == "<input value=a&#9;b&#10;c&#12;d&#13;e&#32;f>"
+    assert html"<input value=v${x}>".render() == "<input value=va&#9;b&#10;c&#12;d&#13;e&#32;f>"
+
+
+pure test "rule 1 escapes holes in textarea and title as text":
+    x = "</textarea><script>alert(1)</script>"
+
+    assert (
+        html"<textarea>${x}</textarea>".render()
+        == "<textarea>&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;</textarea>"
+    )
+
+    assert (
+        html"<TITLE>${x}</title>".render()
+        == "<TITLE>&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>"
+    )
+
+
+pure test "rule 4: a hole cannot finish a close tag in title or textarea":
+    close = "/title"
+
+    assert (
+        html"<title><${close}> <script>/* text */</script></title>".render()
+        == "<title><BlorpBlockedHole> <script>/* text */</script></title>"
+    )
+
+    rest = "area"
+    x = "alert(1)"
+
+    -- The textarea goes on, so the `<p` is its text and `x` is escaped as text.
+    assert (
+        html"<textarea></text${rest}><p onclick=${x}>".render()
+        == "<textarea></textBlorpBlockedHole><p onclick=alert(1)>"
+    )
+
+
+pure test "a tag inside title or textarea is text, so a hole in it is escaped":
+    x = "alert(1)"
+
+    assert (
+        html"<title><script>${x}</script></title>".render()
+        == "<title><script>alert(1)</script></title>"
+    )
+
+    assert (
+        html"<textarea><!-- ${x} --></textarea>".render()
+        == "<textarea><!-- alert(1) --></textarea>"
+    )
+
+
+pure test "an attribute that is not a URL or code is escaped, whatever its name holds":
+    x = "javascript:alert(1)"
+    assert html"<p data-href=\"${x}\">".render() == "<p data-href=\"javascript:alert(1)\">"
+    assert html"<p hrefs=\"${x}\">".render() == "<p hrefs=\"javascript:alert(1)\">"
+    assert html"<p xstyle=\"${x}\">".render() == "<p xstyle=\"javascript:alert(1)\">"
+
+
+pure test "every URL attribute is checked, in any case":
+    x = "javascript:alert(1)"
+
+    for attribute in [
+        "action",
+        "archive",
+        "background",
+        "cite",
+        "classid",
+        "codebase",
+        "data",
+        "formaction",
+        "href",
+        "icon",
+        "longdesc",
+        "manifest",
+        "ping",
+        "poster",
+        "profile",
+        "src",
+        "srcset",
+        "usemap",
+        "xmlns",
+        "xlink:href",
+        "HREF",
+        "FormAction"
+    ]:
+        assert (
+            html"<x ${trusted_html(attribute)}=\"${x}\">".render()
+            == "<x ${attribute}=\"BlorpBlockedHole\">"
+        ), attribute
+
+
+pure test "a close tag ends script and style in any case, before whitespace, `/` or `>`":
+    x = "<b>"
+    assert html"<script>a</script><p>${x}".render() == "<script>a</script><p>&lt;b&gt;"
+    assert html"<style>a</STYLE ><p>${x}".render() == "<style>a</STYLE ><p>&lt;b&gt;"
+    assert html"<script>a</script/><p>${x}".render() == "<script>a</script/><p>&lt;b&gt;"
+    assert html"<script>a</script\n><p>${x}".render() == "<script>a</script\n><p>&lt;b&gt;"
+
+
+pure test "rule 4: a hole in iframe text is blocked, and only its close tag ends it":
+    x = "alert(1)"
+    lt = "<b>"
+
+    assert (
+        html"<iframe>${x}</iframe><p>${lt}".render()
+        == "<iframe>BlorpBlockedHole</iframe><p>&lt;b&gt;"
+    )
+
+    assert (
+        html"<iframe><p title=\"</iframe><script>${x}</script>\"></iframe>".render()
+        == "<iframe><p title=\"</iframe><script>BlorpBlockedHole</script>\"></iframe>"
+    )
+
+
+pure test "rule 4: a hole in noembed text is blocked, and only its close tag ends it":
+    x = "alert(1)"
+    lt = "<b>"
+
+    assert (
+        html"<noembed>${x}</noembed><p>${lt}".render()
+        == "<noembed>BlorpBlockedHole</noembed><p>&lt;b&gt;"
+    )
+
+    assert (
+        html"<noembed><p title=\"</noembed><script>${x}</script>\">".render()
+        == "<noembed><p title=\"</noembed><script>BlorpBlockedHole</script>\">"
+    )
+
+
+pure test "rule 4: a hole in noframes text is blocked, and only its close tag ends it":
+    x = "alert(1)"
+    lt = "<b>"
+
+    assert (
+        html"<noframes>${x}</noframes><p>${lt}".render()
+        == "<noframes>BlorpBlockedHole</noframes><p>&lt;b&gt;"
+    )
+
+    assert (
+        html"<noframes><p title=\"</noframes><script>${x}</script>\">".render()
+        == "<noframes><p title=\"</noframes><script>BlorpBlockedHole</script>\">"
+    )
+
+
+pure test "rule 4: a hole in noscript text is blocked, and only its close tag ends it":
+    x = "alert(1)"
+    lt = "<b>"
+
+    assert (
+        html"<noscript>${x}</noscript><p>${lt}".render()
+        == "<noscript>BlorpBlockedHole</noscript><p>&lt;b&gt;"
+    )
+
+    assert (
+        html"<noscript><p title=\"</noscript><script>${x}</script>\"></p></noscript>".render()
+        == "<noscript><p title=\"</noscript><script>BlorpBlockedHole</script>\"></p></noscript>"
+    )
+
+
+pure test "rule 4: a hole in xmp text is blocked, and only its close tag ends it":
+    x = "alert(1)"
+    lt = "<b>"
+    assert html"<xmp>${x}</xmp><p>${lt}".render() == "<xmp>BlorpBlockedHole</xmp><p>&lt;b&gt;"
+
+    assert (
+        html"<xmp><p title=\"</xmp><script>${x}</script>\"></xmp>".render()
+        == "<xmp><p title=\"</xmp><script>BlorpBlockedHole</script>\"></xmp>"
+    )
+
+
+pure test "rule 4: every hole after plaintext is blocked, since nothing ends it":
+    x = "alert(1)"
+
+    assert (
+        html"<plaintext><b>${x}</b></plaintext><p>${x}".render()
+        == "<plaintext><b>BlorpBlockedHole</b></plaintext><p>BlorpBlockedHole"
+    )
+
+
+pure test "only the element's own close tag ends its raw text":
+    x = "<b>"
+    assert html"<script>a</scripty>${x}".render() == "<script>a</scripty>BlorpBlockedHole"
+    assert html"<script>a</style>${x}".render() == "<script>a</style>BlorpBlockedHole"
+    assert html"<script>\"</script>\"${x}".render() == "<script>\"</script>\"&lt;b&gt;"
+    assert html"<script>a<</script>${x}".render() == "<script>a<</script>&lt;b&gt;"
+    assert html"<script>a</</script>${x}".render() == "<script>a</</script>&lt;b&gt;"
+
+
+pure test "comments end where the standard's tokenizer ends them":
+    x = "<b>"
+    assert html"<!-- a -->${x}".render() == "<!-- a -->&lt;b&gt;"
+    assert html"<!-->${x}".render() == "<!-->&lt;b&gt;"
+    assert html"<!--->${x}".render() == "<!--->&lt;b&gt;"
+    assert html"<!-- a --!>${x}".render() == "<!-- a --!>&lt;b&gt;"
+    assert html"<!-- a ---->${x}".render() == "<!-- a ---->&lt;b&gt;"
+    assert html"<!DOCTYPE html>${x}".render() == "<!DOCTYPE html>&lt;b&gt;"
+    assert html"<?php a ?>${x}".render() == "<?php a ?>&lt;b&gt;"
+    assert html"<!>${x}".render() == "<!>&lt;b&gt;"
+    assert html"<!->${x}".render() == "<!->&lt;b&gt;"
+    assert html"</>${x}".render() == "</>&lt;b&gt;"
+    assert html"</1>${x}".render() == "</1>&lt;b&gt;"
+
+
+pure test "a comment does not end at a `>` the standard reads as inside it":
+    x = "<b>"
+    assert html"<!-- a > ${x} -->".render() == "<!-- a > BlorpBlockedHole -->"
+    assert html"<!-- a -> ${x} -->".render() == "<!-- a -> BlorpBlockedHole -->"
+    assert html"<!--!> ${x} -->".render() == "<!--!> BlorpBlockedHole -->"
+    assert html"<!-- a --!-> ${x} -->".render() == "<!-- a --!-> BlorpBlockedHole -->"
+    assert html"<!-- <!-- ${x} -->".render() == "<!-- <!-- BlorpBlockedHole -->"
+
+
+pure test "a `<` that does not start a tag is text":
+    x = "<b>"
+    assert html"a < b ${x}".render() == "a < b &lt;b&gt;"
+    assert html"a <1 ${x}".render() == "a <1 &lt;b&gt;"
+    assert html"<<p>${x}".render() == "<<p>&lt;b&gt;"
+
+
+pure test "the space around `=` keeps a value with its attribute":
+    x = "javascript:alert(1)"
+    assert html"<a href = \"${x}\">".render() == "<a href = \"BlorpBlockedHole\">"
+    assert html"<a href\n=\n${x}>".render() == "<a href\n=\nBlorpBlockedHole>"
+
+
+pure test "a value ends where the browser ends it, so the next attribute is read":
+    x = "a"
+    y = "javascript:alert(1)"
+    assert html"<a title=${x} href=\"${y}\">".render() == "<a title=a href=\"BlorpBlockedHole\">"
+
+    assert (
+        html"<a title=\"${x}\" href='${y}'>".render()
+        == "<a title=\"a\" href='BlorpBlockedHole'>"
+    )
+
+    assert html"<a title=\"${x}\"href=${y}>".render() == "<a title=\"a\"href=BlorpBlockedHole>"
+    assert html"<a disabled href=${y}>".render() == "<a disabled href=BlorpBlockedHole>"
+    assert html"<a / href=${y}>".render() == "<a / href=BlorpBlockedHole>"
+
+
+pure test "an empty hole after `=` leaves the next text as the value, as a browser reads it":
+    x = ""
+    y = "b c"
+    assert html"<p title=${x} class=\"${y}\">".render() == "<p title= class=\"b&#32;c\">"
+    assert html"<p title=${x}>".render() == "<p title=>"
+
+
+pure test "a value's quote and a tag's `>` inside another quote are text":
+    x = "javascript:alert(1)"
+
+    assert (
+        html"<p title='\"' class=\"'>\" ${x}>".render()
+        == "<p title='\"' class=\"'>\" BlorpBlockedHole>"
+    )
+
+    assert html"<p title=\"a>b\">${x}".render() == "<p title=\"a>b\">javascript:alert(1)"
+
+
+pure test "an end tag's attributes do not change what follows":
+    x = "<b>"
+    assert html"</p title=\"${x}\">${x}".render() == "</p title=\"&lt;b&gt;\">&lt;b&gt;"
+
+    assert (
+        html"<script></script title=\"a\">${x}".render()
+        == "<script></script title=\"a\">&lt;b&gt;"
+    )
+
+
+pure test "a spliced fragment is markup in the context where it lands":
+    x = "<b>"
+    inner = html"<em>${x}</em>"
+    assert html"<p>${inner}</p>".render() == "<p><em>&lt;b&gt;</em></p>"
+    assert html"<p title=\"${inner}\">".render() == "<p title=\"<em>&lt;b&gt;</em>\">"
+
+
+pure test "a fragment is never blocked: its author vouched for it":
+    code = trusted_html("go()")
+    assert html"<script>${code}</script>".render() == "<script>go()</script>"
+    assert html"<div onclick=\"${code}\">".render() == "<div onclick=\"go()\">"
+    assert html"<!-- ${code} -->".render() == "<!-- go() -->"
+    assert html"<${trusted_html("p")}>".render() == "<p>"
+
+
+pure test "a fragment's markup moves the context for the holes after it":
+    x = "javascript:alert(1)"
+    opening = trusted_html("<a href=\"")
+    assert html"${opening}${x}\">".render() == "<a href=\"BlorpBlockedHole\">"
+    script = trusted_html("<script>")
+    assert html"${script}${x}".render() == "<script>BlorpBlockedHole"
+
+
+pure test "a name split across pieces is read whole":
+    x = "javascript:alert(1)"
+    assert html"<${trusted_html("scr")}ipt>${x}".render() == "<script>BlorpBlockedHole"
+    assert html"<scr${trusted_html("IPT")}>${x}".render() == "<scrIPT>BlorpBlockedHole"
+    assert html"<a h${trusted_html("re")}f=\"${x}\">".render() == "<a href=\"BlorpBlockedHole\">"
+
+    assert (
+        html"<p on${trusted_html("click")}=\"${x}\">".render()
+        == "<p onclick=\"BlorpBlockedHole\">"
+    )
+
+    assert (
+        html"<script>a</scr${trusted_html("ipt")}><p>${x}".render()
+        == "<script>a</script><p>javascript:alert(1)"
+    )
+
+
+pure test "a hole's text moves the tokenizer as the browser reads it":
+    x = "alert(1)"
+    tail = "x"
+
+    -- The browser reads `</scriptBlorpBlockedHole>` as no close tag.
+    assert (
+        html"<script></script${tail}><p>${x}".render()
+        == "<script></scriptBlorpBlockedHole><p>BlorpBlockedHole"
+    )
+
+    part = "ipt"
+
+    assert (
+        html"<script></scr${part}><p>${x}".render()
+        == "<script></scrBlorpBlockedHole><p>BlorpBlockedHole"
+    )
+
+    assert html"<p${part}>${x}".render() == "<pBlorpBlockedHole>alert(1)"
+
+
+pure test "numbers, Bools and Urls fill holes as their text":
+    count: Int32 = 7
+    small: UInt8 = 200
+    ratio: Float32 = 0.5
+    assert html"${3} ${count} ${small} ${1.5} ${ratio} ${True}".render() == "3 7 200 1.5 0.5 True"
+
+    match "HTTPS://Example.com/a%20b?q=1".to_url():
+        Ok(address):
+            assert (
+                html"<a href=\"${address}\">".render()
+                == "<a href=\"https://example.com/a%20b?q&#61;1\">"
+            )
+        Err(_):
+            assert False, "the URL is valid"
+
+
+pure test "a Url with another scheme is checked like any text":
+    match "javascript:alert(1)".to_url():
+        Ok(address):
+            assert html"<a href=\"${address}\">".render() == "<a href=\"BlorpBlockedHole\">"
+        Err(_):
+            assert False, "the URL is valid"
+
+
+pure test "a List splices each element in order, and an empty one splices nothing":
+    first = "<a>"
+    second = "b"
+    names = [first, second]
+    rows = [html"<li>${first}</li>", html"<li>${second}</li>"]
+    empty: List[String] = []
+    assert html"<ul>${rows}</ul>".render() == "<ul><li>&lt;a&gt;</li><li>b</li></ul>"
+    assert html"<p>${names}</p>".render() == "<p>&lt;a&gt;b</p>"
+    assert html"<p>${empty}</p>".render() == "<p></p>"
+
+
+pure test "an Option splices its value, and None splices nothing":
+    some: Option[String] = Some("<a>")
+    none: Option[String] = None
+    assert html"<p>${some}</p>".render() == "<p>&lt;a&gt;</p>"
+    assert html"<p>${none}</p>".render() == "<p></p>"
+
+
+pure test "+ joins Html in order, and interpolation renders it":
+    x = "<b>"
+    page = html"<p>" + html"${x}" + trusted_html("</p>")
+    assert page.render() == "<p>&lt;b&gt;</p>"
+    assert "${page}" == "<p>&lt;b&gt;</p>"
+    assert (html"" + html"").render() == ""
+
+
+pure test "trusted_html is markup as written":
+    assert trusted_html("<b>bold</b> & 'all'").render() == "<b>bold</b> & 'all'"
+    assert BLOCKED_HOLE == "BlorpBlockedHole"

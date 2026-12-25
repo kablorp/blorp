@@ -923,6 +923,10 @@ needs its space: `test"x":` is rejected ("test needs a space before its
 description"). A constant may hold a template literal, which constant
 evaluation computes.
 
+The standard library's [`html` module](../blorp/standard_library/README.md#html)
+declares `html"..."`, whose holes `render` escapes for the place in the markup
+where each lands.
+
 #### String operations
 
 The `string` module counts code points, and its `byte_` functions count UTF-8

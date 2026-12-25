@@ -423,17 +423,24 @@ prints as its markup.
    `render`, not at compile time, because a fragment's context depends on where
    it is spliced at run time.
 3. **Every hole in a URL attribute value** (`href`, `src`, `action`,
-   `formaction`, `poster` and the rest of Go's list) **before any literal text
-   other than whitespace** is checked. That covers `href=" ${x}"`, whose
-   leading space the browser strips, and `href="${a}${b}"`, where `a` could
-   supply `java` and `b` the rest. A checked hole must have no `:` before its
-   first `/`, which makes it a relative link, or start with `http:`, `https:`
-   or `mailto:`. Anything else, including `javascript:`, renders as a fixed,
-   visible marker. This is the condition under which Go applies its URL
-   filter. Later holes are encoded as Go encodes them. `Url` values pass the
-   same check, since `Url` accepts any scheme.
+   `formaction`, `poster` and the rest of the HTML standard's URL attributes)
+   **while the value's scheme is still forming** is checked: at the value's
+   start, after leading spaces and controls, which the browser strips, or
+   after only scheme characters. That covers `href="${a}${b}"`, where `a`
+   could supply `java` and `b` the rest, and `href="java${x}"`. A checked
+   hole, read with the value before it, must have no `:` before its first
+   `/`, `?` or `#`, which makes it a relative link, or start with `http:`,
+   `https:` or `mailto:`. A scheme that holes wrote any part of is checked
+   again at the literal `:` that completes it, and a literal `&`, tab, LF or
+   CR while the scheme forms makes the value code. Anything that fails,
+   including `javascript:`, renders as a fixed, visible marker, and so does
+   every later hole in the value. Holes after the scheme settles are encoded
+   as Go encodes them, in a path case before any `?` or `#` and a query case
+   after. `Url` values pass the same check, since `Url` accepts any scheme.
+   Landing 6 refined this rule from "before any literal text other than
+   whitespace" ("Landing 6 results").
 4. **A hole where no escaping is safe renders as the marker:**
-   - inside `<script>` or `<style>`;
+   - inside `<script>` or `<style>`, and the other raw text landing 6 lists;
    - in an `on*` attribute, a `style` attribute or `srcdoc`;
    - inside a comment;
    - in a tag or attribute name;
@@ -613,7 +620,7 @@ Keith, 2026-12-22, on revision 2:
 | 3 | the pipe-String token records `raw` | 100 |
 | 4 | language server and `blorp doc` | 250 |
 | 5 | spike of the pieces representation | — |
-| 6 | the html module | 910, set by landing 5 (710–910) |
+| 6 | the html module, LANDED 2026-12-25 | 910, set by landing 5 (710–910); raised to 1,160, approved by Keith; 1,156 landed ("Landing 6 results") |
 | 7 | the sql module, without a driver | 670, set by landing 5 (540–670) |
 
 - **Line estimates** come from uncompiled sketches, so exceeding one stops the
@@ -1569,6 +1576,392 @@ each arm reuses the parameter's cell.
   its first instruction ceiling.
 - `instruction-profile` cannot count a stage-2 compiler, so an ownership
   change's stage-2 instructions are only as exact as the machine is quiet.
+
+## Landing 6 results (2026-12-25)
+
+The html module landed as `blorp/standard_library/html.brp`, 1,156 lines,
+of which 774 are code rather than blank lines, comments or docstrings. With
+it come the suite `html.test.brp` (72 tests), the suite's line in
+`blorp/test/driver/driver.brp`, the "HTML" section of
+`blorp/standard_library/README.md`, and a link to that section from
+`docs/README.md`.
+
+**Provenance.**
+- Host: Apple M4, macOS 26.7.1, Apple clang 21.0.0 (clang-2100.3.34.2),
+  arm64, with load averages of 13 to 19 from other sessions.
+- Compiler: `blorp/build/blorp`, built with `make -C blorp compiler` at
+  `e0177a400` (origin/main) in the `template-literals` worktree.
+- Workloads: the spike's `a/` programs, copied to `build/html-module/probe/`.
+- Measurement: `build/template-pieces/tools/measure.py`, run as the spike ran
+  it:
+  - N = 10,000 and 100,000, the median of 3, with `--rss 200000`;
+  - micro at N = 1,000 and 100,000, with `--rss 1000000`;
+  - `-- render` for W1 rendered and `-- build` for the built-only pages.
+- Allocations at N = 1,000: the `-O0 -DBLORP_MEMORY_DIAGNOSTICS=1` builds,
+  run with `BLORP_LEAK_CHECK=strict`.
+- Raw results: `build/html-module/results/review/`, which is not kept.
+
+### Design
+
+- **Representation.** The module uses candidate A, as the brief gives it.
+  `HtmlPieces` is public, with private variants, because the checker refuses
+  a private type as a public record's field (rough edge 2 below).
+- **The context machine** follows the HTML standard's tokenizer (section
+  13.2.5), cut to what the rules need:
+  - text;
+  - tag open, end tag open, tag name and end tag name;
+  - before, in and after an attribute name;
+  - before an attribute value, and a quoted or unquoted value;
+  - the standard's nine comment states, from markup declaration open to
+    comment end bang;
+  - raw text in `script`, `style`, `iframe`, `noembed`, `noframes`,
+    `noscript`, `xmp`, `title` and `textarea`, which ends at the element's
+    close tag matched in any case, and in `plaintext`, which nothing ends.
+
+  `Context` is a fixed union of fixed records, so stepping allocates nothing.
+- **Names are compared in place,** by offsets into the output, where `render`
+  has already appended the markup. A name split across pieces is read the
+  same way as one inside a single piece, so `render` never builds a name as a
+  String, although the brief allowed that.
+- **A hole's text moves the machine.** In tag, name and comment states and in
+  raw text, `render` steps over what it appended, escaped or blocked, since
+  that is what the browser reads. In text and attribute values, every escape
+  table rewrites the bytes that would end them, so the state stays.
+- **Field order.** `render_piece` reads `rendered.context` first. The output
+  is then the last read of `rendered`, and is appended in place.
+- **Start tag names are dispatched by length.** `element_named` matches the
+  name's length, then compares only the names of that length, so a tag like
+  `td` compares none ("Ceilings" below).
+
+**URL schemes, by the conservative rule.** Rule 3, as the plan first wrote
+it, checked only holes before any literal text other than whitespace. That
+left two gaps, found in the growth audit:
+- `href="java${x}"` with `x = "script:alert(1)"`: a hole finishes a scheme
+  that the literal text began.
+- `javascript&#58;`: literal text writes the scheme with a character
+  reference.
+
+The coordinator's second decision closes both by tracking the value byte by
+byte. Literal text and hole text go through the same rules:
+
+- Leading spaces and C0 controls are skipped.
+- While the scheme forms, scheme characters continue it. A literal `:`
+  completes it.
+  - A literal `javascript:` makes the value code.
+  - Any other literal scheme is the author's choice.
+- While the scheme forms, a literal `&`, tab, LF or CR makes the value code.
+- Any other byte makes the URL relative.
+- A hole while the scheme forms is checked as the value so far plus its text,
+  by rule 3's test:
+  - It passes with no `:` before its first `/`, `?` or `#`, or with a safe
+    scheme.
+  - A passing hole is path-encoded, and its escaped bytes continue the state.
+    So a hole's `&`, written `&amp;`, makes the URL relative.
+  - A failing hole renders `BLOCKED_HOLE`, and so does every later hole in
+    the value.
+- A scheme that a hole wrote any part of is checked again, by the same test,
+  at the literal `:` that completes it. If it fails, the value is code (the
+  review's blocker, under "Review").
+
+The value so far is read from the output by offset, with no allocation; by
+construction it holds only scheme bytes.
+
+The decision said to skip tab, LF and CR, unless skipping cost more lines
+than blocking. Skipping needs a comparison that steps over them in two
+places: the `javascript` test at a literal `:`, and rule 3's prefix test
+across the value and the hole. That was estimated at about 20 lines, which
+would have passed 1,080. Blocking is one condition in `ends_scheme`, so they
+block.
+
+**Rejected alternative: the exact rule** (option 1 of the second stop), at
+1,245 lines with 61 tests passing.
+- The first hole in a URL value read the value back from the output. It
+  decoded character references: decimal and hex, with or without `;`, and
+  `&colon;`, `&Tab;` and `&NewLine;`. It skipped tab, LF and CR, then went on
+  into the hole's text.
+- Literal text that left a reference open had it finished by the hole's
+  bytes.
+- Literal URL bytes did no work byte by byte, and `AttributeValue` gained the
+  value's start offset.
+- The lines split as about 112 for decoding references and 161 for reading
+  the scheme across literal text and holes.
+- The conservative rule blocks values that the exact rule passes, such as a
+  literal whose first `/` is written `&#47;`.
+
+### Growth audit
+
+The landing stopped at 1,003 lines, against the estimate of 910, for a
+growth audit. The audit measured the formatted file by section:
+
+| Section | Lines | Code |
+|---|---|---|
+| Module docstring, imports | 35 | 22 |
+| Public types, template, trait, `trusted_html`, `BLOCKED_HOLE` | 58 | 17 |
+| `HtmlPart` impls, `add`, `Stringable` | 84 | 52 |
+| Byte constants | 28 | 25 |
+| Entities, escape tables, URL attribute list, schemes | 69 | 45 |
+| `Context` types: 12 states plus element, attribute, URL and comment kinds | 127 | 65 |
+| `render`, `render_piece`, `after_hole` | 58 | 33 |
+| `append_hole`, `append_value` | 47 | 42 |
+| `is_safe_url` (rule 3) | 28 | 19 |
+| `append_escaped`, `segment` | 39 | 28 |
+| `step` (tokenizer transitions) | 100 | 94 |
+| Byte helpers, `after_name`, `after_tag`, `closed_by` | 51 | 31 |
+| `element_named`, `tag_name` | 24 | 19 |
+| `named`, `loads_code` | 49 | 37 |
+| `spells`, `spells_from` | 24 | 14 |
+| `url_after`, `scheme_after` (literal `javascript:` tracking) | 43 | 32 |
+| Raw-text close tags | 31 | 22 |
+| Comment states | 63 | 61 |
+| Table builders, `percent_encoded` | 45 | 26 |
+
+Against the plan's estimates, roughly:
+
+| Part | Estimate | Measured |
+|---|---|---|
+| Stand-in base | 261 | about 240 |
+| Extra `HtmlPart` impls | 40 | 37 |
+| Context machine | 250–350 | about 470 |
+| URL check | 80–120 | about 165 |
+| Rule 4 contexts | 40–80 | about 86 |
+
+The machine is larger than estimated for four reasons:
+- It follows the standard's tokenizer rather than Go's states. A comment
+  that ends at the first `-->` would end later than the browser's comment
+  does in `<!--><script>x--><p>${y}`. There the hole is inside `script`, but
+  it would be escaped as text.
+- Names are compared in place across pieces.
+- The byte constants are named, at 28 lines.
+- A hole's text moves the machine.
+
+After the audit:
+
+| Change | Lines |
+|---|---|
+| Scheme tracking: `render_hole`, `value_hole`, `scheme_hole`, `scheme_from`, `opens_with`, `ends_scheme`, `is_scheme_byte` and four byte constants. They replace `after_hole`, `append_hole` and `scheme_after`, and `url_after` takes the output and the byte's offset | +101 |
+| The comment states as a table. Each state names its state after `-`, whether `>` closes the comment, and its state after any other byte (`comment_after`, `comment_end_after`). Behaviour is unchanged | −25 |
+| **Before the review** | **1,079** |
+
+The review's fixes took it to 1,156 ("Review" below).
+
+**Line ceiling.** The landing reached 1,003 lines against the estimate of
+910 and stopped for a growth audit (table above). The coordinator raised the
+ceiling to 1,060 as a routine correction. The overrun is the tokenizer states
+that safety needs: the standard's comment states, raw-text close tags, and
+names compared in place across pieces. It also covers the scheme tracking
+that closes `href="java${x}"` and `javascript&#58;`. An exact rule that
+decodes character references reached 1,245 lines and was rejected for the
+conservative one, which blocks where it cannot read a scheme. That rule
+came to 1,079 lines, and the coordinator raised the ceiling again, from 1,060
+to 1,080, as a routine correction. No cut keeps the rules exact. The review's
+fixes (a hole-written scheme completed by a literal `:`, six raw-text
+elements, partial close tags in `title` and `textarea`) and an element-name
+dispatch by length, which keeps render under its per-byte ceiling, raised it
+again, from 1,080 to 1,160. Together these take the ceiling from the plan's
+910 to 1,160, which is more than a routine correction, so Keith decided it:
+he approved 1,160 with the landing on 2026-12-25. Final: 1,156 lines.
+
+### Ceilings
+
+| Ceiling | Value | Measured |
+|---|---|---|
+| One-piece values | total equals the empty loop's | 3 at N = 1,000 and 100,000; the empty loop makes 3 |
+| W1 built, allocations | 5,004 at N = 1,000 | 5,004 |
+| W1 rendered, allocations | 6,005 | 6,005 |
+| W2, allocations | 2,012 | 2,012 |
+| W4, allocations | 4,512 | 4,512 |
+| Leak check, strict | balanced | every run balanced |
+| W1 built, instructions | ≤ 10,200 per row | 9,247 |
+| Build, W2 / W4 | ≤ 4,770 / ≤ 9,430 per row | 4,416 / 8,824 |
+| Render | ≤ 65 per rendered byte | 52.9 (W2), 52.2 (W4) |
+| Total, W2 / W4 | ≤ 7,110 / ≤ 16,220 per row | 6,321 / 14,276 |
+| Peak heap at N = 200,000, W2 / W4 | ≤ 74.2 / ≤ 150.4 MB | 70.66 / 143.23 |
+| Output identity | the spike's checksums | identical |
+| `add` appends in place | yes | yes |
+| Production lines | ≤ 1,160, raised from 910; approved by Keith | 1,156 |
+
+- **Per rendered byte.** W2 renders 36.0 bytes per row and W4 104.5. Render
+  is the full run minus the built-only run, so noise in either one moves
+  it. On this host it varied by about ±2 per byte between runs.
+- **Paired runs.** `paired.py` builds W2 and W4 against two modules, then
+  alternates their runs at N = 10,000 and 100,000, the median of 5
+  (`build/html-module/paired/`, not kept). Before the review, the module
+  cost 62 fewer instructions per row in W2 and 108 fewer in W4 than the
+  audited one. The final module costs 127 fewer in W2 and 246 fewer in W4
+  than the module the review read.
+- **Element names by length.** With the review's six raw-text elements,
+  `element_named` was a chain of eleven name comparisons, and every start
+  tag in W2 and W4 (`tr`, `td`, `em`, `h1`) failed all of them. Paired
+  against the module the review read, that cost 201 more instructions per
+  row in W2 and 446 more in W4, and render reached 64.5 per byte in W2. A
+  guard that skipped names shorter than `xmp` cost 102 and 387 fewer, but
+  helped only one- and two-byte names. A loop over a List of the elements
+  cost 596 and 1,010 more. Matching the length first helps every tag, so the
+  module does that. It states each name's length a second time, and each
+  element's test catches a name under the wrong length: filing `xmp` under 7
+  fails its test.
+- **Where `advanced` lives matters.** An earlier draft merged `url_after`
+  into `advanced`. Clang then stopped inlining `advanced` into `step`'s loop,
+  and render cost 138 more instructions per row in W2 and 567 more in W4
+  than the audited module, though W2 has no attribute at all. Splitting them
+  again recovered the cost. `advanced`'s comment says why it stays small.
+- **Output identity.** W2 prints `33946 1628864004` at N = 1,000 and
+  `7288946 3877304792` at N = 200,000. W4 prints `98224 419777942` and
+  `21166724 1976763522`. These are the spike's values.
+
+**`add`'s generated C** (`build/html-module/probe/page.c`,
+`/* html.add */ blorp_f_21`) appends in place:
+
+```c
+blorp_selection_22_arm_0:{struct blorp_l_0_u2* const blorp_vl_26=blorp_list_append_take_left_0_u2(blorp_vl_20,blorp_vl_25);
+...
+blorp_selection_22_arm_1:{struct blorp_l_0_u2* const blorp_vl_30=blorp_list_concat_take_left_0_u2(blorp_vl_20,blorp_vl_29);
+```
+
+`left` is dropped before the append (`blorp_union_dup_3` of its pieces, then
+`blorp_record_drop_0`), and the List's own `blorp_list_dup_0_u2` is matched by
+`blorp_union_drop_3`. So the count is 1 when the append runs, and W2's 2
+allocations per row show no copy. Each `+` still pays those two
+retain/release pairs, so the brief's "no `blorp_list_dup`" is not literally
+true. The coordinator accepted them.
+
+**Probe changes.**
+- Each probe imports `html: Html, HtmlPart, html, render`.
+- `piece_count` is private, so its uses were replaced: rows' else-branch
+  prints `0`, and the build modes print `built`.
+- The micro loop body became `literal = trusted_html("x"); hole =
+  word.to_html(); if (literal == html"x").and(hole != literal): total =
+  total + 1`.
+
+### Tests
+
+`html.test.brp` has 72 tests, each checking the exact rendered String. They
+cover:
+- the brief's expected outputs, and each bullet of rules 1 to 4;
+- `title` and `textarea`, including a hole after part of their close tag;
+- the raw text of `iframe`, `noembed`, `noframes`, `noscript` and `xmp`, and
+  `plaintext`, one test each;
+- comments in each state;
+- tags, and holes split across pieces;
+- how a hole's text moves the tokenizer;
+- numbers, Bools, `Url`, and List and Option splicing;
+- the scheme rule:
+  - a hole that ends a scheme its literal text began;
+  - holes that form a scheme together;
+  - a blocked hole blocking the later holes in its value;
+  - a literal `&`, tab or line break while the scheme forms;
+  - literal `\u{1}javascript:`;
+  - a hole's `&`, which makes the URL relative;
+  - `tel:` and `data:` from literal text;
+  - a literal `&` after the scheme settles;
+  - a scheme written by holes and completed by a literal `:`, which blocks
+    `data` and passes `https`;
+- the query case's encoding of `"`, `'`, `<`, `>`, the backtick and `!*()`.
+
+The test for `&#47;a/`, `&amp;`, `&lt;`, `&colon`, `&#0;` and `&#;` says
+that it pins the conservative rule: the browser reads each of these as
+relative, but `render` blocks the holes after them.
+
+To check the oracles, each of nine behaviours was broken one at a time, and
+each break failed between 1 and 3 tests (`build/html-module/mutations/`,
+not kept).
+The nine:
+- a literal `&` makes the URL relative;
+- literal tabs and line breaks make it relative;
+- only spaces are skipped before the scheme;
+- rule 3 ignores the value so far;
+- a passing hole always settles the scheme;
+- only `/` ends rule 3's relative test;
+- a raw-text hole does not move the tokenizer;
+- a literal `javascript:` is the author's;
+- a failed hole leaves later holes checked.
+
+The audit checked six other breaks the same way, on the module as it was
+then.
+
+### Review
+
+The code review of the first landing commit found 1 blocker, 1 major, 4
+minors and 5 nits. The landing commit fixes each of them:
+
+| Severity | Finding | Fix | Lines |
+|---|---|---|---|
+| Blocker | A scheme written by holes and completed by a literal `:` was the author's: `src="${scheme}:${body}"` with `scheme = "data"` rendered `data:text/html,%3Cscript%3E…` in `iframe`, `object` and `a`, and so did `"da"` and `"ta"` in two holes | `UrlPart` tells `LiteralScheme` from `HoleScheme`. At a literal `:`, a scheme a hole wrote any part of stays a URL only if rule 3's check passes it, so only `http`, `https` and `mailto` do, and any other makes the value code | +17 |
+| Major | `noscript`, `xmp`, `iframe`, `noembed`, `noframes` and `plaintext` were not raw text, so `<noscript><p title="</noscript><script>${x}</script>">` escaped `x` as text inside a script | Each is a `RawTextElement` whose holes are blocked. The first five end at their own close tag, and no close tag ends `plaintext` | +26 |
+| Minor | `<title><${close}>` with `close = "/title"` closed the `title`, so a later literal `<script>` ran | In `title` and `textarea`, a hole after part of the close tag is blocked | +6 |
+| Minor | The query table relied on `percent_encoded` to decide which bytes are unreserved | It marks every byte for encoding, then clears exactly the bytes of `UNRESERVED`. `url`'s `percent_encode_bytes` still spells each `%XX`, so a test checks that `"'<>`, the backtick and `!*()` come out encoded | +5 |
+| Minor | `segment` relied on `get_or("")` to hide the None of a `byte_slice` that cuts a character | `append_escaped` appends a segment only when it is not empty | +4 |
+| Minor | Comments, tests and the README numbered the rules unlike the plan, the README claimed more of the tokenizer than `render` follows, and its `&` sentence left out "literal" | The plan's numbering throughout, and the README lists what `render` does not follow | 0 |
+| Nits | `comment_after`'s unlabelled Bool column; `named` read `on` before checking the length, with unnamed `2`s; `scheme_from`'s dead arm; `render_hole`'s two identical arms; an over-long NEXT.md line | Labelled columns; `CLOSE_TAG_OPEN` and `EVENT_HANDLER_PREFIX`; the arm removed and an empty hole handled first; a comment that says why the arms are split; the line rewrapped | +4 |
+| — | The six elements made `element_named` too slow for render's ceiling ("Ceilings") | It dispatches by the name's length | +15 |
+| | **Final** | | **1,156** |
+
+The reviewer's probes, re-run on the final module, block every case above.
+Two of its other cases are recorded below, unverified: SVG animation and
+meta refresh.
+
+### Follow-ups
+
+- **3b, foreign content.** `render` does not track `<svg>` or `<math>`. In
+  `<svg><title><script>${x}`, the browser parses the `script` as HTML, while
+  `render` reads `title` as escapable raw text, so it escapes `x` as text
+  inside a script. The README says to put no holes in such markup. Closing
+  this means tracking foreign content and its integration points. The
+  review found one more case, unverified: in
+  `<svg><a><animate attributeName="href" values="${x}">`, `values` is a text
+  attribute to `render`, but the animation may set the link's `href` from
+  it, so a `javascript:` URL there may run.
+- **3c, script-data-escaped states.** `<!--<script>` inside a `script` keeps
+  the browser's script open past a `</script>` that `render` takes as the
+  end. The README says the same. Closing it means modelling the standard's
+  script-data-escaped states.
+- **Tab, LF and CR block** while a scheme forms, where the browser skips
+  them. This is the conservative half of the decision above.
+- **A hole can supply scheme letters before a literal `:`, and the code
+  that follows is then the author's literal text.** `href="${s}:x"` with
+  `s = "javascript"` renders `javascript:x`. The `:` makes the value code,
+  so later holes are blocked, but `s` has already passed rule 3 as a
+  relative reference. The review closed the rest: at the literal `:`, a
+  scheme that holes wrote must pass rule 3's check, so for `javascript`,
+  `data` or any other unsafe scheme every later hole, as `y` in
+  `href="${s}:${y}"`, is blocked. Go's URL filter has the same gap. One fix
+  is to block a passing hole that leaves the value a prefix of `javascript`.
+- **Meta refresh, unverified.** `<meta http-equiv="refresh"
+  content="0;url=${x}">` takes `content` as a text attribute, so
+  `x = "javascript:alert(1)"` passes. Whether a browser follows a
+  `javascript:` refresh is unverified.
+- **Query parameters.** After the scheme settles, `?` and `#` are read as
+  bytes, so a later hole gets the path case where the browser reads a query.
+  That happens in two places:
+  - a `?` written as a character reference;
+  - a `?` or `#` inside a passing hole's own text.
+
+  The hole's `&` and `=` are escaped as `&amp;` and `&#61;`, which the
+  browser decodes, so they can add query parameters. This is not script,
+  and the audited module did the same.
+- **Compiler work: a comparison with a literal name costs about 8
+  instructions when it fails.** `element_named`'s chain of eleven
+  comparisons read each literal's length, compared it, and released the
+  literal, whose release tests its uncounted flag. Clang also left `spells`
+  out of line at 2 of the 11 call sites. That made the chain cost 201 more
+  instructions per row in W2 and 446 more in W4 ("Ceilings"), so the module
+  dispatches by length instead. A static literal needs no release, so
+  eliding it would make such chains cheaper.
+
+**Rough edges, recorded with no change:**
+- **2.** A private type cannot be a public record's field: "Pieces is
+  private but appears in public declaration". `HtmlPieces` is public with
+  private variants, with the same layout.
+- **4.** `==` on `Html` compares pieces, not rendered text, so
+  `trusted_html("a") + trusted_html("b") != trusted_html("ab")`.
+- **5.** The brief's `HtmlPieces` comment said "two or more", but
+  `Pieces([])` and one-element Lists occur. The docstring says "any number".
+- The brief's narrow-loop command, `TARGET_COMPONENT_SOURCES=… make -C blorp
+  test-target-components`, runs every suite: the Makefile's
+  `TARGET_COMPONENT_SOURCES :=` overrides the environment. Pass it as a make
+  argument instead.
+- A subagent's foreground commands over about 180 seconds are moved to the
+  background.
 
 ## Reviews
 

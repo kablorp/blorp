@@ -47,6 +47,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
+| `html` | markup from `html"..."` literals (`Html`, `HtmlPart`, `trusted_html`, `render`), each hole escaped, checked or blocked for where it lands; an explicit import, not in the prelude | pure | none |
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/_clock` | wall-clock time for HTTP dates and certificate validity | internal, mixed | `Clock` |
@@ -1381,6 +1382,130 @@ parses back to itself. Errors count code points from the start of the text
 parsed (for `resolve`, the reference), and each error's `to_string` carries a
 hint. `UrlError` and `PercentError` share `InvalidEscape`: a module importing
 both writes `UrlError.InvalidEscape`.
+
+### HTML
+
+Explicitly import `html` to build pages in which a spliced value is shown and
+never run:
+
+```blorp
+import:
+    html: Html, HtmlPart, html, render
+
+
+pure func order_row(id: Int, total: Int, note: Option[String]) -> Html:
+    remark = match note:
+        Some(text): html"<em>${text}</em>"
+        None: html""
+
+    html
+        |<tr>
+        |    <td><a href="/orders/${id}">${id}</a></td>
+        |    <td>${total}</td>
+        |    <td>${remark}</td>
+        |</tr>
+```
+
+`order_row(7, 1250, Some("<b>fragile</b>")).render()` writes the note as
+`<em>&lt;b&gt;fragile&lt;/b&gt;</em>`. An `Html` keeps each hole's text apart
+from the literal's markup, and `render` escapes the hole for the place in the
+markup where it lands. `remark` is itself `Html`, so it splices as markup
+and is not escaped twice. `html"..."` is a template literal
+([language README](../../docs/README.md#template-literals)), so a pipe
+literal's attribute quotes need no escapes.
+
+| Function | Result |
+| --- | --- |
+| `html"..."` | an `Html`: the literal's text as markup, each hole by `HtmlPart` |
+| `value.to_html()` | `HtmlPart`: a `String`, `Int`, `Int32`, `UInt8`, `Float`, `Float32`, `Bool` or `Url` becomes a hole of its text; an `Html` is itself; a `List` or `Option` splices each element in order |
+| `trusted_html(markup)` | `markup` as markup, with nothing escaped: the caller vouches for it |
+| `left + right` | the two in order |
+| `page.render()`, `"${page}"` | the `String`, each hole escaped, checked or blocked |
+| `BLOCKED_HOLE` | `"BlorpBlockedHole"`, the text of a hole that no escaping makes safe |
+
+A hole of any other type is a compile error. `trusted_html` is the only way
+from a String to markup, so a search for it finds every place a program
+vouches for text, such as a Markdown renderer's output.
+
+`render` treats each hole by four rules:
+
+1. **Everywhere,** a hole escapes `&`, `<`, `>`, `"`, `'`, `=` and the
+   backtick as `&amp;`, `&lt;`, `&gt;`, `&#34;`, `&#39;`, `&#61;` and `&#96;`.
+   In an unquoted attribute value, which a hole directly after `=` starts, it
+   also escapes tab, LF, FF, CR and space as `&#9;`, `&#10;`, `&#12;`, `&#13;`
+   and `&#32;`.
+2. **`render` follows the markup to find where each hole lands,** with the
+   HTML standard's tokenizer states (section 13.2.5) for text, tags and
+   attributes, quoted and unquoted values, and comments. The text of
+   `script`, `style`, `iframe`, `noembed`, `noframes`, `noscript`, `xmp`,
+   `title` and `textarea` is raw text, which only that element's own close
+   tag ends, in any case, and nothing ends `plaintext`. A hole's text moves
+   the tokenizer as the browser will read it. Spliced `Html` is markup like
+   any other, read where it lands, so `html"<${tag}>"` with `tag` an `Html` is
+   one tag. `render` does not follow two parts of the tokenizer, so put no
+   holes in such markup:
+   - SVG and MathML, inside which the browser reads `title`, `style` and
+     `script` differently;
+   - a `<!--` inside a `script`, which keeps the script open past a
+     `</script>`.
+3. **A hole in a URL attribute while its scheme is still forming** (at the
+   value's start, after leading spaces, or after only scheme characters) is
+   checked with the value before it. It passes if it has no `:` before its
+   first `/`, `?` or `#`, or if it starts with `http:`, `https:` or `mailto:`
+   in any case. Anything else renders as `BLOCKED_HOLE`, and so does every
+   later hole in the value: with `x = "javascript:alert(1)"`, `href="${x}"` is
+   blocked, and with `x = "script:alert(1)"`, so is `href="java${x}"`. A
+   scheme that holes wrote any part of is checked again at the literal `:`
+   that completes it, so with `s = "data"`, every hole after `src="${s}:` is
+   blocked. The URL attributes are those whose value the HTML standard
+   defines as a URL: `action`, `archive`, `background`, `cite`, `classid`,
+   `codebase`, `data`, `formaction`, `href`, `icon`, `longdesc`, `manifest`,
+   `ping`, `poster`, `profile`, `src`, `srcset`, `usemap`, `xmlns` and
+   `xlink:href`. A URL in any other attribute, such as a meta refresh's
+   `content`, is not checked.
+
+   A hole that passes, and every later URL hole, is percent-encoded in
+   uppercase hex. Before any `?` or `#`, the path case encodes the bytes a
+   URL may not hold: controls, space, `"`, `<`, `>`, `\`, `^`, the backtick,
+   `{`, `|`, `}` and bytes from 0x80. After one, the query case encodes every
+   byte but `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_` and `~`. Rule 1 applies
+   to what is left, so with `x = "a b&c"`, `href="/files/${x}"` is
+   `/files/a%20b&amp;c` and `href="/search?q=${x}"` is `/search?q=a%20b%26c`.
+4. **A hole renders as `BLOCKED_HOLE`** where no escaping is safe:
+   - in the raw text of `script`, `style`, `iframe`, `noembed`, `noframes`,
+     `noscript` or `xmp`, and anywhere after `plaintext`. Even markup inside
+     `noscript` is raw text, so `<noscript><iframe src="/t?id=${id}">` blocks
+     `id`: build the fallback with `trusted_html` from markup you vouch for;
+   - in `title` or `textarea` text where it could finish a close tag, as in
+     `<title></${x}`;
+   - in an `on*`, `style` or `srcdoc` attribute value;
+   - in a comment;
+   - in a tag or attribute name, or where one would start, as in
+     `<div ${attributes}>`;
+   - in a URL value whose literal text begins `javascript:`, in any case and
+     after leading spaces and controls;
+   - in a URL that loads code: `src` on `script`, `href` on `base`, and `href`
+     or `xlink:href` on any `script`, since any https URL there runs another
+     site's code. Write that URL in the literal, or vouch for it with
+     `trusted_html`.
+
+   A literal `&` before a URL attribute's scheme settles blocks the value's
+   holes, and so does a literal tab or line break there: a character
+   reference or a tab the URL parser removes could hide `javascript:` from the
+   check. Write the start of such a URL plainly, as in `href="/a/${x}"`. A
+   hole can still supply a scheme's letters before a literal `:`, as
+   `href="${s}:x"` does with `s = "javascript"`, and the literal text after
+   the `:` then runs as script. Write the scheme in the literal, or put the
+   whole URL in one hole.
+
+Only holes are blocked: an `Html` spliced in those places is markup its author
+vouched for. The marker is plain letters, so it is inert wherever it lands,
+and visible, so a blocked hole shows up in testing. It cannot be a compile
+error, because a fragment's context is known only once fragments are joined.
+
+Build a page left to right, or splice a `List` of rows: `page + row` appends
+in place when `page` is not shared, so a loop of them is linear, but
+`row + page` copies the page each time, so prepending in a loop is quadratic.
 
 ### IP addresses
 
