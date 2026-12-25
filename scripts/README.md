@@ -9,7 +9,8 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | `land` | Lands a reviewed commit: before-landing jobs, pushes, after-landing CI, and on-demand seed releases on mac-studio. |
 | `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
-| `blorp-seed-qualify` | Qualifies the compiler at one commit as a seed for this machine's target: the Seed job's steps. |
+| `blorp-seed-build` | Builds the compiler at one commit as a seed: A emits the compiler's C, and B, linked from it, must emit it again. |
+| `blorp-seed-qualify` | Qualifies the compiler at one commit as a seed for this machine's target: `blorp-seed-build`, then the suites under B. |
 | `target-triple` | Prints the native release target, such as `aarch64-apple-darwin`. |
 
 ## Validating a change
@@ -66,15 +67,14 @@ doing, before-landing runs included, so it says whether mac-studio is busy
 before a timed measurement; `scripts/land rerun` starts an after-landing run
 again.
 
-The two GitHub CI workflows (`.github/workflows/blorp.yml` and
-`.github/workflows/blorp-seed.yml`) are what `scripts/ci` and `scripts/land`
-replace ([`CI_PLAN.md`](../docs/CI_PLAN.md)). Automatic `push`,
-`pull_request`, and `schedule` triggers are disabled across `blorp.yml` and
-`.github/workflows/benchmarks.yml` so hosted runs start only on manual
-`workflow_dispatch`. A manual run of `blorp.yml` runs the four test lanes,
-ThreadSanitizer, and `blorp-seed.yml` (via `workflow_call`) with publishing
-off; a manual run of `blorp-seed.yml` builds and publishes a seed release when
-`publish` is true.
+While mac-studio is unreachable, `.github/workflows/after-landing.yml` runs
+`scripts/ci --after`'s jobs on GitHub after every push to `main`
+([`CI_PLAN.md`](../docs/CI_PLAN.md), L6a). Beside them it builds the
+commit's seeds with `blorp-seed-build`, and when every job has passed it
+publishes the release `blorp-seed-<commit12>` on GitHub (L6b). The other
+GitHub workflows, `.github/workflows/blorp.yml` and
+`.github/workflows/benchmarks.yml`, run only on manual `workflow_dispatch`;
+a manual run of `blorp.yml` runs the four test lanes and ThreadSanitizer.
 
 The Makefile's explicit component selection (`COMPONENT_SOURCES` in
 `blorp/test/driver/driver.brp`; `TARGET_COMPONENT_SOURCES=<paths>` overrides
@@ -106,11 +106,13 @@ for its GCC jobs, also comes from the environment. Recipes run one at a time, be
 both link the test compiler and the test targets run compiled programs.
 
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
-last changed. The two Linux digests come from `mac-studio`'s seed release
-(`scripts/land release`, published in `~/blorp-releases/blorp-seed-<commit12>/`,
-linked in `ci-image` per [`CI_PLAN.md`](../docs/CI_PLAN.md), C4) and the
-macOS digest is qualified natively with `scripts/blorp-seed-qualify`; all three
-emit identical compiler C. The seed store, `~/blorp-seeds` on this project's
+last changed. The pinned `blorp-seed-e8fad17d6300`'s two Linux digests come
+from `mac-studio`'s seed release (`scripts/land release`, published in
+`~/blorp-releases/blorp-seed-<commit12>/`, linked in `ci-image` per
+[`CI_PLAN.md`](../docs/CI_PLAN.md), C4) and its macOS digest was qualified
+natively with `scripts/blorp-seed-qualify`; all three emit identical
+compiler C. Later releases come from `after-landing.yml`, with all three
+seeds (L6b). The seed store, `~/blorp-seeds` on this project's
 machines, holds all three seeds and their provenance in the resolver's cache
 layout, `<repo>/<tag>/<target>/<digest>/blorp`; point
 `BLORP_COMPILER_BOOTSTRAP_CACHE_DIR` at it. The resolver validates the full
@@ -119,7 +121,7 @@ SHA-256 values. When its cache lacks the seed it downloads
 `<family>-<target>` from that release, and it rehashes cached bytes before
 every use.
 The release family is one named value in the resolver, `seed_release_family`. It
-is `blorp`, the family the seed workflow publishes.
+is `blorp`, the family `after-landing.yml` publishes.
 The separate cache defaults to `$XDG_CACHE_HOME/blorp/seed` or
 `$HOME/.cache/blorp/seed`; `BLORP_COMPILER_BOOTSTRAP_CACHE_DIR`
 is its only explicit override. Relative cache paths resolve from the repository
@@ -167,19 +169,17 @@ Artifacts, hashes and explicit coverage status stay under
 Before the compiler C, the same seed builds `blorp/scripts/embed_library.brp`,
 whose output `blorp/build/generated/embedded_library.brp` holds the standard
 library the compiler embeds. Both are Make file targets, so they are rebuilt only
-when the library or the generator changes; `blorp-seed-qualify` runs the
+when the library or the generator changes; `blorp-seed-build` runs the
 target before reference A.
 `blorp/bootstrap.env` names the seed release and its three SHA-256 values.
-Rotate the tag, source commit and all three digests together, and only after
-`scripts/land release` has published the two Linux seeds in
-`mac-studio:~/blorp-releases/blorp-seed-<commit12>/` (or `blorp-seed.yml` when
-GitHub is active), `aarch64-apple-darwin` has been qualified natively with
-`scripts/blorp-seed-qualify`, all three emitted identical compiler C, and all
-three are installed in `~/blorp-seeds`.
+Rotate the tag, source commit and all three digests together, to a release
+that `after-landing.yml` published on GitHub: its `SHA256SUMS` holds the
+three digests, and every target in it emitted the same compiler C. Then
+install all three seeds in `~/blorp-seeds`.
 
 The seed is driven as `compile INPUT --library-root DIR -o OUTPUT` by
 `generate-compiler` and the generator target in `blorp/Makefile`, the seed step of
-`blorp-seed-qualify`, and the fake seed in `blorp/test/test_bootstrap/test_bootstrap.sh` (its
+`blorp-seed-build`, and the fake seed in `blorp/test/test_bootstrap/test_bootstrap.sh` (its
 two seed argument lists). A change to the seed's command line moves those with the pin.
 
 The seed qualification's fixture parity step deliberately accepts only exit 0 and 1

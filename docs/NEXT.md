@@ -787,6 +787,13 @@ done.
     (`.github/workflows/after-landing.yml`), chosen by Keith on 2026-12-24
     while mac-studio is unreachable; landings run the before-landing jobs
     here and push to `origin` by hand.
+  - **Landed:** L6b, seed releases on GitHub: the same workflow builds
+    every target's seed (`scripts/blorp-seed-build`: A emits the C once,
+    each target's B must reproduce it) and publishes `blorp-seed-<commit12>`
+    when every job passes. `.github/workflows/blorp-seed.yml` is gone.
+    **Decision for Keith:** whether `scripts/land release` (mac-studio's
+    releases, with the suites under B) is retired once mac-studio is back;
+    CI_PLAN's L6b recommends retiring it.
   - **Next:** Keith capped CI jobs at 8 minutes, with 5 as the goal; a
     GitHub trial measured 11 to 15 minutes per before-landing lane and 15.9
     for amd64's after-landing `make test`. First step: per-suite times in

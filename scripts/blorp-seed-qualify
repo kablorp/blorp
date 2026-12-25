@@ -1,8 +1,8 @@
 #!/bin/bash
-# Qualify the compiler at one commit as a seed for this machine's target. These
-# are the Seed job's steps, which .github/workflows/blorp-seed.yml and the seed
-# jobs of scripts/ci run (docs/CI_PLAN.md, C4); each prints its name, and the
-# first failure stops the run.
+# Qualify the compiler at one commit as a seed for this machine's target: build
+# it with scripts/blorp-seed-build, then run the suites under B. These are the
+# seed jobs of scripts/ci (docs/CI_PLAN.md, C4); each step prints its name, and
+# the first failure stops the run.
 #
 #   scripts/blorp-seed-qualify COMMIT COMMIT_DATE
 #
@@ -45,7 +45,7 @@ step() {
 
 # The files the qualification reads, which must not change while it runs.
 qualified_inputs=(blorp/src blorp/test blorp/standard_library blorp/bootstrap.env
-    .github/workflows/blorp-seed.yml scripts/blorp-seed-qualify)
+    scripts/blorp-seed-build scripts/blorp-seed-qualify)
 input_inventory() {
     find "${qualified_inputs[@]}" -type f -print0 | sort -z | xargs -0 "${sha256[@]}"
 }
@@ -54,36 +54,14 @@ mkdir -p "$work/provenance"
 printf '%s\n' "$commit" > "$work/provenance/source-commit.txt"
 input_inventory > "$work/inputs-before.sha256"
 
-step "Generate the embedded standard library module"
-# src/common/analysis/load/load.brp imports this generated, untracked module.
-make -C blorp build/generated/embedded_library.brp
-
-step "Build reference A from the pinned seed"
+scripts/blorp-seed-build c
 scripts/blorp-compiler-bootstrap --print-id > "$work/provenance/seed-identity.txt"
-seed_binary=$(scripts/blorp-compiler-bootstrap --print-path)
-"${sha256[@]}" "$seed_binary" > "$work/provenance/seed.sha256"
+"${sha256[@]}" "$(scripts/blorp-compiler-bootstrap --print-path)" > "$work/provenance/seed.sha256"
 cp blorp/bootstrap.env "$work/provenance/bootstrap.env"
-# The seed runs directly, not through the resolver, which names the
-# seed on stderr: this step proves the seed itself prints nothing.
-"$seed_binary" compile blorp/src/main.brp \
-    --library-root blorp/standard_library -o "$work/reference-a.c" \
-    > "$work/provenance/reference-a.stdout" 2> "$work/provenance/reference-a.stderr"
-test ! -s "$work/provenance/reference-a.stdout"
-test ! -s "$work/provenance/reference-a.stderr"
-clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0 "$work/reference-a.c" \
-    -o "$work/reference-a" -lm -lpthread > "$work/provenance/reference-a-link.log" 2>&1
-test ! -s "$work/provenance/reference-a-link.log"
 "${sha256[@]}" "$work/reference-a.c" "$work/reference-a" > "$work/provenance/reference-a.sha256"
+scripts/blorp-seed-build b
 
-step "A emits B and B reproduces its compiler C"
-env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$work/reference-a" \
-    compile blorp/src/main.brp --library-root blorp/standard_library -o "$work/compiler.c" \
-    > "$work/provenance/a-emits.stdout" 2> "$work/provenance/a-emits.stderr"
-test ! -s "$work/provenance/a-emits.stdout"
-test ! -s "$work/provenance/a-emits.stderr"
-clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0 "$work/compiler.c" \
-    -o "$work/compiler-b" -lm -lpthread > "$work/provenance/b-normal-link.log" 2>&1
-test ! -s "$work/provenance/b-normal-link.log"
+step "B's diagnostic and sanitized builds"
 clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=1 "$work/compiler.c" \
     -o "$work/compiler-b-diagnostic" -lm -lpthread > "$work/provenance/b-diagnostic-link.log" 2>&1
 test ! -s "$work/provenance/b-diagnostic-link.log"
@@ -91,12 +69,6 @@ clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all "$work/compiler.c" -o "$work/compiler-b-sanitized" \
     -lm -lpthread > "$work/provenance/b-sanitized-link.log" 2>&1
 test ! -s "$work/provenance/b-sanitized-link.log"
-env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$work/compiler-b" \
-    compile blorp/src/main.brp --library-root blorp/standard_library -o "$work/reproduced.c" \
-    > "$work/provenance/b-emits.stdout" 2> "$work/provenance/b-emits.stderr"
-test ! -s "$work/provenance/b-emits.stdout"
-test ! -s "$work/provenance/b-emits.stderr"
-cmp "$work/compiler.c" "$work/reproduced.c"
 "${sha256[@]}" "$work/compiler.c" "$work/reproduced.c" "$work/compiler-b" \
     "$work/compiler-b-diagnostic" "$work/compiler-b-sanitized" > "$work/provenance/b.sha256"
 
@@ -240,13 +212,10 @@ else
     ldd "$work/compiler-b" > "$work/provenance/b-dependencies.txt"
     ld --version > "$work/provenance/linker-version.txt"
 fi
-cp .github/workflows/blorp-seed.yml "$work/provenance/workflow.yml"
-cp scripts/blorp-seed-qualify "$work/provenance/blorp-seed-qualify"
+cp scripts/blorp-seed-build scripts/blorp-seed-qualify "$work/provenance/"
 
 step "Package only the self-built B normal seed"
-mkdir -p dist
-cp "$work/compiler-b" "dist/blorp-$target"
-chmod 0755 "dist/blorp-$target"
+# blorp-seed-build b left the seed in dist/.
 gzip -n -c "$work/compiler.c" > "dist/blorp-compiler-$target.c.gz"
 tar -czf "dist/blorp-provenance-$target.tar.gz" -C "$work" provenance
 echo

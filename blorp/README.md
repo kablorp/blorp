@@ -462,7 +462,7 @@ and `make -C blorp compiler` runs it whenever a library file, a library folder
 or the generator changes. It embeds every non-test `.brp` file under the
 library at any depth (skipping sibling `*.test.brp` files), named by its path
 below the root, such as `files/read.brp`. Anything that
-compiles `src/main.brp` directly (a benchmark recipe, a seed workflow) must run
+compiles `src/main.brp` directly (a benchmark recipe, a seed build) must run
 `make -C blorp build/generated/embedded_library.brp`
 first. The generated file is not formatted, and the repository formatting
 gate does not walk `blorp/build`; format the files you changed rather than
@@ -471,14 +471,15 @@ running `blorp format blorp`. The gate's roots are `blorp/scripts`, `blorp/src`,
 
 `scripts/blorp-fixpoint --prove` checks that the compiler reproduces itself:
 the seed builds A, A builds B and B builds C. B and C must emit identical C,
-and A and B must agree on every fixture. The seed workflow proves the same
-on every target, and also runs the components and the e2e selection under B,
-after each push to main and on a manual branch run of the Blorp workflow,
-which publishes nothing. [AGENTS.md](AGENTS.md) says when a change runs which.
+and A and B must agree on every fixture. After each push to main, the
+after-landing workflow checks that B reproduces its C on every target, and
+publishes the seeds when every job passes; `scripts/blorp-seed-qualify`
+also runs A and B on every fixture and the components and the e2e selection
+under B. [AGENTS.md](AGENTS.md) says when a change runs which.
 Artifacts stay under `blorp/build/fixpoint/`.
 
-A seed rotation moves the pin forward. Once the seed workflow has published
-and qualified a release for every target, one change updates the tag, source
+A seed rotation moves the pin forward. Once the after-landing workflow has
+published a release with every target's seed, one change updates the tag, source
 commit and all three digests in `bootstrap.env` together, after the gates
 [AGENTS.md](AGENTS.md) names for a pin change pass against the new pin.
 [scripts/README.md](../scripts/README.md#rotating-the-seed-pin)

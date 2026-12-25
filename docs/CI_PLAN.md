@@ -12,7 +12,9 @@ qualification and release publishing to on-demand `scripts/land release`
 every run mac-studio is doing, before-landing runs included (see [Status lists
 every run](#status-lists-every-run)). On 2026-12-24, with mac-studio
 unreachable, the after-landing jobs moved to GitHub's hosted runners (see
-[L6a](#l6a-after-landing-jobs-on-github)). `origin` is GitHub again; where
+[L6a](#l6a-after-landing-jobs-on-github)), and the same workflow began to
+publish every landed commit's seed release on GitHub (see
+[L6b](#l6b-seed-releases-on-github)). `origin` is GitHub again; where
 this plan says GitLab, it describes `origin` as it was on 2026-12-09.
 
 ## Problem
@@ -247,9 +249,19 @@ native, so it may approach an hour (D6).
 
 ### C4. Seed qualification and releases
 
-On GitHub, every push to `main` ran the Seed job on three targets and
-published the qualified seeds as release `blorp-seed-<commit12>`. These
-steps are in `.github/workflows/blorp-seed.yml`:
+**Now (L6b, 2026-12-24).** A release, `blorp-seed-<commit12>`, holds a seed
+for each target, the compiler C they were linked from, and `SHA256SUMS`.
+`.github/workflows/after-landing.yml` publishes one on GitHub after every
+push to `main` whose jobs all pass. Reference A, built from the pinned
+seed, emits the compiler's C once; each target links that C as B, and B
+must emit the same C. Nothing else runs under B: the after-landing jobs are
+the tests. [L6b](#l6b-seed-releases-on-github) has the details, and the
+rest of this section describes the qualification that releases used before.
+
+On GitHub, until 2026-12-09, every push to `main` ran the Seed job on three
+targets and published the qualified seeds as release
+`blorp-seed-<commit12>`. These steps were in
+`.github/workflows/blorp-seed.yml`, which L6b removes:
 
 1. build reference A from the pinned seed;
 2. A emits the compiler's C, linked as B (normal, diagnostic, and with ASan
@@ -263,12 +275,14 @@ steps are in `.github/workflows/blorp-seed.yml`:
 
 Steps 1 to 8 move, unchanged, from the workflow's YAML into
 `scripts/blorp-seed-qualify`, which takes the commit and a work folder. The
-`seed` jobs run it in the image, and the workflow will call it when GitHub
-is back. It replaces nothing else: `scripts/blorp-fixpoint` stays a local
-tool, as it is today.
+`seed` jobs run it in the image. It replaces nothing else:
+`scripts/blorp-fixpoint` stays a local tool, as it is today. Since L6b,
+steps 1 to 3 without B's diagnostic and sanitized builds are
+`scripts/blorp-seed-build`, which the qualification runs first.
 
-A release is what the Seed job published, made the same way. When an
-after-landing run passes, it writes three things on mac-studio:
+A release is what the Seed job published, made the same way. From
+2026-12-14 `scripts/land release` made one on demand, and when its seed
+jobs passed it wrote three things on mac-studio:
 
 - the two Linux seeds and the C into `~/blorp-releases/blorp-seed-<commit12>/`,
   about 30 MB;
@@ -382,7 +396,7 @@ in behaviour, into `scripts/blorp-seed-qualify`. One step changes: its
 | L3 | `scripts/blorp-seed-qualify`, with the `seed` jobs | 40 lines net, beyond the moved steps |
 | L4 | the two e2e groups and the before and after runs | 60 lines in the driver |
 | L5 | `scripts/land`, the after-landing run on mac-studio, releases | 270 lines of shell (was 250; see L5 results) |
-| L6, hosted CI | GitHub's workflows run `scripts/ci`'s jobs in the C1 image; L6a runs the after-landing jobs there | |
+| L6, hosted CI | GitHub's workflows run `scripts/ci`'s jobs in the C1 image; L6a runs the after-landing jobs there, and L6b publishes seed releases | |
 
 Docs:
 
@@ -766,16 +780,109 @@ worktree on the reviewed commit:
    fast-forward, and fast-forward `main` in the checkout that has it.
 
 Whether the after-landing jobs stay on GitHub once mac-studio is back is
-Keith's to decide. Seed qualification and releases still need
-`scripts/land release` on mac-studio, and a newly pinned seed must also be
-published on GitHub, as `blorp-seed-e8fad17d6300` was, because the workflow
-fetches the seed from there.
+Keith's to decide. The workflow fetches the pinned seed from GitHub, so a
+pinned seed must be released there; since L6b the workflow publishes each
+landed commit's release itself.
 
 **Check run.** Before landing, the workflow ran once from a check branch
 (run 51734009770), and every job passed: `linux-arm64-clang` in 4.8
 minutes, `linux-arm64-gcc` 3.8, `linux-amd64-gcc` 15.9 and `bootstrap` 0.6.
 amd64's full `make test` is the largest overrun of the cap, at about twice
 it; nothing waits on it, but the cap applies to it too.
+
+## L6b: seed releases on GitHub
+
+From 2026-12-14 a seed release ran only through `scripts/land release` on
+mac-studio, which published it there and never on GitHub. The bootstrap
+downloads the pinned seed from GitHub, so the pinned
+`blorp-seed-e8fad17d6300` was put there by hand. On 2026-12-24 Keith asked
+for releases to reach GitHub again, simply: "If tests pass, then publish;
+don't spend a bunch of time re-testing things."
+
+**The jobs.** `.github/workflows/after-landing.yml` builds the commit's
+seeds beside the after-landing jobs, with `scripts/blorp-seed-build`, the
+build steps of `scripts/blorp-seed-qualify` without its suites:
+- `compiler-c`, on `ubuntu-24.04` in `scripts/ci`'s image: reference A,
+  built from the pinned seed, emits the compiler's C (`blorp-seed-build c`).
+- `seed`, one job per target: it links that C as B, as a seed is linked
+  (`clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0`), and B must emit the same C,
+  byte for byte (`blorp-seed-build b`). The two Linux targets link in the
+  image, where the pinned Linux seeds were linked; `aarch64-apple-darwin`
+  links on a `macos-15` runner.
+- `publish`, only for a push to `main`, and only once every after-landing
+  job and every `seed` job has passed. It releases `blorp-seed-<commit12>`
+  as a pre-release: the seeds under the names the bootstrap downloads,
+  `blorp-<target>` for each target, plus `blorp-compiler.c.gz` and
+  `SHA256SUMS`, as on GitHub before. It alone may write to the repository. It never replaces a
+  release. It skips, with a warning, a commit whose workflows `main` has
+  changed since, because the workflow's token cannot tag such a commit;
+  the later commit's run publishes its own release.
+
+A rerun of a failed job (`gh run rerun --failed`) runs `publish` again too,
+since it depends on that job. `publish` waits for the slowest
+after-landing job, amd64's `make test` (about 16 minutes), so a release
+follows its seeds by about that long. GitHub has cancelled a queued darwin job
+before, unstarted, for want of a macOS runner ("not acquired by Runner"),
+which fails the run as a test would; rerun it the same way.
+
+**One C for every target.** A is built once, not on each target. Every
+target emits the same C, so each target's B is the binary it would have
+been, and B reproducing that C on every target is the check that every
+target emitted the same C. Building A on each target as well would prove
+only that the old seed agrees with itself across targets. It would add
+A's build to each `seed` job, about a minute on Linux (51 s on amd64) and
+nearly two on darwin, where the compiler runs about half as fast, and the
+darwin job would need the pinned darwin seed on GitHub, which
+`blorp-seed-e8fad17d6300` lacks.
+
+**What it leaves out.** Against `scripts/blorp-seed-qualify`: B's
+diagnostic and sanitized builds, A and B on every fixture, strict
+accounting under the sanitized B, the components and e2e under B, and the
+provenance archives. The after-landing jobs are the tests, and the run's
+log is the provenance; the release notes link to it.
+
+**What it does not change.** A release never changes the pin: rotating
+`blorp/bootstrap.env` stays a commit of its own, with its own gates.
+`.github/workflows/blorp-seed.yml`, the old GitHub release path, is
+removed, with `blorp.yml`'s `seed` job that called it; it ran only on
+dispatch, and re-ran every suite under B.
+
+**Check run.** A check branch, `ci-seed-release-check`, ran the workflow
+with its trigger widened to the branch, the after-landing jobs cut to
+`bootstrap`, and `publish` as a dry run that printed its `gh release
+create` (run 51744017734). Every job passed:
+
+| Job | Time | Its build | Image |
+| --- | ---: | ---: | ---: |
+| `compiler-c` | 92 s | 53 s: A built in 36 s, the C in 15 s | 30 s |
+| `seed`, `x86_64-unknown-linux-gnu` | 62 s | 21 s | 32 s |
+| `seed`, `aarch64-unknown-linux-gnu` | 113 s | 34 s | 71 s |
+| `seed`, `aarch64-apple-darwin` | 63 s | 45 s | |
+| `publish`, dry run | 9 s | | |
+
+Every job is within the 5-minute goal, and each target's B emitted the C
+this Mac's A emits, `54c96eb8…`. The release would have held 45 MB. The
+darwin job waited for a runner: GitHub cancelled its first attempt after
+15 minutes queued, citing capacity constraints on macOS arm64 runners, and
+the rerun started after 10.
+
+**Decision for Keith: `scripts/land release` once mac-studio is back.** It
+still publishes into `~/blorp-releases/` on mac-studio and tags its clone,
+under the same release names as GitHub's. The options:
+- (a) **Retire it.** Delete `release`, `release-host` and the release
+  checks from `scripts/land` (about 130 lines), `--release` and the two
+  `seed` jobs from `scripts/ci` (about 25), and
+  `scripts/blorp-seed-qualify` (220), with their docs. GitHub's release is
+  then the only one, and a rotation pins one of them.
+- (b) **Keep it as an on-demand qualification.** Keep the suites under B
+  for a seed someone means to pin, without publishing or tagging: delete
+  the release checks and the tag from `scripts/land` (about 65 lines).
+- (c) **Keep it as it is.** Two release paths make the same names in two
+  places, and only GitHub's can be fetched.
+
+Recommendation: (a). After-landing CI tests every landed commit, and
+Keith's rule leaves nothing for a second qualification to add. Until he
+decides, `scripts/land release` stays as it is and unused.
 
 ## Acceptance criteria
 
@@ -801,6 +908,16 @@ it; nothing waits on it, but the cap applies to it too.
   - an after-landing run records `passed` and publishes the release;
   - killing its process makes `scripts/ci status` say `died`;
   - a red run stops the next landing, and `--fixes` lets the fix through.
+- **L6b:**
+  - a check branch, with the workflow's trigger widened to it, runs the
+    `compiler-c` and `seed` jobs within Keith's 8-minute cap, and
+    `publish` assembles the release as a dry run;
+  - the first push to `main` after landing publishes `blorp-seed-<commit12>`
+    with every asset. That landing's commit changes the workflows, so it
+    also tests that the workflow's token may tag a commit whose workflows
+    are `main`'s, as the removed `blorp-seed.yml` recorded;
+  - `scripts/blorp-compiler-bootstrap`, pointed at that release by a
+    temporary copy of `bootstrap.env`, downloads and verifies its seed.
 
 ## Decisions
 

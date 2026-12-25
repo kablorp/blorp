@@ -318,16 +318,22 @@ other documents point here.
   here or with `--host mac-studio`. While mac-studio is unreachable,
   landings run the before-landing jobs here and push by hand, and the
   after-landing jobs run on GitHub (`docs/CI_PLAN.md`, L6a).
-- The fixpoint proof and the suites under compiler B are the Seed job's
-  steps, `scripts/blorp-seed-qualify`, run on demand by
-  `scripts/land release [COMMIT]` (`scripts/ci --release`) on both Linux
-  targets: B and C emit identical C, A and B agree on every fixture, and the
-  components and native e2e pass under B, then publish the commit's release.
-- `scripts/blorp-fixpoint --prove` runs for a change to
-  `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
-  rotation changes `bootstrap.env`, so it runs all of these gates, and it
-  qualifies this machine's target natively with `scripts/blorp-seed-qualify`
-  (`docs/CI_PLAN.md`, C4).
+- After each push to main, `.github/workflows/after-landing.yml` builds
+  every target's seed with `scripts/blorp-seed-build`, whose B must emit the
+  C it was linked from, and when every job has passed it publishes the
+  release `blorp-seed-<commit12>` on GitHub (`docs/CI_PLAN.md`, L6b). A
+  change to `scripts/blorp-seed-build` runs both its parts here
+  (`scripts/blorp-seed-build c`, then `b`).
+- The suites under compiler B are `scripts/blorp-seed-qualify`'s steps,
+  after the same build, run on demand by `scripts/land release [COMMIT]`
+  (`scripts/ci --release`) on both Linux targets: A and B agree on every
+  fixture, and the components and native e2e pass under B, then the release
+  goes into mac-studio's `~/blorp-releases/`. Whether it stays once
+  mac-studio is back is Keith's decision (L6b).
+- `scripts/blorp-fixpoint --prove` runs to debug a failed seed job. A seed
+  rotation changes `bootstrap.env` to a release that `after-landing.yml`
+  published, so it runs all of these gates against the new pin
+  (`scripts/README.md`, "Rotating the seed pin").
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
   `blorp/bootstrap.env`. `bash blorp/test/test_scripts/test_ci_status.sh` runs

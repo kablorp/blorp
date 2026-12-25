@@ -1,0 +1,102 @@
+#!/bin/bash
+# Build the compiler at this tree as a seed: compiler B, which compiles its own
+# source into the C it was linked from (docs/CI_PLAN.md, C4). It runs in two
+# parts, so that one machine can emit the C and each target link its own B:
+#
+#   scripts/blorp-seed-build c   Build reference A from the pinned seed, and
+#                                have A emit the compiler's C.
+#   scripts/blorp-seed-build b   Link that C as B, and check that B emits the
+#                                same C, byte for byte. B is the seed.
+#
+# Run it at the root of a tree that is the commit to build. `c` leaves the C in
+# build/blorp-seed/compiler.c, beside the library module it and B compile,
+# blorp/build/generated/embedded_library.brp, which make generates. `b` needs
+# both, from this tree or copied from the machine that ran `c`, since every
+# target emits the same C, and leaves the seed as dist/blorp-<target>.
+# The work goes to build/blorp-seed. Each compile and link must succeed and
+# print nothing: its output is kept in build/blorp-seed/provenance/<name>.log
+# and printed when it fails. Each step prints its name, and the first failure
+# stops the run.
+set -euo pipefail
+
+usage() {
+    sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "blorp-seed-build: error: $*" >&2
+    exit 2
+}
+
+case ${1:-} in -h|--help) usage; exit 0 ;; esac
+[ $# -eq 1 ] || die "it takes one part, c or b (see --help)"
+part=$1
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+export LC_ALL=C
+work=build/blorp-seed
+logs=$work/provenance
+library=(--library-root blorp/standard_library)
+# The seed's C compiler and flags, which the release's provenance records
+# (scripts/blorp-seed-qualify).
+link=(clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0)
+libraries=(-lm -lpthread)
+
+step() {
+    echo
+    echo "== $1"
+}
+
+# Runs a command that must succeed and print nothing, keeping its output in
+# $logs/$1.log.
+silent() {
+    local log=$logs/$1.log
+    shift
+    if ! "$@" > "$log" 2>&1 || [ -s "$log" ]; then
+        cat "$log" >&2
+        echo "blorp-seed-build: failed or printed the above: $*" >&2
+        exit 1
+    fi
+}
+
+# A compiler run that reports its memory use would print that report.
+compile() {
+    env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$1" compile blorp/src/main.brp \
+        "${library[@]}" -o "$2"
+}
+
+mkdir -p "$logs"
+case $part in
+    c)
+        step "Generate the embedded standard library module"
+        # src/common/analysis/load/load.brp imports this generated, untracked module.
+        make -C blorp build/generated/embedded_library.brp
+
+        step "Build reference A from the pinned seed"
+        # The seed runs directly, not through the resolver, which names the
+        # seed on stderr: this step proves the seed itself prints nothing.
+        seed=$(scripts/blorp-compiler-bootstrap --print-path)
+        silent seed-emits-a compile "$seed" "$work/reference-a.c"
+        silent a-link "${link[@]}" "$work/reference-a.c" -o "$work/reference-a" "${libraries[@]}"
+
+        step "A emits the compiler's C"
+        silent a-emits-c compile "$work/reference-a" "$work/compiler.c"
+        ;;
+    b)
+        target=$(scripts/target-triple)
+        [ -s "$work/compiler.c" ] || die "no $work/compiler.c: run the c part first"
+
+        step "Link the C as B, and B emits the same C"
+        silent b-link "${link[@]}" "$work/compiler.c" -o "$work/compiler-b" "${libraries[@]}"
+        silent b-emits-c compile "$work/compiler-b" "$work/reproduced.c"
+        cmp "$work/compiler.c" "$work/reproduced.c"
+
+        mkdir -p dist
+        cp "$work/compiler-b" "dist/blorp-$target"
+        chmod 0755 "dist/blorp-$target"
+        echo
+        echo "seed: dist/blorp-$target"
+        ;;
+    *) die "unknown part: $part (see --help)" ;;
+esac

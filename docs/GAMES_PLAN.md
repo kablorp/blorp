@@ -1927,8 +1927,8 @@ func main() -> Int:
 ```
 
 **Both platforms in CI:**
-- **CI runs on GitHub's runners** (the `blorp.yml` and `blorp-seed.yml`
-  matrices), not in the local Docker images. So X11 and Xvfb need packages
+- **CI runs on GitHub's runners** (the `blorp.yml` matrix), not in the
+  local Docker images. So X11 and Xvfb need packages
   on the Linux runners, and in the local images used to reproduce CI.
 - **Linux CI opens its window under Xvfb.** The macOS-15 runner may not be
   able to open one; Spike W checks. If it can't, the macOS half runs only
