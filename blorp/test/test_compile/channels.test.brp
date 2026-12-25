@@ -35,12 +35,14 @@ private STREAMS_OUTPUT: String = (
     "rendezvous: 1000 True\npipeline: 99990000 True\nearly stop: 15 1 306\n"
     + "errors: 3 then disk full\nmerged: 100 clicks 50 keys\ncompeting: 500500\n"
     + "capacities: 0 6\nchain: 545\npool: 49995000 8\naggregator: 328350\n"
+    + "commits: 8 7 15 10 8\n"
 )
 
 
 private NESTING_OUTPUT: String = (
     "concurrent: 45 10 9900 True\nfirst: finished 6 timeout 45\n"
     + "simulate: 190 190 190 3 3\nstream: 45 3\nconcurrently: 58 21 9900 1 1\n"
+    + "mixed: sent True tick 42\ncommits: 5 20 3\n"
 )
 
 
@@ -130,8 +132,8 @@ private func verified_c(context: E2eContext, program: Program) -> Result[String,
 private STREAMS: Program = fixture_program(
     "channels_streams",
     "channels/streams",
-    { allocations = 255600 },
-    thread_count_runs(STREAMS_OUTPUT, 2129)
+    { allocations = 273759 },
+    thread_count_runs(STREAMS_OUTPUT, 2133)
 )
 
 
@@ -147,7 +149,13 @@ private func verify_streams(context: E2eContext) -> Result[Void, String]:
 
     copied = "{struct blorp_string* copy;memcpy(&copy,value,sizeof copy);"
 
+    polling = emitted.function_text("streams.poll_all")
+
     "streams".first_failure([
+        (
+            polling.in_order("blorp_race_offer(", "blorp_race_arm("),
+            "a commit race's offer before its deadline is armed"
+        ),
         (
             emitted.has_text("(const void *value)${copied}blorp_string_retain(copy);}"),
             "a String descriptor's retain of its slot"
@@ -228,15 +236,34 @@ test "stream blocks hand off, pipeline, stop early, carry errors, merge, compete
     assert check_in_context(verify_streams)
 
 
-test "stream blocks nest in and around concurrent:, first:, simulate and each other":
-    assert check_program(
-        fixture_program(
-            "channels_nesting",
-            "channels/nesting",
-            { allocations = 159600 },
-            thread_count_runs(NESTING_OUTPUT, 40)
-        )
+-- The program's runs, then its C: a race numbers its work branch among its
+-- commits, gives a receive a zeroed slot, and offers its commits before it
+-- starts the work branch.
+private func verify_nesting(context: E2eContext) -> Result[Void, String]:
+    program = fixture_program(
+        "channels_nesting",
+        "channels/nesting",
+        { allocations = 181197 },
+        thread_count_runs(NESTING_OUTPUT, 47)
     )
+
+    emitted ?= context.verified_c(program)
+    mixed = emitted.function_text("nesting.mixed_races")
+
+    "nesting".first_failure([
+        (mixed.has_text("_slot_0={0};struct blorp_race_commit "), "a receive's zeroed slot"),
+        (mixed.has_text(",.index=1,.direction=BLORP_CHANNEL_SEND}"), "the send at index 1"),
+        (mixed.in_order("blorp_race_offer(", "blorp_scope_start("), "the offer before the start"),
+        (
+            emitted.has_text("blorp_race_claim(&slots->task_0,2)"),
+            "the work branch's claim at index 2"
+        ),
+        (mixed.in_order("case 2:", ".result_0"), "the work branch's case reading its slot")
+    ])
+
+
+test "stream blocks nest in and around concurrent:, first:, simulate and each other":
+    assert check_in_context(verify_nesting)
 
 
 -- Each case ends its loop another way: the writer's finish after a drain, a
@@ -276,3 +303,14 @@ test "a self-tail function whose while loop receives managed values is refused a
 
 test "ten thousand values through a capacity-64 channel make one allocation, and the block's C has its shape":
     assert check_in_context(verify_one_allocation)
+
+
+test "ten thousand selections over two channels allocate nothing":
+    assert check_program(
+        fixture_program(
+            "channels_selections",
+            "channels/selections",
+            { allocations = 98816 },
+            thread_count_runs("", 0)
+        )
+    )

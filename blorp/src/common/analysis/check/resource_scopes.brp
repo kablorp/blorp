@@ -35,6 +35,9 @@ import:
         callable_owner,
         callable_position,
         fiber_block_tasks,
+        race_commit_operands,
+        race_operands,
+        race_tasks,
         method_identity,
         method_receiver
     ./resource_types: TypeRef methods, declared_lent, declared_resource, first_mentioned, refuse
@@ -727,7 +730,12 @@ private pure func admit_closure(
         _:
             Ok(void)
 
-    _: Void ?= admission.admit_lambda(lambda, captures)
+    -- A task's value is what its binding names, not a function's result.
+    value_use = match lambda.origin:
+        model.BlockTask: errors.ResourceTaskValue
+        model.WrittenLambda | model.BlockRest: errors.ResourceResult
+
+    _: Void ?= admission.admit_lambda(lambda, captures, value_use)
 
     match first_held:
         None:
@@ -797,20 +805,16 @@ private pure func refuse_capture(
             Ok(void)
 
 
+-- `value_use` is where the lambda's value would put a lent type.
 private pure func admit_lambda(
     admission: Admission,
     lambda: model.CheckedLambda,
-    captures: List[Bool]
+    captures: List[Bool],
+    value_use: errors.ResourceUse
 ) -> Result[Void, CheckError]:
     result = lambda.return_type
     returned ?= admission.viewed(result.value_type, result.span)
-
-    -- A task's value is what its binding names, not a function's result.
-    use = match lambda.origin:
-        model.BlockTask: errors.ResourceTaskValue
-        model.WrittenLambda | model.BlockRest: errors.ResourceResult
-
-    _: Void ?= returned.refuse_resource(admission.inventory, result.span, use)
+    _: Void ?= returned.refuse_resource(admission.inventory, result.span, value_use)
 
     _: Void ?= admission.admit_lent_types(lambda.bindings, lambda.purity, result)
 
@@ -871,10 +875,19 @@ private pure func admit_call(
         model.RaceTasks(race):
             var each: Result[Void, CheckError] = Ok(void)
 
-            for task in [race.first].concat(race.more):
+            for task in race.race_tasks():
                 each = each.and_then(
                     pure func(_) -> Result[Void, CheckError]: admission.admit_race_task(
                         task,
+                        facts
+                    )
+                )
+
+            -- A commit's operands are values the race reads where it stands.
+            for value in race.race_commit_operands():
+                each = each.and_then(
+                    pure func(_) -> Result[Void, CheckError]: admission.admit_operand(
+                        model.ValueOperand(value),
                         facts
                     )
                 )
@@ -1063,7 +1076,7 @@ private pure func admit_race_task(
     else:
         Ok(void)
 
-    admission.admit_lambda(lambda, captures)
+    admission.admit_lambda(lambda, captures, errors.ResourceBranchValue)
 
 
 private pure func scan_race_stmts(
@@ -1202,9 +1215,7 @@ private pure func scan_race_call(
         model.StartStream(block):
             block.lines.block_captures()
         model.RaceTasks(race):
-            [race.first]
-                .concat(race.more)
-                .block_captures()
+            race.race_operands()
         model.UserFunction(_, _) | model.TraitMethod(_) | model.CallableParameter(_) | model.RuntimeFunction(_):
             []
 

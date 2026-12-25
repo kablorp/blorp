@@ -10,6 +10,16 @@ import:
     time: milliseconds, seconds, sleep
 
 
+union Event:
+    Tick(Option[Int])
+    Sent(Bool)
+
+
+union Side:
+    Left(Option[Int])
+    Right(Option[Int])
+
+
 func count_up(count: Int, out: ChannelSender[Int]) -> Void:
     for value in 0..count:
         if (
@@ -92,6 +102,68 @@ func send_in_race(out: ChannelSender[Int]) -> Void:
         count_up(10, out)
 
     void
+
+
+-- Sends 1, 2, 3 and on, each by a commit, until a send is refused or the
+-- line is cancelled, when its race is decided before its offer.
+func endless_commits(out: ChannelSender[Int]) -> Void:
+    var next = 1
+    var sending = True
+
+    while sending:
+        sent = first:
+            timeout(seconds(10))
+            out.send(next)
+
+        sending = match sent:
+            Finished(True): True
+            _: False
+
+        next = next + 1
+
+    void
+
+
+-- A work branch's value, which wins only when no commit can.
+func forty_two() -> Option[Int]:
+    sleep(milliseconds(1))
+    Some(42)
+
+
+-- The sum of both channels, racing a receive on each while both are open.
+func merge_two(left: ChannelReceiver[Int], right: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var left_open = True
+    var right_open = True
+
+    while left_open.or(right_open):
+        got: First[Side] = if left_open.and(right_open):
+            first:
+                Left(left.receive())
+                Right(right.receive())
+        else if left_open:
+            first:
+                Left(left.receive())
+        else:
+            first:
+                Right(right.receive())
+
+        match got:
+            Finished(Left(Some(value))) | Finished(Right(Some(value))): total = total + value
+            Finished(Left(None)): left_open = False
+            Finished(Right(None)): right_open = False
+            Timeout: void
+
+    total
+
+
+-- An inner block's reader races its own channel against the outer block's.
+func merge_inner(outer: ChannelReceiver[Int]) -> Int:
+    stream inner: Channel[Int](1):
+        count_up(5, inner.sender)
+        total = merge_two(outer, inner)
+
+    total
 
 
 func say(line: String) -> Void:
@@ -262,6 +334,54 @@ func concurrently_nesting() -> Void:
     say("concurrently: ${blocks} ${raced} ${sums} ${first_nap} ${first_map}")
 
 
+-- Ends only when cancelled, so its channel never has a value.
+func quiet_writer(out: ChannelSender[Int]) -> Void:
+    sleep(seconds(10))
+
+
+func event_text(raced: First[Event]) -> String:
+    match raced:
+        Finished(Sent(sent)): "sent ${sent}"
+        Finished(Tick(Some(value))): "tick ${value}"
+        Finished(Tick(None)): "tick none"
+        Timeout: "timeout"
+
+
+-- Commits and work in one race, numbered together: with nothing to
+-- receive, a send with room wins at index 1, and work at index 2.
+func mixed_races(quiet: ChannelReceiver[Int], room: ChannelSender[Int]) -> Void:
+    sent: First[Event] = first:
+        Tick(quiet.receive())
+        Sent(room.send(5))
+        Tick(forty_two())
+
+    ticked: First[Event] = first:
+        Tick(quiet.receive())
+        Tick(quiet.receive())
+        Tick(forty_two())
+
+    say("mixed: ${sent.event_text()} ${ticked.event_text()}")
+
+
+-- Commits and work in one race; a race over an inner and an outer block's
+-- channels; and a line of commit races that its reader's stop cancels.
+func commit_nesting() -> Void:
+    stream quiet: Channel[Int](0), room: Channel[Int](1):
+        quiet_writer(quiet.sender)
+        mixed_races(quiet, room.sender)
+        received = sum_all(room)
+
+    stream outer: Channel[Int](1):
+        count_up(5, outer.sender)
+        merged = merge_inner(outer)
+
+    stream stopped: Channel[Int](0):
+        endless_commits(stopped.sender)
+        first_two = take(2, stopped)
+
+    say("commits: ${received} ${merged} ${first_two}")
+
+
 func main() -> Void:
     allow Console, Clock:
         concurrent_nesting()
@@ -269,3 +389,4 @@ func main() -> Void:
         simulate_nesting()
         stream_nesting()
         concurrently_nesting()
+        commit_nesting()

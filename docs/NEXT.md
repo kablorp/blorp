@@ -125,9 +125,9 @@ done.
     the forward exit (2026-12-23); 6b, the import hint for a library type
     used without its import, 6c, the channel core in C, 6d, `Sendable`, and
     6e1, the channel ends, 6e2, stream blocks, and 6f, `for item in
-    receiver:`, have landed, with 6g1, the runtime half of commits in
-    `first:`, and 6h, ends in `concurrently`'s callbacks. Next is 6g2, the
-    compiler half of commits, then 6i, channel blocks and the detector.
+    receiver:`, have landed, with 6g, commits in `first:`, and 6h, ends in
+    `concurrently`'s callbacks. Next is 6i, channel blocks and the
+    detector.
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its

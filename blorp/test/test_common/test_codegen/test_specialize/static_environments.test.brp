@@ -11,7 +11,7 @@ import:
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
     ../../../support/module_input: parse_modules
-    ../../../support/race_inputs: checked_races
+    ../../../support/race_inputs: checked_commit_races, checked_races
 
 
 private pure func specialized_source(source: String) -> Option[specialized.SpecializedContents]:
@@ -391,3 +391,63 @@ pure test "a block's tasks are called directly":
 
 pure test "a block's fibers and beside are called directly":
     assert a_blocks_fibers_and_beside_are_called_directly()
+
+
+-- A commit race keeps its branches in written order, each commit with its
+-- element and wrap, and its arguments are the work branch's environment,
+-- then each commit's end and sent value, then the deadline.
+test func a_commit_race_publishes_its_commits_and_operands() -> Result[Void, TestFailure]:
+    program ?= checked_commit_races().and_then(specialized.specialize)
+    contents = specialized.specialized_contents(program)
+    var races = 0
+
+    for function in contents.functions:
+        match function.body:
+            specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+                race: Option[specialized.TaskRace] = match value.form:
+                    specialized.InvokeFunction(call, _):
+                        match call.target:
+                            specialized.RaceTasks(found): Some(found)
+                            _: None
+                    _:
+                        None
+
+                match (race, value.form):
+                    (Some(found), specialized.InvokeFunction(_, arguments)):
+                        races = races + 1
+                        assert commit_shape(found)
+
+                        kinds: List[String] = arguments.map(pure func(argument) -> String:
+                            match argument.value_type:
+                                specialized.RecordType(_): "environment"
+                                specialized.ChannelEndType(_, specialized.StringType): "end"
+                                specialized.StringType: "value"
+                                specialized.IntegerType(Int64Format): "deadline"
+                                _: "other"
+                        )
+
+                        assert kinds == ["environment", "end", "end", "value", "deadline"]
+                    _:
+                        void
+            _:
+                void
+
+    assert races == 1
+    Ok(void)
+
+
+private pure test func commit_shape(race: specialized.TaskRace) -> Result[Void, TestFailure]:
+    match (race.first, race.more):
+        (specialized.CommitInstance(receive), [specialized.CommitInstance(send), specialized.WorkInstance(_)]):
+            assert receive.element == specialized.StringType
+            assert receive.wrap.is_some()
+            assert send.wrap.is_some()
+            assert receive.wrap != send.wrap
+        _:
+            assert False, "expected a receive, a send and a work branch, in that order"
+
+    Ok(void)
+
+
+test "a commit race publishes its commits and operands":
+    assert a_commit_race_publishes_its_commits_and_operands()

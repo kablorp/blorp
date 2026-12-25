@@ -2003,7 +2003,9 @@ rename it so the line's meaning is clear.
 
 A branch is one impure expression. Move several steps into a function and
 call it. Pure work belongs in `concurrent:`, since it cannot cooperate with
-cancellation. Branches cannot capture scoped callables or mutable bindings, and
+cancellation. A branch that is one channel `send` or `receive`, alone or as a
+variant's only payload, is a commit rather than work; "Streams and channels"
+describes it. Branches cannot capture scoped callables or mutable bindings, and
 inherit the enclosing permission scope. A `first:` stands only as a binding's
 value or a body's last expression; bind its result and match it to handle
 `Timeout`.
@@ -2576,8 +2578,45 @@ func sum_all(values: ChannelReceiver[Int]) -> Int:
 
 The loop receives, so a pure function cannot hold one:
 `for over a ChannelReceiver receives, so a pure function cannot use it`
-(`remove pure from the function`). The `channel` block, whose lines may wait on
-each other and which reports a deadlock, is not supported yet.
+(`remove pure from the function`).
+
+A `first:` branch that is one `send` or `receive`, in either call syntax or
+through a module alias, alone or as a variant's only payload, is a commit: it
+sends or receives only if it wins, so a race that loses takes nothing and
+delivers nothing. A receive commit gives `Option[t]` and a send commit `Bool`,
+and the other branches must agree.
+The race tries its commits before it starts any work branch or arms its
+deadline, so a ready value always beats a zero deadline. A loop that must not
+wait polls that way:
+
+```blorp
+next = first:
+    timeout(milliseconds(0))
+    values.receive()            -- Finished(Some(v)); Finished(None) once ended; Timeout if nothing is ready
+
+event: First[Event] = first:
+    timeout(milliseconds(16))
+    Tick(ticks.receive())       -- a commit, wrapped
+    Sent(out.send(frame))       -- a commit
+    Tick(slow_tick())           -- work
+```
+
+A commit's end and a send's value are evaluated before the race, in branch
+order after the deadline, even when another branch is ready at once. An ended
+channel's `receive` is always ready, with `None`, so stop racing a channel
+once it has ended. A work branch that sends or receives through a function it calls stays legal,
+but if it loses, what it took is lost and what it sent stays sent. Written
+directly in a work branch, a `send` or `receive` inside a larger expression,
+or a `for` over a receiver, is refused:
+
+| Message | Fix |
+| --- | --- |
+| `this receive is part of a larger first: branch, so its value is lost if the branch loses` | make the receive the whole branch, as in `Loaded(values.receive())`, or receive before the race |
+| `this send is part of a larger first: branch, so the branch can lose after the value is delivered` | make the send the whole branch, as in `Sent(out.send(value))`, or send after the race |
+| `this loop receives inside a first: branch, so a value it took is lost if the branch loses` | race one receive at a time: put the `first:` inside the loop, with `values.receive()` as a branch |
+
+The `channel` block, whose lines may wait on each other and which reports a
+deadlock, is not supported yet.
 
 ### Modules, imports and the prelude
 

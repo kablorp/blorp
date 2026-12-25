@@ -1433,12 +1433,40 @@ record BlockFibers {
 }
 
 
--- Checking seals the exact constructors once; later phases receive no names.
+-- A first: block's branches, in order, at least one. Checking seals the exact
+-- constructors once; later phases receive no names.
 record BlockRace {
-    first: BlockTask,
-    more: List[BlockTask],
+    first: RaceBranch,
+    more: List[RaceBranch],
     designation: DesignatedRace[VariantId]
 }
+
+
+-- Work that runs as a fiber, or one channel operation that commits only if it wins.
+union RaceBranch:
+    WorkBranch(BlockTask)
+    CommitBranch(ChannelCommit)
+
+
+-- A branch that is one builtin send or receive, alone or as a variant's only
+-- payload. Its operands are checked and evaluated where the race stands,
+-- before the race, so a commit runs no code of its own.
+record ChannelCommit {
+    operation: CommitOperation,
+    element: TypeRef,
+    -- The variant whose only payload is the operation, if any.
+    wrap: Option[VariantId],
+    span: Span
+}
+
+
+-- Only a send carries a value, so the value lives in its variant, beside
+-- the designated union its result is built in.
+union CommitOperation:
+    -- The receiver; gives Option[t].
+    CommitReceive(CheckedExpr, DesignatedOption[VariantId])
+    -- The sender and the value; gives Bool.
+    CommitSend(CheckedExpr, CheckedExpr, DesignatedBoolean[VariantId])
 
 
 -- A stream block, resolved: its channels and the lines that start as its
@@ -1496,6 +1524,46 @@ pure func fiber_block_tasks(block: BlockFibers) -> List[BlockTask]:
             fibers
                 .append(left)
                 .append(right)
+
+
+-- A race's work branches, in order.
+pure func race_tasks(race: BlockRace) -> List[BlockTask]:
+    var tasks: List[BlockTask] = []
+
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkBranch(task): tasks = tasks.append(task)
+            CommitBranch(_): void
+
+    tasks
+
+
+-- Each commit's operands, in branch order.
+pure func race_commit_operands(race: BlockRace) -> List[CheckedExpr]:
+    var values: List[CheckedExpr] = []
+
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkBranch(_): void
+            CommitBranch(commit): values = values.concat(commit.operation.commit_operands())
+
+    values
+
+
+-- What a race evaluates where it stands, after its deadline, in its call's
+-- order: captures, which are reads, then the commits' operands by branch.
+pure func race_operands(race: BlockRace) -> List[CheckedExpr]:
+    race
+        .race_tasks()
+        .block_captures()
+        .concat(race.race_commit_operands())
+
+
+-- A commit's end, then a send's value.
+pure func commit_operands(operation: CommitOperation) -> List[CheckedExpr]:
+    match operation:
+        CommitReceive(end, _): [end]
+        CommitSend(end, value, _): [end, value]
 
 
 -- What `tasks` capture where their block is, in order.
@@ -2348,16 +2416,9 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
 
             -- A race's deadline and a block's capacities come before its tasks.
             match call.target:
-                RaceTasks(race):
-                    children.concat(
-                        [race.first]
-                            .concat(race.more)
-                            .block_captures()
-                    )
-                StartStream(block):
-                    children.concat(block.lines.block_captures())
-                _:
-                    children
+                RaceTasks(race): children.concat(race.race_operands())
+                StartStream(block): children.concat(block.lines.block_captures())
+                _: children
         LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadCapture(_) | ReadConstant(_):
             []
 

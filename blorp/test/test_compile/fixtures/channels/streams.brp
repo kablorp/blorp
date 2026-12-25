@@ -3,7 +3,8 @@ Stream blocks (STREAMS_AND_CHANNELS_PLAN.md, "Tests"). Each case prints one
 line and flushes it, so a run that hangs names the last case that finished.
 Every printed value is a sum, a count or a check that every schedule
 reaches. Readers loop with `for value in receiver:`; `first_lines` loops on
-`receive` instead, so that form stays covered.
+`receive` instead, so that form stays covered. `commits` races sends and
+receives in `first:`, which commit only if they win.
 Given a directory, it runs the I/O cases instead: a file pipeline in it, and
 a filter of standard input, which the suite holds open.
 ---
@@ -14,14 +15,19 @@ import:
     console/read_line: read_line
     files/read: ReadError, fold_lines, read_text
     files/write: Writer, WriteError, write_all, write_text, with_atomic_writer
+    first: First(Finished, Timeout), simulate
     list: get
     path: Path, to_path
-    time: seconds, sleep
+    time: milliseconds, seconds, sleep
 
 
 union Event:
     Click(Int)
     Key(String)
+
+
+union Frame:
+    Tick(Option[Int])
 
 
 -- Sends 0 to count - 1, stopping once every reader line has finished.
@@ -214,6 +220,91 @@ func chain(depth: Int, values: ChannelReceiver[Int], out: ChannelSender[Int]) ->
             chain(depth - 1, inner, out)
 
         void
+
+
+-- Takes values without ever waiting, until the channel ends: a ready value
+-- always beats the zero deadline, since a race tries its commits first.
+func poll_all(values: ChannelReceiver[Int]) -> Int:
+    var taken = 0
+    var open = True
+
+    while open:
+        next = first:
+            timeout(milliseconds(0))
+            values.receive()
+
+        match next:
+            Finished(Some(_)): taken = taken + 1
+            Finished(None): open = False
+            Timeout: void
+
+    taken
+
+
+-- A send to a channel with room wins over a zero deadline; -1 marks a loss.
+func send_now(value: Int, out: ChannelSender[Int]) -> Void:
+    sent = first:
+        timeout(milliseconds(0))
+        out.send(value)
+
+    match sent:
+        Finished(True): void
+        _: sent_late = out.send(-1)
+
+    void
+
+
+-- The sum of the ticks, each received by a commit wrapped in a variant.
+func sum_ticks(ticks: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var open = True
+
+    while open:
+        frame: First[Frame] = first:
+            timeout(seconds(10))
+            Tick(ticks.receive())
+
+        match frame:
+            Finished(Tick(Some(value))): total = total + value
+            _: open = False
+
+    total
+
+
+-- Sends 1 to count, 2 ms apart, so a 1 ms frame often passes with no input.
+func count_slowly(count: Int, out: ChannelSender[Int]) -> Void:
+    for value in 1..count + 1:
+        sleep(milliseconds(2))
+        sent = out.send(value)
+
+    void
+
+
+-- A game loop's shape: each frame waits for input until its deadline, and
+-- the loop ends with the input.
+func paced(inputs: ChannelReceiver[Int]) -> Int:
+    var total = 0
+    var open = True
+
+    while open:
+        frame = first:
+            timeout(milliseconds(1))
+            inputs.receive()
+
+        match frame:
+            Finished(Some(value)): total = total + value
+            Finished(None): open = False
+            Timeout: void
+
+    total
+
+
+func polled_block() -> Int:
+    stream numbers: Channel[Int](8):
+        count_up(8, numbers.sender)
+        polled = poll_all(numbers)
+
+    polled
 
 
 func say(line: String) -> Void:
@@ -424,6 +515,27 @@ func write_some(
         None: Ok(written)
 
 
+-- A zero-deadline poll takes every value; a send with room beats a zero
+-- deadline; a wrapped receive; a paced loop; and the poll under simulate.
+func commits() -> Void:
+    polled = polled_block()
+
+    stream room: Channel[Int](1):
+        send_now(7, room.sender)
+        sent = sum_all(room)
+
+    stream ticks: Channel[Int](0):
+        count_up(6, ticks.sender)
+        ticked = sum_ticks(ticks)
+
+    stream inputs: Channel[Int](0):
+        count_slowly(4, inputs.sender)
+        input = paced(inputs)
+
+    simulated = simulate(5, func() -> Int: polled_block())
+    say("commits: ${polled} ${sent} ${ticked} ${input} ${simulated}")
+
+
 -- Example 2's shape: the reader stops after five of a hundred lines, and the
 -- writer's read of the regular file finishes before the cancel ends its send.
 func file_pipeline(source: Path, target: Path) -> Void:
@@ -505,6 +617,7 @@ func main(arguments: List[String]) -> Int:
                 chained()
                 pool(arguments.length() + 7)
                 aggregator()
+                commits()
                 0
             Some(directory):
                 match ("${directory}/source.txt".to_path(), "${directory}/target.txt".to_path()):

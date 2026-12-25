@@ -287,6 +287,7 @@ import:
         PureTaskCall(OnePureCall, JoinedPureCall),
         TaskJoin,
         TaskRace,
+        RaceInstance(WorkInstance, CommitInstance),
         race_finished,
         race_instances,
         race_timeout,
@@ -335,6 +336,7 @@ import:
             MissingAggregateLayout,
             MissingInPlaceHelper,
             MissingJoinedTask,
+            RaceWithoutJob,
             InvalidMapCallback,
             InvalidSimulateBody,
             ConstantValueMismatch,
@@ -2856,8 +2858,13 @@ private pure func append_stream_start(
     )
 
 
-private pure func race_job_name(race: TaskRace) -> String:
-    "blorp_race_".append_int(race.first.function_number())
+-- A race's job, named by its first work branch's instance; a race of
+-- commits alone starts no job.
+private pure func race_job_name(race: TaskRace) -> Option[String]:
+    race
+        .race_instances()
+        .get(0)
+        .map(pure func(first): "blorp_race_".append_int(first.function_number()))
 
 
 private pure func append_race_job(
@@ -2867,7 +2874,10 @@ private pure func append_race_job(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
-    job = race.race_job_name()
+    job ?= race
+        .race_job_name()
+        .to_result(render(COMPILER_SPAN, RaceWithoutJob))
+
     instances = race.race_instances()
 
     tasks ?= instances.translated_list(
@@ -2881,17 +2891,43 @@ private pure func append_race_job(
     var code: Result[String, Diagnostic] = Ok(framed)
     var position = 0
     var environment = 0
+    var index = 0
 
-    for (instance, function) in instances.zip(tasks):
-        index = position
-        lent = environment
+    -- A work branch's slots are numbered among the work branches; its claim
+    -- carries its index among every branch, commits included.
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkInstance(instance):
+                slot = position
+                claim = index
+                lent = environment
 
-        code = code.and_then(pure func(written) -> Result[String, Diagnostic]:
-            written.append_race_trampoline(job, index, instance, function, lent, unions, records)
-        )
+                match functions.get(instance.function_number()):
+                    Some(function):
+                        code = code.and_then(pure func(written) -> Result[String, Diagnostic]:
+                            written.append_race_trampoline(
+                                job,
+                                slot,
+                                claim,
+                                instance,
+                                function,
+                                lent,
+                                unions,
+                                records
+                            )
+                        )
 
-        position = position + 1
-        environment = environment + function.parameters.length()
+                        environment = environment + function.parameters.length()
+                    None:
+                        code = Err(
+                            render(COMPILER_SPAN, MissingJoinedTask(instance.function_number()))
+                        )
+
+                position = position + 1
+            CommitInstance(_):
+                void
+
+        index = index + 1
 
     code
 
@@ -2902,6 +2938,7 @@ private pure func append_race_trampoline(
     output: String,
     job: String,
     position: Int,
+    index: Int,
     instance: FunctionInstanceId,
     function: OwnedFunction,
     environment: Int,
@@ -2926,9 +2963,9 @@ private pure func append_race_trampoline(
     )
 
     body = if function.return_type == VoidType:
-        "(void)${call};(void)blorp_race_claim(&slots->task_${position},${position});"
+        "(void)${call};(void)blorp_race_claim(&slots->task_${position},${index});"
     else:
-        "${typed} result=${call};if(blorp_race_claim(&slots->task_${position},${position})){slots->result_${position}=result;}else{${dropped}}"
+        "${typed} result=${call};if(blorp_race_claim(&slots->task_${position},${index})){slots->result_${position}=result;}else{${dropped}}"
 
     Ok(
         output.concat(
@@ -2940,6 +2977,13 @@ private pure func append_race_trampoline(
 -- Claims happen after a branch returns. Only its winning slot is read, after
 -- race_wait has joined every loser and retired the deadline. The First value
 -- takes that slot's owner; a timeout reads none of the result slots.
+--
+-- A race with commits writes a blorp_race_commit for each, offers them before
+-- it starts any work branch or arms its deadline (CHANNEL_RUNTIME's
+-- blorp_race_offer), and starts and arms only if the offer parked. A send
+-- lends the address of its value's local, alive until blorp_race_wait
+-- returns; a receive gets a zeroed slot, which holds a value only when its
+-- commit won and transferred, and which the First value then owns.
 private pure func append_race_start(
     output: String,
     id: ValueId,
@@ -2949,9 +2993,9 @@ private pure func append_race_start(
     unions: List[ConcreteUnion],
     span: Span
 ) -> Result[String, Diagnostic]:
-    job = race.race_job_name()
     slots = "blorp_runtime_${id.value_number()}"
     scope = "blorp_race_scope_${id.value_number()}"
+    branches = [race.first].concat(race.more)
 
     -- The erased Duration scalar is already a local, evaluated before the
     -- environments. Its address stays live until synchronous race_wait ends.
@@ -2965,26 +3009,25 @@ private pure func append_race_start(
     else:
         Ok("NULL")
 
-    environments = if race.has_deadline:
+    before_deadline = if race.has_deadline:
         arguments.take(arguments.length() - 1)
     else:
         arguments
 
-    var code = "${output}struct ${job} ${slots}=${environments.lent_environments()};struct blorp_race ${scope};blorp_race_open(&${scope},${address});"
+    var operand = before_deadline.length()
 
-    for position in 0..race.more.length() + 1:
-        code = code.concat(
-            "blorp_scope_start(&${scope}.scope,&${slots}.task_${position},${job}_${position},&${slots});"
-        )
+    for branch in branches:
+        match branch:
+            CommitInstance(commit):
+                taken = match commit.operation:
+                    ChannelReceive(_): 1
+                    ChannelSend(_): 2
 
-    code = code.concat("const ptrdiff_t ${slots}_winner=blorp_race_wait(&${scope});")
-    local = "".append_local_name(id)
-    published ?= code.append_local_declaration(value_type, JoinLocal, unions, span)
-    empty ?= "".append_union_value(race.result.race_timeout(), [], unions, span)
+                operand = operand - taken
+            WorkInstance(_):
+                void
 
-    var selected: Result[String, Diagnostic] = Ok(
-        "${published}${local};switch(${slots}_winner){case BLORP_RACE_TIMEOUT:${local}=${empty};break;"
-    )
+    environments = before_deadline.take(operand)
 
     layout ?= unions
         .get(race.result.owner.union_number())
@@ -2995,27 +3038,164 @@ private pure func append_race_start(
         .get(race.result.finished)
         .to_result(render(span, InvalidOperationShape(id)))
 
-    finished_variant = race.result.race_finished()
+    -- One pass over the branches, in index order: each commit's descriptor,
+    -- each receive's slot, and the value each branch's case gives.
+    var slot_declarations = ""
+    var descriptors: List[String] = []
+    var values: List[Result[String, Diagnostic]] = []
+    var position = 0
 
-    for position in 0..race.more.length() + 1:
-        value = if payload == [VoidType]:
-            "(uint8_t)0"
+    for branch in branches:
+        index = values.length()
+
+        match branch:
+            WorkInstance(_):
+                result = if payload == [VoidType]:
+                    "(uint8_t)0"
+                else:
+                    "${slots}.result_${position}"
+
+                values = values.append(Ok(result))
+                position = position + 1
+            CommitInstance(commit):
+                won = "${slots}_commits[${descriptors.length()}].done"
+                channel = before_deadline.get(operand)
+
+                operated: Result[String, Diagnostic] = match (channel, commit.operation):
+                    (Some(end), ChannelReceive(option)):
+                        slot = "${slots}_slot_${index}"
+
+                        descriptors = descriptors.append(
+                            end.commit_descriptor("&${slot}", index, "RECEIVE")
+                        )
+
+                        operand = operand + 1
+
+                        match slot_declarations.append_type_name(commit.element, unions, span):
+                            Ok(typed):
+                                slot_declarations = typed.concat(" ${slot}={0};")
+                                won.chosen_value(option.some, [slot], option.none, unions, span)
+                            Err(error):
+                                Err(error)
+                    (Some(end), ChannelSend(boolean)):
+                        match before_deadline.get(operand + 1):
+                            Some(value):
+                                lent = "(void *)&".append_local_name(value.argument_value())
+
+                                descriptors = descriptors.append(
+                                    end.commit_descriptor(lent, index, "SEND")
+                                )
+
+                                operand = operand + 2
+
+                                won.chosen_value(
+                                    boolean.true_variant,
+                                    [],
+                                    boolean.false_variant,
+                                    unions,
+                                    span
+                                )
+                            None:
+                                Err(render(span, InvalidOperationShape(id)))
+                    (None, _):
+                        Err(render(span, InvalidOperationShape(id)))
+
+                wrapped: Result[String, Diagnostic] = match commit.wrap:
+                    None:
+                        operated
+                    Some(variant):
+                        operated.and_then(pure func(inner) -> Result[String, Diagnostic]:
+                            "".append_union_value(variant, [inner], unions, span)
+                        )
+
+                values = values.append(wrapped)
+
+    var starts = ""
+
+    match race.race_job_name():
+        Some(job):
+            for started in 0..position:
+                starts = starts.concat(
+                    "blorp_scope_start(&${scope}.scope,&${slots}.task_${started},${job}_${started},&${slots});"
+                )
+        None:
+            void
+
+    frame = match race.race_job_name():
+        Some(job): "struct ${job} ${slots}=${environments.lent_environments()};"
+        None: ""
+
+    var code = if descriptors.is_empty():
+        "${output}${frame}struct blorp_race ${scope};blorp_race_open(&${scope},${address});${starts}"
+    else:
+        count = descriptors.length()
+
+        arm = if race.has_deadline:
+            "blorp_race_arm(&${scope},${address});"
         else:
-            "${slots}.result_${position}"
+            ""
+
+        "${output}${frame}struct blorp_race ${scope};${slot_declarations}struct blorp_race_commit ${slots}_commits[${count}]={${descriptors.join(",")}};blorp_race_open(&${scope},NULL);if(blorp_race_offer(&${scope},${slots}_commits,${count})==BLORP_RACE_UNDECIDED){${starts}${arm}}blorp_race_park(&${scope});"
+
+    code = code.concat("const ptrdiff_t ${slots}_winner=blorp_race_wait(&${scope});")
+    local = "".append_local_name(id)
+    published ?= code.append_local_declaration(value_type, JoinLocal, unions, span)
+    empty ?= "".append_union_value(race.result.race_timeout(), [], unions, span)
+
+    var selected: Result[String, Diagnostic] = Ok(
+        "${published}${local};switch(${slots}_winner){case BLORP_RACE_TIMEOUT:${local}=${empty};break;"
+    )
+
+    finished_variant = race.result.race_finished()
+    var index = 0
+
+    for value in values:
+        case_index = index
 
         selected = selected.and_then(pure func(written) -> Result[String, Diagnostic]:
-            ""
-                .append_union_value(finished_variant, [value], unions, span)
+            value
+                .and_then(pure func(made) -> Result[String, Diagnostic]:
+                    "".append_union_value(finished_variant, [made], unions, span)
+                )
                 .map(pure func(finished):
-                    written.concat("case ${position}:${local}=${finished};break;")
+                    written.concat("case ${case_index}:${local}=${finished};break;")
                 )
         )
+
+        index = index + 1
 
     selected.map(
         pure func(written): written.concat(
             "default:blorp_scheduler_broken(\"invalid race winner\");}"
         )
     )
+
+
+-- `chosen` with `payload` if `condition` holds, else the empty `other`.
+private pure func chosen_value(
+    condition: String,
+    chosen: VariantInstanceId,
+    payload: List[String],
+    other: VariantInstanceId,
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[String, Diagnostic]:
+    held ?= "(${condition}?".append_union_value(chosen, payload, unions, span)
+    otherwise ?= "${held}:".append_union_value(other, [], unions, span)
+    Ok("${otherwise})")
+
+
+-- A commit's descriptor: its end's local, the address CHANNEL_RUNTIME's
+-- blorp_race_commit reads or fills, its branch index and its direction.
+private pure func commit_descriptor(
+    end: OwnedArgument,
+    value: String,
+    index: Int,
+    direction: String
+) -> String:
+    "{.channel="
+        .append_local_name(end.argument_value())
+        .concat(",.value=${value},.index=${index},.direction=BLORP_CHANNEL_${direction}}")
 
 
 -- A fiber block's call (FIBERS_PLAN.md, "Impure tasks"): it opens a scope,
@@ -6138,11 +6318,17 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             fiber_jobs = fiber_jobs.append(StreamFiberJob(lines))
+                                    -- A race of commits alone starts no job.
                                     RaceTasks(race):
                                         if (
-                                            race_jobs
-                                                .contains(race)
-                                                .not()
+                                            race
+                                                .race_job_name()
+                                                .is_some()
+                                                .and(
+                                                    race_jobs
+                                                        .contains(race)
+                                                        .not()
+                                                )
                                         ):
                                             race_jobs = race_jobs.append(race)
                                     MapElements(callback):

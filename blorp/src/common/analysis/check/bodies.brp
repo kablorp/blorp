@@ -146,12 +146,13 @@ import:
         trait_number,
         union_number
     ../namespace/builtins:
+        ChannelOperation(ChannelSend, ChannelReceive),
         DesignatedRace,
         DesignatedResult,
         DesignatedBoolean,
         DesignatedOption,
         DesignatedUnions,
-        RuntimeOperation(DebugLog, DebugToString)
+        RuntimeOperation(ChannelCall, DebugLog, DebugToString)
     ../namespace/namespace:
         NamedValue(
             NamedAlias,
@@ -238,8 +239,10 @@ import:
             PureFirstBranch,
             FirstDeadlineType,
             FirstCannotInfer,
-            TimeoutCollision
+            TimeoutCollision,
+            ChannelUseInBranch
         ),
+        BranchChannelUse(BranchSend, BranchReceive, BranchReceivingLoop),
         PureRaceSite(PureFunctionRace, PureLambdaRace, ConstantRace),
         TaskRule(TaskSiblingBinding, TaskAssignment),
         StreamRule(
@@ -483,6 +486,9 @@ import:
             StartStream,
             RaceTasks
         ),
+        RaceBranch(WorkBranch, CommitBranch),
+        ChannelCommit,
+        CommitOperation(CommitReceive, CommitSend),
         CheckedArm,
         CheckedBody(CheckedMatchBody, CheckedValueBody),
         CheckedExit(RecurWith, ReturnExpression),
@@ -4461,10 +4467,250 @@ private pure func race_branch(
         site.context
     )
 
-    if branch.purity == Pure:
-        Err(concurrency_error(written.span, PureFirstBranch))
-    else:
-        Ok(branch)
+    -- A receiving loop calls nothing, so the teaching rule comes first.
+    match resolved.value.channel_use(site.context.signatures):
+        Some(refused):
+            Err(refused)
+        None:
+            if branch.purity == Pure:
+                Err(concurrency_error(written.span, PureFirstBranch))
+            else:
+                Ok(branch)
+
+
+-- The builtin channel operation a function's body is, if it is one.
+private pure func channel_operation(
+    id: FunctionId,
+    signatures: List[AcceptedFunction]
+) -> Option[ChannelOperation[VariantId]]:
+    match signatures.get(id.function_number()):
+        Some(accepted):
+            match accepted.body:
+                BuiltinBody(ChannelCall(operation, _), _, _): Some(operation)
+                _: None
+        None:
+            None
+
+
+-- Whether a branch is written as one call of the builtin send or receive, by
+-- name, method or module alias, alone or as a variant's only payload. Such a
+-- branch is resolved where the race stands, since a commit's operands run
+-- before the race, and its errors are reported from there.
+private pure func written_as_commit(
+    written: ValueExpression,
+    scope: List[ScopedValue],
+    context: ResolutionContext
+) -> Bool:
+    last = written.applications.get(written.applications.length() - 1)
+
+    match (written.base, written.applications, last):
+        (VariantApplication(_, [payload]), [], _):
+            payload.written_as_commit(scope, context)
+        (DirectApplication(name, arguments), [], _):
+            match (
+                scope.lookup_binding(name.id),
+                context.namespace.named_value(context.module, name.id),
+                arguments
+            ):
+                (None, Some(NamedFunction(id, _)), _):
+                    id
+                        .channel_operation(context.signatures)
+                        .is_some()
+                (None, Some(NamedConstructor(_)), [payload]) | (None, Some(NamedVariants(_, _)), [payload]):
+                    payload.written_as_commit(scope, context)
+                _:
+                    False
+        (QualifiedApplication(qualified, arguments), [], _):
+            match context.namespace.named_value(context.module, qualified.module.id):
+                Some(NamedAlias(aliased)):
+                    offered = context.namespace.offered_value(
+                        aliased.target,
+                        qualified.name.id,
+                        aliased.opens_private
+                    )
+
+                    match (offered, arguments):
+                        (Ok(OfferedFunction(id)), _):
+                            id
+                                .channel_operation(context.signatures)
+                                .is_some()
+                        (Ok(OfferedConstructor(_)), [payload]):
+                            payload.written_as_commit(scope, context)
+                        _:
+                            False
+                _:
+                    False
+        (_, _, Some(ReceiverInvocation(application))):
+            match context.receiver_scope.names.get(application.callee.id):
+                Some(VisibleFunctions(candidates)):
+                    candidates.any(pure func(candidate) -> Bool:
+                        candidate.id
+                            .channel_operation(context.signatures)
+                            .is_some()
+                    )
+                _:
+                    False
+        _:
+            False
+
+
+-- The commit a branch resolved where the race stands is, if it is one: a
+-- call whose function's body is the builtin send or receive, alone or as a
+-- variant's only payload.
+private pure func resolved_commit(
+    value: CheckedExpr,
+    signatures: List[AcceptedFunction]
+) -> Option[ChannelCommit]:
+    (operated, wrap) = match value.form:
+        ConstructVariant(variant, [payload]): (payload, Some(variant))
+        _: (value, None)
+
+    operation: Option[CommitOperation] = match operated.form:
+        InvokeFunction(call):
+            channel: Option[ChannelOperation[VariantId]] = match call.target:
+                UserFunction(id, _): id.channel_operation(signatures)
+                _: None
+
+            match (channel, call.operands):
+                (Some(ChannelReceive(option)), [ValueOperand(end)]):
+                    Some(CommitReceive(end, option))
+                (Some(ChannelSend(boolean)), [ValueOperand(end), ValueOperand(sent)]):
+                    Some(CommitSend(end, sent, boolean))
+                _:
+                    None
+        _:
+            None
+
+    match operation:
+        Some(made):
+            end = match made:
+                CommitReceive(receiver, _): receiver
+                CommitSend(sender, _, _): sender
+
+            match end.value_type:
+                ChannelEndType(_, element):
+                    Some({ operation = made, element = element, wrap = wrap, span = value.span })
+                _:
+                    None
+        None:
+            None
+
+
+-- The teaching rule: a builtin send, receive or receiving loop a work
+-- branch writes directly, outside the nested lambdas whose bodies are rows
+-- of their own, which the branch can lose with what it took.
+private pure func channel_use(
+    value: CheckedExpr,
+    signatures: List[AcceptedFunction]
+) -> Option[CheckError]:
+    match value.form:
+        InvokeFunction(call):
+            used: Option[BranchChannelUse] = match call.target:
+                UserFunction(id, _):
+                    match id.channel_operation(signatures):
+                        Some(ChannelSend(_)): Some(BranchSend)
+                        Some(ChannelReceive(_)): Some(BranchReceive)
+                        None: None
+                _:
+                    None
+
+            match used:
+                Some(operation):
+                    Some(concurrency_error(value.span, ChannelUseInBranch(operation)))
+                None:
+                    value.form
+                        .child_expressions()
+                        .expressions_channel_use(signatures)
+        Match(join):
+            var found = join.scrutinee.channel_use(signatures)
+
+            for arm in join.arms:
+                if found.is_none():
+                    found = arm.statements.statements_channel_use([arm.value], signatures)
+
+            found
+        PermissionScope(scope):
+            scope.statements.statements_channel_use([scope.value], signatures)
+        FrameScope(scope):
+            scope.setup
+                .concat(scope.statements)
+                .statements_channel_use([scope.value], signatures)
+        _:
+            value.form
+                .child_expressions()
+                .expressions_channel_use(signatures)
+
+
+private pure func expressions_channel_use(
+    values: List[CheckedExpr],
+    signatures: List[AcceptedFunction]
+) -> Option[CheckError]:
+    var found: Option[CheckError] = None
+
+    for value in values:
+        if found.is_none():
+            found = value.channel_use(signatures)
+
+    found
+
+
+-- Statements, then the values after them.
+private pure func statements_channel_use(
+    statements: List[CheckedStatement],
+    after: List[CheckedExpr],
+    signatures: List[AcceptedFunction]
+) -> Option[CheckError]:
+    var found: Option[CheckError] = None
+
+    for statement in statements:
+        if found.is_none():
+            found = match statement:
+                InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                    value.channel_use(signatures)
+                ScopedStatements(scope):
+                    scope.statements.statements_channel_use([], signatures)
+                FrameStatements(scope):
+                    scope.setup
+                        .concat(scope.statements)
+                        .statements_channel_use([], signatures)
+                RunWhile(loop):
+                    [loop.condition]
+                        .expressions_channel_use(signatures)
+                        .loop_body_channel_use(loop.body, signatures)
+                RunFor(loop):
+                    match loop.iteration:
+                        ChannelReceiverIteration(_, _, _):
+                            Some(
+                                concurrency_error(
+                                    loop.span,
+                                    ChannelUseInBranch(BranchReceivingLoop)
+                                )
+                            )
+                        ListIteration(iterable, _):
+                            [iterable]
+                                .expressions_channel_use(signatures)
+                                .loop_body_channel_use(loop.body, signatures)
+                        AscendingIntRange(start, end, _):
+                            [start, end]
+                                .expressions_channel_use(signatures)
+                                .loop_body_channel_use(loop.body, signatures)
+                BreakSourceLoop(_) | ContinueSourceLoop(_):
+                    None
+
+    match found:
+        Some(refused): Some(refused)
+        None: after.expressions_channel_use(signatures)
+
+
+-- A loop's header's finding, else its body's.
+private pure func loop_body_channel_use(
+    header: Option[CheckError],
+    body: List[CheckedStatement],
+    signatures: List[AcceptedFunction]
+) -> Option[CheckError]:
+    match header:
+        Some(refused): Some(refused)
+        None: body.statements_channel_use([], signatures)
 
 
 -- A lexical binding shadows the module value; its accepted type decides
@@ -4597,37 +4843,80 @@ private pure func resolve_first(
         _:
             UntypedValue
 
-    var tasks: List[TaskLambda] = []
+    var raced: List[RaceBranch] = []
+    var branch_type: Option[TypeRef] = None
     var lambdas = before_lambdas
     var uses = before_uses
     var scopes = block.scopes
+    var bindings = block.bindings.note_reads(before_uses, context.caller.body)
     var failure: Option[CheckError] = None
 
     for branch in branches:
-        match branch.race_branch(expected, lambdas, site):
+        -- A branch written as a commit reports its errors from where the race
+        -- stands; it is work only if its callee is not the builtin.
+        committed: Result[Option[(ChannelCommit, ResolvedValue)], CheckError] = if branch.written_as_commit(
+            block.scope,
+            context
+        ):
+            { block | lambdas = lambdas, bindings = bindings }
+                .resolve_value(branch, expected, context)
+                .map(pure func(resolved) -> Option[(ChannelCommit, ResolvedValue)]:
+                    resolved.value
+                        .resolved_commit(context.signatures)
+                        .map(
+                            pure func(commit) -> (ChannelCommit, ResolvedValue): (commit, resolved)
+                        )
+                )
+        else:
+            Ok(None)
+
+        resolved_branch: Result[(RaceBranch, TypeRef), CheckError] = match committed:
+            Err(error):
+                Err(error)
+            Ok(Some((commit, resolved))):
+                lambdas = resolved.lambdas
+                uses = uses.concat(resolved.uses)
+                scopes = merge_scopes(scopes, resolved.scopes)
+                bindings = resolved.bindings
+                Ok((CommitBranch(commit), resolved.value.value_type))
+            Ok(None):
+                match branch.race_branch(expected, lambdas, site):
+                    Err(error):
+                        Err(error)
+                    Ok(task):
+                        lambdas = task.lambdas
+                        uses = uses.concat(task.uses)
+                        scopes = merge_scopes(scopes, task.scopes)
+                        Ok((WorkBranch(task.block_task()), task.result))
+
+        match resolved_branch:
             Err(error):
                 failure = Some(error)
                 break
-            Ok(task):
+            Ok((made, result)):
                 match expected:
-                    UntypedValue: expected = CheckedAgainst(task.result, FirstRaceBranchValue)
+                    UntypedValue: expected = CheckedAgainst(result, FirstRaceBranchValue)
                     _: void
 
-                tasks = tasks.append(task)
-                lambdas = task.lambdas
-                uses = uses.concat(task.uses)
-                scopes = merge_scopes(scopes, task.scopes)
+                if branch_type.is_none():
+                    branch_type = Some(result)
+
+                raced = raced.append(made)
 
     _: Void ?= match failure:
         Some(error): Err(error)
         None: Ok(void)
 
-    first: TaskLambda ?= match tasks:
+    first: RaceBranch ?= match raced:
         [first, ..._]: Ok(first)
         []: Err(checker_invariant(written.keyword, InvalidInferenceWorklist))
 
+    finished: TypeRef ?= branch_type.to_result(
+        checker_invariant(written.keyword, InvalidInferenceWorklist)
+    )
+
     value_type: TypeRef = NominalType(UnionAggregate(designation.first.finished.variant_owner()), [
-        first.result
+        finished
     ])
 
     _: Void ?= match expectation:
@@ -4654,10 +4943,8 @@ private pure func resolve_first(
         value = {
             form = InvokeFunction({
                 target = RaceTasks({
-                    first = first.block_task(),
-                    more = tasks
-                        .drop(1)
-                        .map(block_task),
+                    first = first,
+                    more = raced.drop(1),
                     designation = designation
                 }),
                 operands = operands,
@@ -4667,8 +4954,9 @@ private pure func resolve_first(
             span = span
         },
         lambdas = rows,
-        -- A branch cannot read a `var`, so only the deadline may.
-        bindings = block.bindings.note_reads(before_uses, context.caller.body),
+        -- A work branch cannot read a `var`, so only the deadline and the
+        -- commits' operands may.
+        bindings = bindings,
         reassigned = block.reassigned,
         uses = uses,
         scopes = scopes

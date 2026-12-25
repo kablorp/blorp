@@ -116,6 +116,7 @@ import:
         PureTaskCall(JoinedPureCall),
         TaskJoin,
         TaskRace,
+        RaceInstance(WorkInstance, CommitInstance),
         race_finished,
         race_timeout,
         fiber_count,
@@ -618,7 +619,7 @@ private pure func call_signature(
                 ChannelEndType(_, _): Ok({ parameters = [], return_type = value_type })
                 _: Err(verification_error(span, "a channel slot's value is not a channel end"))
         RaceTasks(race):
-            race.race_signature(value_type, span, functions, unions)
+            race.race_signature(value_type, span, functions, unions, records)
         MapElements(callback):
             callback.map_signature(span, functions)
         FilterElements(callback, boolean):
@@ -774,31 +775,66 @@ private pure func stream_signature(
         Err(verification_error(span, "a stream block's result does not hold its lines' results"))
 
 
--- A race lends its task environments, then takes its optional Duration.
--- Its first task's signature owns T; the designated First must hold that T.
+-- A race lends its work branches' environments, then takes each commit's
+-- operands and its optional Duration. Every branch gives one T, a work
+-- branch by its signature and a commit by its operation's result, wrapped
+-- when it has a wrap; the designated First must hold that T.
 private pure func race_signature(
     race: TaskRace,
     value_type: TypeRef,
     span: Span,
     functions: List[OwnedFunction],
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
 ) -> Result[FunctionSignature, Diagnostic]:
-    first ?= race.first.task_slot(functions, span)
+    branches = [race.first].concat(race.more)
 
-    more ?= race.more.translated_list(
-        pure func(task: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
-            task.task_slot(functions, span)
+    signatures ?= branches.translated_list(
+        pure func(branch: RaceInstance) -> Result[FunctionSignature, Diagnostic]:
+            match branch:
+                WorkInstance(task):
+                    task
+                        .task_slot(functions, span)
+                        .map(pure func(slot) -> FunctionSignature:
+                            {
+                                parameters = slot.parameters.map(parameter_type),
+                                return_type = slot.return_type
+                            }
+                        )
+                CommitInstance(commit):
+                    builtins.ChannelCall(commit.operation, commit.element)
+                        .verify_runtime_signature(span, unions, records)
+                        .and_then(pure func(operated) -> Result[FunctionSignature, Diagnostic]:
+                            match commit.wrap:
+                                None:
+                                    Ok(operated)
+                                Some(variant):
+                                    variant
+                                        .variant_type([operated.return_type], unions, span)
+                                        .map(pure func(wrapped) -> FunctionSignature:
+                                            { operated | return_type = wrapped }
+                                        )
+                        )
     )
 
-    _: Void ?= if more.all(pure func(slot) -> Bool: slot.return_type == first.return_type):
+    first ?= signatures
+        .get(0)
+        .or_verification_error(span, "a race has no branch")
+
+    _: Void ?= if signatures.all(
+        pure func(branch) -> Bool: branch.return_type == first.return_type
+    ):
         Ok(void)
     else:
-        Err(verification_error(span, "a race's tasks return different types"))
+        Err(verification_error(span, "a race's branches return different types"))
 
-    var parameters = first.parameters.map(parameter_type)
+    var environments: List[TypeRef] = []
+    var operands: List[TypeRef] = []
 
-    for slot in more:
-        parameters = parameters.concat(slot.parameters.map(parameter_type))
+    for (branch, signature) in branches.zip(signatures):
+        match branch:
+            WorkInstance(_): environments = environments.concat(signature.parameters)
+            CommitInstance(_): operands = operands.concat(signature.parameters)
 
     _: Void ?= race.result
         .race_finished()
@@ -818,12 +854,14 @@ private pure func race_signature(
 
     -- Duration's nominal proof was consumed before ordinary one-payload
     -- erasure; the deadline is now exactly its Int64 scalar.
-    operands = if race.has_deadline:
-        parameters.append(IntegerType(Int64Format))
+    parameters = if race.has_deadline:
+        environments
+            .concat(operands)
+            .append(IntegerType(Int64Format))
     else:
-        parameters
+        environments.concat(operands)
 
-    Ok({ parameters = operands, return_type = value_type })
+    Ok({ parameters = parameters, return_type = value_type })
 
 
 -- A parallel map's arguments are its List, then what its pieces lend the

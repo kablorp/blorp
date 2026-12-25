@@ -611,3 +611,220 @@ test "a deadline requires clock in main":
         "`timeout(...)` requires permission `Clock`, which is not allowed here",
         "wrap this first: block in `allow Clock:`"
     )
+
+
+-- Commits (STREAMS_AND_CHANNELS_PLAN.md, 6g): a branch that is one builtin
+-- send or receive, alone or as a variant's only payload. `drain` receives
+-- through a call, so a branch that calls it is work.
+private CHANNEL_PREFIX: String =
+    |import:
+    |    channel: ChannelReceiver, ChannelSender, send, receive
+    |    first: First(Finished, Timeout)
+    |    time: milliseconds
+    |
+    |union Event:
+    |    Tick(Option[Int])
+    |    Sent(Bool)
+    |
+    |func drain(values: ChannelReceiver[Int]) -> Option[Int]:
+    |    values.receive()
+    |
+    |
+
+
+-- A work branch cannot read a var, so the sends that read one are commits.
+test "a send or receive is a commit in either call syntax, alone, wrapped, qualified or beside work":
+    source: String =
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    var count = 1
+        |    direct = first:
+        |        timeout(milliseconds(0))
+        |        send(out, count)
+        |    method = first:
+        |        out.send(count)
+        |    received = first:
+        |        receive(values)
+        |    mixed: First[Event] = first:
+        |        Tick(values.receive())
+        |        Event.Sent(out.send(count))
+        |        Tick(drain(values))
+        |    0
+        |
+
+    assert diagnose(CHANNEL_PREFIX + source, []).is_ok()
+
+
+-- A commit is resolved where the race stands, so its errors come from
+-- there: the mismatch, not the work scope's refusal of the var.
+test "a commit's own error is reported, not a work branch's":
+    marked: String =
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    var counter = 1
+        |    first:
+        |        out.send(counter + [["x"]])
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "argument type does not match the parameter type",
+        "use interpolation, such as \"n=$\{value}\", to join a value to text"
+    )
+
+
+test "a send or receive through a module alias is a commit, alone or wrapped":
+    source: String =
+        |import:
+        |    channel as ch: ChannelReceiver, ChannelSender
+        |    first: First
+        |
+        |union Event:
+        |    Tick(Option[Int])
+        |
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    var count = 1
+        |    sent = first:
+        |        ch.send(out, count)
+        |    received = first:
+        |        ch.receive(values)
+        |    wrapped: First[Event] = first:
+        |        Tick(ch.receive(values))
+        |    0
+        |
+
+    assert diagnose(source, []).is_ok()
+
+
+test "a function of your own named send is work":
+    marked: String =
+        |import:
+        |    first: First
+        |
+        |func send(items: List[Int], value: Int) -> Bool:
+        |    items.length() > value
+        |
+        |func race(items: List[Int]) -> First[Bool]:
+        |    var count = 1
+        |    first:
+        |        items.send([[count]])
+        |
+
+    assert rejects(
+        marked,
+        "a concurrent task cannot read var count",
+        "copy count to an immutable binding before the block"
+    )
+
+
+test "a commit's type must agree with the other branches":
+    marked: String =
+        |func race(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+        |    done = first:
+        |        values.receive()
+        |        [[out.send(1)]]
+        |    0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "the branches of first: have different types: this one is Bool, the first is Option[Int]",
+        "give every branch the same type, for example by wrapping each in a variant of one union"
+    )
+
+
+test "a receive inside a larger branch is refused":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> First[Bool]:
+        |    first:
+        |        [[values.receive()]].is_some()
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this receive is part of a larger first: branch, so its value is lost if the branch loses",
+        "make the receive the whole branch, as in Loaded(values.receive()), or receive before the race"
+    )
+
+
+test "a send inside a larger branch is refused":
+    marked: String =
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    first:
+        |        [[out.send(1)]].not()
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this send is part of a larger first: branch, so the branch can lose after the value is delivered",
+        "make the send the whole branch, as in Sent(out.send(value)), or send after the race"
+    )
+
+
+test "a receiving loop inside a branch is refused":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> First[Int]:
+        |    first:
+        |        if True:
+        |            var total = 0
+        |            [[for item in values:
+        |                total = total + item]]
+        |            total
+        |        else:
+        |            0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "this loop receives inside a first: branch, so a value it took is lost if the branch loses",
+        "race one receive at a time: put the first: inside the loop, with values.receive() as a branch"
+    )
+
+
+test "a send in a branch's nested lambda is not refused":
+    source: String =
+        |func invoke(body: scoped () -> Bool) -> Bool:
+        |    body()
+        |
+        |func race(out: ChannelSender[Int]) -> First[Bool]:
+        |    first:
+        |        invoke(func() -> Bool: out.send(1))
+        |
+
+    assert diagnose(CHANNEL_PREFIX + source, []).is_ok()
+
+
+test "a pure lambda cannot race commits":
+    marked: String =
+        |func race(values: ChannelReceiver[Int]) -> Int:
+        |    take = pure func() -> First[Option[Int]]:
+        |        [[first]]:
+        |            values.receive()
+        |    0
+        |
+
+    assert rejects(
+        CHANNEL_PREFIX + marked,
+        "first: is impure, so a pure lambda cannot use it",
+        "remove pure from the lambda"
+    )
+
+
+test "a branch's value cannot be a channel end":
+    marked: String =
+        |import:
+        |    channel: ChannelSender
+        |    first: First, cancelled
+        |
+        |func race(out: ChannelSender[Int]) -> Int:
+        |    done = first:
+        |        [[if cancelled():
+        |            out
+        |        else:
+        |            out]]
+        |    0
+        |
+
+    assert rejects(
+        marked,
+        "a first: branch's value cannot be the channel end ChannelSender[Int]",
+        "use the end inside the branch, and make what the call gives its value"
+    )

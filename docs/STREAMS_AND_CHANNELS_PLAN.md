@@ -1803,11 +1803,11 @@ without a later one's.
 | 6e2. Stream blocks, end to end | 1,070 | 1,030 |
 | 6f. `for item in receiver:` | 330 | 500 |
 | 6g1. A race's commits, in C | 275 | 600 |
-| 6g2. Commits in `first:`, through the compiler | 545 | 440 |
+| 6g2. Commits in `first:`, through the compiler | 760 | 870 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
 | 6j. TU-F | 0 | 80 |
-| **Total** | **6,100** | **8,930** |
+| **Total** | **6,315** | **9,360** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -2161,8 +2161,12 @@ users: **6g1,** the runtime and the explicit index, driven by the probe, and
 - **Sized against the code** before either part (2026-12-24), since this
   entry's ceilings were multiplied up from a sketch, as 6e2's were:
   production about 935 (6g1 250, 6g2 690) and tests about 1,130, against 820
-  and 1,040. The table above gives 6g2 what 6g1 leaves of those; 6g2's own
-  ceilings are Keith's to set from the sizing before it starts.
+  and 1,040. The table above first gave 6g2 what 6g1 left of those, 545
+  and 440. A second sizing, made against the code once 6g1 had landed, came
+  to more, and Keith set 6g2's ceilings from it at production 760 and tests
+  830 (2026-12-24). The coordinator corrected the test ceiling to 870 when
+  the review's required cases (a commit's own error, the call through a
+  module alias) took the tests to 862, and the rebase over 6h to 864.
 - **The hidden-operation rule is a teaching rule** (Keith, 2026-12-24): it
   refuses a `send`, a `receive` or a `for` over a receiver written directly
   in a branch that is more than that operation, with fixed text. A work
@@ -2236,6 +2240,66 @@ users: **6g1,** the runtime and the explicit index, driven by the probe, and
   waits out the harness's 300 s; 6i must choose which region records an
   opener whose race spans two, and must not count a decided race's queued
   waiters as waiting.
+
+- **6g2 results:** production 758 lines net, tests 864, documents 43.
+  - **What was wrong.** A loop polling a channel under a zero deadline took
+    6 of 8 buffered values at 4 carriers and 4 of 8 at 8: the receive ran
+    as a task, and the race timed out with a value ready or cancelled the
+    task after it had taken one. With the receive a commit, the loop
+    takes 8 of 8 in 20 runs each at 1, 4 and 8 carriers.
+  - **The model.** Check's `RaceBranch` is `WorkBranch(BlockTask) |
+    CommitBranch(ChannelCommit)`. A commit holds its operation
+    (`CommitReceive` or `CommitSend`, each carrying its own operands), its
+    element type, its wrap and its span, so a commit has no task and a work
+    branch no channel. Lower, own, the permission policy and the runtime
+    are unchanged.
+  - **What makes a commit** is resolved identity: the branch is the builtin
+    channel `send` or `receive`, in either call syntax or through a module
+    alias, alone or as a variant's only payload. A syntactic test only
+    picks the scope the branch is checked in, and a function of the user's
+    own named `send` is work. A wrap in a union of one variant is erased,
+    as that union's values are everywhere.
+  - **Order.** A commit's operands are checked in the enclosing scope and
+    evaluated before the race, after the deadline's duration, in branch
+    order. Emit offers the commits before it starts a work branch or arms
+    the deadline, which is the order 6g1's runtime enforces. A race of
+    commits alone has no job and no slots.
+  - **The teaching rule** has three fixed messages, for a receive, a send
+    and a receiving loop written inside a larger branch; each says what is
+    lost and gives the rewrite ("make the receive the whole branch, as in
+    Loaded(values.receive()), or receive before the race"). A send in a
+    branch's nested lambda is not refused.
+  - **From the review.** A branch the syntactic test took for a commit, and
+    whose resolution then failed, had its error discarded and was checked
+    again as work, so the user read a work branch's error for a mistake in
+    a commit; the commit's own error is now reported. A call through a
+    module alias was classified as work and is now a commit.
+  - **Tests.** `streams.brp` gains the commit, polling and game-loop cases
+    and `nesting.brp` a race that mixes a receive, a send and a work
+    branch, whose C is read for the zeroed slot, the indexes and the offer
+    before the start. `selections.brp` makes ten thousand selections over
+    two channels with no allocation. `channel_end_captures.brp`'s race
+    branch was a receive alone, which is now a commit and captures
+    nothing, so it calls a function that receives.
+  - **Bites.** Arming the deadline before the offer stops `streams` and
+    `nesting` at the runtime's invariant; claiming by the work branch's
+    position among work branches makes `nesting` print `tick none`;
+    without the teaching walk the three refusal tests fail; and with a
+    wrapped branch treated as work the wrapped-commit test fails.
+  - **Fixtures.** Of 371 compiled by the base and the candidate, 259 emit
+    the same C, 109 are refused alike, `selections` is new and `streams`
+    changed, and `nesting` compiles on the candidate alone. The compile
+    ceilings are the measured cost plus 15%: `streams` 238,051
+    allocations, `nesting` 157,563 and `selections` 85,927.
+  - **Self-compile:** 18,376,466,471 to 18,371,283,211 instructions at
+    `-O2`, -0.028%, and -0.0003% with inlining off (`instruction-profile`,
+    before the rebase over 6h); against 6h, fixed-input allocations
+    21,130,727 on both, peak heap unchanged, and the same C.
+- **6g2 follow-ups:** a receiving loop does not make the lambda that holds
+  it impure, which 6f left and this landing found; a race of commits alone
+  emits an empty `if(...){}`; `channel_end_captures.brp`'s header still
+  says no block opens a channel; the teaching walk could share a walker
+  with the other body walks.
 
 **6h. Ends in `concurrently`'s callbacks.** Check designates `each` and
 `map` over a `ConcurrentList` and applies a task's capture rule to their

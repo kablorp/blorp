@@ -23,6 +23,9 @@ import:
         TypeParameterId,
         block_captures,
         fiber_block_tasks,
+        race_commit_operands,
+        race_operands,
+        race_tasks,
         read_after
     ../../analysis/ids as declared:
         ConstantId,
@@ -395,19 +398,44 @@ fixed record RaceResult {
 }
 
 
--- A first: block's nonempty branches. Its arguments lend each environment
--- in branch order, then the optional deadline. The result names the concrete
--- First instance and its constructors; task signatures own the branch type.
+-- A first: block's branches, in order, at least one. Its arguments lend each
+-- work branch's environment, then each commit's operands, in branch order,
+-- then the optional deadline. The result names the concrete First instance
+-- and its constructors; each branch's instance or commit owns its type.
 record TaskRace {
-    first: FunctionInstanceId,
-    more: List[FunctionInstanceId],
+    first: RaceInstance,
+    more: List[RaceInstance],
     has_deadline: Bool,
     result: RaceResult
 }
 
 
+-- A branch's index in its race is its position among all of them, work and commits.
+union RaceInstance:
+    WorkInstance(FunctionInstanceId)
+    CommitInstance(ConcreteCommit)
+
+
+-- A commit's channel operation, with the designated union its result is
+-- built in, its element, and the variant that wraps that result, if any.
+-- Its arguments are the end, then a send's value.
+record ConcreteCommit {
+    operation: builtins.ChannelOperation[VariantInstanceId],
+    element: TypeRef,
+    wrap: Option[VariantInstanceId]
+}
+
+
+-- A race's work branches' instances, in order.
 pure func race_instances(race: TaskRace) -> List[FunctionInstanceId]:
-    [race.first].concat(race.more)
+    var instances: List[FunctionInstanceId] = []
+
+    for branch in [race.first].concat(race.more):
+        match branch:
+            WorkInstance(instance): instances = instances.append(instance)
+            CommitInstance(_): void
+
+    instances
 
 
 pure func race_finished(result: RaceResult) -> VariantInstanceId:
@@ -3737,11 +3765,7 @@ private pure func append_node_types(
                     for capture in block.lines.block_captures():
                         types = types.append_value_types(capture)
                 model.RaceTasks(block):
-                    for capture in (
-                        [block.first]
-                            .concat(block.more)
-                            .block_captures()
-                    ):
+                    for capture in block.race_operands():
                         types = types.append_value_types(capture)
                 _:
                     void
@@ -5085,7 +5109,7 @@ private pure func prepare_call(
         model.RaceTasks(block):
             var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
 
-            for task in [block.first].concat(block.more):
+            for task in block.race_tasks():
                 each = each.and_then(pure func(current) -> Result[PreparedInstances, Diagnostic]:
                     current.prepare_task(task, request, storage_arguments, checked)
                 )
@@ -6374,16 +6398,22 @@ private pure func task_race(
     call: model.CheckedCall,
     result_type: TypeRef
 ) -> Result[TaskRace, Diagnostic]:
-    first ?= context.task_instance(block.first)
-
-    more ?= block.more.translated_list(
-        pure func(task: model.BlockTask) -> Result[FunctionInstanceId, Diagnostic]:
-            context.task_instance(task)
-    )
-
     owner ?= result_type.concrete_union_owner(call.span)
     finished ?= block.designation.first.finished.translate_variant(owner, context.unions, call.span)
     timeout ?= block.designation.first.timeout.translate_variant(owner, context.unions, call.span)
+
+    finished_payload ?= finished.variant_payload(context.unions, call.span)
+
+    branch_type: TypeRef ?= match finished_payload:
+        [only]: Ok(only)
+        _: Err(internal_error(call.span, "a race's Finished does not hold one value"))
+
+    first ?= context.race_instance(block.first, branch_type, call.span)
+
+    more ?= block.more.translated_list(
+        pure func(branch: model.RaceBranch) -> Result[RaceInstance, Diagnostic]:
+            context.race_instance(branch, branch_type, call.span)
+    )
 
     -- Check accepted a designated Duration. Ordinary type erasure makes its
     -- one Int payload the last argument; no Duration layout survives here.
@@ -6402,6 +6432,76 @@ private pure func task_race(
             timeout = timeout.variant_number()
         }
     })
+
+
+-- A work branch's instance, or a commit in the race's concrete branch type.
+private pure func race_instance(
+    context: TranslationContext,
+    branch: model.RaceBranch,
+    branch_type: TypeRef,
+    span: Span
+) -> Result[RaceInstance, Diagnostic]:
+    match branch:
+        model.WorkBranch(task):
+            context
+                .task_instance(task)
+                .map(WorkInstance)
+        model.CommitBranch(commit):
+            context
+                .concrete_commit(commit, branch_type, span)
+                .map(CommitInstance)
+
+
+-- A commit's result is the race's branch type, or its wrap's payload. A
+-- wrap whose one-variant union is erased to its payload, as ConstructVariant
+-- erases it, is no wrap at all.
+private pure func concrete_commit(
+    context: TranslationContext,
+    commit: model.ChannelCommit,
+    branch_type: TypeRef,
+    span: Span
+) -> Result[ConcreteCommit, Diagnostic]:
+    wrap: Option[VariantInstanceId] ?= match commit.wrap:
+        None:
+            Ok(None)
+        Some(variant):
+            match context.unions.erasure(variant.variant_owner()):
+                Some(Some(_)):
+                    Ok(None)
+                Some(None):
+                    branch_type
+                        .concrete_union_owner(span)
+                        .and_then(
+                            pure func(owner): variant.translate_variant(
+                                owner,
+                                context.unions,
+                                span
+                            )
+                        )
+                        .map(Some)
+                None:
+                    Err(internal_error(span, "unknown union declaration"))
+
+    wrapped: List[TypeRef] ?= match wrap:
+        None: Ok([branch_type])
+        Some(variant): variant.variant_payload(context.unions, span)
+
+    commit_type: TypeRef ?= match wrapped:
+        [only]: Ok(only)
+        _: Err(internal_error(span, "a commit's wrap does not hold one value"))
+
+    operation ?= match commit.operation:
+        model.CommitReceive(_, option):
+            option
+                .translate_option(commit_type, context.unions, span)
+                .map(builtins.ChannelReceive)
+        model.CommitSend(_, _, boolean):
+            boolean
+                .translate_boolean(commit_type, context.unions, span)
+                .map(builtins.ChannelSend)
+
+    element ?= context.translated_type(commit.element, span)
+    Ok({ operation = operation, element = element, wrap = wrap })
 
 
 private pure func task_join(
@@ -6573,6 +6673,26 @@ private pure func translate_variant(
         .or_internal_error(span, "unknown union variant")
 
     Ok(VariantInstanceId.Underlying({ owner = owner, position = position }))
+
+
+-- The payload of a variant `translate_variant` issued.
+private pure func variant_payload(
+    id: VariantInstanceId,
+    unions: SealedUnions,
+    span: Span
+) -> Result[List[TypeRef], Diagnostic]:
+    layout ?= unions.layouts
+        .get(
+            id
+                .variant_owner()
+                .union_number()
+        )
+        .or_internal_error(span, "unknown concrete union")
+
+    layout
+        .union_variants()
+        .get(id.variant_number())
+        .or_internal_error(span, "unknown union variant")
 
 
 -- A written record field of a literal or an update, with its field instance.
@@ -7417,10 +7537,25 @@ private pure func translate_call_arguments(
             context
                 .task_environments(block.lines)
                 .map(pure func(environments): values.concat(environments))
+        -- model.race_operands' order, captures as environments; then the deadline.
         model.RaceTasks(block):
             context
-                .task_environments([block.first].concat(block.more))
-                .map(pure func(environments): environments.concat(values))
+                .task_environments(block.race_tasks())
+                .and_then(pure func(environments) -> Result[List[ConcreteExpr], Diagnostic]:
+                    block
+                        .race_commit_operands()
+                        .translated_list(
+                            pure func(operand) -> Result[ConcreteExpr, Diagnostic]: translate_expr(
+                                context,
+                                operand
+                            )
+                        )
+                        .map(
+                            pure func(commits): environments
+                                .concat(commits)
+                                .concat(values)
+                        )
+                )
         model.TraitMethod(_) | model.RuntimeFunction(_) | model.UserFunction(_, _) | model.ValueCall(_):
             Ok(values)
 
