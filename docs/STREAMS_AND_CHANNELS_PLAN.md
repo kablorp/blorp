@@ -1398,18 +1398,24 @@ record BlockChannel {
 - **A block with channels always starts fibers,** since pure code cannot
   touch an end (R2, R9), so every channel operation runs on one.
 
-**`concurrently`'s callbacks are tasks.** Today `each` and `map` take
-unscoped callbacks, which is all that keeps resources out of them (README,
-"Bounded fan-out"). 6h makes each a library function whose body is its
-builtin operation over the `ConcurrentList` itself, and check, knowing a
-call of either by that operation's identity, checks the callback argument
-with the task-capture rules of a `concurrent:` task:
-- it may capture an end;
+**`concurrently`'s callbacks are tasks.** `each` and `map` take unscoped
+callbacks, which is what keeps resources out of them (README, "Bounded
+fan-out"). Check designates the two functions, by the `concurrent_list`
+module's home and their names, resolved once to function ids as the
+race-safe resource functions are, and admits a lambda passed as their
+callback as it admits a `concurrent:` task's closure:
+- it may capture an end, since `fiber_each` and `fiber_map` join every
+  worker before they return;
 - it still may not capture a resource or a scoped callable, with today's
   messages;
-- a callable parameter forwarded to `each` is a scoped callable, so it is
-  refused: `a concurrently callback runs as a task, so it cannot be the
-  callable parameter action` / `pass a lambda that calls it`.
+- a `scoped` callable parameter forwarded to `each` is refused with today's
+  message, and an unscoped one could never have held an end.
+
+This is sound while `each` and `map` do not keep their callback, which a
+comment at each says. Making them builtin operations over the
+`ConcurrentList`, as this plan first had it, would need no such convention,
+and was sized at about 350 lines through every phase with every
+`concurrently` fixture's C changed (6h).
 
 **The `Sendable` derivation** follows automatic equality, and shares its
 round loop (`derive_rounds` in `check/traits.brp`); it runs first, since an
@@ -2231,9 +2237,9 @@ users: **6g1,** the runtime and the explicit index, driven by the probe, and
   opener whose race spans two, and must not count a decided race's queued
   waiters as waiting.
 
-**6h. Ends in `concurrently`'s callbacks.** `each` and `map` become
-builtin operations over the `ConcurrentList`, and check applies the task
-rules to their callbacks ("Check").
+**6h. Ends in `concurrently`'s callbacks.** Check designates `each` and
+`map` over a `ConcurrentList` and applies a task's capture rule to their
+callbacks ("Check").
 - **Tests:** `streams.brp`'s worker pool and aggregator; `nesting.brp`'s
   `concurrently` rows, `map` included; the check suite's capture cases; and
   today's refusals of a resource and a scoped callable in a callback
@@ -2243,6 +2249,39 @@ rules to their callbacks ("Check").
   test compiles.
 - **Ceilings:** production 320, tests 420. `concurrently` fixtures keep
   identical C.
+- **Results:** production 70 lines net, tests 289, documents 12.
+  - **A designation, not builtin operations.** Sized against the code
+    before it started, the builtin form came to about 350 production lines
+    (a union-typed builtin parameter through signatures, specialize, verify
+    and emit) and changed every `concurrently` fixture's C, which the
+    ceiling line above forbids. The designation leaves specialize through
+    emit untouched; what it costs is the convention "Check" records.
+  - **The rule** is a role on the closure's admission, `ClosureRunner`: a
+    block's work, a joined callback, or an argument its callee may keep.
+    Only the last refuses an end. The two designated lists travel as one
+    record, so they cannot be swapped.
+  - **The stream rules needed no change:** a line's captures include its
+    nested lambdas', so one writer line, one sender per task and a writer
+    reading its own channel fire through a callback, each with a test.
+  - **The forwarded parameter** needed no code: forwarding a `scoped`
+    parameter was already refused, and the second bite above tests nothing.
+    The bites run were: admit the callback as a kept argument (the pool
+    does not compile); admit a callback's resource capture (today's
+    refusal compiles); designate by name without the module (a user's own
+    `each` accepts an end).
+  - **Fixtures.** `streams` gains a pool of 8 workers and an aggregator;
+    `nesting` gains the `concurrently` rows, with a stopped reader
+    cancelling `each` and `map` workers that sleep an hour. Of 432 fixtures
+    compiled by both compilers, 262 emit the same C, 168 are refused alike,
+    and the two changed here differ.
+  - **Self-compile:** 18,376,466,471 to 18,375,972,597 instructions at
+    `-O2`, -0.003%; allocations and peak heap unchanged; the same C.
+  - **In passing:** the help "pass a action that captures only plain
+    values" now reads "give action a function that captures only plain
+    values".
+- **Follow-ups:** a stored closure that holds an end is still refused as an
+  argument of `each` (6e1's follow-up; about 95 lines, a three-state fact
+  in the admission's bindings).
 
 **6i. Channel blocks, the detector and `Deadlock`.** `ChannelKind`, C1 to C6
 with their messages, the region records, the detector, the natural end, the

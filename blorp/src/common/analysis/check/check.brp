@@ -143,6 +143,7 @@ import:
     ./permission/solve: check_permissions
     ./receiver_clashes: Namespace methods
     ./recursion: validate_recursive_instantiation, finalize_trait_instances, FinalTraits
+    ./resource_scopes: DesignatedFunctions
     ./signatures: AcceptedFunction, validate_signatures
     ./supertraits: validate_supertrait_implementations
     ./templates: accept_templates, template_declaration_uses
@@ -500,44 +501,54 @@ private pure func designate_race(
     Ok({ first = { finished = finished.id, timeout = timeout.id }, duration = variant })
 
 
-private pure func race_safe_resource_functions(parsed: ParsedContents) -> List[FunctionId]:
-    if (
-        parsed.terminal_home
-            .is_none()
-            .and(parsed.keys_home.is_none())
-            .and(parsed.tcp_home.is_none())
-    ):
-        []
-    else:
-        var functions: List[FunctionId] = []
-
-        for pair in [
+private pure func designated_functions(parsed: ParsedContents) -> DesignatedFunctions:
+    {
+        -- The first-resource race admits these as the one call that holds a resource.
+        race_safe_resources = parsed.public_functions([
             (parsed.terminal_home, "read_input"),
             (parsed.keys_home, "read_events"),
             (parsed.tcp_home, "serve")
-        ]:
-            match pair:
-                (Some(module), spelling):
-                    match parsed.names.name_id(spelling):
-                        Some(target):
-                            found = parsed.declarations
-                                .inventory_functions()
-                                .find(pure func(row: FunctionRow) -> Bool:
-                                    (row.role == FreeFunctionBody)
-                                        .and(row.declaration.module == module)
-                                        .and(row.declaration.visibility == Public)
-                                        .and(row.declaration.function_name.id == target)
-                                )
+        ]),
+        -- Their callback runs as tasks that join before the call returns, so it may
+        -- capture a channel end as a block's task does. Sound only while neither
+        -- keeps its callback: concurrent_list.brp says the same at each.
+        joined_callbacks = parsed.public_functions([
+            (parsed.concurrent_list_home, "each"),
+            (parsed.concurrent_list_home, "map")
+        ])
+    }
 
-                            match found:
-                                Some(row): functions = functions.append(row.id)
-                                None: void
-                        None:
-                            void
-                (None, _):
-                    void
 
-        functions
+-- The public free function each pair spells in its module, where that module is loaded.
+private pure func public_functions(
+    parsed: ParsedContents,
+    pairs: List[(Option[ModuleId], String)]
+) -> List[FunctionId]:
+    var functions: List[FunctionId] = []
+
+    for pair in pairs:
+        match pair:
+            (Some(module), spelling):
+                match parsed.names.name_id(spelling):
+                    Some(target):
+                        found = parsed.declarations
+                            .inventory_functions()
+                            .find(pure func(row: FunctionRow) -> Bool:
+                                (row.role == FreeFunctionBody)
+                                    .and(row.declaration.module == module)
+                                    .and(row.declaration.visibility == Public)
+                                    .and(row.declaration.function_name.id == target)
+                            )
+
+                        match found:
+                            Some(row): functions = functions.append(row.id)
+                            None: void
+                    None:
+                        void
+            (None, _):
+                void
+
+    functions
 
 
 -- The types and functions of testing.brp that `assert` and `?=` use. The compiler
@@ -778,7 +789,7 @@ private pure func analyze_program(
             parsed.first_home,
             parsed.channel_home,
             test_bodies,
-            parsed.race_safe_resource_functions(),
+            parsed.designated_functions(),
             entrypoint_id,
             synthesized_entry,
             parsed.completion_body,

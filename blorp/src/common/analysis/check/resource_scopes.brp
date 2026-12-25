@@ -47,15 +47,39 @@ private record LentSelf {
 }
 
 
+-- The library functions check designates, resolved once from their modules.
+record DesignatedFunctions {
+    -- Called with the first resource of a race branch, which they may take.
+    race_safe_resources: List[FunctionId],
+    -- Their callbacks run as tasks that join before they return.
+    joined_callbacks: List[FunctionId]
+}
+
+
+-- A program that loads none of the designating modules.
+NO_DESIGNATED_FUNCTIONS: DesignatedFunctions = { race_safe_resources = [], joined_callbacks = [] }
+
+
 private record Admission {
     inventory: DeclarationInventory,
     functions: List[AcceptedFunction],
     traits: AcceptedTraits,
-    race_safe_resources: List[FunctionId],
+    designated: DesignatedFunctions,
     lambdas: List[model.LambdaRow],
     -- Set while an inherited default is walked again: its Self, as the resource.
     lent_self: Option[LentSelf]
 }
+
+
+-- Who runs a closure, which decides what it may capture.
+private fixed union ClosureRunner:
+    -- A block's task or rest: joined before the block ends.
+    BlockWork
+    -- A callback of a function that runs it as tasks and joins them before it
+    -- returns (`concurrently`'s each and map).
+    JoinedCallback
+    -- Any other argument: the callee may keep it.
+    KeptArgument
 
 
 private record Facts {
@@ -132,7 +156,7 @@ pure func admit_resource_body(
     signature: FunctionSignature,
     functions: List[AcceptedFunction],
     traits: AcceptedTraits,
-    race_safe_resources: List[FunctionId],
+    designated: DesignatedFunctions,
     inventory: DeclarationInventory,
     inherited: List[ResourceDefault]
 ) -> Result[Void, CheckError]:
@@ -140,7 +164,7 @@ pure func admit_resource_body(
         inventory = inventory,
         functions = functions,
         traits = traits,
-        race_safe_resources = race_safe_resources,
+        designated = designated,
         lambdas = body.lambdas,
         lent_self = None
     }
@@ -191,14 +215,14 @@ pure func admit_resource_constant(
     lambdas: List[model.LambdaRow],
     functions: List[AcceptedFunction],
     traits: AcceptedTraits,
-    race_safe_resources: List[FunctionId],
+    designated: DesignatedFunctions,
     inventory: DeclarationInventory
 ) -> Result[Void, CheckError]:
     admission: Admission = {
         inventory = inventory,
         functions = functions,
         traits = traits,
-        race_safe_resources = race_safe_resources,
+        designated = designated,
         lambdas = lambdas,
         lent_self = None
     }
@@ -620,25 +644,22 @@ private pure func admit_choice(
                 .map(pure func(_): False)
         model.LambdaCallable(id, environment):
             admission
-                .admit_closure(id, environment, span, facts)
+                .admit_closure(id, environment, KeptArgument, span, facts)
                 .map(pure func(held) -> Bool: held.is_some())
 
 
 -- The first capture that is lent or a scoped callable, if the closure has one.
--- A block's task or rest may hold a channel end: the block joins its tasks
--- before the call that lent the end returns.
+-- A block's task or rest and a joined callback may hold a channel end: each is
+-- joined before the call that lent the end returns.
 private pure func admit_closure(
     admission: Admission,
     id: model.LambdaId,
     environment: List[model.CheckedExpr],
+    runner: ClosureRunner,
     span: Span,
     facts: Facts
 ) -> Result[Option[errors.CapturedBinding], CheckError]:
     lambda ?= admission.checked_lambda_row(id, span)
-
-    block_work: Bool = match lambda.origin:
-        model.BlockTask | model.BlockRest: True
-        model.WrittenLambda: False
 
     var captures: List[Bool] = []
     var first_held: Option[(Int, errors.CapturedKind)] = None
@@ -671,7 +692,7 @@ private pure func admit_closure(
                             _:
                                 void
 
-                        match (first_held, held.captured_kind(captured, block_work)):
+                        match (first_held, held.captured_kind(captured, runner)):
                             (None, Some(found)): first_held = Some((captures.length(), found))
                             _: void
 
@@ -728,16 +749,15 @@ private pure func admit_closure(
 private pure func captured_kind(
     held: Option[LentType],
     scoped_callable: Bool,
-    block_work: Bool
+    runner: ClosureRunner
 ) -> Option[errors.CapturedKind]:
     match (held, scoped_callable):
         (Some(DeclaredResource(_)), _):
             Some(errors.CapturedResource)
         (Some(ChannelEnd(direction, _)), _):
-            if block_work:
-                None
-            else:
-                Some(errors.CapturedChannelEnd(direction))
+            match runner:
+                BlockWork | JoinedCallback: None
+                KeptArgument: Some(errors.CapturedChannelEnd(direction))
         (None, True):
             Some(errors.CapturedScopedCallable)
         (None, False):
@@ -875,7 +895,7 @@ private pure func admit_task(
     task: model.BlockTask,
     facts: Facts
 ) -> Result[Void, CheckError]:
-    match admission.admit_closure(task.lambda, task.captures, task.span, facts):
+    match admission.admit_closure(task.lambda, task.captures, BlockWork, task.span, facts):
         Ok(Some(_)): Err(scoped_error(task.span, errors.ScopedArgument))
         Ok(None): Ok(void)
         Err(error): Err(error)
@@ -1219,8 +1239,10 @@ private pure func scan_race_call(
     match first_resource_arg:
         Some(resource_name):
             designated: Bool = match call.target:
-                model.UserFunction(id, _): branch.admission.race_safe_resources.contains(id)
-                _: False
+                model.UserFunction(id, _):
+                    branch.admission.designated.race_safe_resources.contains(id)
+                _:
+                    False
 
             if designated.not():
                 callee: Option[errors.ImpureCallee] = match call.target:
@@ -1295,7 +1317,7 @@ private pure func admit_operand(
             held: Result[Option[errors.KeptHolding], CheckError] = match choice:
                 model.LambdaCallable(id, environment):
                     admission
-                        .admit_closure(id, environment, span, facts)
+                        .admit_closure(id, environment, admission.runner_of(parameter), span, facts)
                         .map(
                             pure func(captured) -> Option[errors.KeptHolding]: captured.map(
                                 errors.HoldsCapture
@@ -1332,6 +1354,18 @@ private pure func admit_operand(
                             )
                         Err(error):
                             Err(error)
+
+
+-- A callback passed to a designated function runs as joined tasks; any other
+-- argument may be kept by its callee.
+private pure func runner_of(
+    admission: Admission,
+    parameter: model.CallableParameterId
+) -> ClosureRunner:
+    if admission.designated.joined_callbacks.contains(parameter.callable_owner()):
+        JoinedCallback
+    else:
+        KeptArgument
 
 
 private pure func forwarded_name(

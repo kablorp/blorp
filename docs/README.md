@@ -1949,6 +1949,16 @@ Key rules for `concurrently`:
 - **Cancellation runs every element.** Inside a cancelled `first:` branch (or a branch cancelled mid-flight), `concurrently` still runs every element of the input (observing `cancelled() == True` once cancelled), so cooperative callbacks can exit early and returned results may be cut short.
 - **Permissions and resources.** `concurrently` itself needs no permission; `map` and `each` require their callback's permissions (and any permissions of callables stored in the input list) at the call site, and returned closures from `map` keep their permissions. Callbacks cannot capture lent resources.
 
+A callback may capture a channel end. `map` and `each` join every worker before they return, so the end cannot outlive the call, and a channel is meant to be shared by several fibers. A callback still cannot capture a resource or a scoped callable, since both belong to the fiber that holds them and a worker runs on another. A pool of workers reading one channel:
+
+```blorp
+stream numbers: Channel[Int](4):
+    count_up(100, numbers.sender)
+    sums = workers.concurrently(8).map(func(_: Int) -> Int: sum_all(numbers))
+```
+
+The workers are one reader line of the block, so the rules of "Streams and channels" see an end a callback uses as they see one a task uses.
+
 #### Waiting for the first result
 
 `first:` races impure expressions that return the same type. It returns
@@ -2512,6 +2522,8 @@ deadlock:
 - The ends cannot leave their block: a channel's name is unknown after the block,
   and `.sender` names only an end of an enclosing block's channel.
 - A pure function cannot hold a stream block, since its lines send.
+- A line may start workers with `concurrently`, whose callbacks capture the line's
+  ends: see "Bounded fan-out over a List".
 
 When a writer line finishes, its channel ends: each reader receives the values
 still buffered, then `None`. When the last reader line of a channel finishes, the
