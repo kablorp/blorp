@@ -10,7 +10,10 @@ to skip `tsan` and already-run arm64 before-landing suites and moving seed
 qualification and release publishing to on-demand `scripts/land release`
 (`scripts/ci --release`). On 2026-12-23 `scripts/land status` began to list
 every run mac-studio is doing, before-landing runs included (see [Status lists
-every run](#status-lists-every-run)). L6, hosted CI, waits until it is wanted.
+every run](#status-lists-every-run)). On 2026-12-24, with mac-studio
+unreachable, the after-landing jobs moved to GitHub's hosted runners (see
+[L6a](#l6a-after-landing-jobs-on-github)). `origin` is GitHub again; where
+this plan says GitLab, it describes `origin` as it was on 2026-12-09.
 
 ## Problem
 
@@ -379,7 +382,7 @@ in behaviour, into `scripts/blorp-seed-qualify`. One step changes: its
 | L3 | `scripts/blorp-seed-qualify`, with the `seed` jobs | 40 lines net, beyond the moved steps |
 | L4 | the two e2e groups and the before and after runs | 60 lines in the driver |
 | L5 | `scripts/land`, the after-landing run on mac-studio, releases | 270 lines of shell (was 250; see L5 results) |
-| L6, when hosted CI is wanted | GitLab CI, or GitHub's workflows if the account returns, runs `scripts/ci`'s jobs in the C1 image | |
+| L6, hosted CI | GitHub's workflows run `scripts/ci`'s jobs in the C1 image; L6a runs the after-landing jobs there | |
 
 Docs:
 
@@ -698,6 +701,81 @@ missing). A real before-landing `bootstrap` job on this Mac's Docker,
 started from this worktree, was listed as above by `scripts/ci status` from a
 second checkout with no records (the output shown), and the list was empty
 again once the job ended.
+
+## L6a: after-landing jobs on GitHub
+
+On 2026-12-24 mac-studio became unreachable, and Keith set a cap on CI jobs:
+at most 8 minutes each to start, with 5 as the goal, for fewer worker minutes
+and fast tests. He would move CI back to GitHub "only if we are certain our
+jobs will run much faster than previously".
+
+**The trial.** A branch, `ci-trial-github`, ran `scripts/ci`'s jobs on
+GitHub's hosted runners (4 CPUs and 15 GB each), with each phase timed. Every
+job passed (run 51665245232):
+
+| Job | Time | Test compiler | Components | Platform e2e |
+| --- | ---: | ---: | ---: | ---: |
+| `linux-arm64-clang`, before landing | 12.8 min | 160 s | 286 s | 268 s |
+| `linux-arm64-gcc`, before landing | 14.9 min | 106 s | 353 s | 375 s |
+| `linux-amd64-gcc`, before landing | 11.3 min | 77 s | 239 s | 316 s |
+| `tsan`, before landing | 6.5 min | 161 s | | |
+| `linux-arm64-clang`, after landing | 4.6 min | 163 s | | |
+| `linux-amd64-gcc`, after landing | 15.7 min | 93 s | | |
+
+`tsan`'s own suites took 186 s, the language fixtures 65 s, and amd64's
+`make test` 803 s. The image built in 25 to 34 s. The pinned Linux seeds,
+published for this as pre-release `blorp-seed-e8fad17d6300`, downloaded in
+about a second.
+
+What the trial shows:
+- **Much faster than the old GitHub CI.** A landing's gate would be its
+  slowest before-landing job, 14.9 minutes, against 45 to 55 before the
+  suspension (run 48248256289: test jobs of 15.7 to 20.8 minutes, then Seed
+  jobs of 22.6 to 29.4). Worker time per landing falls from 154 minutes (the
+  five test jobs' 76.2 and the three Seed jobs' 77.9) to about 59 (the three
+  before-landing jobs' 34.2 and the check run's four after-landing jobs'
+  25.1, below). Most of the gain is C3 and C4's split, not the hardware.
+- **Not within the cap.** Every before-landing lane but `tsan` takes 11 to 15
+  minutes. This Mac's Docker runs the same three jobs at once in about 7
+  (its records of 2026-12-23).
+- **The platform e2e is the largest gap:** 268 to 375 s on the runners,
+  against roughly 100 to 150 s here. The driver prints no per-suite times
+  yet, so adding them comes first.
+- **Clang builds the test compiler's one C file on one core** (160 s); GCC's
+  `-flto=auto` spreads it over four (106 s).
+
+**Keith's choice (2026-12-24): before landing here, after landing on
+GitHub.** `.github/workflows/after-landing.yml` runs `scripts/ci --after`'s
+four jobs after every push to `main`, each on a runner of its own
+architecture, so amd64 runs natively instead of being skipped. Until
+mac-studio is back, a landing runs `scripts/land`'s steps by hand, from its
+worktree on the reviewed commit:
+1. With no uncommitted changes, `git fetch origin`, and rebase if the commit
+   does not contain `origin/main` (`git merge-base --is-ancestor origin/main
+   COMMIT`).
+2. Run the native jobs `scripts/land` runs here (`make -C blorp
+   test-compiler`, then `format-check test-target-components
+   test-e2e-platform`) and `scripts/ci COMMIT` on this machine's Docker.
+3. Check `main`'s latest after-landing run (`gh run list --workflow
+   after-landing.yml --branch main --limit 1`). It must have passed or still
+   be queued or running. A failed run stops every landing but its fix, whose
+   commit body names the failed run, as C5's `--fixes` does; a cancelled run
+   is rerun first (`gh run rerun`), and when there is no run, as before this
+   workflow's own landing, the push below starts the first one.
+4. Push the commit to `origin`'s `main`, which Git refuses unless it is a
+   fast-forward, and fast-forward `main` in the checkout that has it.
+
+Whether the after-landing jobs stay on GitHub once mac-studio is back is
+Keith's to decide. Seed qualification and releases still need
+`scripts/land release` on mac-studio, and a newly pinned seed must also be
+published on GitHub, as `blorp-seed-e8fad17d6300` was, because the workflow
+fetches the seed from there.
+
+**Check run.** Before landing, the workflow ran once from a check branch
+(run 51734009770), and every job passed: `linux-arm64-clang` in 4.8
+minutes, `linux-arm64-gcc` 3.8, `linux-amd64-gcc` 15.9 and `bootstrap` 0.6.
+amd64's full `make test` is the largest overrun of the cap, at about twice
+it; nothing waits on it, but the cap applies to it too.
 
 ## Acceptance criteria
 

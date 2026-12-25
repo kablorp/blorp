@@ -315,7 +315,9 @@ other documents point here.
   mac-studio's. That lists every run mac-studio is doing, a landing's
   before-landing run included, so run it before a timed measurement there to
   see whether the host is busy. `scripts/ci` runs any of the jobs by hand,
-  here or with `--host mac-studio`.
+  here or with `--host mac-studio`. While mac-studio is unreachable,
+  landings run the before-landing jobs here and push by hand, and the
+  after-landing jobs run on GitHub (`docs/CI_PLAN.md`, L6a).
 - The fixpoint proof and the suites under compiler B are the Seed job's
   steps, `scripts/blorp-seed-qualify`, run on demand by
   `scripts/land release [COMMIT]` (`scripts/ci --release`) on both Linux

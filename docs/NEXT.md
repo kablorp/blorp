@@ -783,8 +783,14 @@ done.
   - **Gates:** `make -C blorp test` is no longer a required gate
     (2026-12-09). A change runs its owning suites before review, and
     `scripts/land` runs the before-landing jobs.
-  - **Next:** none planned. L6, hosted CI on GitLab or GitHub, waits
-    until it is wanted.
+  - **Landed:** L6a, the after-landing jobs on GitHub
+    (`.github/workflows/after-landing.yml`), chosen by Keith on 2026-12-24
+    while mac-studio is unreachable; landings run the before-landing jobs
+    here and push to `origin` by hand.
+  - **Next:** Keith capped CI jobs at 8 minutes, with 5 as the goal; a
+    GitHub trial measured 11 to 15 minutes per before-landing lane and 15.9
+    for amd64's after-landing `make test`. First step: per-suite times in
+    the test driver, then cuts toward the cap.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
