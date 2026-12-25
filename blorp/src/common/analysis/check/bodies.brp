@@ -37,6 +37,7 @@ import:
         ParsedBinding,
         PermissionScopeKind(AllowScope, DisallowScope),
         binder_span,
+        gateway_words,
         is_for_tests,
         ParsedPropagation,
         COMPILER_SPAN,
@@ -281,6 +282,7 @@ import:
         ),
         value_error,
         CheckPermissionRejection(
+            CheckPermissionBesideGatewayClause,
             CheckPermissionInNonPublicFunction,
             CheckPermissionInPureFunction,
             CheckPermissionInUserModule,
@@ -605,7 +607,8 @@ import:
     ./signatures:
         AcceptedBody(BuiltinBody, MatchBody, ValueBody),
         AcceptedFunction,
-        GatewayTarget(NoGatewayTarget, TargetParameters),
+        AcceptedGateway,
+        GatewayTarget(DeclaredByClause, NoGatewayTarget, RejectedTarget, TargetParameters),
         admitted_target,
         bare_check_call,
         misplaced_check_error
@@ -4498,7 +4501,7 @@ private pure func channel_operation(
     match signatures.get(id.function_number()):
         Some(accepted):
             match accepted.body:
-                BuiltinBody(ChannelCall(operation, _), _, _): Some(operation)
+                BuiltinBody(ChannelCall(operation, _), _): Some(operation)
                 _: None
         None:
             None
@@ -6222,10 +6225,89 @@ private pure func resolve_body(
                 .or(accepted.declaration.statements.any(holds_assert))
         )
 
-    if asserting:
-        accepted.finish_propagating_function(0, block, result, context)
+    clause ?= accepted.resolve_gateway_clause(block, result, context)
+    (guarded, declared) = clause
+
+    output ?= if asserting:
+        accepted.finish_propagating_function(0, guarded, result, context)
     else:
-        accepted.resolve_function_prefix(0, block, result, context)
+        accepted.resolve_function_prefix(0, guarded, result, context)
+
+    match declared:
+        Some(_): Ok({ output | declared_gateway = declared })
+        None: Ok(output)
+
+
+private pure func resolve_gateway_clause(
+    accepted: AcceptedFunction,
+    block: ResolvedStatements,
+    result: DesignatedResult[VariantId],
+    context: ResolutionContext
+) -> Result[(ResolvedStatements, Option[GatewayDeclaration]), CheckError]:
+    match accepted.gateway_target:
+        DeclaredByClause(clause): accepted.declare_clause_gateway(clause, block, result, context)
+        NoGatewayTarget | TargetParameters(_) | RejectedTarget(_): Ok((block, None))
+
+
+-- A `guarded by` clause declares the gateway as a leading `check_permission`
+-- does, before anything else: its denial, over the parameters alone, becomes
+-- the refusal, and the clause leaves nothing in the body. Specialization puts
+-- the guard test there for a gateway a reached guarded `allow` names.
+private pure func declare_clause_gateway(
+    accepted: AcceptedFunction,
+    clause: AcceptedGateway,
+    block: ResolvedStatements,
+    result: DesignatedResult[VariantId],
+    context: ResolutionContext
+) -> Result[(ResolvedStatements, Option[GatewayDeclaration]), CheckError]:
+    gateway = clause.written
+    returned = accepted.signature.return_type
+
+    denied ?= block.resolve_denial(
+        gateway.denial,
+        { value_type = clause.error_type, span = returned.span },
+        context
+    )
+
+    -- Signatures matched each target to a parameter, which the block binds.
+    target_uses ?= clause.targets
+        .zip(gateway.targets)
+        .translated_list(pure func(entry: (Int, WrittenName)) -> Result[NameUse, CheckError]:
+            (position, target) = entry
+
+            block.scope
+                .lookup_binding(target.id)
+                .map(pure func(bound: ScopedValue) -> NameUse:
+                    target.name_use(BindingReferent(bound.scoped_identity()))
+                )
+                .or_checker_invariant(target.span, InvalidResolvedParameter(position))
+        )
+
+    domain_uses: List[NameUse] = if context.collect_uses:
+        [{ span = gateway.domain.span, referent = PermissionReferent(gateway.domain.permission) }]
+    else:
+        []
+
+    Ok(
+        (
+            { block |
+                lambdas = denied.lambdas,
+                bindings = denied.bindings,
+                uses = block.uses
+                    .concat(domain_uses)
+                    .concat(target_uses)
+                    .concat(denied.uses)
+            },
+            Some({
+                declared = {
+                    function = accepted.id,
+                    domain = gateway.domain.permission,
+                    span = gateway.gateway_words()
+                },
+                refusal = denied.value.refusal(returned.value_type, result)
+            })
+        )
+    )
 
 
 private pure func block_has_propagation(block: ParsedBlock) -> Bool:
@@ -7232,58 +7314,23 @@ private pure func finish_body(
     signature = accepted.signature
 
     match accepted.body:
-        BuiltinBody(operation, span, gateway_opt):
-            base_body: ResolvedBody = {
-                lambdas = prefix.lambdas,
-                bindings = prefix.bindings,
-                statements = prefix.statements,
-                body = CheckedValueBody(
-                    ReturnExpression(
-                        signature.builtin_value(prefix.bindings.definitions, operation, span)
-                    )
-                ),
-                uses = prefix.uses,
-                scopes = prefix.scopes
-            }
+        -- A gateway clause's denial may have added bindings after the parameters.
+        BuiltinBody(operation, span):
+            parameters = prefix.bindings.definitions.take(signature.parameters.length())
 
-            match gateway_opt:
-                None:
-                    Ok({ body = base_body, declared_gateway = None })
-                -- Only a `deny =` builtin is a gateway with a target to admit.
-                Some(contract):
-                    match accepted.gateway_target.admitted_target(accepted.id, span):
-                        Err(error):
-                            Err(error)
-                        Ok(_):
-                            match prefix.resolve_denial(
-                                contract.deny,
-                                {
-                                    value_type = contract.error_type,
-                                    span = signature.return_type.span
-                                },
-                                context
-                            ):
-                                Err(error):
-                                    Err(error)
-                                Ok(denied):
-                                    Ok({
-                                        body = { base_body |
-                                            lambdas = denied.lambdas,
-                                            bindings = denied.bindings,
-                                            uses = prefix.uses.concat(denied.uses)
-                                        },
-                                        declared_gateway = Some({
-                                            declared = {
-                                                function = accepted.id,
-                                                domain = contract.domain,
-                                                span = contract.domain_span
-                                            },
-                                            refusal = denied.value.refusal(
-                                                signature.return_type.value_type,
-                                                context.designated.result
-                                            )
-                                        })
-                                    })
+            Ok({
+                body = {
+                    lambdas = prefix.lambdas,
+                    bindings = prefix.bindings,
+                    statements = prefix.statements,
+                    body = CheckedValueBody(
+                        ReturnExpression(signature.builtin_value(parameters, operation, span))
+                    ),
+                    uses = prefix.uses,
+                    scopes = prefix.scopes
+                },
+                declared_gateway = None
+            })
         ValueBody(body):
             match prefix.resolve_value(body, signature.return_type.return_expectation(), context):
                 Ok(value):
@@ -7800,6 +7847,11 @@ private pure func resolve_check_permission_statement(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
+    -- Signatures accepted the clause; the gateway declares one check.
+    _: Void ?= match stream.accepted.declaration.gateway:
+        Some(_): Err(check_perm_err(fn_name.span, CheckPermissionBesideGatewayClause))
+        None: Ok(void)
+
     allowed_module = match stream.context.module_role:
         LibraryModule | PackageModule: True
         _: False
@@ -8198,7 +8250,7 @@ private pure func finish_outer_tail(
                 Ok(resolved): Ok(block.tail_function_value(resolved, stream.declared_gateway))
                 Err(error): Err(error)
         -- Builtin bodies have no prefix statements and never enter a scoped stream.
-        BuiltinBody(_, span, _):
+        BuiltinBody(_, span):
             Err(checker_invariant(span, InvalidFunctionContract))
 
 
@@ -8927,7 +8979,7 @@ record CheckedBodies {
     mock_scoped_lambdas: List[LambdaId],
     mocked_targets: List[CheckedMockTarget],
     -- Public library/package functions that declared a flat permission gateway
-    -- via `_ ?= check_permission(...)` or `builtin(..., deny = ...)`.
+    -- with a `guarded by` clause or `_ ?= check_permission(...)`.
     declared_gateways: List[DeclaredGateway],
     guarded_gateways: List[GuardedGateway]
 }
@@ -9824,7 +9876,7 @@ pure func resolve_functions(
                                         }
 
                                         elaboration: FunctionElaboration = match accepted.body:
-                                            BuiltinBody(operation, _, _):
+                                            BuiltinBody(operation, _):
                                                 ElaboratedBuiltin(operation, elaborated)
                                             ValueBody(_) | MatchBody(_):
                                                 ElaboratedBody(elaborated)

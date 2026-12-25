@@ -46,12 +46,12 @@ import:
         ParsedBuiltin,
         ParsedBuiltinAuthority(
             DeclaredLentResource,
-            DeclaredPermissionGateway,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
-        ParsedPermissionGateway,
         builtin_authority_permissions,
+        ParsedGateway,
+        gateway_words,
         ParsedFunction,
         ParsedReceiverHead,
         ParsedTypeParameter,
@@ -198,15 +198,17 @@ import:
         ),
         builtin_error,
         CheckPermissionRejection(
-            BuiltinDenyNeedsResultReturn,
-            BuiltinDenyRequiresPublicLibrary,
-            BuiltinDenyRequiresSinglePermission,
             CheckPermissionGenericTarget,
+            CheckPermissionInNonPublicFunction,
+            CheckPermissionInPureFunction,
+            CheckPermissionInTailRecursion,
+            CheckPermissionInUserModule,
+            CheckPermissionNeedsResultReturn,
             CheckPermissionNotFirst,
             CheckPermissionResourceTarget,
             CheckPermissionTargetNotParameter
         ),
-        PermissionError(CheckPermissionInvalid),
+        PermissionError(CheckPermissionInvalid, GatewayTargetNotParameter),
         permission_error
     ./model:
         AcceptedTrait,
@@ -239,11 +241,12 @@ import:
     ./resource_types: TypeRef methods, declared_resource
 
 
--- Gateway contract carried by `builtin("label", Permission, deny = ErrExpr)`.
-record BuiltinGatewayContract {
-    domain: Permission,
-    domain_span: Span,
-    deny: ValueExpression,
+-- A `guarded by` clause that signature checking accepted: the positions of its
+-- targets, every one a parameter a predicate can take, and the `Err` payload
+-- type its denial must have. Checking the body resolves the denial.
+record AcceptedGateway {
+    written: ParsedGateway,
+    targets: List[Int],
     error_type: TypeRef
 }
 
@@ -251,7 +254,7 @@ record BuiltinGatewayContract {
 -- A function body after signature checking. A builtin body has been validated
 -- against its runtime contract; source bodies are checked with the others.
 union AcceptedBody:
-    BuiltinBody(RuntimeOperation[VariantId, TypeRef], Span, Option[BuiltinGatewayContract])
+    BuiltinBody(RuntimeOperation[VariantId, TypeRef], Span)
     ValueBody(ValueExpression)
     MatchBody(ParsedMatch)
 
@@ -272,10 +275,12 @@ record AcceptedFunction {
 }
 
 
--- What a function's leading `check_permission`, or its `deny =` builtin,
--- inspects: the parameters a predicate in `allow` receives.
+-- What a gateway inspects, the parameters a predicate in `allow` receives:
+-- those its `guarded by` clause names, or the target of its leading
+-- `check_permission`, which the standard library still writes.
 union GatewayTarget:
     NoGatewayTarget
+    DeclaredByClause(AcceptedGateway)
     TargetParameters(List[Int])
     -- A target that breaks a rule. Checking bodies reports it once it accepts
     -- the check's placement, so a misplaced check's message comes first.
@@ -289,6 +294,7 @@ pure func admitted_target(
     span: Span
 ) -> Result[List[Int], CheckError]:
     match target:
+        DeclaredByClause(clause): Ok(clause.targets)
         TargetParameters(positions): Ok(positions)
         RejectedTarget(error): Err(error)
         NoGatewayTarget: Err(checker_invariant(span, InvalidResolvedFunction(function)))
@@ -547,7 +553,20 @@ private pure func resolve_signature(
 
     _: Void ?= admitted
 
-    gateway_target ?= written_target.admit_gateway_target(formal_parameters.types, scope.inventory)
+    gateway_target ?= match function.gateway:
+        Some(gateway):
+            gateway
+                .accept_gateway(
+                    function,
+                    id,
+                    return_type,
+                    formal_parameters.types,
+                    scope.inventory,
+                    designated
+                )
+                .map(DeclaredByClause)
+        None:
+            written_target.admit_gateway_target(formal_parameters.types, scope.inventory)
 
     signature: FunctionSignature = {
         type_parameters = parameters,
@@ -593,62 +612,6 @@ private pure func admit_parameter_loan(
         (Some(qualifier), _): Err(errors.resource_error(qualifier, errors.ScopedNonCallable))
 
 
-private pure func accept_builtin_gateway_body(
-    runtime: RuntimeOperation[VariantId, TypeRef],
-    parsed: ParsedBuiltin,
-    gateway: ParsedPermissionGateway,
-    signature: FunctionSignature,
-    designated: DesignatedUnions
-) -> Result[AcceptedBody, CheckError]:
-    domain_item: (Permission, Span) ?= match gateway.permissions:
-        [only]:
-            Ok((only.permission, only.span))
-        _:
-            Err(
-                permission_error(
-                    parsed.span,
-                    CheckPermissionInvalid(BuiltinDenyRequiresSinglePermission),
-                    []
-                )
-            )
-
-    error_type: TypeRef ?= match signature.return_type.value_type:
-        NominalType(UnionAggregate(owner), [_, err_type]):
-            if owner == designated.result.ok.variant_owner():
-                Ok(err_type)
-            else:
-                Err(
-                    permission_error(
-                        parsed.span,
-                        CheckPermissionInvalid(BuiltinDenyNeedsResultReturn),
-                        []
-                    )
-                )
-        _:
-            Err(
-                permission_error(
-                    parsed.span,
-                    CheckPermissionInvalid(BuiltinDenyNeedsResultReturn),
-                    []
-                )
-            )
-
-    (domain, domain_span) = domain_item
-
-    Ok(
-        BuiltinBody(
-            runtime,
-            parsed.label,
-            Some({
-                domain = domain,
-                domain_span = domain_span,
-                deny = gateway.deny,
-                error_type = error_type
-            })
-        )
-    )
-
-
 private pure func accept_builtin_body(
     function: ParsedFunction,
     parsed: ParsedBuiltin,
@@ -664,11 +627,7 @@ private pure func accept_builtin_body(
         span = parsed.label
     })
 
-    match parsed.authority:
-        Some(DeclaredPermissionGateway(gateway)):
-            accept_builtin_gateway_body(runtime, parsed, gateway, signature, designated)
-        _:
-            Ok(BuiltinBody(runtime, parsed.label, None))
+    Ok(BuiltinBody(runtime, parsed.label))
 
 
 -- A builtin body is accepted once its runtime contract is validated; source
@@ -1495,50 +1454,9 @@ private pure func resolve_function(
         _:
             Ok(void)
 
-    _: Void ?= match row.declaration.body:
-        ParsedBuiltinBody(declaration):
-            match declaration.authority:
-                Some(DeclaredPermissionGateway(gateway)):
-                    is_pub_lib_free: Bool = match (
-                        parsed.modules.get(row.declaration.module.module_number()),
-                        row.declaration.visibility,
-                        row.role
-                    ):
-                        (Some(module), Public, FreeFunctionBody):
-                            (module.role == LibraryModule)
-                                .or(module.role == PackageModule)
-                                .and(
-                                    row.declaration
-                                        .is_for_tests()
-                                        .not()
-                                )
-                        _:
-                            False
-
-                    if is_pub_lib_free.not():
-                        Err(
-                            permission_error(
-                                declaration.span,
-                                CheckPermissionInvalid(BuiltinDenyRequiresPublicLibrary),
-                                []
-                            )
-                        )
-                    else:
-                        match gateway.permissions:
-                            [_]:
-                                Ok(void)
-                            _:
-                                Err(
-                                    permission_error(
-                                        declaration.span,
-                                        CheckPermissionInvalid(BuiltinDenyRequiresSinglePermission),
-                                        []
-                                    )
-                                )
-                _:
-                    Ok(void)
-        _:
-            Ok(void)
+    _: Void ?= match row.declaration.gateway:
+        Some(gateway): row.admit_gateway_placement(gateway, parsed)
+        None: Ok(void)
 
     match row.role:
         FreeFunctionBody:
@@ -1583,27 +1501,112 @@ private pure func resolve_function(
                     row.invalid_function()
 
 
--- The parameters a gateway's permission check inspects, as written: every
--- parameter of a `builtin(..., deny = ...)` gateway, whose placement is
--- checked above, or the target of its `check_permission`.
+-- The parameters a gateway's `check_permission` inspects, as written. A
+-- `guarded by` clause is accepted with the signature instead.
 private pure func written_gateway_target(
     function: ParsedFunction,
     names: NameTable,
     namespace: Namespace
 ) -> GatewayTarget:
     match function.body:
-        ParsedBuiltinBody(written):
-            match written.authority:
-                Some(DeclaredPermissionGateway(_)):
-                    TargetParameters(
-                        function.parameters
-                            .enumerate()
-                            .map(pure func(entry) -> Int: entry[0])
-                    )
-                _:
-                    NoGatewayTarget
+        ParsedBuiltinBody(_):
+            NoGatewayTarget
         ParsedValueBody(_) | ParsedMatchBody(_):
             function.check_statement_target(function.statements, names, namespace)
+
+
+-- Where a gateway clause may stand, which its words are blamed for: on a
+-- public, impure free function of the standard library or a package that
+-- tests do not own, and not @tail_recursive, since its guard test would have
+-- to run again before every self call.
+private pure func admit_gateway_placement(
+    row: FunctionRow,
+    gateway: ParsedGateway,
+    parsed: ParsedContents
+) -> Result[Void, CheckError]:
+    function = row.declaration
+    words = gateway.gateway_words()
+
+    module ?= parsed.modules
+        .get(function.module.module_number())
+        .or_checker_invariant(words, InvalidResolvedFunction(row.id))
+
+    in_library = (module.role == LibraryModule).or(module.role == PackageModule)
+
+    public_free: Bool = match (function.visibility, row.role):
+        (Public, FreeFunctionBody):
+            function
+                .is_for_tests()
+                .not()
+        _:
+            False
+
+    rejection: Option[(Span, CheckPermissionRejection)] = if in_library.not():
+        Some((words, CheckPermissionInUserModule))
+    else if public_free.not():
+        Some((words, CheckPermissionInNonPublicFunction))
+    else if function.purity == Pure:
+        Some((words, CheckPermissionInPureFunction))
+    else:
+        function.tail_annotation.map(
+            pure func(annotation: Span) -> (Span, CheckPermissionRejection): (
+                annotation,
+                CheckPermissionInTailRecursion
+            )
+        )
+
+    match rejection:
+        Some((span, reason)): Err(permission_error(span, CheckPermissionInvalid(reason), []))
+        None: Ok(void)
+
+
+-- A placed clause, once the signature's types are known: each target is a
+-- parameter a predicate can take, and the function returns `Result`, whose
+-- `Err` payload the denial must be.
+private pure func accept_gateway(
+    gateway: ParsedGateway,
+    function: ParsedFunction,
+    id: FunctionId,
+    return_type: TypeRef,
+    parameters: List[TypeUse],
+    inventory: DeclarationInventory,
+    designated: DesignatedUnions
+) -> Result[AcceptedGateway, CheckError]:
+    targets ?= gateway.targets.translated_list(
+        pure func(target: WrittenName) -> Result[Int, CheckError]:
+            function.parameters
+                .enumerate()
+                .find(
+                    pure func(entry: (Int, ParsedParameter)) -> Bool: entry[1].binder.binds_name(
+                        target.id
+                    )
+                )
+                .map(pure func(entry: (Int, ParsedParameter)) -> Int: entry[0])
+                .to_result(permission_error(target.span, GatewayTargetNotParameter(id, target), []))
+    )
+
+    error_type: TypeRef ?= match return_type:
+        NominalType(UnionAggregate(owner), [_, error]):
+            if owner == designated.result.ok.variant_owner():
+                Ok(error)
+            else:
+                Err(gateway.needs_result())
+        _:
+            Err(gateway.needs_result())
+
+    admitted ?= targets.admit_target_positions(parameters, inventory)
+
+    match admitted:
+        RejectedTarget(error): Err(error)
+        _: Ok({ written = gateway, targets = targets, error_type = error_type })
+
+
+private pure func needs_result(gateway: ParsedGateway) -> CheckError:
+    permission_error(
+        gateway.gateway_words(),
+        CheckPermissionInvalid(CheckPermissionNeedsResultReturn),
+        []
+    )
 
 
 -- The target of `_ ?= check_permission(Domain, target, denial)` written as the
@@ -1773,7 +1776,7 @@ private pure func admit_gateway_target(
 ) -> Result[GatewayTarget, CheckError]:
     match written:
         TargetParameters(positions): positions.admit_target_positions(parameters, inventory)
-        NoGatewayTarget | RejectedTarget(_): Ok(written)
+        NoGatewayTarget | DeclaredByClause(_) | RejectedTarget(_): Ok(written)
 
 
 private pure func admit_target_positions(
@@ -1819,7 +1822,7 @@ pure func is_debug_log_function(id: FunctionId, signatures: List[AcceptedFunctio
     match signatures.get(id.function_number()):
         Some(accepted):
             match accepted.body:
-                BuiltinBody(builtins.DebugLog(_), _, _): True
+                BuiltinBody(builtins.DebugLog(_), _): True
                 _: False
         None:
             False

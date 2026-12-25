@@ -6,7 +6,7 @@ Tests for Landing 2 permission checking:
 - `ScopeBound.DisallowedOnly` soundness rules (direct callbacks, indirect args,
   generic trait calls with `MethodPermissionCallee` help, closure creation,
   `constrain_params_scope` non-corruption, `has_scoped_flows` Pass-2 activation)
-- flat gateways (`_ ?= check_permission(...)` and `builtin(..., deny = ...)`):
+- flat gateways (`_ ?= check_permission(...)` and a `guarded by` clause):
   isolation, private helper sealing, cross-domain & `param_flows` preservation,
   flat-gateway ban, thin wrapper inheritance + teaching errors, `Console(print)`
   rejection, wrong-domain rejection, an accepted predicate, full C erasure
@@ -559,14 +559,17 @@ private NETGW_SOURCE: String =
 
 
 -- 3. Flat gateways: isolation, sealing, cross-domain/callback preservation, wrappers,
---    builtin `deny =`, teaching errors, and full check-side erasure through `generate_c`.
+--    a clause over a builtin body, teaching errors, and full check-side erasure through
+--    `generate_c`.
 test "flat gateways isolate domains, seal private helpers, preserve cross-domain and callbacks, reject hierarchies, and erase cleanly":
-    -- Library-module `builtin(..., deny = ...)` gateway isolates FileRead & erases to C.
+    -- A library gateway whose clause guards a builtin body isolates FileRead & erases to C.
     lib_builtin_gw =
         |import:
         |    _base: Int, Result, String
         |func gw_read_text(path: String) -> Result[String, Int]:
-        |    builtin("fs.read_text", FileRead, deny = 99)
+        |    guarded by FileRead(path) else 99
+        |
+        |    builtin("fs.read_text", FileRead)
         |func raw_read_text(path: String) -> Result[String, Int]:
         |    builtin("fs.read_text", FileRead)
         |
@@ -828,13 +831,14 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
     )
 
 
--- 4. All `CheckPermissionRejection` validation errors (`check_permission` & `builtin(..., deny = ...)`).
-test "check_permission and builtin deny= reject every invalid placement, arity, domain, and return contract":
+-- 4. All `CheckPermissionRejection` validation errors, and a clause's denial lambdas
+--    (permission_guards.test.brp covers the rest of the clause's rules).
+test "check_permission and a clause's denial reject every invalid placement, arity, domain, and return contract":
     -- User module cannot call `check_permission` (neither `_ ?=` nor bare expression).
     user_mod_prop = rejects_inline(
         "func f() -> Result[Int, Int]:\n    _ ?= check_permission(Network, \"h\", 1)\n    Ok(0)\nfunc main() -> Void:\n    ignored = f()\n    void\n",
         [
-            "`check_permission` is only allowed in standard library and package modules",
+            "only standard library and package modules can declare a permission gateway",
             "help: use `allow` in application code to grant or narrow permissions"
         ]
     )
@@ -842,86 +846,18 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
     user_mod_bare = rejects_inline(
         "func f() -> Int:\n    ignored = check_permission(Network, \"h\", 1)\n    0\nfunc main() -> Void:\n    ignored = f()\n    void\n",
         [
-            "`check_permission` is only allowed in standard library and package modules",
+            "only standard library and package modules can declare a permission gateway",
             "help: use `allow` in application code to grant or narrow permissions"
         ]
     )
 
-    -- Library-module `builtin(..., deny = ...)` validation errors via in-memory stdlib overrides.
-    e_bpriv = rejects_with_overrides(
-        "import:\n    test_bpriv: call_it\nfunc main() -> Void:\n    ignored = call_it()\n    void\n",
+    -- A lambda inside a clause's denial containing `allow` or `mock` must still be rejected.
+    e_clause_lam_allow = rejects_with_overrides(
+        "import:\n    test_clause_lam_allow: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
         [
             {
-                path = "${LIBRARY_ROOT}/test_bpriv.brp",
-                contents = "import:\n    _base: Int, Result, String\nprivate func hidden(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = 1)\nfunc call_it() -> Result[String, Int]:\n    hidden(\"/tmp/a\")\n"
-            }
-        ],
-        [
-            "`builtin(..., deny = ...)` is only allowed on public standard library or package functions",
-            "help: remove `deny =` or move the gateway declaration to a public library/package function"
-        ]
-    )
-
-    e_bsingle = rejects_with_overrides(
-        "import:\n    test_bsingle: bad\nfunc main() -> Void:\n    ignored = bad(0)\n    void\n",
-        [
-            {
-                path = "${LIBRARY_ROOT}/test_bsingle.brp",
-                contents = "import:\n    _base: Int, List, Result, UInt8\nfunc bad(d: Int) -> Result[List[UInt8], Int]:\n    builtin(\"fs.read_chunk\", resource, deny = 1)\n"
-            }
-        ],
-        [
-            "`deny =` requires a permission domain, not `resource`",
-            "help: write `builtin(\"label\", Network, deny = ...)`"
-        ]
-    )
-
-    e_bmulti = rejects_with_overrides(
-        "import:\n    test_bmulti: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
-        [
-            {
-                path = "${LIBRARY_ROOT}/test_bmulti.brp",
-                contents = "import:\n    _base: Int, Result, String\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, FileWrite, deny = 1)\n"
-            }
-        ],
-        [
-            "`builtin(..., deny = ...)` requires a single coarse permission domain",
-            "help: write `builtin(\"label\", Network, deny = Error.PermissionDenied)`"
-        ]
-    )
-
-    e_bret = rejects_with_overrides(
-        "import:\n    test_bret: bad\nfunc main() -> Void:\n    bad(\"a\")\n",
-        [
-            {
-                path = "${LIBRARY_ROOT}/test_bret.brp",
-                contents = "import:\n    _base: String, Void\nfunc bad(s: String) -> Void:\n    builtin(\"string.print\", Console, deny = 1)\n"
-            }
-        ],
-        [
-            "`builtin(..., deny = ...)` requires a `Result` return type",
-            "help: return `Result[t, e]` matching the `deny =` expression's error type"
-        ]
-    )
-
-    e_bdeny_type = rejects_with_overrides(
-        "import:\n    test_bdeny_type: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
-        [
-            {
-                path = "${LIBRARY_ROOT}/test_bdeny_type.brp",
-                contents = "import:\n    _base: Int, Result, String\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = \"wrong\")\n"
-            }
-        ],
-        ["expression does not match the expected type", "help: use an expression of type Int here"]
-    )
-
-    -- A lambda inside erased `deny =` containing `allow` or `mock` must still be rejected.
-    e_bdeny_lam_allow = rejects_with_overrides(
-        "import:\n    test_bdeny_lam_allow: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
-        [
-            {
-                path = "${LIBRARY_ROOT}/test_bdeny_lam_allow.brp",
-                contents = "import:\n    _base: Int, Result, String\nprivate pure func make_err(cb: pure () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = make_err(pure func() -> Int:\n        allow Console:\n            1\n    ))\n"
+                path = "${LIBRARY_ROOT}/test_clause_lam_allow.brp",
+                contents = "import:\n    _base: Int, Result, String\nprivate pure func make_err(cb: pure () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    guarded by FileRead(p) else make_err(pure func() -> Int:\n        allow Console:\n            1\n    )\n\n    Ok(p)\n"
             }
         ],
         [
@@ -930,12 +866,12 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
         ]
     )
 
-    e_bdeny_lam_mock = rejects_with_overrides(
-        "import:\n    test_bdeny_lam_mock: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
+    e_clause_lam_mock = rejects_with_overrides(
+        "import:\n    test_clause_lam_mock: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
         [
             {
-                path = "${LIBRARY_ROOT}/test_bdeny_lam_mock.brp",
-                contents = "import:\n    _base: Int, Result, String\nprivate pure func helper() -> Int:\n    1\nprivate pure func make_err(cb: pure () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = make_err(pure func() -> Int:\n        mock helper = pure func() -> Int: 2:\n            helper()\n    ))\n"
+                path = "${LIBRARY_ROOT}/test_clause_lam_mock.brp",
+                contents = "import:\n    _base: Int, Result, String\nprivate pure func helper() -> Int:\n    1\nprivate pure func make_err(cb: pure () -> Int) -> Int:\n    cb()\nfunc bad(p: String) -> Result[String, Int]:\n    guarded by FileRead(p) else make_err(pure func() -> Int:\n        mock helper = pure func() -> Int: 2:\n            helper()\n    )\n\n    Ok(p)\n"
             }
         ],
         [
@@ -1015,8 +951,8 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
             dir,
             "import:\n    badpriv: call_it\nfunc main() -> Void:\n    ignored = call_it()\n    void\n",
             [
-                "`check_permission` can only be used in a public module function",
-                "help: place `_ ?= check_permission(...)` in the public gateway function; private helpers inherit its gateway automatically"
+                "a permission gateway must be a public module function",
+                "help: declare the gateway on the public function; private helpers inherit its gateway automatically"
             ]
         )
 
@@ -1024,8 +960,8 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
             dir,
             "import:\n    badpure: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
             [
-                "`check_permission` cannot be used in a pure function",
-                "help: remove `pure` from the gateway function or remove `check_permission`"
+                "a permission gateway cannot be a pure function",
+                "help: remove `pure` from the gateway function, or stop declaring it a gateway"
             ]
         )
 
@@ -1051,7 +987,7 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
             dir,
             "import:\n    badret: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
             [
-                "`check_permission` can only be used in a function returning `Result`",
+                "a permission gateway must return `Result`",
                 "help: change the return type to `Result[t, e]` with a `PermissionDenied` error variant"
             ]
         )
@@ -1123,17 +1059,8 @@ test "check_permission and builtin deny= reject every invalid placement, arity, 
                 and(
                     and(e_dom, e_dup),
                     and(
-                        and(e_denial, e_bpriv),
-                        and(
-                            and(e_bsingle, e_bmulti),
-                            and(
-                                and(e_bret, e_bdeny_type),
-                                and(
-                                    and(e_bdeny_lam_allow, e_bdeny_lam_mock),
-                                    and(e_lam_target, e_lam_denial)
-                                )
-                            )
-                        )
+                        and(e_denial, and(e_clause_lam_allow, e_clause_lam_mock)),
+                        and(e_lam_target, e_lam_denial)
                     )
                 )
             )
@@ -1385,7 +1312,7 @@ test "mock blocks erase gateway requirements for mocked gateways without silenci
         written = write_fixture(dir, "packages/netgw/src/netgw.brp", NETGW_SOURCE)
 
         -- Mocking a gateway suppresses ambient/internal_allows demand for both wrapped
-        -- (`use_connect`), direct (`gw.connect`), and `builtin(..., deny = ...)` gateways,
+        -- (`use_connect`), direct (`gw.connect`), and clause gateways over a builtin body,
         -- and compiles to C cleanly.
         mocked_gateway_erases = assert_accepted(
             check_test_with_packages(
@@ -1410,7 +1337,7 @@ test "mock blocks erase gateway requirements for mocked gateways without silenci
                         },
                         {
                             path = "${LIBRARY_ROOT}/test_gw_mock.brp",
-                            contents = "import:\n    _base: Int, Result, String\nfunc gw_read_text(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead, deny = 99)\n"
+                            contents = "import:\n    _base: Int, Result, String\nfunc gw_read_text(path: String) -> Result[String, Int]:\n    guarded by FileRead(path) else 99\n\n    builtin(\"fs.read_text\", FileRead)\n"
                         }
                     ]
                 ),

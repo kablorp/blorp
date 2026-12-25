@@ -135,9 +135,9 @@ import:
         ParsedFirstLine(FirstBranch, FirstDeadline),
         ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
         ParsedBuiltin,
+        ParsedGateway,
         ParsedBuiltinAuthority(
             DeclaredPermissions,
-            DeclaredPermissionGateway,
             DeclaredLentResource,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
@@ -3083,6 +3083,7 @@ private pure func at_mock_block(state: ParserState) -> Bool:
 private fixed union PermissionListSite:
     PermissionBlockSite(PermissionScopeKind)
     BuiltinAuthoritySite
+    GatewayClauseSite
 
 
 private record PermissionListResult {
@@ -3142,6 +3143,8 @@ private pure func permission_bracket_error(span: Span, site: PermissionListSite)
             "write `${kind.scope_keyword()} Console, FileRead:` without `[` and `]`"
         BuiltinAuthoritySite:
             "write `builtin(\"fs.read_text\", FileRead)` without `[` and `]`"
+        GatewayClauseSite:
+            GATEWAY_CLAUSE_HELP
 
     diagnostic(span, "permission lists do not use brackets", help)
 
@@ -3150,6 +3153,7 @@ private pure func permission_plus_error(span: Span, site: PermissionListSite) ->
     help = match site:
         PermissionBlockSite(kind): "write `${kind.scope_keyword()} Console, FileRead:`"
         BuiltinAuthoritySite: "write `builtin(\"fs.read_text\", FileRead, FileWrite)`"
+        GatewayClauseSite: GATEWAY_CLAUSE_HELP
 
     diagnostic(span, "separate permissions with `,`, not `+`", help)
 
@@ -3160,7 +3164,7 @@ private pure func permission_marker_error(
     site: PermissionListSite
 ) -> Diagnostic:
     match site:
-        PermissionBlockSite(_):
+        PermissionBlockSite(_) | GatewayClauseSite:
             diagnostic(
                 span,
                 "`${marker}` is only valid in `builtin(...)` declarations",
@@ -3238,16 +3242,6 @@ private pure func consume_permission_name(
             Err(missing)
 
 
-private pure func at_deny_assignment(state: ParserState) -> Bool:
-    state
-        .at_word(state.recognized_words().deny_word)
-        .and(
-            state
-                .shifted(1)
-                .at_equals()
-        )
-
-
 private pure func consume_permission_list(
     start: ParserState,
     site: PermissionListSite
@@ -3263,9 +3257,6 @@ private pure func consume_permission_list(
         if cursor.at_comma():
             comma_span = cursor.parser_span()
             after_comma = cursor.shifted(1)
-
-            if after_comma.at_deny_assignment():
-                break
 
             at_trailing = after_comma
                 .at_right_paren()
@@ -5746,10 +5737,12 @@ private pure func at_any_keyword(state: ParserState) -> Bool:
         .is_some()
 
 
--- The operator a binding's value follows: '=' or '?='.
-private fixed union BindingOperator:
+-- What a line's last value follows: a binding's '=' or '?=', or the `else`
+-- of a gateway clause.
+private fixed union ValueOperator:
     Assign
     Propagate
+    GatewayElse
 
 
 -- The value after the operator and the end of its line: on the same line,
@@ -5757,7 +5750,7 @@ private fixed union BindingOperator:
 -- the line end.
 private pure func consume_initializer(
     equals: ParserState,
-    operator: BindingOperator,
+    operator: ValueOperator,
     line_message: String,
     line_help: String
 ) -> Result[ParsedValue, Diagnostic]:
@@ -5801,11 +5794,12 @@ private pure func consume_inline_initializer(
 -- The messages are in the words of the binding's operator.
 private pure func consume_indented_initializer(
     state: ParserState,
-    operator: BindingOperator
+    operator: ValueOperator
 ) -> Result[ParsedValue, Diagnostic]:
     spelling = match operator:
         Assign: "="
         Propagate: "?="
+        GatewayElse: "else"
 
     one_expression = "expected one expression after '${spelling}'"
     help = "put the value on the same line as '${spelling}', or alone on the next line indented one level"
@@ -6106,7 +6100,7 @@ private pure func reject_variant_binding(state: ParserState, head: VariantBindin
     span = { state.parser_span() | end = head.closing_end }
     arm = state.input.lexed.source_text.byte_slice(span.start, span.end)
 
-    operator: BindingOperator = match state.symbol_at(head.equals_position):
+    operator: ValueOperator = match state.symbol_at(head.equals_position):
         Some(QuestionEquals): Propagate
         _: Assign
 
@@ -6240,6 +6234,19 @@ private pure func consume_line_form(state: ParserState) -> Result[LineForm, Diag
             )
     ):
         Err(expected_syntax(state, "expected a return expression", EXPRESSION_HELP))
+    else if state.at_gateway_clause():
+        -- Only a free function's first line consumes a clause before this.
+        Err(
+            diagnostic(
+                { state.parser_span() |
+                    end = state
+                        .shifted(1)
+                        .parser_span().end
+                },
+                "a `guarded by` clause belongs on the first line of a public module function's body",
+                "declare the gateway as a public module function, with the clause directly under its `:`"
+            )
+        )
     else:
         match state.contextual_block():
             Some(ConcurrentWord):
@@ -7489,14 +7496,6 @@ private pure func finish_builtin_marker(
                     "remove the trailing `,`"
                 )
             )
-        else if after_comma.at_deny_assignment():
-            Err(
-                diagnostic(
-                    after_comma.parser_span(),
-                    "`deny =` requires a permission domain, not `${marker}`",
-                    "write `builtin(\"label\", Network, deny = ...)`"
-                )
-            )
         else:
             Err(permission_marker_error(after.parser_span(), marker, BuiltinAuthoritySite))
     else:
@@ -7547,14 +7546,6 @@ private pure func consume_builtin_authority(
                             "scheduler",
                             DeclaredRuntimeScheduler(token.span)
                         )
-                    else if start.at_deny_assignment():
-                        Err(
-                            diagnostic(
-                                token.span,
-                                "builtin `deny =` requires a permission domain",
-                                "write `builtin(\"label\", Network, deny = ...)`"
-                            )
-                        )
                     else:
                         start.consume_builtin_permissions()
                 _:
@@ -7584,38 +7575,6 @@ private pure func finish_builtin_body(
     Ok({ item = ParsedBuiltinBody(parsed), next = closed.with_enclosure(outer_enclosure) })
 
 
-private pure func finish_builtin_with_deny(
-    keyword: Span,
-    label_span: Span,
-    operation: ParsedRuntimeOperation,
-    permissions: List[WrittenPermission],
-    comma_state: ParserState,
-    outer_enclosure: Enclosure
-) -> Result[ParsedItem[ParsedBody], Diagnostic]:
-    deny_start = comma_state
-        .shifted(3)
-        .with_enclosure(Bracketed)
-        .as_nested_value()
-        .with_header(False)
-
-    deny_value ?= deny_start.consume_value()
-
-    after_deny = deny_value.next
-        .with_context(comma_state.context)
-        .with_enclosure(Bracketed)
-
-    finish_builtin_body(
-        keyword,
-        label_span,
-        operation,
-        Some(DeclaredPermissionGateway({ permissions = permissions, deny = deny_value.body })),
-        after_deny,
-        outer_enclosure,
-        "expected ')' after builtin deny expression",
-        "close the builtin declaration with ')'"
-    )
-
-
 private pure func finish_builtin_with_authority(
     keyword: Span,
     label_span: Span,
@@ -7626,35 +7585,16 @@ private pure func finish_builtin_with_authority(
         .shifted(1)
         .consume_builtin_authority()
 
-    is_deny = parsed_authority.next
-        .at_comma()
-        .and(
-            parsed_authority.next
-                .shifted(1)
-                .at_deny_assignment()
-        )
-
-    match (parsed_authority.item, is_deny):
-        (DeclaredPermissions(permissions, _), True):
-            finish_builtin_with_deny(
-                keyword,
-                label_span,
-                operation.item,
-                permissions,
-                parsed_authority.next,
-                outer_enclosure
-            )
-        _:
-            finish_builtin_body(
-                keyword,
-                label_span,
-                operation.item,
-                Some(parsed_authority.item),
-                parsed_authority.next,
-                outer_enclosure,
-                "expected ')' after builtin authority",
-                "close the builtin declaration with ')'"
-            )
+    finish_builtin_body(
+        keyword,
+        label_span,
+        operation.item,
+        Some(parsed_authority.item),
+        parsed_authority.next,
+        outer_enclosure,
+        "expected ')' after builtin authority",
+        "close the builtin declaration with ')'"
+    )
 
 
 private pure func consume_builtin_body(
@@ -8183,14 +8123,172 @@ private pure func holding_hole(
             None
 
 
+private GATEWAY_CLAUSE_HELP: String = "write `guarded by FileRead(path) else ReadError.PermissionDenied`"
+
+
+private GATEWAY_TARGET_HELP: String = "name one parameter, or several distinct ones: `guarded by FileRead(path)`"
+
+
+-- Whether `state` is at `guarded by`, which only a gateway clause starts:
+-- two names side by side begin no other line.
+private pure func at_gateway_clause(state: ParserState) -> Bool:
+    words = state.recognized_words()
+
+    state
+        .at_word(words.guarded_word)
+        .and(
+            state
+                .shifted(1)
+                .at_word(words.by_word)
+        )
+
+
+-- `state` is a function block's first token. `guarded` before any other name
+-- is a clause missing its `by`, since no line starts with two names.
+private pure func consume_gateway_clause(
+    state: ParserState
+) -> Result[Option[ParsedItem[ParsedGateway]], Diagnostic]:
+    after_guarded = state.shifted(1)
+
+    if state.at_gateway_clause():
+        state.consume_gateway_parts()
+    else if (
+        state
+            .at_word(state.recognized_words().guarded_word)
+            .and(after_guarded.at_identifier())
+    ):
+        Err(expected_syntax(after_guarded, "expected `by` after `guarded`", GATEWAY_CLAUSE_HELP))
+    else:
+        Ok(None)
+
+
+-- `guarded by Domain(target, ...) else denial`, then the line end; the
+-- function's body must follow.
+private pure func consume_gateway_parts(
+    state: ParserState
+) -> Result[Option[ParsedItem[ParsedGateway]], Diagnostic]:
+    by_state = state.shifted(1)
+
+    domain ?= by_state
+        .shifted(1)
+        .consume_permission_name(GatewayClauseSite)
+
+    opened ?= domain.next.expect(
+        domain.next.at_left_paren(),
+        "expected `(` and the parameters a predicate receives after the domain",
+        "a gateway names one domain, then one parameter or several distinct ones: `guarded by FileRead(path)`"
+    )
+
+    inside = opened.with_enclosure(Bracketed)
+
+    _: Void ?= if inside.at_right_paren():
+        Err(
+            diagnostic(
+                { domain.next.parser_span() | end = inside.parser_span().end },
+                "a `guarded by` clause names at least one parameter",
+                GATEWAY_TARGET_HELP
+            )
+        )
+    else:
+        Ok(void)
+
+    targets ?= inside.consume_parenthesized_items(
+        [],
+        pure func(_: Int, item: ParserState) -> Result[ParsedItem[WrittenName], Diagnostic]:
+            item
+                .consume_used_name("expected a parameter name")
+                .map(
+                    pure func(name: ParsedName) -> ParsedItem[WrittenName]: {
+                        item = name.name,
+                        next = name.next
+                    }
+                )
+    )
+
+    closed ?= targets.next.expect(
+        targets.next.at_right_paren(),
+        "a `guarded by` clause names parameters, not expressions",
+        GATEWAY_TARGET_HELP
+    )
+
+    _: Void ?= state.refuse_repeated_targets(targets.items)
+    after_targets = closed.with_enclosure(state.enclosure)
+
+    denial_start ?= after_targets.expect(
+        after_targets.at_keyword(ElseKeyword),
+        "expected `else` and the denial after the clause's parameters",
+        GATEWAY_CLAUSE_HELP
+    )
+
+    denial ?= denial_start.consume_initializer(
+        GatewayElse,
+        "expected a newline after the clause's denial",
+        "start the function's body on the line below the clause"
+    )
+
+    _: Void ?= if denial.next.at_dedent():
+        Err(
+            diagnostic(
+                { state.parser_span() | end = denial.body.span.end },
+                "a `guarded by` clause needs the function's body below it",
+                "write the function's work on the lines after the clause"
+            )
+        )
+    else:
+        Ok(void)
+
+    Ok(
+        Some({
+            item = {
+                guarded_word = state.parser_span(),
+                by_word = by_state.parser_span(),
+                domain = domain.item,
+                targets = targets.items,
+                denial = denial.body
+            },
+            next = denial.next
+        })
+    )
+
+
+-- A predicate receives each target once, in order.
+private pure func refuse_repeated_targets(
+    state: ParserState,
+    targets: List[WrittenName]
+) -> Result[Void, Diagnostic]:
+    repeated = targets
+        .enumerate()
+        .find(pure func(entry: (Int, WrittenName)) -> Bool:
+            targets
+                .take(entry[0])
+                .any(pure func(earlier: WrittenName) -> Bool: earlier.id == entry[1].id)
+        )
+
+    match repeated:
+        Some((_, name)):
+            spelling = state.input.lexed.names.spelling_of(name.id)
+
+            Err(
+                diagnostic(
+                    name.span,
+                    "`${spelling}` is named twice in the `guarded by` clause",
+                    "name each parameter once; a predicate receives them in order"
+                )
+            )
+        None:
+            Ok(void)
+
+
 -- `start` is at `pure`, `test` or `func`; the caller has read any annotation and
--- `private` before it.
+-- `private` before it. Only a free function's block may open with a gateway
+-- clause; in a method's, the clause is a misplaced line.
 private pure func consume_function(
     start: ParserState,
     declaration_start: Span,
     module: ModuleId,
     visibility: Visibility,
-    tail_annotation: Option[Span]
+    tail_annotation: Option[Span],
+    reads_gateway_clause: Bool
 ) -> Result[ParsedItem[ParsedFunction], Diagnostic]:
     test_keyword: Option[Span] = if start.at_test_func():
         Some(
@@ -8202,7 +8300,16 @@ private pure func consume_function(
         None
 
     header ?= start.consume_header(test_keyword.is_some())
-    body ?= header.next.consume_function_lines()
+
+    -- No clause, the common case, builds no item.
+    clause: Option[ParsedItem[ParsedGateway]] ?= if reads_gateway_clause:
+        header.next.consume_gateway_clause()
+    else:
+        Ok(None)
+
+    body ?= match clause:
+        Some(parsed): parsed.next.consume_function_lines()
+        None: header.next.consume_function_lines()
 
     Ok({
         item = {
@@ -8216,6 +8323,9 @@ private pure func consume_function(
             type_parameters = header.item.type_parameters,
             parameters = header.item.parameters,
             return_type = header.item.return_type,
+            gateway = clause.map(
+                pure func(parsed: ParsedItem[ParsedGateway]) -> ParsedGateway: parsed.item
+            ),
             statements = body.statements,
             body = body.body
         },
@@ -8259,6 +8369,7 @@ private pure func consume_default_trait_method(
         type_parameters = signature.item.type_parameters,
         parameters = signature.item.parameters,
         return_type = signature.item.return_type,
+        gateway = None,
         statements = body.statements,
         body = body.body
     }
@@ -8545,11 +8656,14 @@ private pure func consume_implementation_methods(
     annotation ?= state.consume_annotation()
     _: Void ?= annotation.next.refuse_method_mark(PRIVATE_IMPLEMENTATION_METHOD_HELP)
 
+    reads_gateway_clause = False
+
     method ?= annotation.next.consume_function(
         state.parser_span(),
         module,
         visibility,
-        annotation.item
+        annotation.item,
+        reads_gateway_clause
     )
 
     gathered = methods.append(method.item)
@@ -10507,7 +10621,15 @@ private pure func consume_free_function(
     visibility: Visibility,
     tail_annotation: Option[Span]
 ) -> Result[ParsedItem[Declaration], Diagnostic]:
-    parsed ?= state.consume_function(declaration_start, module, visibility, tail_annotation)
+    reads_gateway_clause = True
+
+    parsed ?= state.consume_function(
+        declaration_start,
+        module,
+        visibility,
+        tail_annotation,
+        reads_gateway_clause
+    )
 
     Ok({
         item = FunctionDeclaration(

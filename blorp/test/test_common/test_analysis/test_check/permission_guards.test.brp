@@ -71,6 +71,12 @@ private GATEWAY_SOURCE: String =
     |    _ ?= check_permission(FileRead, action, GuardError.Denied)
     |    Ok(2)
     |
+    |
+    |func copy_clause(source: Path, destination: Path) -> Result[Int, GuardError]:
+    |    guarded by FileWrite(source, destination) else GuardError.Denied
+    |
+    |    Ok(0)
+    |
 
 
 private test func check_with(source: String, extra: List[SourceFile]) -> Result[Void, String]:
@@ -448,8 +454,8 @@ test "a gateway's target cannot depend on its type parameters":
                 "    _ ?= check_permission(FileRead, value, GuardError.Denied)\n"
             )
         ),
-        "test_guard_gateways.brp:20:22: error: a permission check's target cannot depend on the gateway's type parameters",
-        "check a parameter whose type is the same in every call, so that one predicate type fits every instance of the gateway"
+        "test_guard_gateways.brp:20:22: error: a gateway's target cannot depend on its type parameters",
+        "use a parameter whose type is the same in every call, so that one predicate type fits every instance of the gateway"
     )
 
 
@@ -462,8 +468,8 @@ test "a gateway's target cannot be a resource":
                 "    _ ?= check_permission(FileRead, reader, GuardError.Denied)\n"
             )
         ),
-        "test_guard_gateways.brp:20:23: error: a permission check's target cannot be a resource",
-        "a predicate is pure and cannot take a resource; check a plain value that names it, such as its path"
+        "test_guard_gateways.brp:20:23: error: a gateway's target cannot be a resource",
+        "a predicate is pure and cannot take a resource; use a plain value that names it, such as its path"
     )
 
 
@@ -489,8 +495,8 @@ test "a misplaced check's placement error comes before its target's":
             |func open_bad(name: String) -> Result[Int, GuardError]:
             |    open_inner(name)
         ),
-        "test_guard_gateways.brp:11:10: error: `check_permission` can only be used in a public module function",
-        "place `_ ?= check_permission(...)` in the public gateway function; private helpers inherit its gateway automatically"
+        "test_guard_gateways.brp:11:10: error: a permission gateway must be a public module function",
+        "declare the gateway on the public function; private helpers inherit its gateway automatically"
     )
 
 
@@ -702,6 +708,175 @@ test "a gateway's denial must be pure":
         with_gateways(
             bad_gateway("name: String", "    _ ?= check_permission(FileRead, name, noisy())\n")
         ),
-        "test_guard_gateways.brp:21:43: error: a permission check's denial must be pure",
+        "test_guard_gateways.brp:21:43: error: a gateway's denial must be pure",
         "the denial is returned when a predicate in `allow` refuses the call; build it from the parameters with pure functions"
+    )
+
+
+test "a predicate for a clause gateway takes the clause's targets, in order":
+    assert accepts(
+        |import:
+        |    path: Path
+        |    test_guard_gateways: copy_clause
+        |
+        |func main() -> Int:
+        |    allow FileWrite(copy_clause(pure func(source, destination) -> Bool: source == destination)):
+        |        void
+        |    0
+        |
+    )
+
+    source: String =
+        |import:
+        |    path: Path
+        |    test_guard_gateways: copy_clause
+        |
+        |pure func short(name: String) -> Bool:
+        |    name.length() < 20
+        |
+        |func main() -> Int:
+        |    allow FileWrite(copy_clause(short)):
+        |        void
+        |    0
+
+    assert rejects(
+        source,
+        "main.brp:9:33: error: the predicate for `copy_clause` must be `pure (Path, Path) -> Bool`, got `pure (String) -> Bool`",
+        "a predicate receives the parameters named in `copy_clause`'s `guarded by` clause, in order"
+    )
+
+
+-- A gateway module whose `open_bad` takes `parameters` and declares `clause`,
+-- on line 21.
+private pure func clause_gateway(parameters: String, clause: String) -> String:
+    open_bad_gateway(parameters, "    guarded by ${clause}\n\n    Ok(0)\n")
+
+
+-- A gateway module holding `functions`, from line 9.
+private pure func clause_module(functions: String) -> String:
+    "import:\n    _base: Bool, Int, Result(Ok), String\n\n\nunion GuardError:\n    Denied\n\n\n${functions}"
+
+
+private CLAUSE_TARGET_HELP: String = "a `guarded by` clause names one parameter, or several distinct ones"
+
+
+test "a clause's targets are the gateway's parameters":
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(nme) else GuardError.Denied")),
+        "test_guard_gateways.brp:21:25: error: `nme` is not a parameter of `open_bad`",
+        CLAUSE_TARGET_HELP
+    )
+
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("value: List[t]", "FileRead(value) else GuardError.Denied")),
+        "test_guard_gateways.brp:20:22: error: a gateway's target cannot depend on its type parameters",
+        "use a parameter whose type is the same in every call, so that one predicate type fits every instance of the gateway"
+    )
+
+    assert rejects_in(
+        GUARDS_OPEN_BAD,
+        with_gateways(clause_gateway("reader: Reader", "FileRead(reader) else GuardError.Denied")),
+        "test_guard_gateways.brp:20:23: error: a gateway's target cannot be a resource",
+        "a predicate is pure and cannot take a resource; use a plain value that names it, such as its path"
+    )
+
+
+test "a clause's denial is pure and has the gateway's error type":
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(name) else noisy()")),
+        "test_guard_gateways.brp:21:36: error: a gateway's denial must be pure",
+        "the denial is returned when a predicate in `allow` refuses the call; build it from the parameters with pure functions"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(clause_gateway("name: String", "FileRead(name) else 1")),
+        "test_guard_gateways.brp:21:36: error: expression does not match the expected type",
+        "use an expression of type GuardError here"
+    )
+
+
+test "a gateway declares its check once, by a clause or by check_permission":
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            open_bad_gateway(
+                "name: String",
+                "    guarded by FileRead(name) else GuardError.Denied\n\n    _ ?= check_permission(FileRead, name, GuardError.Denied)\n    Ok(0)\n"
+            )
+        ),
+        "test_guard_gateways.brp:23:10: error: a gateway with a `guarded by` clause cannot also call `check_permission`",
+        "remove `_ ?= check_permission(...)`; the clause already checks the permission"
+    )
+
+
+test "a clause gateway is a public, impure library function returning Result":
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "private func open_inner(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n\n\nfunc open_bad(name: String) -> Result[Int, GuardError]:\n    open_inner(name)\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a permission gateway must be a public module function",
+        "declare the gateway on the public function; private helpers inherit its gateway automatically"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "pure func open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a permission gateway cannot be a pure function",
+        "remove `pure` from the gateway function, or stop declaring it a gateway"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "func open_bad(name: String) -> Int:\n    guarded by FileRead(name) else GuardError.Denied\n\n    0\n"
+            )
+        ),
+        "test_guard_gateways.brp:10:5: error: a permission gateway must return `Result`",
+        "change the return type to `Result[t, e]` with a `PermissionDenied` error variant"
+    )
+
+    assert rejects_in(
+        REACHES_OPEN_BAD,
+        with_gateways(
+            clause_module(
+                "@tail_recursive\nfunc open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    open_bad(name)\n"
+            )
+        ),
+        "test_guard_gateways.brp:9:1: error: a permission gateway cannot be @tail_recursive",
+        "check the permission in a gateway that calls a private @tail_recursive helper, so each call is checked once"
+    )
+
+
+-- Only library and package modules may declare a gateway, and neither may
+-- declare a `test func`, so that rule refuses a clause gateway's `test func`.
+test "a test func cannot declare a clause gateway":
+    assert rejects_in(
+        "import:\n    test_guard_gateways: GuardError\nfunc main() -> Int:\n    0\n",
+        with_gateways(
+            clause_module(
+                "test func open_bad(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\n"
+            )
+        ),
+        "test_guard_gateways.brp:9:1: error: a library cannot declare a `test func`",
+        "declare it in the module of the program whose tests use it"
+    )
+
+
+test "application code cannot declare a clause gateway":
+    assert rejects(
+        "import:\n    test_guard_gateways: GuardError\nfunc open_mine(name: String) -> Result[Int, GuardError]:\n    guarded by FileRead(name) else GuardError.Denied\n\n    Ok(0)\nfunc main() -> Int:\n    ignored = open_mine(\"a\")\n    0\n",
+        "main.brp:4:5: error: only standard library and package modules can declare a permission gateway",
+        "use `allow` in application code to grant or narrow permissions"
     )

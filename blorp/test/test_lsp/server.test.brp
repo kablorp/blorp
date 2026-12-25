@@ -11,6 +11,8 @@ import:
     path: Path, to_path
     testing: TestFailure
     ../../build/generated/embedded_library: embedded_library_file
+    ../../src/common/analysis/check/check: analyze, declaration_span, name_uses
+    ../../src/common/analysis/check/name_uses: NameUse, Referent(PermissionReferent)
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary),
         PackagesSource(EmbeddedPackages, PackagesDirectory),
@@ -19,6 +21,7 @@ import:
     ../../src/common/syntax/lex: lex
     ../../src/common/syntax/names: PROGRAM_NAMES
     ../../src/common/syntax/parse: module_contents, parse_module
+    ../../src/common/syntax/permissions: Permission(FileRead)
     ../../src/common/syntax/source:
         ModuleKind(
             UserModule,
@@ -27,6 +30,7 @@ import:
             FoundationTypesModule,
             FoundationPreludeModule
         ),
+        ModuleId,
         ModuleSource,
         SourceFile,
         module_id,
@@ -52,7 +56,7 @@ import:
         snapshots,
         start_server
     ../support/mock_fs: empty_fs, load_program_with_sources_in_fs, add_file
-    ../support/text_search: has_text, replace_first
+    ../support/text_search: find_text, has_text, replace_first
 
 
 private pure func json(text: String) -> Json:
@@ -762,6 +766,104 @@ test func definition_of_a_library_function_is_a_library_location() -> Result[Voi
     )
 
     Ok(void)
+
+
+-- A first-party package whose gateway declares its check with a clause, which
+-- only a library or package module may do.
+private CLAUSE_PACKAGE_PATH: String = "/work/clause_pkgs/notes/src/notes.brp"
+
+
+private CLAUSE_PACKAGE: String =
+    |import:
+    |    path: Path
+    |
+    |union NoteError:
+    |    Denied
+    |
+    |func open_note(path: Path) -> Result[Int, NoteError]:
+    |    guarded by FileRead(path) else NoteError.Denied
+    |
+    |    Ok(1)
+    |
+
+
+-- A request answers references only in the root, and a clause cannot stand
+-- there, so these read the analysis a references request reads: the clause's
+-- target is a use of its parameter, and its domain a use of the permission, as
+-- an `allow` header's is.
+test func a_clause_target_refers_to_its_parameter_and_its_domain_to_the_permission() -> Result[Void, TestFailure]:
+    root_text =
+        |import:
+        |    notes: open_note
+        |    path: Path
+        |
+        |func read(path: Path) -> Int:
+        |    allow FileRead:
+        |        match open_note(path):
+        |            Ok(count): count
+        |            Err(_): 0
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_file(CLAUSE_PACKAGE_PATH, CLAUSE_PACKAGE),
+        ROOT,
+        EmbeddedLibrary,
+        PackagesDirectory("/work/clause_pkgs"),
+        [snapshot(ROOT, root_text)],
+        None
+    ).map_err(pure func(_) -> String: "the program does not load")
+
+    analysis ?= analyze(loaded.program).map_err(
+        pure func(_) -> String: "the program does not check"
+    )
+
+    position ?= loaded.sources.modules
+        .enumerate()
+        .find(pure func(entry) -> Bool: entry[1].path == CLAUSE_PACKAGE_PATH)
+        .map(pure func(entry) -> Int: entry[0])
+        .to_result("the package module was not loaded")
+
+    package ?= module_id(position).to_result("no module at ${position}")
+    clause_start ?= find_text(CLAUSE_PACKAGE, "guarded by", 0).to_result("no clause")
+    target_start ?= find_text(CLAUSE_PACKAGE, "path) else", clause_start).to_result("no target")
+    domain_start ?= find_text(CLAUSE_PACKAGE, "FileRead", clause_start).to_result("no domain")
+    parameter_start ?= find_text(CLAUSE_PACKAGE, "path: Path)", 0).to_result("no parameter")
+    allowed_start ?= find_text(root_text, "FileRead", 0).to_result("no allow")
+
+    use_at = pure func(source_module: ModuleId, start: Int) -> Option[NameUse]: analysis
+        .name_uses()
+        .find(
+            pure func(use: NameUse) -> Bool: (use.span.source == module_source(source_module)).and(
+                use.span.start == start
+            )
+        )
+
+    match (
+        use_at(package, target_start),
+        use_at(package, domain_start),
+        use_at(ROOT_MODULE_ID, allowed_start)
+    ):
+        (Some(target), Some(domain), Some(allowed)):
+            match analysis.declaration_span(target.referent):
+                Some(declared):
+                    assert declared.source == module_source(package)
+                    assert declared.start == parameter_start
+                None:
+                    assert False, "the target's referent has no declaration"
+
+            assert domain.referent == PermissionReferent(FileRead)
+            assert domain.referent == allowed.referent
+        _:
+            assert False, "a clause name or the allow header has no use"
+
+    Ok(void)
+
+
+test "a clause's target refers to its parameter, and its domain to the permission":
+    assert a_clause_target_refers_to_its_parameter_and_its_domain_to_the_permission()
 
 
 -- The reply to a references request at `line` and `character` of the root.

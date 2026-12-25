@@ -1,0 +1,232 @@
+---
+Parsing of a free function's gateway clause, `guarded by Domain(targets) else
+denial`: the parser lifts it into the function's header, never its statements,
+and admits it only as the first line of a free function's block. `guarded` and
+`by` stay ordinary names elsewhere. Each rejection marks its expected span with
+`[[` and `]]`.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/permissions: Permission(FileRead, Network)
+    ../../../../src/common/syntax/syntax: ParsedFunctionGroup(FreeFunction), gateway_span
+    ./parse_rejection: parse_rejects, parsed
+
+
+private pure func written(source: String, start: Int, end: Int) -> String:
+    source
+        .byte_slice(start, end)
+        .get_or("")
+
+
+pure test func a_clause_is_the_gateway_not_a_statement_of_the_body() -> Result[Void, TestFailure]:
+    source: String =
+        |func read_text(path: String) -> Result[String, Int]:
+        |    guarded by FileRead(path) else 1
+        |
+        |    Ok(path)
+        |
+
+    module ?= parsed(source)
+
+    match module_contents(module).functions:
+        [FreeFunction(function)]:
+            assert function.statements.is_empty()
+
+            match function.gateway:
+                Some(gateway):
+                    assert gateway.domain.permission == FileRead
+                    assert gateway.targets.length() == 1
+                    span = gateway.gateway_span()
+
+                    assert (
+                        written(source, span.start, span.end)
+                        == "guarded by FileRead(path) else 1"
+                    )
+
+                    assert written(source, gateway.by_word.start, gateway.by_word.end) == "by"
+                None:
+                    assert False, "expected a gateway clause"
+        _:
+            assert False, "expected one free function"
+
+    Ok(void)
+
+
+pure test func a_clause_names_several_targets_in_order_and_may_break_after_else() -> Result[Void, TestFailure]:
+    source: String =
+        |func listen(address: String, port: Int, on_error: pure (Int) -> e) -> Result[Int, e]:
+        |    guarded by Network(port, address,) else
+        |        on_error(7)
+        |
+        |    Ok(port)
+        |
+
+    module ?= parsed(source)
+
+    match module_contents(module).functions:
+        [FreeFunction(function)]:
+            match function.gateway:
+                Some(gateway):
+                    assert gateway.domain.permission == Network
+
+                    names = gateway.targets.map(pure func(target) -> String:
+                        written(source, target.span.start, target.span.end)
+                    )
+
+                    assert names == ["port", "address"]
+
+                    assert (
+                        written(source, gateway.denial.span.start, gateway.denial.span.end)
+                        == "on_error(7)"
+                    )
+                None:
+                    assert False, "expected a gateway clause"
+        _:
+            assert False, "expected one free function"
+
+    Ok(void)
+
+
+pure test func guarded_and_by_stay_ordinary_names_outside_a_clause() -> Result[Void, TestFailure]:
+    source: String =
+        |func pick(guarded: Int, by: Int) -> Int:
+        |    sum = guarded + by
+        |    sum
+        |
+        |func local() -> Int:
+        |    guarded = 1
+        |    by = 2
+        |    guarded + by
+        |
+        |func guarded(value: Int) -> Int:
+        |    value
+        |
+        |func called(by: Int) -> Int:
+        |    guarded(1)
+        |    by
+        |
+        |func method_call(guarded: Int) -> Int:
+        |    guarded.max(1)
+        |
+
+    module ?= parsed(source)
+
+    match module_contents(module).functions:
+        [FreeFunction(pick), FreeFunction(local), FreeFunction(_), FreeFunction(called), FreeFunction(method_call)]:
+            assert pick.gateway.is_none()
+            assert local.gateway.is_none()
+            assert local.statements.length() == 2
+            assert called.gateway.is_none()
+            assert called.statements.length() == 1
+            assert method_call.gateway.is_none()
+        _:
+            assert False, "expected five free functions"
+
+    Ok(void)
+
+
+pure test "a clause is the function's gateway, not a statement of its body":
+    assert a_clause_is_the_gateway_not_a_statement_of_the_body()
+
+
+pure test "a clause names several targets in order, takes a trailing comma, and may put its denial on the next line":
+    assert a_clause_names_several_targets_in_order_and_may_break_after_else()
+
+
+pure test "`guarded` and `by` stay ordinary names outside a clause, as a first line's call or receiver too":
+    assert guarded_and_by_stay_ordinary_names_outside_a_clause()
+
+
+private MISPLACED_MESSAGE: String = "a `guarded by` clause belongs on the first line of a public module function's body"
+
+
+private MISPLACED_HELP: String = "declare the gateway as a public module function, with the clause directly under its `:`"
+
+
+pure test "a clause anywhere but a free function's first line is misplaced":
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    x = 1\n    [[guarded by]] FileRead(path) else 1\n    Ok(path)\n",
+        MISPLACED_MESSAGE,
+        MISPLACED_HELP
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead(path) else 1\n    [[guarded by]] FileRead(path) else 2\n    Ok(path)\n",
+        MISPLACED_MESSAGE,
+        MISPLACED_HELP
+    )
+
+    assert parse_rejects(
+        "implements Stringable for Box:\n    pure func to_string(value: Self) -> String:\n        [[guarded by]] FileRead(value) else 1\n        \"box\"\n",
+        MISPLACED_MESSAGE,
+        MISPLACED_HELP
+    )
+
+    assert parse_rejects(
+        "trait Named:\n    func name(value: Self) -> Result[String, Int]:\n        [[guarded by]] FileRead(value) else 1\n        Ok(\"x\")\n",
+        MISPLACED_MESSAGE,
+        MISPLACED_HELP
+    )
+
+    assert parse_rejects(
+        "func f() -> Int:\n    g = func(path: String) -> Result[String, Int]:\n        [[guarded by]] FileRead(path) else 1\n        Ok(path)\n    0\n",
+        MISPLACED_MESSAGE,
+        MISPLACED_HELP
+    )
+
+
+private CLAUSE_HELP: String = "write `guarded by FileRead(path) else ReadError.PermissionDenied`"
+
+
+private TARGET_HELP: String = "name one parameter, or several distinct ones: `guarded by FileRead(path)`"
+
+
+pure test "a malformed clause is rejected at the part that is wrong":
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded [[FileRead]](path) else 1\n    Ok(path)\n",
+        "expected `by` after `guarded`",
+        CLAUSE_HELP
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead [[+]] FileWrite(path) else 1\n    Ok(path)\n",
+        "expected `(` and the parameters a predicate receives after the domain",
+        "a gateway names one domain, then one parameter or several distinct ones: `guarded by FileRead(path)`"
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead(path) [[1]]\n    Ok(path)\n",
+        "expected `else` and the denial after the clause's parameters",
+        CLAUSE_HELP
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead[[()]] else 1\n    Ok(path)\n",
+        "a `guarded by` clause names at least one parameter",
+        TARGET_HELP
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead(path, [[path]]) else 1\n    Ok(path)\n",
+        "`path` is named twice in the `guarded by` clause",
+        "name each parameter once; a predicate receives them in order"
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by FileRead(path[[.]]size) else 1\n    Ok(path)\n",
+        "a `guarded by` clause names parameters, not expressions",
+        TARGET_HELP
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    guarded by [[Fileread]](path) else 1\n    Ok(path)\n",
+        "unknown permission `Fileread`; permissions are written in CapitalizedCamelCase",
+        "write `FileRead`"
+    )
+
+    assert parse_rejects(
+        "func f(path: String) -> Result[String, Int]:\n    [[guarded by FileRead(path) else 1]]\n",
+        "a `guarded by` clause needs the function's body below it",
+        "write the function's work on the lines after the clause"
+    )

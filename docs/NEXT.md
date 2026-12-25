@@ -835,7 +835,12 @@ done.
     `pure (...) -> Bool` predicates on gateways in `allow`, targets recorded in
     the signature, one frame scope and one runtime frame stack for mocks and
     guards, two-set elision and the guarded `deny =` exemption) are complete.
-  - **Next:** none planned; the plan is complete. L5's +0.2% instructions
+  - **Next:** the gateway clause. Landing 1 (2026-12-25) made the compiler
+    accept `guarded by Domain(params) else denial` on the first line of a
+    gateway's body and deleted `builtin(..., deny = ...)`. Next: rotate the
+    seed to one that parses the clause, then move the library's 23 gateways
+    to it and delete `check_permission` (the plan's "Gateway clause" section
+    lists what goes). L5's +0.2% instructions
     stay: Keith dropped the compiler layout work that would have removed them
     on 2026-12-23. Follow-ups, each with its options in the plan's "Help for a
     missing permission": naming the gateway a thin wrapper reaches in the

@@ -16,7 +16,7 @@ import:
         PackagesSource(EmbeddedPackages, PackagesDirectory)
     ../../src/common/cli/report: render_diagnostics
     ../../src/common/syntax/positions: PositionEncoding(Utf8, Utf16)
-    ../../src/common/syntax/source: SourceFile, ROOT_MODULE_ID
+    ../../src/common/syntax/source: SourceFile, ROOT_MODULE_ID, module_id
     ../../src/lsp/tokens: TOKEN_LEGEND, analysed_identifiers, semantic_tokens
     ../support/mock_fs:
         empty_fs,
@@ -321,6 +321,84 @@ test "test keywords follow parsed forms":
         .and(in_module.contains("3:5 test keyword"))
         .and(in_module.contains("7:4 test variable declaration,readonly"))
         .and(in_module.contains("8:4 test variable readonly"))
+
+
+-- `guarded` and `by` are keywords where they start a gateway's clause, which
+-- only a library or package module may declare, and names elsewhere.
+test func gateway_clause_words_follow_parsed_forms() -> Result[Void, TestFailure]:
+    packages = "/work/pkgs"
+    gateway_path = "${packages}/notes/src/notes.brp"
+
+    gateway_text: String =
+        |import:
+        |    path: Path
+        |
+        |union NoteError:
+        |    Denied
+        |
+        |func open_note(path: Path, guarded: Int) -> Result[Int, NoteError]:
+        |    guarded by FileRead(path) else NoteError.Denied
+        |
+        |    Ok(guarded)
+        |
+
+    text =
+        |import:
+        |    notes: open_note
+        |
+        |pure func pick(guarded: Int, by: Int) -> Int:
+        |    guarded + by
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    loaded ?= load_program_with_sources_in_fs(
+        empty_fs().add_file(gateway_path, gateway_text),
+        ROOT,
+        EmbeddedLibrary,
+        PackagesDirectory(packages),
+        [{ path = ROOT, contents = text }],
+        None
+    ).map_err(load_failure_explanation)
+
+    analysis ?= analyze(loaded.program).map_err(pure func(failure) -> String:
+        loaded.sources.render_diagnostics(failure.render_failure())
+    )
+
+    position ?= loaded.sources.modules
+        .enumerate()
+        .find(pure func(entry) -> Bool: entry[1].path == gateway_path)
+        .map(pure func(entry) -> Int: entry[0])
+        .to_result("the gateway's package module was not loaded")
+
+    module ?= module_id(position).to_result("no module at ${position}")
+    identifiers = analysis.analysed_identifiers(loaded.sources, module)
+
+    shown_tokens = gateway_text
+        .decoded(gateway_text.semantic_tokens(module, identifiers, Utf8))
+        .map(shown)
+
+    assert shown_tokens.contains("7:4 guarded keyword")
+    assert shown_tokens.contains("7:12 by keyword")
+
+    root_tokens = text
+        .decoded(
+            text.semantic_tokens(
+                ROOT_MODULE_ID,
+                analysis.analysed_identifiers(loaded.sources, ROOT_MODULE_ID),
+                Utf8
+            )
+        )
+        .map(shown)
+
+    assert root_tokens.any(pure func(token) -> Bool: token.starts_with("3:15 guarded parameter"))
+    assert root_tokens.any(pure func(token) -> Bool: token.starts_with("4:14 by parameter"))
+    Ok(void)
+
+
+test "gateway clause words follow parsed forms":
+    assert gateway_clause_words_follow_parsed_forms()
 
 
 pure test "the legend lists standard types and modifiers in order":

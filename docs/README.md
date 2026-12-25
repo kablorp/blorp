@@ -2842,7 +2842,8 @@ reserved for future operations).
 - **`allow P1, P2:`** (or multi-line **`allow (...):`** with a space before `(`
   and optional trailing comma) grants the listed coarse domains or checkable
   operation gateways (`allow Network(tcp.with_connection):`) to its indented
-  block. An operation is named as the module's own imports name it:
+  block. A gateway is a library function that checks one domain each time it
+  is called (below). An operation is named as the module's own imports name it:
   `with_connection` once imported, or `tcp.with_connection` through a module
   alias. Diagnostics and `restrict_to` in `blorp.toml` spell it with its module
   path, `network/tcp.with_connection`, which `allow` does not accept, so a
@@ -2862,24 +2863,40 @@ reserved for future operations).
   or helpers while letting unrelated permissions keep flowing from callers), and
   idempotent. Inside its block it forbids direct calls, callbacks, trait calls,
   nested `allow`, and transitive `allow` for the disallowed domains.
-- **Flat operation gateways**: public functions returning `Result` in standard
-  library and first-party package modules may declare a flat gateway for a
-  single domain via `_ ?= check_permission(Domain, target, denial)` or
-  `builtin("label", Domain, deny = expr)`. Transitive private helpers in that
-  domain seal into the gateway while cross-domain effects and callback
-  requirements stay visible; a gateway may not call another distinct public
-  gateway in the same domain, and thin wrappers inherit the underlying gateway
-  automatically. The check is the gateway's first statement, so it runs
-  before anything else. Its target names the parameters a predicate receives
-  (below): one parameter, or a tuple of distinct parameters, none of a type
-  parameter's type or a resource; a `deny =` gateway's predicate receives all
-  of its parameters. Its denial is built with pure functions, because it is
-  what a refused call returns. A gateway cannot be `@tail_recursive`, since
-  each of its calls is checked once: check in a gateway that calls a private
+- **Flat operation gateways**: public, impure free functions returning
+  `Result` in standard library and first-party package modules may declare a
+  flat gateway for a single domain with a `guarded by` clause, the first line
+  of the body; a method, trait method or lambda cannot have one:
+
+  ```blorp
+  func read_text(path: Path) -> Result[String, ReadError]:
+      guarded by FileRead(path) else ReadError.PermissionDenied
+
+      path.to_string().native_read_text().map_err(decode_read_error)
+  ```
+
+  The clause names the domain, then the parameters a predicate receives
+  (below), in order: one, or several distinct ones, none of a type
+  parameter's type or a resource. After `else` comes the denial, what a
+  refused call returns; it is built from the parameters with pure functions
+  and has the type of the `Result`'s error. The clause is checked before the
+  body runs, a builtin body included. `guarded` and `by` are keywords only
+  there and stay ordinary names elsewhere. Until the library migrates, a
+  gateway may instead start its body with
+  `_ ?= check_permission(Domain, target, denial)`, whose target is one
+  parameter or a tuple of distinct parameters; a gateway declares its check
+  one way or the other, never both. Transitive private helpers in that domain
+  seal into the gateway while cross-domain effects and callback requirements
+  stay visible; a gateway may not call another distinct public gateway in the
+  same domain, and thin wrappers inherit the underlying gateway
+  automatically. A gateway cannot be `@tail_recursive`, since each of its
+  calls is checked once: check in a gateway that calls a private
   `@tail_recursive` helper instead.
 - **Runtime predicates**: `allow FileRead(read_text(in_etc)):` lets
-  `read_text` run only when `in_etc`, a `pure` function of the gateway's
-  target that returns `Bool`, returns `True`. A refused call returns the
+  `read_text` run only when `in_etc` returns `True`. A predicate is a `pure`
+  function returning `Bool` that takes the parameters the gateway's clause (or
+  `check_permission` target) names, in order: one argument for one parameter,
+  one per parameter for several. A refused call returns the
   gateway's denial without running its body, so a refused read never opens
   its file:
 
@@ -2911,7 +2928,7 @@ reserved for future operations).
   every predicate in scope, outermost first, and any refusal denies; an
   unguarded `allow` inside a guarded one keeps the outer predicates. The
   predicate may be a named function or a lambda capturing locals, and an
-  untyped lambda's parameters take the target's types. It is evaluated
+  untyped lambda's parameters take those parameters' types. It is evaluated
   once, before the block starts, in the scope around the `allow`, so it
   cannot use the permissions the block grants. Only a gateway takes a
   predicate: give it to the gateway a wrapper calls. A `mock` of a guarded

@@ -17,12 +17,10 @@ import:
         ParsedBuiltin,
         ParsedBuiltinAuthority(
             DeclaredLentResource,
-            DeclaredPermissionGateway,
             DeclaredPermissions,
             DeclaredRuntimeFault,
             DeclaredRuntimeScheduler
         ),
-        builtin_authority_permissions,
         ParsedBuiltinTypeDeclaration,
         ParsedBuiltinType(
             IntegerBuiltin,
@@ -38,6 +36,7 @@ import:
         ParsedTemplate,
         ParsedFunction,
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        ParsedGateway,
         ParsedImplementationHeader,
         ParsedField,
         ParsedParameter,
@@ -57,6 +56,7 @@ import:
         WrittenName,
         diagnostic,
         body_end,
+        gateway_span,
         internal_error,
         is_for_tests,
         statement_start,
@@ -79,7 +79,7 @@ import:
     ./layout:
         emit_block,
         BlockProgress,
-        PreviousItem(FirstItem),
+        PreviousItem(FirstItem, AfterMultiLineItem),
         binder_start,
         ListItem(TextItem),
         ListShape,
@@ -91,7 +91,7 @@ import:
         emit_match,
         emit_statement,
         emit_value,
-        LineContext(InBrackets, StatementLine),
+        LineContext(StatementLine),
         starts_with_pipe,
         with_spaced_item
     ./printer:
@@ -364,11 +364,7 @@ private pure func builtin_text(source: SourceView, parsed: ParsedBuiltin) -> Str
             "builtin(${label})"
         Some(authority):
             match authority:
-                DeclaredPermissions(_, _) | DeclaredPermissionGateway(_):
-                    permissions = authority
-                        .builtin_authority_permissions()
-                        .get_or([])
-
+                DeclaredPermissions(permissions, _):
                     "builtin(${label}, ${permissions.permission_list_text()})"
                 DeclaredLentResource(_):
                     "builtin(${label}, resource)"
@@ -378,65 +374,43 @@ private pure func builtin_text(source: SourceView, parsed: ParsedBuiltin) -> Str
                     "builtin(${label}, scheduler)"
 
 
-private pure func emit_builtin_body(
+-- A gateway clause on one line, or, when that is too long or the denial holds
+-- a comment, broken after `else` with the denial one level deeper.
+private pure func emit_gateway_clause(
     printer: Printer,
-    parsed: ParsedBuiltin,
+    gateway: ParsedGateway,
     indent: Int
 ) -> Printer:
     source = printer.source
-    base = source.builtin_text(parsed)
+    span = gateway.gateway_span()
+    targets = gateway.targets.map(pure func(name: WrittenName) -> String: source.name_text(name))
+    head = "guarded by ${[gateway.domain].permission_list_text()}(${targets.join(", ")}) else"
+    checked = printer.refusing_comments(HeaderConstruct, span.start, gateway.denial.span.start)
 
-    match parsed.authority:
-        Some(DeclaredPermissionGateway(gateway)):
-            deny_expr = gateway.deny
+    flat_line: Option[String] = match source.value_text(gateway.denial, WholeValue):
+        Some(denial):
+            line = "${head} ${denial}"
 
-            checked = printer
-                .refusing_comments(HeaderConstruct, parsed.span.start, deny_expr.span.start)
-                .refusing_comments(HeaderConstruct, deny_expr.span.end, parsed.span.end)
+            if and(
+                source
+                    .has_comment(span.start, span.end)
+                    .not(),
+                checked.fits(line, 0)
+            ):
+                Some(line)
+            else:
+                None
+        None:
+            None
 
-            head = base
-                .byte_slice(0, base.byte_length() - 1)
-                .get_or(base)
-
-            flat_line: Option[String] = match source.value_text(deny_expr, WholeValue):
-                Some(flat_deny):
-                    if source.has_comment(parsed.span.start, parsed.span.end):
-                        None
-                    else:
-                        candidate = "${head}, deny = ${flat_deny})"
-
-                        if checked.fits(candidate, 0):
-                            Some(candidate)
-                        else:
-                            None
-                None:
-                    None
-
-            match flat_line:
-                Some(line):
-                    checked.text(line)
-                None:
-                    head_printer = checked
-                        .text("${head},")
-                        .newline_without_blank(indent + 1)
-                        .text("deny =")
-
-                    with_deny = if source.starts_with_pipe(deny_expr, WholeValue):
-                        head_printer
-                            .newline_without_blank(indent + 2)
-                            .emit_value(deny_expr, WholeValue, InBrackets, indent + 2, 0)
-                    else:
-                        head_printer
-                            .text(" ")
-                            .emit_value(deny_expr, WholeValue, InBrackets, indent + 1, 0)
-
-                    with_deny
-                        .newline_without_blank(indent)
-                        .text(")")
-        _:
-            printer
-                .refusing_comments(HeaderConstruct, parsed.span.start, parsed.span.end)
-                .text(base)
+    match flat_line:
+        Some(line):
+            checked.text(line)
+        None:
+            checked
+                .text(head)
+                .newline_without_blank(indent + 1)
+                .emit_value(gateway.denial, WholeValue, StatementLine, indent + 1, 0)
 
 
 -- A function or method. `prefix` is `private ` for a private free function;
@@ -477,17 +451,37 @@ private pure func emit_function(
         indent
     )
 
-    first = body_start(
-        function.statements
-            .get(0)
-            .map(pure func(statement) -> Int: statement.statement_start()),
-        function.body
-    )
+    first = match function.gateway:
+        Some(gateway):
+            gateway.guarded_word.start
+        None:
+            body_start(
+                function.statements
+                    .get(0)
+                    .map(pure func(statement) -> Int: statement.statement_start()),
+                function.body
+            )
 
-    var progress: BlockProgress = {
+    block_start: BlockProgress = {
         printer = headed.open_block(source.text.source_level(first), indent + 1, BODY_BLANK_LINES),
         previous = FirstItem
     }
+
+    -- The clause is part of the header, so a blank line always follows it.
+    var progress: BlockProgress = match function.gateway:
+        Some(gateway):
+            clause = block_start.with_spaced_item(
+                first,
+                indent + 1,
+                pure func(start: Printer) -> Printer: start.emit_gateway_clause(
+                    gateway,
+                    indent + 1
+                )
+            )
+
+            { clause | previous = AfterMultiLineItem }
+        None:
+            block_start
 
     for statement in function.statements:
         progress = progress.with_spaced_item(
@@ -501,7 +495,10 @@ private pure func emit_function(
             progress.with_spaced_item(
                 parsed.span.start,
                 indent + 1,
-                pure func(opened: Printer) -> Printer: opened.emit_builtin_body(parsed, indent + 1)
+                pure func(started: Printer) -> Printer:
+                    started
+                        .refusing_comments(HeaderConstruct, parsed.span.start, parsed.span.end)
+                        .text(source.builtin_text(parsed))
             )
         ParsedValueBody(value):
             progress.with_spaced_item(

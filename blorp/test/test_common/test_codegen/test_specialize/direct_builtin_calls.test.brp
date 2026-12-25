@@ -269,16 +269,20 @@ test "non-Int Stringable interpolation holes do not fuse to StringAppendInt":
     )
 
 
--- A standard library module of two `deny =` gateways over one operation.
-private DENY_GATEWAYS: String =
+-- A standard library module of two clause gateways over one operation.
+private CLAUSE_GATEWAYS: String =
     |import:
     |    _base: Int, Result, String
     |
     |func guarded_read(path: String) -> Result[String, Int]:
-    |    builtin("fs.read_text", FileRead, deny = 99)
+    |    guarded by FileRead(path) else 99
+    |
+    |    builtin("fs.read_text", FileRead)
     |
     |func plain_read(path: String) -> Result[String, Int]:
-    |    builtin("fs.read_text", FileRead, deny = 98)
+    |    guarded by FileRead(path) else 98
+    |
+    |    builtin("fs.read_text", FileRead)
     |
 
 
@@ -305,13 +309,13 @@ private pure func definition(code: String, label: String) -> String:
 
 
 -- A guard test runs in the gateway's own body, before the operation, so a
--- `deny =` gateway that a reached predicate guards keeps its instance, which
--- returns its denial when refused; one that no predicate guards is still a
--- call of the operation.
-test "a guarded deny = gateway keeps its instance, and an unguarded one calls its operation":
+-- clause gateway over a builtin that a reached predicate guards keeps its
+-- instance, which returns its denial when refused; one that no predicate guards
+-- is still a call of the operation.
+test "a guarded clause gateway over a builtin keeps its instance, and an unguarded one calls its operation":
     source: String =
         |import:
-        |    test_deny_gateways: guarded_read, plain_read
+        |    test_clause_gateways: guarded_read, plain_read
         |
         |func main() -> Int:
         |    allow FileRead(guarded_read(pure func(path: String) -> Bool: path == "/etc/hosts")):
@@ -324,16 +328,59 @@ test "a guarded deny = gateway keeps its instance, and an unguarded one calls it
         |
 
     library: List[SourceFile] = [
-        { path = "${LIBRARY_ROOT}/test_deny_gateways.brp", contents = DENY_GATEWAYS }
+        { path = "${LIBRARY_ROOT}/test_clause_gateways.brp", contents = CLAUSE_GATEWAYS }
     ]
 
     match compiled(source, library):
         Err(reason):
             assert testing.fail(reason)
         Ok(result):
-            guarded = result.code.definition("test_deny_gateways.guarded_read")
+            guarded = result.code.definition("test_clause_gateways.guarded_read")
             assert guarded.has_text("blorp_guard_allows_"), "no guard test in [${guarded}]"
             assert guarded.has_text("blorp_fs_read_text("), "no operation in [${guarded}]"
             -- The refused arm returns the gateway's denial, `Err(99)`.
             assert guarded.has_text("INT64_C(99)"), "no denial in [${guarded}]"
-            assert result.code.emits_no_wrapper("test_deny_gateways.plain_read")
+            assert result.code.emits_no_wrapper("test_clause_gateways.plain_read")
+
+
+-- One gateway, declared by a clause or by a check in its body.
+private pure func note_gateway(first_lines: String) -> String:
+    "import:\n    _base: Bool, Int, Result(Ok), String\n\nunion NoteError:\n    Denied\n\nfunc open_note(name: String, size: Int, on_error: pure (NoteError) -> e) -> Result[Int, e]:\n${first_lines}    Ok(size)\n"
+
+
+-- A clause produces the same gateway as the check it replaces, so every phase
+-- after checking sees one gateway, and the C is the same.
+test "a clause gateway and a check_permission gateway emit the same C":
+    source: String =
+        |import:
+        |    test_note_gateway: NoteError, open_note
+        |
+        |pure func small(name: String, size: Int) -> Bool:
+        |    size < 10
+        |
+        |func main() -> Int:
+        |    opened = allow FileRead(open_note(small)):
+        |        open_note("a", 3, pure func(error: NoteError) -> Int: 7)
+        |
+        |    match opened:
+        |        Ok(size): size
+        |        Err(code): code
+        |
+
+    clause = note_gateway("    guarded by FileRead(name, size) else on_error(NoteError.Denied)\n\n")
+
+    by_statement = note_gateway(
+        "    _ ?= check_permission(FileRead, (name, size), on_error(NoteError.Denied))\n"
+    )
+
+    match (
+        compiled(source, [{ path = "${LIBRARY_ROOT}/test_note_gateway.brp", contents = clause }]),
+        compiled(source, [
+            { path = "${LIBRARY_ROOT}/test_note_gateway.brp", contents = by_statement }
+        ])
+    ):
+        (Ok(by_clause), Ok(by_check)):
+            assert by_clause.code.has_text("blorp_guard_allows_"), "no guard test"
+            assert by_clause.code == by_check.code
+        (Err(reason), _) | (_, Err(reason)):
+            assert testing.fail(reason)
