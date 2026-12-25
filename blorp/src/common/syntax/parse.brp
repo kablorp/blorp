@@ -36,6 +36,8 @@ import:
     ./source: ModuleId
     ./syntax:
         Diagnostic,
+        spelling_of,
+        written_gateway_spelling,
         INT64_BITS,
         TUPLE_MINIMUM_ELEMENTS,
         TUPLE_MAXIMUM_ELEMENTS,
@@ -1050,13 +1052,6 @@ private pure func check_declared_name(
                 role.misnamed_help(names.spelling_of(name.id))
             )
         )
-
-
--- Every ID came from the lexed table, so the empty default never applies.
-private pure func spelling_of(names: NameTable, id: NameId) -> String:
-    names
-        .name_spelling(id)
-        .get_or("")
 
 
 private pure func consume_declared_name(
@@ -3300,35 +3295,27 @@ private pure func consume_permission_list(
         None: Ok({ permissions = items, span = { first.item.span | end = end }, next = cursor })
 
 
-private pure func gateway_spelling(names: NameTable, gateway: WrittenGateway) -> String:
-    match gateway.qualifier:
-        Some(qualifier): "${names.spelling_of(qualifier.id)}.${names.spelling_of(gateway.name.id)}"
-        None: names.spelling_of(gateway.name.id)
+private pure func written_name_ids(names: List[WrittenName]) -> List[NameId]:
+    names.map(pure func(name: WrittenName) -> NameId: name.id)
 
 
 private pure func same_written_gateway(left: WrittenGateway, right: WrittenGateway) -> Bool:
-    qual_same = match (left.qualifier, right.qualifier):
-        (Some(a), Some(b)): a.id == b.id
-        (None, None): True
-        _: False
-
-    qual_same.and(left.name.id == right.name.id)
+    (left.name.id == right.name.id).and(
+        left.module_path.written_name_ids() == right.module_path.written_name_ids()
+    )
 
 
-private pure func consume_lower_operation_name(
-    state: ParserState,
-    expected_msg: String
+private pure func lower_operation_name(
+    parsed: ParsedName
 ) -> Result[ParsedItem[WrittenName], Diagnostic]:
-    parsed ?= state.consume_used_name(expected_msg)
-
     if parsed.form == LowerSnake:
         Ok({ item = parsed.name, next = parsed.next })
     else:
         Err(
             diagnostic(
                 parsed.name.span,
-                "operation names are lower_snake_case",
-                "write a function name such as `read_text` or `http.send`"
+                "a gateway's function name is lower_snake_case",
+                "write a gateway such as `network/http_client.send`"
             )
         )
 
@@ -3337,7 +3324,7 @@ private pure func consume_gateway_predicate(
     after_name: ParserState,
     outer: ParserState,
     gw_label: String,
-    qualifier: Option[WrittenName],
+    module_path: List[WrittenName],
     name: WrittenName,
     start_span: Span
 ) -> Result[ParsedItem[WrittenGateway], Diagnostic]:
@@ -3392,7 +3379,7 @@ private pure func consume_gateway_predicate(
 
     Ok({
         item = {
-            qualifier = qualifier,
+            module_path = module_path,
             name = name,
             predicate = Some(pred.body),
             predicate_parens = Some({ pred_open | end = pred_close.end }),
@@ -3402,55 +3389,148 @@ private pure func consume_gateway_predicate(
     })
 
 
+private record GatewayPath {
+    module_path: List[WrittenName],
+    name: WrittenName,
+    next: ParserState
+}
+
+
+private GATEWAY_SPACING_HELP: String = "write `module/path.function` with no spaces around `/` or `.`"
+
+
+-- The state after `separator`, the `/` or `.` that follows `last`, when nothing
+-- separates the two names from it, as in an import path.
+private pure func after_gateway_separator(
+    separator: ParserState,
+    last: WrittenName,
+    symbol: String
+) -> Result[ParserState, Diagnostic]:
+    separator_span = separator.parser_span()
+    after = separator.shifted(1)
+
+    _: Void ?= if separator_span.start != last.span.end:
+        Err(
+            diagnostic(
+                separator_span,
+                "unexpected space before `${symbol}` in a gateway name",
+                GATEWAY_SPACING_HELP
+            )
+        )
+    else:
+        Ok(void)
+
+    if after.parser_span().start != separator_span.end:
+        Err(
+            diagnostic(
+                after.parser_span(),
+                "unexpected space after `${symbol}` in a gateway name",
+                GATEWAY_SPACING_HELP
+            )
+        )
+    else:
+        Ok(after)
+
+
+-- The function name after the `.` that follows `last`, the module path's end.
+private pure func consume_gateway_function(
+    dot: ParserState,
+    last: WrittenName,
+    module_path: List[WrittenName]
+) -> Result[GatewayPath, Diagnostic]:
+    name_state ?= dot.after_gateway_separator(last, ".")
+
+    parsed ?= name_state.consume_used_name("expected a function name after `.` in a gateway name")
+
+    function ?= parsed.lower_operation_name()
+
+    _: Void ?= if (
+        function.next
+            .at_symbol(Dot)
+            .and(function.next.parser_span().start == function.item.span.end)
+    ):
+        Err(
+            diagnostic(
+                function.next.parser_span(),
+                "a gateway's module names are separated by `/`; only the function follows `.`",
+                "write `files/read.read_text`, not `files.read.read_text`"
+            )
+        )
+    else:
+        Ok(void)
+
+    Ok({ module_path = module_path.append(last), name = function.item, next = function.next })
+
+
+-- The module name after the `/` that follows `last`, then the rest of the path.
+private pure func consume_gateway_segment(
+    slash: ParserState,
+    last: WrittenName,
+    module_path: List[WrittenName]
+) -> Result[GatewayPath, Diagnostic]:
+    name_state ?= slash.after_gateway_separator(last, "/")
+
+    segment ?= name_state.consume_used_name("expected a module name after `/` in a gateway name")
+
+    consume_gateway_path(segment, module_path.append(last))
+
+
+-- `last` and what follows it in `network/http_client.send`: the names before
+-- `last` are `module_path`, and the `.` that ends the path comes before the
+-- function name. A lone name is a bare function name, with no module path.
+private pure func consume_gateway_path(
+    last: ParsedName,
+    module_path: List[WrittenName]
+) -> Result[GatewayPath, Diagnostic]:
+    after = last.next
+
+    if after.at_slash():
+        after.consume_gateway_segment(last.name, module_path)
+    else if after.at_symbol(Dot):
+        after.consume_gateway_function(last.name, module_path)
+    else if module_path.is_empty():
+        last
+            .lower_operation_name()
+            .map(
+                pure func(bare: ParsedItem[WrittenName]) -> GatewayPath: {
+                    module_path = [],
+                    name = bare.item,
+                    next = bare.next
+                }
+            )
+    else:
+        Err(
+            diagnostic(
+                after.parser_span(),
+                "expected `.` and a function name after the module path",
+                "write a gateway as `module/path.function`, the way `blorp.toml` names it"
+            )
+        )
+
+
 private pure func consume_written_gateway(
     state: ParserState,
     domain_name: String
 ) -> Result[ParsedItem[WrittenGateway], Diagnostic]:
-    first ?= state.consume_lower_operation_name(
-        "expected an operation name inside `${domain_name}(...)`"
+    first ?= state.consume_used_name(
+        "expected a gateway such as `module/path.function` inside `${domain_name}(...)`"
     )
 
-    qualified: (Option[WrittenName], WrittenName, ParserState) ?= if first.next.at_symbol(Dot):
-        dot_span = first.next.parser_span()
+    path ?= consume_gateway_path(first, [])
+    after_name = path.next
 
-        if dot_span.start != first.item.span.end:
-            Err(
-                diagnostic(
-                    dot_span,
-                    "unexpected space before `.` in operation name",
-                    "write `module.operation` with no spaces around `.`"
-                )
-            )
-        else:
-            after_dot = first.next.shifted(1)
+    named: WrittenGateway = {
+        module_path = path.module_path,
+        name = path.name,
+        predicate = None,
+        predicate_parens = None,
+        span = { first.name.span | end = path.name.span.end }
+    }
 
-            if after_dot.parser_span().start != dot_span.end:
-                Err(
-                    diagnostic(
-                        after_dot.parser_span(),
-                        "unexpected space after `.` in operation name",
-                        "write `module.operation` with no spaces around `.`"
-                    )
-                )
-            else:
-                match after_dot.consume_lower_operation_name(
-                    "expected an operation name after `.`"
-                ):
-                    Err(error): Err(error)
-                    Ok(member): Ok((Some(first.item), member.item, member.next))
-    else:
-        Ok((None, first.item, first.next))
-
-    (qualifier, name, after_name) = qualified
-
-    gw_label = match qualifier:
-        Some(q):
-            "${state.input.lexed.names.spelling_of(q.id)}.${state.input.lexed.names.spelling_of(name.id)}"
-        None:
-            state.input.lexed.names.spelling_of(name.id)
+    gw_label = state.input.lexed.names.written_gateway_spelling(named)
 
     if after_name.at_left_paren():
-        if after_name.parser_span().start != name.span.end:
+        if after_name.parser_span().start != path.name.span.end:
             Err(
                 diagnostic(
                     after_name.parser_span(),
@@ -3459,18 +3539,16 @@ private pure func consume_written_gateway(
                 )
             )
         else:
-            consume_gateway_predicate(after_name, state, gw_label, qualifier, name, first.item.span)
+            consume_gateway_predicate(
+                after_name,
+                state,
+                gw_label,
+                path.module_path,
+                path.name,
+                first.name.span
+            )
     else:
-        Ok({
-            item = {
-                qualifier = qualifier,
-                name = name,
-                predicate = None,
-                predicate_parens = None,
-                span = { first.item.span | end = name.span.end }
-            },
-            next = after_name
-        })
+        Ok({ item = named, next = after_name })
 
 
 private pure func consume_domain_gateways(
@@ -3519,7 +3597,7 @@ private pure func consume_domain_gateways(
                         )
 
                         if duplicate:
-                            label = outer.input.lexed.names.gateway_spelling(parsed_gw.item)
+                            label = outer.input.lexed.names.written_gateway_spelling(parsed_gw.item)
 
                             failure = Some(
                                 diagnostic(
@@ -3541,7 +3619,7 @@ private pure func consume_domain_gateways(
     closed ?= cursor.expect(
         cursor.at_right_paren(),
         "expected `)` after operations for `${domain_name}`",
-        "an operation is a function name as your imports name it (`send`, or `http.send` through a module alias); separate operations with `,` and close `${domain_name}(...)` with `)`"
+        "an operation is a gateway named by its module path, such as `network/http_client.send`; separate operations with `,` and close `${domain_name}(...)` with `)`"
     )
 
     Ok({
@@ -3564,7 +3642,7 @@ private pure func consume_permission_item(
                     diagnostic(
                         domain.next.parser_span(),
                         "`disallow` only accepts coarse permission domains, not individual operations",
-                        "use a narrowing nested `allow` (such as `allow Network(http.send):`) to whitelist specific operations"
+                        "use a narrowing nested `allow` (such as `allow Network(network/http_client.send):`) to whitelist specific operations"
                     )
                 )
             AllowScope:

@@ -5,7 +5,6 @@ and manifest dependency ceiling lookups for `check/permission/`.
 ---
 import:
     list: repeat
-    ../../../syntax/names: name_spelling
     ../../../syntax/permissions:
         CapabilitySet,
         DomainGatewayMasks,
@@ -21,21 +20,16 @@ import:
         single_residual_capability,
         subtract_capabilities,
         union_capabilities
-    ../../../syntax/source: ModuleKind(LibraryModule, PackageModule), module_number
     ../../../syntax/syntax: COMPILER_SPAN, Span
-    ../../assemble:
-        ManifestGatewaySpec,
-        ManifestPermissionSpec,
-        ParsedContents,
-        ParsedModuleRow,
-        module_row_canonical_path
-    ../../ids: FunctionId, function_number, inventory_functions
+    ../../assemble: ManifestGatewaySpec, ManifestPermissionSpec, ParsedContents
+    ../../ids: FunctionId, function_number
     ../bodies: CheckedBodies
     ../errors:
         CheckError,
         GatewayLabel,
         PermissionError(
             GatewayCallsOtherGateway,
+            ImportedGatewayName,
             ManifestUnknownGateway,
             NotPermissionGateway,
             TooManyGateways,
@@ -51,6 +45,7 @@ import:
         PermissionScopeInfo,
         body_calls,
         method_body
+    ./canonical_names: gateway_canonical_name, gateway_module_at
     ./model: EMPTY_GATEWAY_CATALOG, BodyState, GatewayCatalog, GatewayEntry, ResolvedDepCeiling
 
 
@@ -62,36 +57,6 @@ private record ManifestGatewayBuild {
 
 
 private MAX_GATEWAY_SCAN_FUNCTIONS: Int = 64
-
-
-private pure func gateway_canonical_name(parsed: ParsedContents, fn_id: FunctionId) -> String:
-    match (
-        parsed.declarations
-            .inventory_functions()
-            .get(fn_id.function_number())
-    ):
-        Some(row):
-            fn_name = parsed.names
-                .name_spelling(row.declaration.function_name.id)
-                .get_or("<unknown>")
-
-            mod_path = match parsed.modules.get(row.declaration.module.module_number()):
-                Some(module): module.module_row_canonical_path()
-                None: "<unknown>"
-
-            "${mod_path}.${fn_name}"
-        None:
-            "<unknown>"
-
-
-private pure func has_loaded_gateway_module(parsed: ParsedContents, module_path: String) -> Bool:
-    parsed.modules.any(pure func(row: ParsedModuleRow) -> Bool:
-        in_gateway_module = match row.role:
-            LibraryModule | PackageModule: True
-            _: False
-
-        in_gateway_module.and(row.module_row_canonical_path() == module_path)
-    )
 
 
 private pure func register_manifest_gateways(
@@ -126,7 +91,11 @@ private pure func register_manifest_gateways(
 
                     break
             None:
-                if has_loaded_gateway_module(parsed, spec.module_path):
+                if (
+                    parsed.modules
+                        .gateway_module_at(spec.module_path)
+                        .is_some()
+                ):
                     failure = Some(
                         permission_error(
                             owner_span,
@@ -189,7 +158,9 @@ private pure func build_nonempty_gateway_catalog(
 
         labels = labels.append({
             id = gid,
-            canonical_name = gateway_canonical_name(parsed, decl.function)
+            canonical_name = parsed.names
+                .gateway_canonical_name(parsed.declarations, parsed.modules, decl.function)
+                .get_or("<unknown>")
         })
 
         entries = entries.append({ function = decl.function, id = gid, span = decl.span })
@@ -388,6 +359,17 @@ pure func scope_capabilities(
             Some(Some(gid)):
                 if gid.permission == gw.domain:
                     caps = union_capabilities(caps, single_gateway_capability(gid))
+
+                    if validate.and(gw.named_by_import):
+                        failure = Some(
+                            permission_error(
+                                gw.span,
+                                ImportedGatewayName(gw.function),
+                                catalog.labels
+                            )
+                        )
+
+                        break
                 else if validate:
                     failure = Some(
                         permission_error(

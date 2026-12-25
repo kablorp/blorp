@@ -2841,16 +2841,21 @@ reserved for future operations).
 
 - **`allow P1, P2:`** (or multi-line **`allow (...):`** with a space before `(`
   and optional trailing comma) grants the listed coarse domains or checkable
-  operation gateways (`allow Network(tcp.with_connection):`) to its indented
-  block. A gateway is a library function that checks one domain each time it
-  is called (below). An operation is named as the module's own imports name it:
-  `with_connection` once imported, or `tcp.with_connection` through a module
-  alias. Diagnostics and `restrict_to` in `blorp.toml` spell it with its module
-  path, `network/tcp.with_connection`, which `allow` does not accept, so a
-  diagnostic's help for a missing permission names the domain
-  (`allow Network:`). An `allow` may appear as a statement, a binding or `?=`
-  right-hand side, an `if` or `match` branch, or a function body's final
-  value. With `?=` propagation, the permission applies only to the right-hand
+  operation gateways (`allow Network(network/tcp.with_connection):`) to its
+  indented block. A gateway is a library function that checks one domain each
+  time it is called (below). It is named by its module path and function,
+  `network/tcp.with_connection`, as `restrict_to` in `blorp.toml` and
+  diagnostics spell it; an import name (`with_connection`,
+  `tcp.with_connection`) is not a gateway name, and the error for one that names
+  a gateway of its domain prints the module path to write. The module need not
+  be imported where the `allow` is written, so a program that reaches a gateway
+  through a library wrapper lists the gateway without importing its module. It
+  must be loaded, that is imported by the program or by a library it uses; an
+  item that names no loaded gateway module is refused. A diagnostic's help for a
+  missing permission prints the same spelling, so the `allow` it suggests
+  compiles when pasted. An `allow` may appear as a statement, a binding or `?=`
+  right-hand side, an `if` or `match` branch, or a function body's final value.
+  With `?=` propagation, the permission applies only to the right-hand
   expression, not to the statements that follow it.
 - **Narrowing nested `allow` (no escalation)**: inside an enclosing `allow` or
   `disallow`, an inner `allow B:` replaces the active allowed set with `B`,
@@ -2892,7 +2897,7 @@ reserved for future operations).
   automatically. A gateway cannot be `@tail_recursive`, since each of its
   calls is checked once: check in a gateway that calls a private
   `@tail_recursive` helper instead.
-- **Runtime predicates**: `allow FileRead(read_text(in_etc)):` lets
+- **Runtime predicates**: `allow FileRead(files/read.read_text(in_etc)):` lets
   `read_text` run only when `in_etc` returns `True`. A predicate is a `pure`
   function returning `Bool` that takes the parameters the gateway's clause (or
   `check_permission` target) names, in order: one argument for one parameter,
@@ -2908,7 +2913,7 @@ reserved for future operations).
   pure func in_etc(path: Path) -> Bool:
       path.to_string().starts_with("/etc/")
   func main() -> Int:
-      allow FileRead(read_text(in_etc)), Console:
+      allow FileRead(files/read.read_text(in_etc)), Console:
           match "/var/secret".to_path():
               Ok(path):
                   match read_text(path):
@@ -3847,6 +3852,10 @@ mock (
     run_report(file_store, config_key)
 ```
 
+A `mock` target is named as the module's imports name it (`files.read_text`,
+`http.send`); an `allow` item names a gateway by its module path instead (see
+Permissions).
+
 Each binding replaces a concrete function (`target = replacement`), a concrete
 instantiation of a generic function (`target[T1, T2] = replacement`), or a
 trait method for a concrete receiver type (`method[ReceiverType] = replacement`)
@@ -4182,8 +4191,10 @@ grows, and each item replaces the word before the cursor. It holds:
   another module's public ones;
 - inside an `allow` or `disallow` header (before `:`, including parenthesized
   multi-line headers), all built-in permission names not already written in that
-  header (while `alias.` inside `allow Domain(alias.¦)` offers normal module
-  member completions).
+  header. Inside `Domain(...)` nothing is completed, because a gateway is
+  written as a module path and function; inside a gateway's predicate,
+  `Domain(module/path.function(...))`, value and member completion work as in
+  any expression.
 
 The keyword list includes `allow` and `disallow` (offered in any impure user
 function body — including narrowing nested `allow` and standalone `disallow` —

@@ -65,6 +65,9 @@ import:
         ParsedPermissionBlock,
         ParsedPermissionItem(CoarsePermissionItem, GatewayPermissionItem),
         WrittenGateway,
+        written_gateway_spelling,
+        written_module_path,
+        written_module_path_span,
         permission_item_domain,
         ParsedMockBlock,
         ParsedMockTarget,
@@ -298,6 +301,7 @@ import:
         PermissionError(
             CheckPermissionInvalid,
             NonFunctionGateway,
+            UnresolvedGatewayPath,
             PredicateWithoutCheck,
             UnknownGateway
         ),
@@ -581,6 +585,7 @@ import:
         ),
         name_use
     ./patterns as patterns: ParsedPattern methods, TypeRef methods
+    ./permission/canonical_names: gateway_canonical_name, gateway_module_at, is_gateway_module
     ./recursion:
         BodyCalls,
         CheckedExecution,
@@ -916,59 +921,95 @@ private pure func resolve_written_gateway(
     gw: WrittenGateway,
     context: ResolutionContext
 ) -> Result[(ResolvedScopeGateway, List[NameUse]), CheckError]:
-    match gw.qualifier:
-        Some(qualifier):
-            match context.namespace.named_value(context.module, qualifier.id):
-                Some(NamedAlias(aliased)):
-                    match context.namespace.offered_value(
-                        aliased.target,
-                        gw.name.id,
-                        aliased.opens_private
-                    ):
-                        Ok(OfferedFunction(fn_id)):
-                            uses: List[NameUse] = if context.collect_uses:
-                                [
-                                    {
-                                        span = qualifier.span,
-                                        referent = ModuleReferent(aliased.target)
-                                    },
-                                    { span = gw.name.span, referent = FunctionReferent(fn_id) }
-                                ]
-                            else:
-                                []
+    module_text = context.names.written_module_path(gw)
+    name_span: Span = { gw.span | end = gw.name.span.end }
 
-                            Ok(({ domain = domain, function = fn_id, span = gw.span }, uses))
-                        Ok(_):
-                            Err(
-                                permission_error(
-                                    gw.span,
-                                    NonFunctionGateway(Some(qualifier), gw.name),
-                                    []
-                                )
-                            )
-                        Err(_):
-                            Err(
-                                permission_error(
-                                    gw.span,
-                                    UnknownGateway(Some(qualifier), gw.name),
-                                    []
-                                )
-                            )
-                _:
-                    Err(permission_error(gw.span, UnknownGateway(Some(qualifier), gw.name), []))
-        None:
-            match context.namespace.named_value(context.module, gw.name.id):
-                Some(NamedFunction(fn_id, _)):
+    match context.modules.gateway_module_at(module_text):
+        Some(module):
+            -- A gateway is a public function, so a private one is not offered.
+            match context.namespace.offered_value(module, gw.name.id, False):
+                Ok(OfferedFunction(fn_id)):
                     uses: List[NameUse] = if context.collect_uses:
-                        [{ span = gw.name.span, referent = FunctionReferent(fn_id) }]
+                        [
+                            {
+                                span = gw.written_module_path_span(),
+                                referent = ModuleReferent(module)
+                            },
+                            { span = gw.name.span, referent = FunctionReferent(fn_id) }
+                        ]
                     else:
                         []
 
-                    Ok(({ domain = domain, function = fn_id, span = gw.span }, uses))
-                Some(_):
-                    Err(permission_error(gw.span, NonFunctionGateway(None, gw.name), []))
+                    Ok(
+                        (
+                            {
+                                domain = domain,
+                                function = fn_id,
+                                span = gw.span,
+                                named_by_import = False
+                            },
+                            uses
+                        )
+                    )
+                Ok(_):
+                    Err(permission_error(name_span, NonFunctionGateway(module_text, gw.name), []))
+                Err(_):
+                    Err(permission_error(name_span, UnknownGateway(module_text, gw.name), []))
+        None:
+            match gw.imported_gateway_function(context):
+                Some(fn_id):
+                    -- Checked as written: whether `fn_id` is a gateway of `domain`
+                    -- is known once the permission solve has the gateway catalog,
+                    -- which then refuses the item with the path to write.
+                    Ok(
+                        (
+                            {
+                                domain = domain,
+                                function = fn_id,
+                                span = gw.span,
+                                named_by_import = True
+                            },
+                            []
+                        )
+                    )
                 None:
-                    Err(permission_error(gw.span, UnknownGateway(None, gw.name), []))
+                    written = context.names.written_gateway_spelling(gw)
+                    Err(permission_error(name_span, UnresolvedGatewayPath(written), []))
+
+
+-- The function `gw` names through an import, as `send` or as `http.send` through
+-- a module alias, when it lives in a standard library or package module, the
+-- only place a gateway can be.
+private pure func imported_gateway_function(
+    gw: WrittenGateway,
+    context: ResolutionContext
+) -> Option[FunctionId]:
+    imported: Option[FunctionId] = match gw.module_path:
+        []:
+            match context.namespace.named_value(context.module, gw.name.id):
+                Some(NamedFunction(fn_id, _)): Some(fn_id)
+                _: None
+        [module_alias]:
+            match context.namespace.named_value(context.module, module_alias.id):
+                Some(NamedAlias(aliased)):
+                    match context.namespace.offered_value(aliased.target, gw.name.id, False):
+                        Ok(OfferedFunction(fn_id)): Some(fn_id)
+                        _: None
+                _:
+                    None
+        _:
+            None
+
+    imported.and_then(pure func(fn_id: FunctionId) -> Option[FunctionId]:
+        in_gateway_module = context.names
+            .gateway_canonical_name(context.inventory, context.modules, fn_id)
+            .is_some()
+
+        if in_gateway_module:
+            Some(fn_id)
+        else:
+            None
+    )
 
 
 -- An `allow` header, resolved in the scope around its block: the scope's
@@ -9409,12 +9450,10 @@ private pure func reach_manifest_gateways(
 
                 for spec in specs:
                     for row in modules:
-                        in_gateway_module = match row.role:
-                            LibraryModule | PackageModule: True
-                            _: False
-
-                        if in_gateway_module.and(
-                            row.module_row_canonical_path() == spec.module_path
+                        if (
+                            row
+                                .is_gateway_module()
+                                .and(row.module_row_canonical_path() == spec.module_path)
                         ):
                             for accepted in functions:
                                 if (
@@ -9581,6 +9620,7 @@ pure func resolve_functions(
                     module = declaration.module,
                     module_role = const_module_role,
                     names = names,
+                    modules = modules,
                     inventory = inventory,
                     namespace = namespace,
                     receiver_scope = receiver_scope,
@@ -9788,6 +9828,7 @@ pure func resolve_functions(
                             module = accepted.body_types.module,
                             module_role = fn_module_role,
                             names = names,
+                            modules = modules,
                             inventory = inventory,
                             namespace = accepted.body_types.namespace,
                             receiver_scope = receiver_scope,

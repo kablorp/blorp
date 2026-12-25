@@ -834,7 +834,10 @@ done.
     and updated `permissions_audit.test.brp`), and **L5** (runtime
     `pure (...) -> Bool` predicates on gateways in `allow`, targets recorded in
     the signature, one frame scope and one runtime frame stack for mocks and
-    guards, two-set elision and the guarded `deny =` exemption) are complete.
+    guards, two-set elision and the guarded `deny =` exemption) are complete; a
+    later change (2026-12-25) names a gateway in an `allow` item by its module
+    path (`allow Network(network/http_client.send):`), so that the
+    missing-permission helps print items to paste.
   - **Next:** the gateway clause. Landing 1 (2026-12-25) made the compiler
     accept `guarded by Domain(params) else denial` on the first line of a
     gateway's body and deleted `builtin(..., deny = ...)`. Next: rotate the
@@ -842,10 +845,11 @@ done.
     to it and delete `check_permission` (the plan's "Gateway clause" section
     lists what goes). L5's +0.2% instructions
     stay: Keith dropped the compiler layout work that would have removed them
-    on 2026-12-23. Follow-ups, each with its options in the plan's "Help for a
-    missing permission": naming the gateway a thin wrapper reaches in the
-    predicate help (needs Keith's decision) and the `NestedAllowDisallowed`
-    help, which still prints a canonical gateway name.
+    on 2026-12-23. Follow-ups, with their options in the plan's "Help for a
+    missing permission" and "Gateways in `allow` are named by module path":
+    naming the gateway a thin wrapper reaches in the
+    predicate help (needs Keith's decision), and `mock` targets, which still
+    use the import name where `allow` now uses the module path.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version

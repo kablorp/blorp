@@ -468,7 +468,7 @@ made on 2026-12-21:
 3. A gateway may not call another in its domain, and `send` uses `tcp` and
    `dns`. Their ungated halves move to internal modules, which the branch's
    `seal_gateway_state` allows (read, not run).
-4. `allow Network(http.send(check)):` also needs `Clock`.
+4. `allow Network(network/http_client.send(check)):` also needs `Clock`.
 
 A check runs again on each redirect, because each is its own `send`. It sees
 the URL's host and not the address it resolves to, so it cannot stop a name
