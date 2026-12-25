@@ -1,0 +1,631 @@
+---
+Writes standard_library/_case_tables.brp: how each code point changes under
+`uppercase` and `lowercase`, read from two files of the Unicode Character
+Database and licensed by a third. `string.brp` imports the tables.
+
+usage: generate_case_tables UNICODE_DIRECTORY CHECKSUMS OUTPUT
+
+UNICODE_DIRECTORY holds license.txt, Unicode's licence, and a folder named for
+UNICODE_VERSION with UnicodeData.txt and SpecialCasing.txt; the checksum file
+pins all three by those relative names. From the repository root, with the
+files in build/unicode and a checksum file `blorp/scripts/case_inputs.sha256`
+beside the display width one:
+
+    (cd build/unicode \
+        && shasum -a 256 -c ../../blorp/scripts/case_inputs.sha256)
+    scripts/blorp-compiler-bootstrap compile \
+        blorp/scripts/generate_case_tables.brp \
+        --library-root blorp/standard_library -o build/generate_case_tables.c
+    cc -O1 build/generate_case_tables.c -o build/generate_case_tables
+    build/generate_case_tables build/unicode \
+        blorp/scripts/case_inputs.sha256 \
+        blorp/standard_library/_case_tables.brp
+
+The mappings are Unicode's default, locale independent case conversion: the
+simple mappings of UnicodeData.txt, replaced by the unconditional entries of
+SpecialCasing.txt, which can be longer than one code point (U+00DF becomes
+SS). Conditional entries (Final_Sigma and the lt, tr and az ones) are skipped.
+There is no titlecase and no case folding.
+
+Each direction becomes two tables. The simple mappings form runs: code points
+`first`, `first + stride`, ... up to `last` whose mappings move by the same
+step, as A to Z do (stride 1) and U+0100, U+0102, ... do (stride 2, each
+mapping to the code point after it). The special mappings are listed one by
+one. `string.brp` reads both.
+
+Like generate_display_width_tables, this runs on the pinned seed, its output is
+the formatter's own, and it is checked in, never built by make.
+---
+import:
+    bool: and, not, or
+    files/read: ReadError, read_text
+    files/write: WriteError, write_text
+    list: repeat
+    path: Path, PathError, join, to_path
+    ../scripts/generate_display_width_tables: checksum_of, commented
+
+
+-- The Unicode version of the two input files. The checksum file names the
+-- files' bytes; this names them in the output's header.
+private UNICODE_VERSION: String = "18.0.0"
+
+private UNICODE_DATA_FILE: String = "${UNICODE_VERSION}/UnicodeData.txt"
+
+private SPECIAL_CASING_FILE: String = "${UNICODE_VERSION}/SpecialCasing.txt"
+
+-- Unicode's licence, which the output repeats in full. It is not versioned.
+private LICENSE_FILE: String = "license.txt"
+
+-- A UnicodeData.txt line has fifteen `;` separated fields: code point, name,
+-- and so on, simple uppercase mapping at 12, simple lowercase at 13 and
+-- simple titlecase at 14.
+private UNICODE_DATA_FIELDS: Int = 15
+
+-- A SpecialCasing.txt data line is `code; lower; title; upper;` and then, for a
+-- conditional mapping, `condition;`. Splitting at `;` leaves an empty last
+-- field after the final `;`.
+private UNCONDITIONAL_FIELDS: Int = 5
+
+private CONDITIONAL_FIELDS: Int = 6
+
+-- A mapping of one code point to at most this many, which the generated
+-- special table has room for. SpecialCasing.txt's longest is three.
+private MAX_SPECIAL_LENGTH: Int = 3
+
+-- A run's code points are one or two apart, the alternating Latin pairs being
+-- the only wider step.
+private MAX_STRIDE: Int = 2
+
+private ASCII_ZERO: Int = 48
+
+private ASCII_NINE: Int = 57
+
+private ASCII_UPPER_A: Int = 65
+
+private ASCII_UPPER_F: Int = 70
+
+-- The value of the hex digit "A" is ten, so its byte less this is its value.
+private UPPER_A_OFFSET: Int = 55
+
+private HEX_RADIX: Int = 16
+
+-- U+10FFFF has six hex digits; a longer field cannot be a code point.
+private CODE_POINT_DIGITS: Int = 6
+
+private MAX_CODE_POINT: Int = 1114111
+
+-- Digits of one run record: first, last and mapped first code points, then the
+-- stride; and of one special record: the code point, how many code points it
+-- maps to, then the three, the unused ones written as zero.
+private COUNT_DIGITS: Int = 1
+
+private RUN_DIGITS: Int = 3 * CODE_POINT_DIGITS + 1
+
+
+private SPECIAL_DIGITS: Int = (
+    CODE_POINT_DIGITS
+    + COUNT_DIGITS
+    + MAX_SPECIAL_LENGTH * CODE_POINT_DIGITS
+)
+
+
+private HEX_DIGITS: String = "0123456789ABCDEF"
+
+private EXIT_FAILED: Int = 1
+
+private EXIT_USAGE: Int = 2
+
+
+-- The columns of one direction in the two input files.
+record CaseColumns {
+    unicode_data: Int,
+    special_casing: Int
+}
+
+
+UPPERCASE_COLUMNS: CaseColumns = { unicode_data = 12, special_casing = 3 }
+
+LOWERCASE_COLUMNS: CaseColumns = { unicode_data = 13, special_casing = 1 }
+
+
+-- A code point and the one code point that UnicodeData.txt maps it to.
+record SimpleMapping {
+    code_point: Int,
+    mapped: Int
+}
+
+
+-- A code point and the one to three code points that SpecialCasing.txt maps it
+-- to unconditionally.
+record SpecialMapping {
+    code_point: Int,
+    mapped: List[Int]
+}
+
+
+-- The simple mappings of the code points `first`, `first + stride`, ... `last`:
+-- each maps to the code point `stride` times as far from `mapped_first` as it is
+-- from `first`.
+record CaseRun {
+    first: Int,
+    last: Int,
+    stride: Int,
+    mapped_first: Int
+}
+
+
+-- One direction's two tables, each sorted by code point. No code point is in
+-- both: a special mapping replaces the simple one.
+record DirectionTable {
+    runs: List[CaseRun],
+    specials: List[SpecialMapping]
+}
+
+
+private pure func hex_digit_value(byte: Int) -> Option[Int]:
+    if and(byte >= ASCII_ZERO, byte <= ASCII_NINE):
+        Some(byte - ASCII_ZERO)
+    else if and(byte >= ASCII_UPPER_A, byte <= ASCII_UPPER_F):
+        Some(byte - UPPER_A_OFFSET)
+    else:
+        None
+
+
+-- A code point written as one to six upper case hex digits, as the UCD does.
+private pure func parse_code_point(text: String) -> Result[Int, String]:
+    var value = 0
+    var failure: Option[String] = None
+
+    if or(text.is_empty(), text.byte_length() > CODE_POINT_DIGITS):
+        failure = Some("\"${text}\" is not one to six hex digits")
+    else:
+        for position in 0..text.byte_length():
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+                .to_int()
+
+            match hex_digit_value(byte):
+                Some(digit):
+                    value = value * HEX_RADIX + digit
+                None:
+                    failure = Some("\"${text}\" is not an upper case hex number")
+                    break
+
+    match failure:
+        Some(message):
+            Err(message)
+        None:
+            if value > MAX_CODE_POINT:
+                Err("\"${text}\" is above U+10FFFF")
+            else:
+                Ok(value)
+
+
+-- The code points of a field of space separated ones, which hold one to
+-- MAX_SPECIAL_LENGTH.
+private pure func parse_code_points(field: String) -> Result[List[Int], String]:
+    var code_points: List[Int] = []
+    var failure: Option[String] = None
+
+    for part in field.split(" "):
+        match parse_code_point(part):
+            Ok(code_point):
+                code_points = code_points.append(code_point)
+            Err(message):
+                failure = Some(message)
+                break
+
+    match failure:
+        Some(message):
+            Err(message)
+        None:
+            if code_points.length() > MAX_SPECIAL_LENGTH:
+                Err("\"${field}\" has more than ${MAX_SPECIAL_LENGTH} code points")
+            else:
+                Ok(code_points)
+
+
+-- The mapping of the code point in `code_point_field` to the one in
+-- `mapped_field`. These helpers exist because `?=` cannot sit inside the
+-- `if` that decides whether a line has a mapping.
+private pure func parse_simple(
+    code_point_field: String,
+    mapped_field: String
+) -> Result[SimpleMapping, String]:
+    code_point ?= parse_code_point(code_point_field)
+    mapped ?= parse_code_point(mapped_field)
+    Ok({ code_point = code_point, mapped = mapped })
+
+
+private pure func parse_special(
+    code_point_field: String,
+    mapped_field: String
+) -> Result[SpecialMapping, String]:
+    code_point ?= parse_code_point(code_point_field)
+    mapped ?= parse_code_points(mapped_field)
+    Ok({ code_point = code_point, mapped = mapped })
+
+
+-- The mapping on a UnicodeData.txt line, or None when its code point has no
+-- mapping in `column`. A range of names, such as the CJK ideographs, has none.
+private pure func simple_mapping(
+    line: String,
+    column: Int
+) -> Result[Option[SimpleMapping], String]:
+    fields = line.split(";")
+    mapped_field = fields.get_or(column, "")
+
+    if fields.length() != UNICODE_DATA_FIELDS:
+        Err("\"${line}\" has ${fields.length()} fields, not ${UNICODE_DATA_FIELDS}")
+    else if mapped_field.is_empty():
+        Ok(None)
+    else:
+        parse_simple(fields.get_or(0, ""), mapped_field).map(
+            pure func(mapping: SimpleMapping) -> Option[SimpleMapping]: Some(mapping)
+        )
+
+
+-- The mapping on a SpecialCasing.txt line, or None for a blank line, a comment
+-- or a conditional mapping.
+private pure func special_mapping(
+    line: String,
+    column: Int
+) -> Result[Option[SpecialMapping], String]:
+    content = line
+        .split("#")
+        .get_or(0, "")
+
+    fields = content
+        .split(";")
+        .map(pure func(field: String) -> String: field.trim())
+
+    if content.is_blank():
+        Ok(None)
+    else if fields.length() == CONDITIONAL_FIELDS:
+        Ok(None)
+    else if fields.length() != UNCONDITIONAL_FIELDS:
+        Err("\"${content}\" has ${fields.length()} fields, not code; lower; title; upper;")
+    else:
+        parse_special(fields.get_or(0, ""), fields.get_or(column, "")).map(
+            pure func(mapping: SpecialMapping) -> Option[SpecialMapping]: Some(mapping)
+        )
+
+
+-- The data lines of a UCD file, in file order, parsed by `parse_line`, or the
+-- first line that is not one, numbered from 1.
+private pure func parse_lines(
+    text: String,
+    parse_line: pure (String) -> Result[Option[row], String]
+) -> Result[List[row], String]:
+    var rows: List[row] = []
+    var failure: Option[String] = None
+    var line_number = 0
+
+    for line in text.lines():
+        line_number = line_number + 1
+
+        match parse_line(line):
+            Ok(Some(parsed)):
+                rows = rows.append(parsed)
+            Ok(None):
+                void
+            Err(message):
+                failure = Some("line ${line_number}: ${message}")
+                break
+
+    match failure:
+        Some(message): Err(message)
+        None: Ok(rows)
+
+
+-- The simple mappings of UnicodeData.txt in the direction of `columns`, in
+-- file order.
+pure func simple_mappings(
+    unicode_data: String,
+    columns: CaseColumns
+) -> Result[List[SimpleMapping], String]:
+    parse_lines(unicode_data, pure func(line: String) -> Result[Option[SimpleMapping], String]:
+        simple_mapping(line, columns.unicode_data)
+    )
+
+
+-- The unconditional mappings of SpecialCasing.txt in the direction of
+-- `columns`, in file order. A conditional line, such as U+03A3's Final_Sigma
+-- one, is skipped.
+pure func special_mappings(
+    special_casing: String,
+    columns: CaseColumns
+) -> Result[List[SpecialMapping], String]:
+    parse_lines(special_casing, pure func(line: String) -> Result[Option[SpecialMapping], String]:
+        special_mapping(line, columns.special_casing)
+    )
+
+
+-- The run that `next` continues, or None. `next` is the next simple mapping by
+-- code point, so it extends the run when it moves as far from the run's last
+-- code point as its mapping does from the last one's, one or two code points
+-- and, past the run's second, the stride the run already has.
+private pure func extended(run: CaseRun, next: SimpleMapping) -> Option[CaseRun]:
+    step = next.code_point - run.last
+    last_mapped = run.mapped_first + (run.last - run.first)
+
+    if and(step == next.mapped - last_mapped, step <= MAX_STRIDE):
+        if or(run.first == run.last, step == run.stride):
+            Some({
+                first = run.first,
+                last = next.code_point,
+                stride = step,
+                mapped_first = run.mapped_first
+            })
+        else:
+            None
+    else:
+        None
+
+
+-- `mappings` sorted by code point as the fewest runs that the greedy walk
+-- finds: each run takes the following mappings for as long as it extends. The
+-- code points between a stride 2 run's members have no mapping, since the
+-- mappings are sorted and the next one is two on, so runs never interleave.
+private pure func runs_of(mappings: List[SimpleMapping]) -> List[CaseRun]:
+    var runs: List[CaseRun] = []
+    var open: Option[CaseRun] = None
+
+    for mapping in mappings:
+        match open:
+            None:
+                open = Some({
+                    first = mapping.code_point,
+                    last = mapping.code_point,
+                    stride = 1,
+                    mapped_first = mapping.mapped
+                })
+            Some(run):
+                match extended(run, mapping):
+                    Some(longer):
+                        open = Some(longer)
+                    None:
+                        runs = runs.append(run)
+
+                        open = Some({
+                            first = mapping.code_point,
+                            last = mapping.code_point,
+                            stride = 1,
+                            mapped_first = mapping.mapped
+                        })
+
+    match open:
+        Some(run): runs.append(run)
+        None: runs
+
+
+-- Whether `special` gives its code point a different result than the simple
+-- mappings do. With no simple mapping the code point stays as it is, so a
+-- special mapping to itself says nothing.
+private pure func replaces_simple(special: SpecialMapping, simple: List[SimpleMapping]) -> Bool:
+    simple_result = simple
+        .filter(pure func(mapping: SimpleMapping) -> Bool: mapping.code_point == special.code_point)
+        .map(pure func(mapping: SimpleMapping) -> Int: mapping.mapped)
+        .get_or(0, special.code_point)
+
+    special.mapped != [simple_result]
+
+
+-- One direction's tables: the special mappings that differ from the simple
+-- ones, and runs over the simple mappings that no special mapping replaces.
+pure func direction_table(
+    simple: List[SimpleMapping],
+    special: List[SpecialMapping]
+) -> DirectionTable:
+    specials = special
+        .filter(pure func(mapping: SpecialMapping) -> Bool: replaces_simple(mapping, simple))
+        .sort_by(pure func(mapping: SpecialMapping) -> Int: mapping.code_point)
+
+    kept = simple
+        .filter(pure func(mapping: SimpleMapping) -> Bool:
+            not(
+                specials.any(
+                    pure func(replacement: SpecialMapping) -> Bool: (
+                        replacement.code_point
+                        == mapping.code_point
+                    )
+                )
+            )
+        )
+        .sort_by(pure func(mapping: SimpleMapping) -> Int: mapping.code_point)
+
+    { runs = runs_of(kept), specials = specials }
+
+
+-- `value` as exactly `width` upper case hex digits.
+private pure func hex_digits(value: Int, width: Int) -> String:
+    var digits = ""
+    var remaining = value
+
+    for _ in 0..width:
+        digit = remaining % HEX_RADIX
+        digits = HEX_DIGITS.slice(digit, digit + 1) + digits
+        remaining = remaining / HEX_RADIX
+
+    digits
+
+
+private pure func packed_run(run: CaseRun) -> String:
+    [
+        hex_digits(run.first, CODE_POINT_DIGITS),
+        hex_digits(run.last, CODE_POINT_DIGITS),
+        hex_digits(run.mapped_first, CODE_POINT_DIGITS),
+        hex_digits(run.stride, 1)
+    ].join("")
+
+
+private pure func packed_special(special: SpecialMapping) -> String:
+    unused = repeat(0, MAX_SPECIAL_LENGTH - special.mapped.length())
+
+    [
+        hex_digits(special.code_point, CODE_POINT_DIGITS),
+        hex_digits(special.mapped.length(), COUNT_DIGITS),
+        special.mapped
+            .concat(unused)
+            .map(pure func(code_point: Int) -> String: hex_digits(code_point, CODE_POINT_DIGITS))
+            .join("")
+    ].join("")
+
+
+-- The generated module. `checksums` is the pinned-inputs file, whose hashes the
+-- header repeats so a reader sees which data these tables came from.
+pure func render_tables(
+    uppercase: DirectionTable,
+    lowercase: DirectionTable,
+    checksums: String,
+    license: String
+) -> Result[String, String]:
+    unicode_data_hash ?= checksum_of(checksums, UNICODE_DATA_FILE)
+    special_casing_hash ?= checksum_of(checksums, SPECIAL_CASING_FILE)
+    license_hash ?= checksum_of(checksums, LICENSE_FILE)
+
+    uppercase_runs = uppercase.runs
+        .map(packed_run)
+        .join("")
+
+    lowercase_runs = lowercase.runs
+        .map(packed_run)
+        .join("")
+
+    uppercase_specials = uppercase.specials
+        .map(packed_special)
+        .join("")
+
+    lowercase_specials = lowercase.specials
+        .map(packed_special)
+        .join("")
+
+    Ok(
+        [
+            commented(
+                [
+                    "Generated by blorp/scripts/generate_case_tables.brp. Do not edit.",
+                    "",
+                    "Case mappings from the Unicode Character Database ${UNICODE_VERSION}:",
+                    "",
+                    "    ${UNICODE_DATA_FILE}  sha256 ${unicode_data_hash}",
+                    "    ${SPECIAL_CASING_FILE}  sha256 ${special_casing_hash}",
+                    "    ${LICENSE_FILE}  sha256 ${license_hash}",
+                    "",
+                    "To regenerate, follow that script's description. Its last step is:",
+                    "",
+                    "    build/generate_case_tables build/unicode \\",
+                    "        blorp/scripts/case_inputs.sha256 \\",
+                    "        blorp/standard_library/_case_tables.brp",
+                    "",
+                    "The Unicode licence that covers the data, as ${LICENSE_FILE}:",
+                    ""
+                ].join("\n")
+            ),
+            commented(license),
+            "import:\n",
+            "    _base: Int, String\n",
+            "\n",
+            "\n",
+            "-- How many hex digits write one code point, and one record of each table below.\n",
+            "CODE_POINT_DIGITS: Int = ${CODE_POINT_DIGITS}\n",
+            "\n",
+            "RUN_DIGITS: Int = ${RUN_DIGITS}\n",
+            "\n",
+            "SPECIAL_DIGITS: Int = ${SPECIAL_DIGITS}\n",
+            "\n",
+            "\n",
+            "-- The simple mappings of the *_RUNS tables: one record per run, sorted by\n",
+            "-- first code point, written as the first, last and mapped first code points\n",
+            "-- (CODE_POINT_DIGITS upper case hex digits each) and the stride (one digit).\n",
+            "-- A code point maps when it is in `first..last` an exact number of strides\n",
+            "-- from `first`, to `mapped first` plus its distance from `first`.\n",
+            "UPPERCASE_RUNS: String = \"${uppercase_runs}\"\n",
+            "\n",
+            "\n",
+            "LOWERCASE_RUNS: String = \"${lowercase_runs}\"\n",
+            "\n",
+            "\n",
+            "-- The mappings of the *_SPECIALS tables, which replace the simple ones: one\n",
+            "-- record per code point, sorted by code point, written as the code point,\n",
+            "-- how many code points it maps to (one digit, one to three) and those code\n",
+            "-- points, CODE_POINT_DIGITS digits each, three slots with zeros after the\n",
+            "-- last one used.\n",
+            "UPPERCASE_SPECIALS: String = \"${uppercase_specials}\"\n",
+            "\n",
+            "\n",
+            "LOWERCASE_SPECIALS: String = \"${lowercase_specials}\"\n"
+        ].join("")
+    )
+
+
+private func read_input(directory: Path, name: String) -> Result[String, String]:
+    file ?= name
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    path = directory.join(file)
+
+    read_text(path).map_err(pure func(error: ReadError) -> String: "${path}: ${error}")
+
+
+private pure func direction_of(
+    unicode_data: String,
+    special_casing: String,
+    columns: CaseColumns
+) -> Result[DirectionTable, String]:
+    simple ?= simple_mappings(unicode_data, columns)
+    special ?= special_mappings(special_casing, columns)
+    Ok(direction_table(simple, special))
+
+
+private func write_module(
+    unicode_directory: String,
+    checksums_path: String,
+    output: String
+) -> Result[Void, String]:
+    directory ?= unicode_directory
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    unicode_data ?= read_input(directory, UNICODE_DATA_FILE)
+    special_casing ?= read_input(directory, SPECIAL_CASING_FILE)
+
+    checksums_file ?= checksums_path
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    checksums ?= read_text(checksums_file).map_err(
+        pure func(error: ReadError) -> String: "${checksums_file}: ${error}"
+    )
+
+    license ?= read_input(directory, LICENSE_FILE)
+    uppercase ?= direction_of(unicode_data, special_casing, UPPERCASE_COLUMNS)
+    lowercase ?= direction_of(unicode_data, special_casing, LOWERCASE_COLUMNS)
+    text ?= render_tables(uppercase, lowercase, checksums, license)
+
+    destination ?= output
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    write_text(destination, text).map_err(
+        pure func(error: WriteError) -> String: "${destination}: ${error}"
+    )
+
+
+func main(args: List[String]) -> Int:
+    match args.drop(1):
+        [unicode_directory, checksums, output]:
+            allow Console, FileRead, FileWrite:
+                match write_module(unicode_directory, checksums, output):
+                    Ok(_):
+                        0
+                    Err(message):
+                        print_error("generate_case_tables: error: ${message}")
+                        EXIT_FAILED
+        _:
+            allow Console:
+                print_error("usage: generate_case_tables UNICODE_DIRECTORY CHECKSUMS OUTPUT")
+
+            EXIT_USAGE

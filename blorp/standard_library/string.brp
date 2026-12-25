@@ -17,6 +17,15 @@ import:
         Orderable,
         Stringable,
         List
+    _case_tables:
+        CODE_POINT_DIGITS,
+        LOWERCASE_RUNS,
+        LOWERCASE_SPECIALS,
+        RUN_DIGITS,
+        SPECIAL_DIGITS,
+        UPPERCASE_RUNS,
+        UPPERCASE_SPECIALS
+    _packed_tables: hex_number
     int64: Int methods
     list: append, repeat, set
     uint8: UInt8 methods
@@ -32,8 +41,33 @@ private CARRIAGE_RETURN: UInt8 = 13
 private SPACE: UInt8 = 32
 private UPPER_A: UInt8 = 65
 private UPPER_Z: UInt8 = 90
+private LOWER_A: UInt8 = 97
+private LOWER_Z: UInt8 = 122
 -- Lowercase `a` is 32 above `A`.
 private ASCII_CASE_OFFSET: UInt8 = 32
+
+-- The layout of _case_tables.brp's records, which are CODE_POINT_DIGITS upper
+-- case hex digits per code point. A run is its first and last code points, the
+-- code point its first maps to, then a one digit stride. A special mapping is
+-- its code point, a one digit count of code points it maps to, then three
+-- slots for them.
+private RUN_LAST_OFFSET: Int = CODE_POINT_DIGITS
+private RUN_MAPPED_FIRST_OFFSET: Int = 2 * CODE_POINT_DIGITS
+private RUN_STRIDE_OFFSET: Int = 3 * CODE_POINT_DIGITS
+private STRIDE_DIGITS: Int = 1
+private SPECIAL_COUNT_OFFSET: Int = CODE_POINT_DIGITS
+private SPECIAL_MAPPED_OFFSET: Int = CODE_POINT_DIGITS + 1
+private COUNT_DIGITS: Int = 1
+
+-- The UTF-8 sequence for a code point below the first limit is two bytes, below
+-- the second three, else four; each limit is the first code point that needs
+-- the longer sequence.
+private TWO_BYTE_LIMIT: Int = 2048
+private THREE_BYTE_LIMIT: Int = 65536
+-- A continuation byte holds six bits of the code point, so CONTINUATION_RADIX
+-- divides one off a code point; these divide two and three off.
+private CONTINUATION_RADIX_SQUARED: Int = 4096
+private CONTINUATION_RADIX_CUBED: Int = 262144
 
 -- UTF-8 (RFC 3629): a byte below 0x80 is a code point of its own, 0x80 to 0xBF
 -- continue one and carry six bits each, and a lead byte of 0xC0, 0xE0 or 0xF0
@@ -386,6 +420,218 @@ pure func to_ascii_lowercase(text: String) -> String:
 
         -- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps it.
         native_bytes_to_text(lowered).get_or(text)
+
+
+-- Returns `text` with ASCII lowercase letters converted to uppercase, as
+-- `to_ascii_lowercase` converts the other way. The two loops are kept apart on
+-- purpose: library_loops.test.brp pins that `to_ascii_lowercase` itself updates
+-- its pre-sized byte list in place, which a shared helper would move out of it.
+private pure func ascii_uppercase(text: String) -> String:
+    size = text.byte_length()
+    var has_lower: Bool = False
+
+    for position in 0..size:
+        byte = text
+            .byte_at(position)
+            .get_or(0)
+
+        if (byte >= LOWER_A).and(byte <= LOWER_Z):
+            has_lower = True
+            break
+
+    if has_lower.not():
+        text
+    else:
+        var raised: List[UInt8] = repeat(0, size)
+
+        for position in 0..size:
+            byte = text
+                .byte_at(position)
+                .get_or(0)
+
+            converted = if (byte >= LOWER_A).and(byte <= LOWER_Z):
+                byte - ASCII_CASE_OFFSET
+            else:
+                byte
+
+            raised = raised.set(position, converted)
+
+        -- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps it.
+        native_bytes_to_text(raised).get_or(text)
+
+
+-- The byte position of the record of `table` with the greatest first code point
+-- at or below `code_point`, or None when every record starts above it. The
+-- records are `record_digits` wide and sorted by that first code point, so this
+-- bisects.
+private pure func record_at_or_below(
+    table: String,
+    record_digits: Int,
+    code_point: Int
+) -> Option[Int]:
+    var low = 0
+    var high = table.byte_length() / record_digits
+
+    while low < high:
+        middle = (low + high) / 2
+
+        if table.hex_number(middle * record_digits, CODE_POINT_DIGITS) <= code_point:
+            low = middle + 1
+        else:
+            high = middle
+
+    if low == 0:
+        None
+    else:
+        Some((low - 1) * record_digits)
+
+
+-- The code point that the run of `runs` holding `code_point` maps it to: its
+-- distance from the run's first code point, added to what that one maps to.
+private pure func run_mapping(runs: String, code_point: Int) -> Option[Int]:
+    match runs.record_at_or_below(RUN_DIGITS, code_point):
+        None:
+            None
+        Some(start):
+            first = runs.hex_number(start, CODE_POINT_DIGITS)
+            last = runs.hex_number(start + RUN_LAST_OFFSET, CODE_POINT_DIGITS)
+            stride = runs.hex_number(start + RUN_STRIDE_OFFSET, STRIDE_DIGITS)
+            distance = code_point - first
+
+            if (code_point <= last).and(distance % stride == 0):
+                Some(runs.hex_number(start + RUN_MAPPED_FIRST_OFFSET, CODE_POINT_DIGITS) + distance)
+            else:
+                None
+
+
+-- The byte position of the special record for `code_point`, or None when it
+-- has none.
+private pure func special_record(specials: String, code_point: Int) -> Option[Int]:
+    match specials.record_at_or_below(SPECIAL_DIGITS, code_point):
+        None:
+            None
+        Some(start):
+            if specials.hex_number(start, CODE_POINT_DIGITS) == code_point:
+                Some(start)
+            else:
+                None
+
+
+-- The continuation byte that carries the six bits of `code_point` that `divisor`
+-- shifts down.
+private pure func continuation_byte(code_point: Int, divisor: Int) -> UInt8:
+    (code_point / divisor % CONTINUATION_RADIX + CONTINUATION_FIRST).wrapped_to_uint8()
+
+
+-- `bytes` followed by the UTF-8 encoding of `code_point`, which is a scalar
+-- value: the case tables hold only those, and `codepoints` yields only those.
+private pure func appended_utf8(bytes: List[UInt8], code_point: Int) -> List[UInt8]:
+    if code_point < CONTINUATION_FIRST:
+        bytes.append(code_point.wrapped_to_uint8())
+    else if code_point < TWO_BYTE_LIMIT:
+        bytes
+            .append((TWO_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX).wrapped_to_uint8())
+            .append(continuation_byte(code_point, 1))
+    else if code_point < THREE_BYTE_LIMIT:
+        bytes
+            .append(
+                (THREE_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX_SQUARED).wrapped_to_uint8()
+            )
+            .append(continuation_byte(code_point, CONTINUATION_RADIX))
+            .append(continuation_byte(code_point, 1))
+    else:
+        bytes
+            .append(
+                (FOUR_BYTE_LEAD_FIRST + code_point / CONTINUATION_RADIX_CUBED).wrapped_to_uint8()
+            )
+            .append(continuation_byte(code_point, CONTINUATION_RADIX_SQUARED))
+            .append(continuation_byte(code_point, CONTINUATION_RADIX))
+            .append(continuation_byte(code_point, 1))
+
+
+-- `bytes` followed by the encoding of the one to three code points of the
+-- special record at byte `start` of `specials`.
+private pure func appended_special(bytes: List[UInt8], specials: String, start: Int) -> List[UInt8]:
+    mapped_length = specials.hex_number(start + SPECIAL_COUNT_OFFSET, COUNT_DIGITS)
+    var extended = bytes
+
+    for slot in 0..mapped_length:
+        target = specials.hex_number(
+            start + SPECIAL_MAPPED_OFFSET + slot * CODE_POINT_DIGITS,
+            CODE_POINT_DIGITS
+        )
+
+        extended = extended.appended_utf8(target)
+
+    extended
+
+
+-- `text` with each code point mapped by one direction's tables, or `text`
+-- itself when none changes. The result is built as UTF-8 bytes and converted
+-- once, so a long text costs no String per code point.
+private pure func case_converted(text: String, runs: String, specials: String) -> String:
+    var converted: List[UInt8] = []
+    var changed: Bool = False
+
+    for code_point in text.codepoints():
+        match special_record(specials, code_point):
+            Some(start):
+                changed = True
+                converted = converted.appended_special(specials, start)
+            None:
+                match run_mapping(runs, code_point):
+                    Some(target):
+                        changed = True
+                        converted = converted.appended_utf8(target)
+                    None:
+                        converted = converted.appended_utf8(code_point)
+
+    if changed:
+        -- Every code point came from `codepoints` or a table, so the bytes are valid
+        -- UTF-8 and `get_or` keeps `text`, which never shows.
+        native_bytes_to_text(converted).get_or(text)
+    else:
+        text
+
+
+---
+Returns `text` with every letter that has an upper case form converted to it,
+by Unicode's default case conversion, which does not depend on the locale:
+`"Straße".uppercase()` is `"STRASSE"`, as a letter can become several. Letters
+with no upper case form, and every other character, stay. Returns `text`
+directly when nothing changes.
+
+The conversion is the simple mappings of `UnicodeData.txt` replaced by the
+unconditional ones of `SpecialCasing.txt`. Conditional mappings (the Lithuanian,
+Turkish and Azeri ones) are not applied, so `"i".uppercase()` is `"I"` in every
+language. `lowercase` is not an inverse: `"ß"` becomes `"SS"`, which lowercases
+to `"ss"`.
+---
+pure func uppercase(text: String) -> String:
+    if text.is_ascii():
+        ascii_uppercase(text)
+    else:
+        case_converted(text, UPPERCASE_RUNS, UPPERCASE_SPECIALS)
+
+
+---
+Returns `text` with every letter that has a lower case form converted to it,
+by Unicode's default case conversion, which does not depend on the locale:
+`"ÉCOLE".lowercase()` is `"école"`, and `"ǅ".lowercase()` is `"ǆ"`. A capital
+can become several code points: `"İ"` becomes `"i"` followed by U+0307, a
+combining dot above. Returns `text` directly when nothing changes.
+
+The conversion is the simple mappings of `UnicodeData.txt` replaced by the
+unconditional ones of `SpecialCasing.txt`. Conditional mappings are not applied,
+so Σ always lowercases to σ, never to the final sigma ς that Greek writes at the
+end of a word, and `"I"` is `"i"` in every language (Turkish writes `"ı"`).
+Use `to_ascii_lowercase` for protocol text, which folds only `A` to `Z`.
+---
+pure func lowercase(text: String) -> String:
+    if text.is_ascii():
+        to_ascii_lowercase(text)
+    else:
+        case_converted(text, LOWERCASE_RUNS, LOWERCASE_SPECIALS)
 
 
 ---

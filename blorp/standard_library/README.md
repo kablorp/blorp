@@ -14,6 +14,8 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_library_prelude` | the implicit import of library modules | pure | none |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
+| `_case_tables` | the generated case mappings that `string`'s `uppercase` and `lowercase` bisect; Unicode 18.0.0 | internal, pure | none |
+| `_packed_tables` | the one reader of the generated hex tables, for `display_width` and `string`'s case conversion | internal, pure | none |
 | `_display_width_tables` | the generated code point ranges that `display_width` bisects; Unicode 18.0.0 | internal, pure | none |
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison, which the ciphers use too | internal, pure | none |
 | `_sha512` | FIPS 180-4 SHA-384 and SHA-512, for certificates | internal, pure | none |
@@ -820,7 +822,7 @@ layout follows the unions' declaration order.
 (Unicode scalar order). `string.is_empty`, `is_blank`, `starts_with`,
 `ends_with`, `contains`, `count`, `strip_prefix`, `strip_suffix`, `split`,
 `split_once`, `trim`, `trim_start`, `trim_end`, `replace`, `lines`, `codepoints`,
-`to_ascii_lowercase` and `is_ascii` are ordinary pure helpers:
+`to_ascii_lowercase`, `uppercase`, `lowercase` and `is_ascii` are ordinary pure helpers:
 
 | Function | Contract |
 | --- | --- |
@@ -839,7 +841,21 @@ layout follows the unions' declaration order.
 | `lines(text) -> List[String]` | Split at each LF, dropping an immediately preceding CR; trailing line without LF kept; empty text gives `[]`. |
 | `codepoints(text) -> List[Int]` | The scalar value of every code point, in order, in one pass. |
 | `to_ascii_lowercase(text) -> String` | Lowercases ASCII `A`–`Z`, leaving every other byte unchanged; returns `text` directly when none appear. |
+| `uppercase(text) -> String` | Unicode default upper case, independent of locale: `"Straße"` is `"STRASSE"`. Returns `text` directly when nothing changes. |
+| `lowercase(text) -> String` | Unicode default lower case: `"ÉCOLE"` is `"école"`, `"İ"` is `"i"` and U+0307. Σ is always σ, never the final ς. Returns `text` directly when nothing changes. |
 | `is_ascii(text) -> Bool` | True when every code point is one byte, so `slice` and `codepoint_at` are O(1). |
+
+`uppercase` and `lowercase` apply Unicode's default, locale independent case
+conversion: the simple mappings of `UnicodeData.txt`, replaced by the
+unconditional entries of `SpecialCasing.txt`, so one letter can become several
+(`"ß"` to `"SS"`). Conditional entries (Final_Sigma and the Lithuanian, Turkish
+and Azeri ones) are not applied, and there is no titlecase or case folding. ASCII
+text takes a byte loop. The mappings are generated from the Unicode Character
+Database 18.0.0 by `blorp/scripts/generate_case_tables.brp`, from inputs pinned
+by SHA-256, into `_case_tables.brp`, which carries Unicode's licence in full.
+Per direction it holds runs of code points that move by one shift, one or two
+apart, and a short list of the mappings that are longer than one code point.
+Use `to_ascii_lowercase` for protocol text such as header names.
 
 `length` counts code points and `byte_length` UTF-8 bytes; both are stored, so
 O(1). `string.slice(String, Int, Int) -> String` takes half-open code point

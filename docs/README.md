@@ -962,6 +962,14 @@ and no function cuts a scalar:
   (` `, `\t`, `\n`, `\r`), returning `text` unchanged when nothing is trimmed.
 - `to_ascii_lowercase(text) -> String` converts ASCII `A`–`Z` to lowercase and
   leaves every other byte unchanged, returning `text` unchanged when none appear.
+- `uppercase(text) -> String` and `lowercase(text) -> String` apply Unicode's
+  default case conversion, independent of locale: `"Straße".uppercase()` is
+  `"STRASSE"`, `"ÉCOLE".lowercase()` is `"école"` and `"ǅ".lowercase()` is
+  `"ǆ"`. A letter can become several code points (`"İ".lowercase()` is `"i"`
+  and U+0307). Conditional mappings are not applied: Σ always lowercases to σ,
+  never to the final sigma ς, and `"i".uppercase()` is `"I"` in every language.
+  There is no titlecase or case folding. Both return `text` unchanged when
+  nothing changes; use `to_ascii_lowercase` where only ASCII may fold.
 - `replace(text, needle, replacement) -> String` replaces every leftmost
   non-overlapping occurrence of `needle` without re-scanning `replacement`,
   returning `text` unchanged when `needle` is empty or absent.

@@ -440,3 +440,30 @@ two decide it.
   `compiler|fixpoint`, not `blorp/build/blorp`.
 - A per-phase stop option would be a cheap, deterministic cost table; keeping
   it is a new mechanism and needs approval.
+
+## Recorded cost: Unicode case conversion in `string`
+
+`uppercase` and `lowercase` live in `string`, which the prelude imports, so
+every compile loads `_case_tables.brp` and `_packed_tables.brp` and checks
+13 functions and 13 constants that most programs never call. Keith chose
+the prelude over a separate module on 2026-12-25, with this cost stated.
+
+- **Measured** 2026-12-25, one `blorp-test` compiler, library root
+  `e0177a400` against the change, macOS arm64. The increase is the same
+  for every program.
+  - hello world: allocations 56,740 to 61,158 (+4,418, +7.8%); peak heap
+    2,354,575 to 2,541,000 bytes; instructions about 138M to 150M (+8.5%,
+    median of 3, `/usr/bin/time -l`). Its emitted C is byte-identical.
+  - `float32/values`: allocations 76,734 to 81,153 (+4,419).
+- **Where it goes**, from library variants compiled by hand: the 13
+  functions and 13 constants in `string.brp` +3,268; the two module rows
+  and their constants +1,150; the two table literals 2 allocations. A
+  module-level constant costs about 45 allocations (20 dummy constants:
+  +900).
+- **Ceilings raised** to the measured values: float32 `values` 79,018 to
+  81,320 and `native_ops` 79,420 to 81,436; data `owned_updates` 63,227 to
+  63,507 and `tuple_scrutinees` 109,757 to 114,180; console
+  `INLINE_CEILING` 60,826 to 64,419 and `TERMINAL_INPUT_CEILING` 144,300
+  to 145,051.
+- **What removes it:** elaborating library bodies only when reached
+  (option (b) above) would take most of the +3,268.
