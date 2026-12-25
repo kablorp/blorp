@@ -829,9 +829,8 @@ done.
     stay: Keith dropped the compiler layout work that would have removed them
     on 2026-12-23. Follow-ups, each with its options in the plan's "Help for a
     missing permission": naming the gateway a thin wrapper reaches in the
-    predicate help (needs Keith's decision), reporting a nested
-    `check_permission` as misplaced in `signatures`, and the
-    `NestedAllowDisallowed` help, which still prints a canonical gateway name.
+    predicate help (needs Keith's decision) and the `NestedAllowDisallowed`
+    help, which still prints a canonical gateway name.
   - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
     layer zero below them (`standard_library/` + `blorp/packages/`),
     source-only content-addressed packages with no build scripts, major-version
