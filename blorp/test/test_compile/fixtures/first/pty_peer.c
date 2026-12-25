@@ -3,10 +3,14 @@
  * Opens a pseudo-terminal (`posix_openpt`), spawns the Blorp test binary as session leader with the
  * PTY slave on STDIN and a pipe on STDOUT (preserving STDERR for strict leak accounting), waits for
  * the child's "READY\n" handshake inside `with_raw_mode`, injects the mode's input/signal stimulus,
- * releases the child via a FIFO gate, and forwards the child's remaining STDOUT verbatim. The
- * terminate modes send SIGTERM instead, and once more after the child's next line for
- * terminate_twice, and release no gate. A child a signal ended is reported as `signal N` on STDOUT,
- * and the child must leave the terminal's settings as they were before it ran.
+ * releases the child via a FIFO gate, and forwards the child's remaining STDOUT verbatim. The terminate
+ * modes send SIGTERM instead, and once more after the child's next line for terminate_twice, and release no
+ * gate. A child a signal ended is reported as `signal N` on STDOUT, and the child must leave the terminal's
+ * settings as they were before it ran.
+ *
+ * The quit_on_step mode is for a program that draws on the alternate screen and never prints READY: its
+ * STDOUT is the terminal too, read from the controller, and the peer forwards it until a frame shows the
+ * first loaded step, then types "q" and releases no gate.
  *
  *   pty_peer MODE GATE_FIFO BINARY BINARY_MODE
  */
@@ -19,6 +23,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +34,7 @@
 #include <termios.h>
 #include <unistd.h>
 
-enum { PEER_FAILED = 99, ALARM_SECONDS = 30 };
+enum { PEER_FAILED = 99, ALARM_SECONDS = 30, POLL_MILLISECONDS = 50 };
 
 static volatile sig_atomic_t child_group = 0;
 static const char *gate_path = NULL;
@@ -76,6 +81,17 @@ static void fail_parent(const char *what, int err) {
         while (waitpid(group, &ignored, 0) < 0 && errno == EINTR) {}
     }
     _exit(PEER_FAILED);
+}
+
+/* Waits for `fd` to have output. Returns 0 once `child` has exited, with its status in `status`. */
+static int wait_for_output(int fd, pid_t child, int *status) {
+    for (;;) {
+        struct pollfd output = {.fd = fd, .events = POLLIN, .revents = 0};
+        const int ready = poll(&output, 1, POLL_MILLISECONDS);
+        if (ready > 0) return 1;
+        if (ready < 0 && errno != EINTR) fail_parent("poll terminal output", errno);
+        if (ready == 0 && waitpid(child, status, WNOHANG) == child) return 0;
+    }
 }
 
 static void fail_child(const char *what) {
@@ -157,9 +173,12 @@ int main(int argc, char **argv) {
     /* The slave's settings before the child runs. macOS gives the controller none until a slave has been open, and
        afterwards the controller reads the slave's, as Linux's does from the start. */
     struct termios before;
-    const int observer = open(slave_path, O_RDWR | O_NOCTTY);
+    const int observer = open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (observer < 0 || tcgetattr(observer, &before) != 0) fail_parent("the terminal's settings", errno);
-    if (close(observer) != 0) fail_parent("close the observer", errno);
+    /* The observer is closed here, except in quit_on_step: macOS gives a controller end-of-file while no slave is
+       open, so that mode keeps it until the end of the run. */
+    const int on_terminal = strcmp(mode, "quit_on_step") == 0;
+    if (!on_terminal && close(observer) != 0) fail_parent("close the observer", errno);
 
     int out_pipe[2];
     if (pipe(out_pipe) != 0) fail_parent("pipe", errno);
@@ -174,8 +193,8 @@ int main(int argc, char **argv) {
         if (slave < 0) fail_child("open slave");
         if (ioctl(slave, TIOCSCTTY, 0) != 0) fail_child("TIOCSCTTY");
         if (dup2(slave, STDIN_FILENO) != STDIN_FILENO) fail_child("dup2 stdin");
-        if (slave != STDIN_FILENO) close(slave);
-        if (dup2(out_pipe[1], STDOUT_FILENO) != STDOUT_FILENO) fail_child("dup2 stdout");
+        if (dup2(on_terminal ? slave : out_pipe[1], STDOUT_FILENO) != STDOUT_FILENO) fail_child("dup2 stdout");
+        if (slave != STDIN_FILENO && slave != STDOUT_FILENO) close(slave);
         if (out_pipe[1] != STDOUT_FILENO) close(out_pipe[1]);
         signal(SIGPIPE, SIG_DFL);
         char *child_argv[] = {(char *)binary, (char *)binary_mode, (char *)gate, NULL};
@@ -185,7 +204,31 @@ int main(int argc, char **argv) {
     child_group = (sig_atomic_t)child;
     close(out_pipe[1]);
 
-    if (strcmp(mode, "timeout") != 0) {
+    if (on_terminal) {
+        /* The program's own frames are the handshake: the first loaded step shows the loop is awaiting keys. */
+        static const char step_frame[] = "1 of 10 steps";
+        char seen[4096];
+        size_t used = 0;
+        int quit_typed = 0;
+        while (!quit_typed) {
+            int exited = 0;
+            if (!wait_for_output(controller, child, &exited))
+                fail_parent("child exited before its first loaded step", 0);
+            const ssize_t got = read(controller, seen + used, sizeof seen - used - 1);
+            if (got < 0 && errno == EINTR) continue;
+            if (got == 0 || (got < 0 && errno == EIO)) fail_parent("child exited before its first loaded step", 0);
+            if (got < 0) fail_parent("read terminal output", errno);
+            write_all(STDOUT_FILENO, seen + used, (size_t)got);
+            used += (size_t)got;
+            seen[used] = '\0';
+            if (strstr(seen, step_frame) != NULL) {
+                write_all(controller, "q", 1);
+                quit_typed = 1;
+            } else if (used + 1 >= sizeof seen) {
+                fail_parent("no loaded step in the first 4 KiB of output", 0);
+            }
+        }
+    } else if (strcmp(mode, "timeout") != 0) {
         char ready[64];
         read_line_or_fail(out_pipe[0], ready, sizeof ready, NULL, "child closed stdout before READY");
         if (strcmp(ready, "READY\n") != 0) {
@@ -238,21 +281,31 @@ int main(int argc, char **argv) {
     }
 
     char buf[1024];
+    int status = 0;
+    int reaped = 0;
     for (;;) {
-        const ssize_t got = read(out_pipe[0], buf, sizeof buf);
+        if (on_terminal) {
+            if (!wait_for_output(controller, child, &status)) {
+                reaped = 1;
+                break;
+            }
+        }
+        const ssize_t got = read(on_terminal ? controller : out_pipe[0], buf, sizeof buf);
         if (got < 0 && errno == EINTR) continue;
+        /* Linux reads EIO once every slave is closed: the child's output is over, and waitpid reaps it. */
+        if (got < 0 && on_terminal && errno == EIO) break;
         if (got < 0) fail_parent("read stdout", errno);
         if (got == 0) break;
         write_all(STDOUT_FILENO, buf, (size_t)got);
     }
     close(out_pipe[0]);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0)
+    while (!reaped && waitpid(child, &status, 0) < 0)
         if (errno != EINTR) fail_parent("waitpid", errno);
     child_group = 0;
     struct termios after;
     if (tcgetattr(controller, &after) != 0) fail_parent("tcgetattr after", errno);
     if (!same_settings(&before, &after)) fail_parent("the child left the terminal's settings changed", 0);
+    if (on_terminal) close(observer);
     close(controller);
     (void)unlink(gate);
     gate_path = NULL;

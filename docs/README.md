@@ -3314,6 +3314,137 @@ Decoding is total and bounded, and never fails:
 `read_deadline(decoder, timeout)` is the wait it passes `read_input`; a program that
 reads another way can call them directly.
 
+A loop that also reacts to background work merges its sources into one channel
+of a union, so each frame races one receive against its deadline. The key reader
+opens the terminal in its own task, since a task uses only the resources it
+opened. When `q` is typed, `run` returns and the channel is abandoned, which
+cancels the writer line: the key read and the loader's sleep end at once and the
+screen comes back. `flush` shows each frame, since the key reader's wait is not
+`run`'s.
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender
+    console/output: flush
+    first: First(Finished, Timeout)
+    keys: EMPTY_DECODER, Key(Character, Escape), TerminalEvent(Closed, KeyPressed), read_events
+    terminal: Terminal, TerminalError, with_alternate_screen
+    time: milliseconds, seconds, sleep
+
+
+-- Everything the screen reacts to, merged into one channel.
+union Event:
+    -- The alternate screen is up, so drawing may start.
+    Opened
+    Input(List[TerminalEvent])
+    Loaded(Int)
+
+
+record View {
+    shown: Bool,
+    steps: Int,
+    open: Bool
+}
+
+
+-- Background work: ten slow steps, each sent as it finishes.
+func load_steps(out: ChannelSender[Event]) -> Void:
+    var step = 1
+
+    while step <= 10:
+        sleep(milliseconds(300))
+
+        delivered = out.send(Loaded(step))
+
+        if delivered.not():
+            break
+
+        step = step + 1
+
+    void
+
+
+-- Sends Opened, then each batch of key events, until nobody reads.
+func read_keys(terminal: Terminal, out: ChannelSender[Event]) -> Result[Void, String]:
+    var decoder = EMPTY_DECODER
+    var listening = out.send(Opened)
+
+    while listening:
+        read = terminal.read_events(decoder, seconds(60)) -- quitting cancels this wait (S2)
+        decoder = read.decoder
+        listening = out.send(Input(read.events))
+
+    Ok(void)
+
+
+-- The writer line: a task per source, each sending on the one sender.
+func all_events(out: ChannelSender[Event]) -> Void:
+    concurrent:
+        screen = with_alternate_screen(
+            func(terminal: Terminal) -> Result[Void, String]: read_keys(terminal, out),
+            pure func(error: TerminalError) -> String: "cannot use the terminal"
+        )
+
+        load_steps(out)
+
+    match screen:
+        Ok(_): void
+        Err(message): print_error(message)
+
+
+pure func handled(view: View, event: Event) -> View:
+    match event:
+        Opened: { view | shown = True }
+        Loaded(step): { view | steps = step }
+        Input(events): closed(view, events)
+
+
+pure func closed(view: View, events: List[TerminalEvent]) -> View:
+    var updated = view
+
+    for event in events:
+        match event:
+            KeyPressed(Character("q"), _) | KeyPressed(Escape, _) | Closed:
+                updated = { updated | open = False }
+            _:
+                void
+
+    updated
+
+
+pure func drawn(view: View) -> String:
+    "\u{1b}[H\u{1b}[2J${view.steps} of 10 steps. Press q to quit."
+
+
+func run(events: ChannelReceiver[Event]) -> Void:
+    var view: View = { shown = False, steps = 0, open = True }
+
+    while view.open:
+        if view.shown:
+            print_inline(drawn(view))
+            flush() -- the key reader flushes only as its read starts
+
+        next = first:
+            timeout(milliseconds(250)) -- the frame deadline
+            events.receive() -- keys and steps alike
+
+        view = match next:
+            Finished(Some(event)): handled(view, event)
+            Finished(None): { view | open = False }
+            Timeout: view
+
+    void
+
+
+func main() -> Int:
+    allow Clock, Console, Terminal:
+        stream events: Channel[Event](4):
+            all_events(events.sender)
+            run(events)
+
+    0
+```
+
 #### Terminal styles
 
 `style` is an explicit import, not part of the prelude. A `Style` is a value:

@@ -746,6 +746,7 @@ cancelled: the key read and the loader's sleep end at once, and
 ```blorp
 import:
     channel: Channel, ChannelReceiver, ChannelSender
+    console/output: flush
     first: First(Finished, Timeout)
     keys: EMPTY_DECODER, Key(Character, Escape), TerminalEvent(Closed, KeyPressed), read_events
     terminal: Terminal, TerminalError, with_alternate_screen
@@ -770,11 +771,17 @@ record View {
 -- Background work: ten slow steps, each sent as it finishes.
 func load_steps(out: ChannelSender[Event]) -> Void:
     var step = 1
+
     while step <= 10:
         sleep(milliseconds(300))
-        if out.send(Loaded(step)).not():
+
+        delivered = out.send(Loaded(step))
+
+        if delivered.not():
             break
+
         step = step + 1
+
     void
 
 
@@ -782,10 +789,12 @@ func load_steps(out: ChannelSender[Event]) -> Void:
 func read_keys(terminal: Terminal, out: ChannelSender[Event]) -> Result[Void, String]:
     var decoder = EMPTY_DECODER
     var listening = out.send(Opened)
+
     while listening:
-        read = terminal.read_events(decoder, seconds(60))    -- quitting cancels this wait (S2)
+        read = terminal.read_events(decoder, seconds(60)) -- quitting cancels this wait (S2)
         decoder = read.decoder
         listening = out.send(Input(read.events))
+
     Ok(void)
 
 
@@ -796,7 +805,9 @@ func all_events(out: ChannelSender[Event]) -> Void:
             func(terminal: Terminal) -> Result[Void, String]: read_keys(terminal, out),
             pure func(error: TerminalError) -> String: "cannot use the terminal"
         )
+
         load_steps(out)
+
     match screen:
         Ok(_): void
         Err(message): print_error(message)
@@ -811,10 +822,14 @@ pure func handled(view: View, event: Event) -> View:
 
 pure func closed(view: View, events: List[TerminalEvent]) -> View:
     var updated = view
+
     for event in events:
         match event:
-            KeyPressed(Character("q"), _) | KeyPressed(Escape, _) | Closed: updated = { updated | open = False }
-            _: void
+            KeyPressed(Character("q"), _) | KeyPressed(Escape, _) | Closed:
+                updated = { updated | open = False }
+            _:
+                void
+
     updated
 
 
@@ -824,16 +839,21 @@ pure func drawn(view: View) -> String:
 
 func run(events: ChannelReceiver[Event]) -> Void:
     var view: View = { shown = False, steps = 0, open = True }
+
     while view.open:
         if view.shown:
             print_inline(drawn(view))
+            flush() -- the key reader flushes only as its read starts
+
         next = first:
-            timeout(milliseconds(250))                       -- the frame deadline
-            events.receive()                                 -- keys and steps alike
+            timeout(milliseconds(250)) -- the frame deadline
+            events.receive() -- keys and steps alike
+
         view = match next:
             Finished(Some(event)): handled(view, event)
             Finished(None): { view | open = False }
             Timeout: view
+
     void
 
 
@@ -842,6 +862,7 @@ func main() -> Int:
         stream events: Channel[Event](4):
             all_events(events.sender)
             run(events)
+
     0
 ```
 
@@ -1806,8 +1827,8 @@ without a later one's.
 | 6g2. Commits in `first:`, through the compiler | 760 | 870 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
-| 6j. TU-F | 0 | 80 |
-| **Total** | **6,315** | **9,360** |
+| 6j. TU-F | 0 | 235 |
+| **Total** | **6,315** | **9,515** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -2384,6 +2405,38 @@ cancel of the innermost block, `Deadlock` and its text.
 **6j. TU-F.** Worked example 3 as a PTY fixture, the README's loops, and
 TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests
 80.
+- **Ceiling.** The coordinator corrected the test ceiling from 80 to 220
+  before the work started, since the fixture is this plan's own program
+  of about a hundred lines, and to 235 for the review's fixes to the
+  terminal peer.
+- **Results:** production 0 lines, tests 228 net, documents 131 in the
+  README. It landed before 6i: the loop needs a stream block and a commit,
+  not a channel block.
+  - **The example never drew.** It compiled as written, entered the
+    alternate screen and showed nothing: `print_inline` is buffered, and
+    the only flush was the key reader's, as its read starts, in another
+    task and before the first frame exists. `run` now calls `flush()`
+    after it draws. Worked example 3 above and the README's program are
+    the fixture's text.
+  - **The test** (`console.test.brp`) runs `terminal/event_loop.brp` under
+    a pseudo-terminal, normal and strict. The peer's new mode,
+    `quit_on_step`, puts the program's standard output on the terminal,
+    forwards what it draws, and types `q` when a frame shows the first
+    loaded step. The test requires that frame, status 0, a balanced
+    allocation report, and an end inside the 10-second run limit, which
+    the key reader's 60-second wait and the loader's sleeps would miss if
+    the last reader's finish did not cancel the writer line (S2). It does
+    not require the `0 of 10` frame: on a slow host the first step can
+    arrive before the screen opens.
+  - **Bites.** A loop that never ends fails by the run limit; a program
+    that exits before it draws fails at once with the peer's "child exited
+    before its first loaded step".
+  - **Compile cost:** 287,899 allocations.
+- **Follow-up:** a frame drawn in one task is not shown while the program
+  waits in another, so a first-time user who writes this loop without
+  `flush()` sees a blank screen. The README's new paragraph says so;
+  whether a wait should flush standard output is a design question, not
+  decided here.
 
 ## Risks, and the obligations each sub-landing discharges
 

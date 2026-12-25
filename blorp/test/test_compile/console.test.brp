@@ -16,12 +16,13 @@ import:
         CompileCeiling,
         Program,
         ProgramBinaries,
+        build_c_side,
         build_program,
         fixture_program,
         isolated,
         run_expecting,
         strict_leak_check
-    ../driver/reports: report_allocations
+    ../driver/reports: report_allocations, verify_accounting
 
 
 private RUN_TIMEOUT_MS: Int = 10000
@@ -33,6 +34,9 @@ private PROTOCOL_CEILING: CompileCeiling = { allocations = 151491 }
 private PROMPT_CEILING: CompileCeiling = { allocations = 171485 }
 private INLINE_CEILING: CompileCeiling = { allocations = 60826 }
 private TERMINAL_INPUT_CEILING: CompileCeiling = { allocations = 144300 }
+private EVENT_LOOP_CEILING: CompileCeiling = { allocations = 331085 }
+
+private PTY_PEER_SOURCE: String = "blorp/test/test_compile/fixtures/first/pty_peer.c"
 
 
 -- One run of a compiled program: what it is given on standard input and after its
@@ -214,6 +218,53 @@ test "on a pipe, all three terminal scopes are InputNotATerminal with its messag
     )
 
 
+-- Runs terminal/event_loop on a terminal that pty_peer types `q` into once a
+-- frame shows the loader's first step. The run timeout is far under the key
+-- reader's 60-second wait, so a loop that did not cancel it fails by it.
+private func run_event_loop(peer: String, binary: String, strict: Bool) -> Result[Void, String]:
+    started ?= isolated(peer, ["quit_on_step", binary + ".gate", binary, "-"])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(binary, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+
+    -- The strict run's report must balance, at any count: how many frames
+    -- the loop draws depends on timing. The normal run writes no standard error.
+    _: Void ?= if strict:
+        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${binary}: ${error}")
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${binary}: expected no stderr; got ${ran.stderr}")
+
+    -- A frame with a loader's step shows its result reached the loop while the
+    -- key reader waited. The first frame is not required: on a slow host the
+    -- first step can arrive before the screen is open.
+    frame = "1 of 10 steps. Press q to quit."
+
+    if ran.stdout.contains(frame):
+        Ok(void)
+    else:
+        Err("${binary}: expected frame ${frame}; got ${ran.stdout}")
+
+
+private func verify_event_loop(context: E2eContext) -> Result[Void, String]:
+    peer ?= build_c_side(
+        context.c_compiler,
+        context.work_directory,
+        PTY_PEER_SOURCE,
+        "event_loop_peer"
+    )
+
+    program = fixture_program("terminal_event_loop", "terminal/event_loop", EVENT_LOOP_CEILING, [])
+    binaries ?= build_program(context.compiler, context.c_compiler, context.work_directory, program)
+    _: Void ?= run_event_loop(peer, binaries.normal, False)
+    run_event_loop(peer, binaries.strict, True)
+
+
 test "headers then an exact body, a zero count and a short body read as the language server does":
     assert in_context_cases(console_program("console_protocol", "protocol", PROTOCOL_CEILING), [
         input_case(
@@ -264,3 +315,7 @@ test "print_inline and print_error_inline write the text alone, in the buffer's 
 
 test "a prompt appears before the reply, print and write keep their order, and write sits beside write_text":
     assert check_in_context(verify_prompt)
+
+
+test "the TUI loop shows a loader's step while keys are awaited, and ends promptly when q is typed":
+    assert check_in_context(verify_event_loop)

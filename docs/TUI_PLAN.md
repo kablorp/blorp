@@ -403,7 +403,7 @@ func next_event(terminal: Terminal, decoder: KeyDecoder, reports: Channel[Report
 | TU-C | the decoder and `read_events` | the games session (W6) | TU4, TU5 |
 | TU-D | the screen, `difference` and `show`, after the cell measurement | this lane | TU3 |
 | TU-E | the modes, auto-wrap, and `Resized` | this lane | landing B; TU6, TU7 |
-| TU-F | the README's loop examples | this lane | 5k, landing 6 |
+| TU-F | the README's loop examples | landed with concurrency landing 6j (`STREAMS_AND_CHANNELS_PLAN.md`) | 5k, landing 6 |
 
 **TU-E's place.**
 - It lands right after landing B, before 5c and 5f.
