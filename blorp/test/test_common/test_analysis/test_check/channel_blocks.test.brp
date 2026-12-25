@@ -1,0 +1,444 @@
+---
+Check's half of the `channel` block (STREAMS_AND_CHANNELS_PLAN.md, "The
+`channel` block"), against the real standard library's `channel` module: its
+value, `Result[t, Deadlock]` with `t` its last line's type, and the places it
+may stand (C1); the refusal of a block that cannot deadlock (C6); a pure
+function (R9); and nesting with the stream block. The rules both blocks share
+are `stream_blocks.test.brp`'s. Each rejection marks the span of its one
+diagnostic with `[[` and `]]`.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed)
+    ../../../../src/common/syntax/syntax: Diagnostics, COMPILER_SPAN, diagnostic
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/channel-blocks-check/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+-- Writers, readers and relays for the blocks below.
+private PREFIX: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send, receive
+    |
+    |func main() -> Int:
+    |    0
+    |
+    |
+    |func produce(out: ChannelSender[Int]) -> Void:
+    |    sent = out.send(1)
+    |    void
+    |
+    |
+    |func counter(out: ChannelSender[Int]) -> Int:
+    |    0
+    |
+    |
+    |func total(values: ChannelReceiver[Int]) -> Int:
+    |    match values.receive():
+    |        Some(value): value
+    |        None: 0
+    |
+    |
+    |func relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    |    void
+    |
+    |
+    |func counted_relay(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+    |    0
+    |
+    |
+
+
+private test func diagnose(source: String) -> Result[Void, Diagnostics]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    COMPILER_SPAN,
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            check(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+private test func accepts(source: String) -> Result[Void, TestFailure]:
+    match diagnose(PREFIX + source):
+        Ok(_): Ok(void)
+        Err(diagnostics): fail("refused: ${diagnostics.first.message} / ${diagnostics.first.help}")
+
+
+private CANNOT_DEADLOCK_MESSAGE: String = "this channel block cannot deadlock: no line waits, through its channels, on itself"
+
+
+private CANNOT_DEADLOCK_HELP: String = "write stream in place of channel, with each line below the writers of the channels it reads, and bind the last line's value, as total = sum_all(counts); a writer line then binds nothing, and is cancelled once its readers finish"
+
+
+test "a channel block's value is its last line's, as Result[t, Deadlock]":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    outcome: Result[Int, Deadlock] = channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted_relay(left, right.sender)
+        |    outcome
+        |
+
+    assert accepts(source)
+
+
+test "a channel block's type is inferred for a binding":
+    source: String =
+        |func run() -> Int:
+        |    outcome = channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted_relay(left, right.sender)
+        |    match outcome:
+        |        Ok(count): count
+        |        Err(deadlock): 0
+        |
+
+    assert accepts(source)
+
+
+test "a channel block whose last line gives no value is Result[Void, Deadlock]":
+    source: String =
+        |func ring() -> Result[Void, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a channel block's value propagates its Deadlock with ?=":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    count ?= channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted_relay(left, right.sender)
+        |    Ok(count + 1)
+        |
+
+    assert accepts(source)
+
+
+test "a channel block's value is checked against what the place wants":
+    marked: String =
+        |func run() -> Result[String, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        [[counted_relay(left, right.sender)]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "expression does not match the expected type",
+        "use an expression of type String here"
+    )
+
+
+test "a line's binding does not leave a channel block":
+    marked: String =
+        |func run() -> Int:
+        |    outcome = channel left: Channel[Int](1), right: Channel[Int](1):
+        |        pages = counted_relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    [[pages]]
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "pages is bound by a line of this channel block, which gives only its last line's value",
+        "make that value the block's last line"
+    )
+
+
+test "a channel of a channel block ends with the block":
+    marked: String =
+        |func run() -> Int:
+        |    outcome = channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    total([[left]])
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "left is a channel of the channel block above, so it ends with the block",
+        "read it in a line of the block"
+    )
+
+
+test "a channel block's value is not discarded":
+    marked: String =
+        |func run() -> Int:
+        |    [[channel]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |    0
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this channel block's value is unused",
+        "bind it: outcome = channel ...:, and match outcome to see whether its lines deadlocked"
+    )
+
+
+test "a channel block is not a Void function's last expression":
+    marked: String =
+        |func run() -> Void:
+        |    [[channel]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this channel block's value is unused",
+        "bind it: outcome = channel ...:, and match outcome to see whether its lines deadlocked"
+    )
+
+
+test "a channel block is not part of a larger expression":
+    marked: String =
+        |func handle(outcome: Result[Void, Deadlock]) -> Int:
+        |    0
+        |
+        |func run() -> Int:
+        |    handle(
+        |        [[channel ring: Channel[Int](1):
+        |            relay(ring, ring.sender)]]
+        |    )
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a channel block stands only as a binding's value or a body's last expression",
+        "bind it first: outcome = channel ...:, then pass outcome"
+    )
+
+
+test "a pure function cannot hold a channel block":
+    marked: String =
+        |pure func run() -> Result[Void, Deadlock]:
+        |    [[channel]] left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "a channel block's lines send, so a pure function cannot hold one",
+        "remove pure from the function"
+    )
+
+
+test "a channel block's lines may wait on each other in either order":
+    source: String =
+        |func forward() -> Result[Void, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+        |
+        |func backward() -> Result[Void, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(left, right.sender)
+        |        relay(right, left.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a channel block's line may read its own channel":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    channel ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a channel block without a cycle is refused, whatever its order":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[channel]] numbers: Channel[Int](1), doubled: Channel[Int](1):
+        |        relay(numbers, doubled.sender)
+        |        produce(numbers.sender)
+        |        total(doubled)
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+test "a channel block without a cycle is refused in a stream block's order too":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    [[channel]] numbers: Channel[Int](1):
+        |        produce(numbers.sender)
+        |        total(numbers)
+        |
+
+    assert rejects(PREFIX + marked, CANNOT_DEADLOCK_MESSAGE, CANNOT_DEADLOCK_HELP)
+
+
+-- Its value is a writer's, which a stream block cannot give.
+test "a channel block without a cycle whose last line writes is accepted":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    channel numbers: Channel[Int](1):
+        |        counted = total(numbers)
+        |        counter(numbers.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a channel block's line may hold a stream block":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        stream inner: Channel[Int](0):
+        |            relay(left, inner.sender)
+        |            relay(inner, right.sender)
+        |
+
+    assert accepts(source)
+
+
+test "a stream block's line may hold a channel block":
+    source: String =
+        |func run() -> Int:
+        |    stream numbers: Channel[Int](0):
+        |        produce(numbers.sender)
+        |        counted = total(numbers)
+        |        outcome = channel left: Channel[Int](1), right: Channel[Int](1):
+        |            relay(right, left.sender)
+        |            counted_relay(left, right.sender)
+        |    match outcome:
+        |        Ok(more): counted + more
+        |        Err(deadlock): counted
+        |
+
+    assert accepts(source)
+
+
+-- Groups are transparent to check, so a parenthesized block is still the binding's value.
+test "a parenthesized channel block is a binding's value":
+    source: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    outcome = (channel ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |    )
+        |    outcome
+        |
+
+    assert accepts(source)
+
+
+-- Its value is a Result, never a tuple, so no later use of a name is checked.
+test "a channel block's value cannot be destructured":
+    marked: String =
+        |func run() -> Int:
+        |    [[(first, second)]] = channel left: Channel[Int](1), right: Channel[Int](1):
+        |        relay(right, left.sender)
+        |        counted_relay(left, right.sender)
+        |    total(left)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "tuple destructuring requires a tuple value",
+        "destructure a structural tuple with one name or '_' per element"
+    )
+
+
+test "a channel block's line that is not its last binds its value":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        [[counted_relay(right, left.sender)]]
+        |        relay(left, right.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this channel block's line gives a value that is unused",
+        "bind it, as sent = send_all(counts), or make this line the block's last line to give its value"
+    )
+
+
+test "a channel block's line cannot use another line's binding":
+    marked: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    channel left: Channel[Int](1), right: Channel[Int](1):
+        |        pages = counted_relay(right, left.sender)
+        |        relay(left, right.sender)
+        |        [[pages]] + 1
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "pages is bound by this channel block, so the other lines cannot use it",
+        "send pages to that line over a channel of the block, or compute it in the line that uses it"
+    )
+
+
+test "a channel block's channel has one writer line":
+    marked: String =
+        |func run() -> Result[Void, Deadlock]:
+        |    channel ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |        produce([[ring]].sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "ring.sender is used by two lines of this block",
+        "a channel has one writer line: send from one line, and start the tasks that share the sender from that line"
+    )
+
+
+test "a channel block's line reaches one sender of the block":
+    marked: String =
+        |func split(evens: ChannelSender[Int], odds: ChannelSender[Int]) -> Void:
+        |    void
+        |
+        |
+        |func run() -> Result[Void, Deadlock]:
+        |    channel evens: Channel[Int](1), odds: Channel[Int](1):
+        |        split(evens.sender, [[odds]].sender)
+        |        relay(evens, odds.sender)
+        |
+
+    assert rejects(
+        PREFIX + marked,
+        "this task can reach two senders, evens.sender and odds.sender",
+        "a task sends on one channel; send one channel of a union, as ChannelSender[Event]"
+    )

@@ -54,7 +54,14 @@ import:
         ChannelOperation(ChannelSend, ChannelReceive),
         SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
         system_signature
-    ../../syntax/source: label_text
+    ../../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
+    ../../syntax/source:
+        FunctionLabel,
+        SourceInputs,
+        label_text,
+        module_number,
+        source_function,
+        source_module
     ../../syntax/syntax:
         BitwiseFormat(Int64Bits, UInt8Bits),
         BitwiseOperation(BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight),
@@ -235,6 +242,7 @@ import:
         scheduler_call_runtime
     ../runtime/poller: POLLER_HEADER_RUNTIME, POLLER_RUNTIME
     ../runtime/process: PROCESS_POSIX_PRELUDE
+    ../runtime/region: REGION_HEADER_RUNTIME, REGION_RUNTIME
     ../runtime/scheduler: SCHEDULER_POOL_RUNTIME, SCHEDULER_RELEASE_RUNTIME, SCHEDULER_RUNTIME
     ../runtime/string:
         STRING_EQUALS_RUNTIME,
@@ -284,6 +292,10 @@ import:
         FiberTasks,
         StreamLines,
         StreamChannel,
+        LinesKind(StreamBlockLines, ChannelBlockLines),
+        ChannelBlockValue,
+        channel_block_err,
+        channel_block_ok,
         stream_instances,
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
@@ -337,6 +349,8 @@ import:
             MissingEnclosingLoop,
             StatementOnlyValue,
             InvalidOperationShape,
+            SiteWithoutSource,
+            ChannelBlockWithoutSites,
             MissingAggregateLayout,
             MissingInPlaceHelper,
             MissingJoinedTask,
@@ -1713,7 +1727,7 @@ private pure func append_operation(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span,
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     match operation:
         ConstructRecordDefinition(owner, fields, cell):
@@ -1870,7 +1884,7 @@ private pure func append_operation(
                         Some(helper): Ok(helper)
                         None: Err(render(span, MissingInPlaceHelper(id)))
                 _:
-                    match target.c_callable(fiber_blocks):
+                    match target.c_callable(emission.has_fiber_blocks()):
                         Some(callable): Ok(callable)
                         None: Err(render(span, StatementOnlyValue(id)))
 
@@ -2333,18 +2347,22 @@ private pure func append_channel_send(
     boolean: DesignatedBoolean[VariantInstanceId],
     arguments: List[OwnedArgument],
     unions: List[ConcreteUnion],
-    span: Span
+    span: Span,
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     channel ?= arguments.runtime_argument(0, id, span)
     value ?= arguments.runtime_argument(1, id, span)
+    site ?= emission.operation_site(id, span)
 
     condition = "blorp_channel_send("
         .append_local_name(channel.argument_value())
         .concat(",&")
         .append_local_name(value.argument_value())
-        .concat(")")
+        .concat(",${site.argument})")
 
-    output.append_boolean(id, boolean, condition, unions, span)
+    output
+        .concat(site.declaration)
+        .append_boolean(id, boolean, condition, unions, span)
 
 
 -- A receive writes the value into a slot and returns whether it did, from
@@ -2357,17 +2375,19 @@ private pure func append_channel_receive(
     element: TypeRef,
     arguments: List[OwnedArgument],
     unions: List[ConcreteUnion],
-    span: Span
+    span: Span,
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     channel ?= arguments.runtime_argument(0, id, span)
+    site ?= emission.operation_site(id, span)
     scratch = "blorp_runtime_".append_int(id.value_number())
     typed ?= output.append_type_name(element, unions, span)
 
     prefix = typed
-        .concat(" ${scratch}={0};")
+        .concat(" ${scratch}={0};${site.declaration}")
         .concat("const uint8_t ${scratch}_some=blorp_channel_receive(")
         .append_local_name(channel.argument_value())
-        .concat(",&${scratch})!=0;")
+        .concat(",&${scratch},${site.argument})!=0;")
 
     prefix.append_optional_value(id, option, "${scratch}_some", scratch, unions, span)
 
@@ -2684,6 +2704,114 @@ private pure func append_task_frame(
     Ok("${output}struct ${job}{${members.join("")}};")
 
 
+-- What a function's operations emit beyond themselves. In a program with no
+-- channel block, whether it has fiber blocks, whose blocking natives then run
+-- through jobs, and no site: each operation passes NULL, since no deadlock
+-- report can be built. In one with a channel block, which has fibers, the
+-- places of the program's text and the function's label, from which each
+-- send, receive, commit race and channel block lays out the static sites its
+-- report names: a function that sends may run under any channel block.
+union FunctionEmission:
+    WithoutSites(Bool)
+    WithSites(FunctionSites)
+
+
+-- The program's half of every function's emission, decided once from its
+-- requirements: no sites, with whether it has fiber blocks, or, in a program
+-- with a channel block, the places of its text.
+union ProgramSites:
+    NoSites(Bool)
+    SitesOf(List[SourcePlace])
+
+
+private pure func function_emission(sites: ProgramSites, label: FunctionLabel) -> FunctionEmission:
+    match sites:
+        NoSites(fibers): WithoutSites(fibers)
+        SitesOf(places): WithSites({ places = places, label = label })
+
+
+record FunctionSites {
+    places: List[SourcePlace],
+    label: FunctionLabel
+}
+
+
+-- A module's file as a site names it: its path as diagnostics print it, and
+-- its line starts. Derived from the program's SourceInputs, by module number,
+-- once, for a program with a channel block; read-only afterwards.
+record SourcePlace {
+    path: String,
+    lines: LineIndex
+}
+
+
+-- Storage an operation passes: its declaration, before the operation, and
+-- the argument that passes it. A site's is nothing and NULL in a program
+-- without sites.
+record DeclaredArgument {
+    declaration: String,
+    argument: String
+}
+
+
+private pure func has_fiber_blocks(emission: FunctionEmission) -> Bool:
+    match emission:
+        WithoutSites(fibers): fibers
+        WithSites(_): True
+
+
+private pure func source_places(sources: SourceInputs) -> List[SourcePlace]:
+    sources.modules.map(
+        pure func(module) -> SourcePlace: {
+            path = module.path,
+            lines = module.contents.line_index()
+        }
+    )
+
+
+-- The operation `id`'s site, at `span`, named for its value.
+private pure func operation_site(
+    emission: FunctionEmission,
+    id: ValueId,
+    span: Span
+) -> Result[DeclaredArgument, Diagnostic]:
+    match emission:
+        WithoutSites(_):
+            Ok({ declaration = "", argument = "NULL" })
+        WithSites(sites):
+            name = "blorp_site_${id.value_number()}"
+
+            sites
+                .site_initializer(span)
+                .map(
+                    pure func(initializer) -> DeclaredArgument: {
+                        declaration = "static const struct blorp_site ${name}=${initializer};",
+                        argument = "&${name}"
+                    }
+                )
+
+
+-- `{"path",line,column,"function"}`, the line and column from 1 in Unicode
+-- scalars, as diagnostics locate a span.
+private pure func site_initializer(sites: FunctionSites, span: Span) -> Result[String, Diagnostic]:
+    place ?= span.source
+        .source_module()
+        .and_then(
+            pure func(module) -> Option[SourcePlace]: sites.places.get(module.module_number())
+        )
+        .to_result(render(span, SiteWithoutSource))
+
+    position = place.lines.position_of(span.start, Utf32)
+
+    Ok(
+        "{"
+            .append_string_literal(place.path)
+            .concat(",${position.line + 1},${position.character + 1},")
+            .append_string_literal(sites.label.source_function())
+            .concat("}")
+    )
+
+
 -- A stream block's frame, named by its first line's instance, which no other
 -- block runs: the struct `blorp_stream_7`, and the local of that name, which
 -- the block's first channel end declares (ReadChannelSlot).
@@ -2701,7 +2829,8 @@ private pure func append_stream_job(
     block: StreamLines,
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     frame = stream_frame_name(block.first)
     instances = block.stream_instances()
@@ -2727,21 +2856,86 @@ private pure func append_stream_job(
         .enumerate()
         .translated_list(pure func(entry) -> Result[String, Diagnostic]:
             match entry:
-                (index, channel): "".append_channel_statics(frame, index, channel, unions, records)
+                (index, channel):
+                    "".append_channel_statics(frame, index, channel, unions, records, emission)
         )
 
-    Ok(code.concat(statics.join("")))
+    dropped: String ?= match block.kind:
+        StreamBlockLines: Ok("")
+        ChannelBlockLines(value): "".append_line_drops(frame, value, lines, unions, records)
+
+    Ok(
+        code
+            .concat(statics.join(""))
+            .concat(dropped)
+    )
+
+
+-- A channel block's lines' results that its value does not keep, released
+-- after its join: every line's but the last's when that gives Ok's payload.
+-- A line that is not the last, or a last line that is not an expression,
+-- still returns its bindings, which nothing after the block reads (C1).
+private pure func append_line_drops(
+    output: String,
+    frame: String,
+    value: ChannelBlockValue,
+    lines: List[OwnedFunction],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
+) -> Result[String, Diagnostic]:
+    kept_type ?= value.ok_payload(unions)
+    keeps_last = kept_type != VoidType
+    var releases: Result[String, Diagnostic] = Ok("")
+
+    for (position, line) in lines.enumerate():
+        kept = (position == lines.length() - 1).and(keeps_last)
+
+        if (line.return_type != VoidType).and(kept.not()):
+            releases = releases.and_then(pure func(written) -> Result[String, Diagnostic]:
+                written.append_storage_operation(
+                    line.return_type,
+                    DestroyValue,
+                    "slots->result_${position}",
+                    unions,
+                    records,
+                    COMPILER_SPAN
+                )
+            )
+
+    released ?= releases
+    Ok("${output}static void ${frame}_drop(struct ${frame} *slots){(void)slots;${released}}")
+
+
+-- The block's t, Ok's one payload: the last line's value, unless it is Void.
+private pure func ok_payload(
+    value: ChannelBlockValue,
+    unions: List[ConcreteUnion]
+) -> Result[TypeRef, Diagnostic]:
+    layout ?= unions
+        .get(value.result.union_number())
+        .to_result(render(COMPILER_SPAN, MissingUnionLayout(value.result)))
+
+    match (
+        layout
+            .union_variants()
+            .get(value.ok)
+    ):
+        Some([only]): Ok(only)
+        _: Err(render(COMPILER_SPAN, MissingUnionLayout(value.result)))
 
 
 -- A channel's descriptor, with its element's storage operations on a slot,
--- NULL where the element has no count, and its lines' table.
+-- NULL where the element has no count, and its lines' table, which in a
+-- program with a channel block, whose emission has sites, also names the
+-- channel for its reports.
 private pure func append_channel_statics(
     output: String,
     frame: String,
     index: Int,
     channel: StreamChannel,
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     typed ?= "".append_type_name(channel.element, unions, COMPILER_SPAN)
 
@@ -2780,19 +2974,25 @@ private pure func append_channel_statics(
         .map(pure func(reader) -> String: "${reader}")
         .join(",")
 
+    name = match emission:
+        WithSites(_): ",".append_string_literal(channel.name)
+        WithoutSites(_): ""
+
     Ok(
         "${output}${defined}static const struct blorp_channel_type ${frame}_type_${index}={sizeof(${typed}),${operations}};"
             .concat("static const size_t ${frame}_readers_${index}[]={${readers}};")
             .concat(
-                "static const struct blorp_channel_lines ${frame}_lines_${index}={${channel.writer},${frame}_readers_${index},${channel.readers.length()}};"
+                "static const struct blorp_channel_lines ${frame}_lines_${index}={${channel.writer},${frame}_readers_${index},${channel.readers.length()}${name}};"
             )
     )
 
 
--- A stream block's call (STREAMS_AND_CHANNELS_PLAN.md, "Specialize, own,
--- verify and emit"): it opens each channel with its capacity, starts each line
--- as a fiber in source order, which S2's cancel relies on, waits, and closes
--- each channel; the tuple takes the results the trampolines stored, moved.
+-- A stream or channel block's call (STREAMS_AND_CHANNELS_PLAN.md,
+-- "Specialize, own, verify and emit"): it opens each channel with its
+-- capacity, opens the block's scope, starts each line as a fiber in source
+-- order, which S2's cancel relies on, waits, and closes each channel. In a
+-- program with a channel block every block opens through the region runtime,
+-- which tells the two kinds apart by the channel block's sites.
 private pure func append_stream_start(
     output: String,
     id: ValueId,
@@ -2801,16 +3001,9 @@ private pure func append_stream_start(
     arguments: List[OwnedArgument],
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    span: Span
+    span: Span,
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
-    owner: RecordInstanceId ?= match value_type:
-        RecordType(tuple): Ok(tuple)
-        _: Err(render(span, InvalidOperationShape(id)))
-
-    layout ?= records
-        .get(owner.record_number())
-        .to_result(render(span, MissingRecordLayout(owner)))
-
     frame = stream_frame_name(block.first)
     scope = "blorp_scope_".append_int(id.value_number())
     channels = block.channels.length()
@@ -2833,34 +3026,192 @@ private pure func append_stream_start(
             .append_local_name(environment.argument_value())
             .concat(";")
 
-    code = code.concat("struct blorp_scope ${scope};blorp_scope_open(&${scope});")
+    index = block.line_index_storage(id)
 
-    for line in (
-        0..block
-            .stream_instances()
-            .length()
-    ):
+    opened: String ?= match (block.kind, emission):
+        (StreamBlockLines, WithoutSites(_)):
+            Ok("struct blorp_scope ${scope};blorp_scope_open(&${scope});")
+        (StreamBlockLines, WithSites(_)):
+            Ok(
+                "${index.declaration}struct blorp_scope ${scope};blorp_stream_block_open(&${frame}.block,&${scope},${index.argument});"
+            )
+        (ChannelBlockLines(value), WithSites(sites)):
+            sites
+                .append_block_sites(id, frame, span, value)
+                .map(pure func(sited) -> String:
+                    "${index.declaration}${sited},${index.argument});"
+                )
+        (ChannelBlockLines(_), WithoutSites(_)):
+            Err(render(span, ChannelBlockWithoutSites))
+
+    code = code.concat(opened)
+    lines = block.stream_instances()
+
+    for line in 0..lines.length():
         code = code.concat(
             "blorp_scope_start(&${scope},&${frame}.tasks[${line}],${frame}_${line},&${frame});"
         )
 
     code = code.concat("blorp_scope_wait(&${scope});")
 
+    match block.kind:
+        StreamBlockLines:
+            closed = code.append_channel_closes(frame, channels)
+            closed.append_stream_tuple(id, value_type, frame, unions, records, span)
+        ChannelBlockLines(value):
+            report = "blorp_report_${id.value_number()}"
+
+            closed = code
+                .concat(
+                    "struct blorp_string *const ${report}=blorp_channel_block_close(&${frame}.block);"
+                )
+                .append_channel_closes(frame, channels)
+                .concat("${frame}_drop(&${frame});")
+
+            closed.append_channel_value(
+                id,
+                value_type,
+                value,
+                frame,
+                lines.length() - 1,
+                report,
+                unions,
+                records,
+                span
+            )
+
+
+private pure func append_channel_closes(output: String, frame: String, channels: Int) -> String:
+    var code = output
+
     for index in 0..channels:
         code = code.concat("blorp_channel_close(&${frame}.channels[${index}]);")
+
+    code
+
+
+-- A stream block's value: the tuple takes the results the trampolines
+-- stored, moved.
+private pure func append_stream_tuple(
+    output: String,
+    id: ValueId,
+    value_type: TypeRef,
+    frame: String,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[String, Diagnostic]:
+    owner: RecordInstanceId ?= match value_type:
+        RecordType(tuple): Ok(tuple)
+        _: Err(render(span, InvalidOperationShape(id)))
+
+    layout ?= records
+        .get(owner.record_number())
+        .to_result(render(span, MissingRecordLayout(owner)))
 
     made = owner.made_record(
         layout,
         pure func(position: Int) -> String: "${frame}.result_${position}"
     )
 
-    declared ?= code.append_local_declaration(value_type, InitializedLocal, unions, span)
+    declared ?= output.append_local_declaration(value_type, InitializedLocal, unions, span)
 
     Ok(
         declared
             .append_local_name(id)
             .concat("=${made};")
     )
+
+
+-- The storage, in the opener's frame, of a block's index of each line's
+-- channels, which a block opened through the region runtime builds: a row per
+-- line, and an entry per channel's writer and per reader. Its declarations
+-- and the argument that passes it.
+private pure func line_index_storage(block: StreamLines, id: ValueId) -> DeclaredArgument:
+    name = "blorp_index_${id.value_number()}"
+
+    lines = block
+        .stream_instances()
+        .length()
+
+    var entries = block.channels.length()
+
+    for channel in block.channels:
+        entries = entries + channel.readers.length()
+
+    {
+        declaration = "struct blorp_line_channels ${name}_lines[${lines}];struct blorp_channel *${name}_entries[${entries}];",
+        argument = "(struct blorp_line_index_storage){${name}_lines,${lines},${name}_entries,${entries}}"
+    }
+
+
+-- A channel block's sites, static in the opening function: its own, at its
+-- keyword, and each line's, by line; then its scope, opened as the block's,
+-- up to the open's last argument, the line index.
+private pure func append_block_sites(
+    sites: FunctionSites,
+    id: ValueId,
+    frame: String,
+    span: Span,
+    value: ChannelBlockValue
+) -> Result[String, Diagnostic]:
+    name = "blorp_sites_${id.value_number()}"
+    scope = "blorp_scope_${id.value_number()}"
+    block_site ?= sites.site_initializer(span)
+
+    lines ?= value.lines.translated_list(
+        pure func(line: Span) -> Result[String, Diagnostic]: sites.site_initializer(line)
+    )
+
+    Ok(
+        "static const struct blorp_site ${name}_block=${block_site};"
+            .concat(
+                "static const struct blorp_site ${name}_lines[${lines.length()}]={${lines.join(",")}};"
+            )
+            .concat(
+                "static const struct blorp_channel_block_sites ${name}={&${name}_block,${name}_lines};"
+            )
+            .concat(
+                "struct blorp_scope ${scope};blorp_channel_block_open(&${frame}.block,&${scope},&${name}"
+            )
+    )
+
+
+-- A channel block's value, once its lines have joined: Ok of the last line's
+-- result, moved, or of nothing when its t is Void; or, when the block took a
+-- deadlock's report, Err of the Deadlock that owns the report, and the last
+-- line's result, which a cancelled line still stored, released.
+private pure func append_channel_value(
+    output: String,
+    id: ValueId,
+    value_type: TypeRef,
+    value: ChannelBlockValue,
+    frame: String,
+    last: Int,
+    report: String,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[String, Diagnostic]:
+    kept_type ?= value.ok_payload(unions)
+    kept = "${frame}.result_${last}"
+
+    release: String ?= if kept_type == VoidType:
+        Ok("")
+    else:
+        "".append_storage_operation(kept_type, DestroyValue, kept, unions, records, span)
+
+    payload = if kept_type == VoidType:
+        "(uint8_t)0"
+    else:
+        kept
+
+    ok ?= "".append_union_value(value.channel_block_ok(), [payload], unions, span)
+    err ?= "".append_union_value(value.channel_block_err(), [report], unions, span)
+    declared ?= output.append_local_declaration(value_type, JoinLocal, unions, span)
+    local = "".append_local_name(id)
+
+    Ok("${declared}${local};if(${report}==NULL){${local}=${ok};}else{${release}${local}=${err};}")
 
 
 -- A race's job, named by its first work branch's instance; a race of
@@ -2996,7 +3347,8 @@ private pure func append_race_start(
     race: TaskRace,
     arguments: List[OwnedArgument],
     unions: List[ConcreteUnion],
-    span: Span
+    span: Span,
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     slots = "blorp_runtime_${id.value_number()}"
     scope = "blorp_race_scope_${id.value_number()}"
@@ -3115,6 +3467,13 @@ private pure func append_race_start(
 
                 values = values.append(wrapped)
 
+    -- The first: line's site, which a race of commits in a channel block's
+    -- region names when it is stuck; a race of work alone offers nothing.
+    site: DeclaredArgument ?= if descriptors.is_empty():
+        Ok({ declaration = "", argument = "NULL" })
+    else:
+        emission.operation_site(id, span)
+
     var starts = ""
 
     match race.race_job_name():
@@ -3140,7 +3499,7 @@ private pure func append_race_start(
         else:
             ""
 
-        "${output}${frame}struct blorp_race ${scope};${slot_declarations}struct blorp_race_commit ${slots}_commits[${count}]={${descriptors.join(",")}};blorp_race_open(&${scope},NULL);if(blorp_race_offer(&${scope},${slots}_commits,${count})==BLORP_RACE_UNDECIDED){${starts}${arm}}blorp_race_park(&${scope});"
+        "${output}${frame}struct blorp_race ${scope};${slot_declarations}struct blorp_race_commit ${slots}_commits[${count}]={${descriptors.join(",")}};${site.declaration}blorp_race_open(&${scope},NULL);if(blorp_race_offer(&${scope},${slots}_commits,${count},${site.argument})==BLORP_RACE_UNDECIDED){${starts}${arm}}blorp_race_park(&${scope});"
 
     code = code.concat("const ptrdiff_t ${slots}_winner=blorp_race_wait(&${scope});")
     local = "".append_local_name(id)
@@ -3809,7 +4168,7 @@ private pure func append_value(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span,
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     match operation:
         CallDefinition(target, arguments):
@@ -3834,7 +4193,8 @@ private pure func append_value(
                         arguments,
                         unions,
                         records,
-                        span
+                        span,
+                        emission
                     )
                 ReadChannelSlot(slot):
                     frame = stream_frame_name(slot.block)
@@ -3852,13 +4212,29 @@ private pure func append_value(
                                 .concat("=&${frame}.channels[${slot.channel}];")
                         )
                 RaceTasks(race):
-                    output.append_race_start(id, value_type, race, arguments, unions, span)
+                    output.append_race_start(
+                        id,
+                        value_type,
+                        race,
+                        arguments,
+                        unions,
+                        span,
+                        emission
+                    )
                 RuntimeFunction(ConcurrencyCancelled(boolean)):
                     output.append_boolean(id, boolean, "blorp_task_cancelled()", unions, span)
                 RuntimeFunction(ChannelCall(ChannelSend(boolean), _)):
-                    output.append_channel_send(id, boolean, arguments, unions, span)
+                    output.append_channel_send(id, boolean, arguments, unions, span, emission)
                 RuntimeFunction(ChannelCall(ChannelReceive(option), element)):
-                    output.append_channel_receive(id, option, element, arguments, unions, span)
+                    output.append_channel_receive(
+                        id,
+                        option,
+                        element,
+                        arguments,
+                        unions,
+                        span,
+                        emission
+                    )
                 RuntimeFunction(OptionalCall(StringParseInt, option)):
                     output.append_unary_option(
                         id,
@@ -3920,7 +4296,7 @@ private pure func append_value(
 
                     output.append_result_call(
                         id,
-                        SystemCallNative(system).native_call_symbol(fiber_blocks),
+                        SystemCallNative(system).native_call_symbol(emission.has_fiber_blocks()),
                         signature.success,
                         signature.error,
                         result,
@@ -3931,7 +4307,7 @@ private pure func append_value(
                 RuntimeFunction(AudioOpenOutput(result)):
                     output.append_result_call(
                         id,
-                        AudioCallNative(OpenOutput).native_call_symbol(fiber_blocks),
+                        AudioCallNative(OpenOutput).native_call_symbol(emission.has_fiber_blocks()),
                         IntPayload,
                         IntPayload,
                         result,
@@ -3945,7 +4321,9 @@ private pure func append_value(
                         boolean,
                         arguments,
                         unions,
-                        AudioCallNative(IsConnected).native_call_symbol(fiber_blocks),
+                        AudioCallNative(IsConnected).native_call_symbol(
+                            emission.has_fiber_blocks()
+                        ),
                         span
                     )
                 RuntimeFunction(AudioWaitOutput(boolean)):
@@ -3954,7 +4332,7 @@ private pure func append_value(
                         boolean,
                         arguments,
                         unions,
-                        AudioCallNative(WaitOutput).native_call_symbol(fiber_blocks),
+                        AudioCallNative(WaitOutput).native_call_symbol(emission.has_fiber_blocks()),
                         span
                     )
                 RuntimeFunction(StringEquals(boolean)):
@@ -3991,20 +4369,12 @@ private pure func append_value(
                         unions,
                         records,
                         span,
-                        fiber_blocks
+                        emission
                     )
         ConstructListDefinition(payloads):
             output.append_list_construction(id, value_type, payloads, span)
         _:
-            output.append_regular_value(
-                id,
-                value_type,
-                operation,
-                unions,
-                records,
-                span,
-                fiber_blocks
-            )
+            output.append_regular_value(id, value_type, operation, unions, records, span, emission)
 
 
 -- Literals reserve exactly their known number of element slots; `[]` instead
@@ -4140,7 +4510,7 @@ private pure func append_regular_value(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     span: Span,
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     prepared = match operation:
         StringDefinition(bytes): output.append_static_string(id.c_literal_name(), bytes)
@@ -4151,7 +4521,7 @@ private pure func append_regular_value(
     value ?= declared
         .append_local_name(id)
         .concat("=")
-        .append_operation(id, value_type, operation, unions, records, span, fiber_blocks)
+        .append_operation(id, value_type, operation, unions, records, span, emission)
 
     Ok(value.concat(";"))
 
@@ -4161,7 +4531,7 @@ private pure func append_owned_definition(
     definition: OwnedDefinition,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     output.append_value(
         definition.id,
@@ -4170,7 +4540,7 @@ private pure func append_owned_definition(
         unions,
         records,
         definition.span,
-        fiber_blocks
+        emission
     )
 
 
@@ -4546,15 +4916,15 @@ private pure func append_ownership_operation(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     match operation:
         DefineValue(definition):
-            output.append_owned_definition(definition, unions, records, fiber_blocks)
+            output.append_owned_definition(definition, unions, records, emission)
         ExecuteJoin(matched_join):
-            output.append_join(matched_join, unions, owners, records, nearest, fiber_blocks)
+            output.append_join(matched_join, unions, owners, records, nearest, emission)
         ExecuteLoop(loop):
-            output.append_loop(loop, unions, owners, records, fiber_blocks)
+            output.append_loop(loop, unions, owners, records, emission)
         AcquireOwner(owner, borrowed, span):
             match owners.get(owner.owner_number()):
                 Some(held):
@@ -4644,11 +5014,11 @@ private pure func append_ownership_operations(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     operations
         .translated_list(pure func(operation: OwnershipOperation) -> Result[String, Diagnostic]:
-            "".append_ownership_operation(operation, unions, owners, records, nearest, fiber_blocks)
+            "".append_ownership_operation(operation, unions, owners, records, nearest, emission)
         )
         .map(pure func(emitted: List[String]) -> String: output.append_operation_lines(emitted))
 
@@ -4847,7 +5217,7 @@ private pure func append_selection_edge(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     arm: SelectionEmissionArm ?= match arms.get(edge.arm.match_arm_number()):
         Some(found): Ok(found)
@@ -4859,7 +5229,7 @@ private pure func append_selection_edge(
         owners,
         records,
         nearest,
-        fiber_blocks
+        emission
     )
 
     var result = operations
@@ -4961,7 +5331,7 @@ private pure func append_selection_node(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     match node:
         own.TestVariant(place, variant, yes, no):
@@ -5033,7 +5403,7 @@ private pure func append_selection_node(
                 owners,
                 records,
                 nearest,
-                fiber_blocks
+                emission
             )
 
 
@@ -5046,7 +5416,7 @@ private pure func append_selection(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     var result = output
     var failure: Option[Diagnostic] = None
@@ -5078,14 +5448,7 @@ private pure func append_selection(
                 .direct_arm(decision_node_id(position))
                 .is_none()
         ):
-            match context.append_selection_node(
-                node,
-                unions,
-                owners,
-                records,
-                nearest,
-                fiber_blocks
-            ):
+            match context.append_selection_node(node, unions, owners, records, nearest, emission):
                 Ok(emitted):
                     result = result
                         .append_selection_scope_name(scope)
@@ -5105,7 +5468,7 @@ private pure func append_selection(
         None: Ok(void)
 
     for arm in arms:
-        match scope.append_selection_body(arm, unions, owners, records, nearest, fiber_blocks):
+        match scope.append_selection_body(arm, unions, owners, records, nearest, emission):
             Ok(body):
                 result = result.concat(body)
             Err(error):
@@ -5124,7 +5487,7 @@ private pure func append_selection_body(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     opening = ""
         .append_selection_arm_name(scope, arm.id)
@@ -5136,7 +5499,7 @@ private pure func append_selection_body(
         owners,
         records,
         nearest,
-        fiber_blocks
+        emission
     )
 
     Ok("${body}${arm.ending}}\n")
@@ -5225,7 +5588,7 @@ private pure func append_loop_block(
     unions: List[ConcreteUnion],
     owners: List[own.Owner],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     body ?= output.append_ownership_operations(
         block.operations,
@@ -5233,10 +5596,10 @@ private pure func append_loop_block(
         owners,
         records,
         Some(context),
-        fiber_blocks
+        emission
     )
 
-    body.append_loop_tail(block.tail, context, scope, unions, owners, records, fiber_blocks)
+    body.append_loop_tail(block.tail, context, scope, unions, owners, records, emission)
 
 
 private pure func append_loop_tail(
@@ -5247,13 +5610,13 @@ private pure func append_loop_tail(
     unions: List[ConcreteUnion],
     owners: List[own.Owner],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     match tail:
         own.ExitLoop(exit):
             output.append_loop_exit(exit, context, unions)
         own.MatchLoop(matched):
-            output.append_loop_match(matched, context, scope, unions, owners, records, fiber_blocks)
+            output.append_loop_match(matched, context, scope, unions, owners, records, emission)
 
 
 private pure func append_loop_match(
@@ -5264,7 +5627,7 @@ private pure func append_loop_match(
     unions: List[ConcreteUnion],
     owners: List[own.Owner],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     var arms: List[SelectionEmissionArm] = []
     var failure: Option[Diagnostic] = None
@@ -5272,7 +5635,7 @@ private pure func append_loop_match(
     for arm in matched.arms:
         child = { scope | path = scope.path.append(arm.id) }
 
-        match "".append_loop_block(arm.body, context, child, unions, owners, records, fiber_blocks):
+        match "".append_loop_block(arm.body, context, child, unions, owners, records, emission):
             Err(error):
                 failure = Some(error)
                 break
@@ -5296,7 +5659,7 @@ private pure func append_loop_match(
         owners,
         records,
         Some(context),
-        fiber_blocks
+        emission
     )
 
 
@@ -5306,7 +5669,7 @@ private pure func append_loop(
     unions: List[ConcreteUnion],
     owners: List[own.Owner],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     parameters = [loop.result].concat(loop.carried)
     output_declarations ?= "".append_input_declarations(parameters, unions)
@@ -5367,7 +5730,7 @@ private pure func append_loop(
             owners,
             records,
             None,
-            fiber_blocks
+            emission
         ):
             Ok(acquired):
                 entered = acquired
@@ -5389,7 +5752,7 @@ private pure func append_loop(
         unions,
         owners,
         records,
-        fiber_blocks
+        emission
     )
 
     -- A loop with one exit kind leaves a label unused, which the bodies' pragma
@@ -5406,7 +5769,7 @@ private pure func append_join(
     owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
-    fiber_blocks: Bool
+    emission: FunctionEmission
 ) -> Result[String, Diagnostic]:
     parameter = matched_join.result.join_parameter()
     parameters = [matched_join.result].concat(matched_join.carried)
@@ -5457,7 +5820,7 @@ private pure func append_join(
                             unions,
                             owners,
                             records,
-                            fiber_blocks
+                            emission
                         )
             own.Yield(outputs):
                 var transferred = ""
@@ -5512,7 +5875,7 @@ private pure func append_join(
         owners,
         records,
         nearest,
-        fiber_blocks
+        emission
     )
 
     Ok("${selected}${done}:;")
@@ -5644,7 +6007,7 @@ private pure func append_function(
     index: Int,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool,
+    emission: FunctionEmission,
     is_mocked: Bool
 ) -> Result[String, Diagnostic]:
     header ?= "".append_signature(function, index, unions)
@@ -5660,7 +6023,7 @@ private pure func append_function(
         function.owners,
         records,
         None,
-        fiber_blocks
+        emission
     )
 
     trampoline = if is_mocked:
@@ -5827,7 +6190,10 @@ private fixed record RuntimeRequirements {
     audio_output: Bool,
     audio_push_frames: Bool,
     -- The channel core, which a type naming an end selects with the fibers.
-    channels: Bool
+    channels: Bool,
+    -- The deadlock detector, REGION_HEADER_RUNTIME and REGION_RUNTIME, which
+    -- a channel block selects, with a site for every send, receive and race.
+    channel_blocks: Bool
 }
 
 
@@ -5914,7 +6280,16 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         poller = accepts_connections,
         audio_output = False,
         audio_push_frames = False,
-        channels = False
+        channels = False,
+        channel_blocks = inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
+            match job:
+                StreamFiberJob(lines):
+                    match lines.kind:
+                        ChannelBlockLines(_): True
+                        StreamBlockLines: False
+                BlockFiberJob(_) | FiberMapJob(_) | FiberEachJob(_) | AcceptEachJob(_):
+                    False
+        )
     }
 
     for value_type in inventory.types.to_list():
@@ -7400,10 +7775,11 @@ record EmittedProgram {
 }
 
 
--- `constants` is evaluation's table of every constant's value.
+-- `constants` is evaluation's table of every constant's value. The program
+-- has no source files, so a channel block in it cannot name its sites.
 pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[String, Diagnostic]:
     program
-        .emit_program(constants)
+        .emit_program(constants, { modules = [], manifest = None })
         .map(pure func(emitted: EmittedProgram) -> String: emitted.c_source)
 
 
@@ -7433,7 +7809,8 @@ FUNCTION_BODIES_END: String = "#pragma GCC diagnostic pop\n"
 
 pure func emit_program(
     program: VerifiedProgram,
-    constants: ConstantTable
+    constants: ConstantTable,
+    sources: SourceInputs
 ) -> Result[EmittedProgram, Diagnostic]:
     checked = program.verified_contents()
     records = checked.records
@@ -7674,6 +8051,9 @@ pure func emit_program(
         if requirements.channels:
             fragments = fragments.append(CHANNEL_HEADER_RUNTIME)
 
+        if requirements.channel_blocks:
+            fragments = fragments.append(REGION_HEADER_RUNTIME)
+
         fragments = fragments.append(SCHEDULER_RUNTIME)
 
         if requirements.poller:
@@ -7684,6 +8064,9 @@ pure func emit_program(
 
         if requirements.channels:
             fragments = fragments.append(CHANNEL_RUNTIME)
+
+        if requirements.channel_blocks:
+            fragments = fragments.append(REGION_RUNTIME)
 
     if has_mocks.or(has_guards):
         fragments = fragments.append(
@@ -7735,6 +8118,13 @@ pure func emit_program(
     -- through a job, and each timer and clock reading through its scheduler,
     -- whose C names the native, so it follows every fragment.
     fiber_blocks = requirements.fibers
+
+    -- Only a program with a channel block lays out sites, so only its files'
+    -- lines are indexed.
+    sites: ProgramSites = if requirements.channel_blocks:
+        SitesOf(sources.source_places())
+    else:
+        NoSites(fiber_blocks)
 
     if fiber_blocks:
         fragments = fragments
@@ -7802,7 +8192,20 @@ pure func emit_program(
                 BlockFiberJob(block):
                     "".append_fiber_job(block, checked.functions, checked.unions)
                 StreamFiberJob(block):
-                    "".append_stream_job(block, checked.functions, checked.unions, checked.records)
+                    checked.functions
+                        .get(block.first.function_number())
+                        .to_result(
+                            render(COMPILER_SPAN, MissingJoinedTask(block.first.function_number()))
+                        )
+                        .and_then(pure func(line) -> Result[String, Diagnostic]:
+                            "".append_stream_job(
+                                block,
+                                checked.functions,
+                                checked.unions,
+                                checked.records,
+                                sites.function_emission(line.label)
+                            )
+                        )
                 FiberMapJob(callback):
                     "".append_fiber_list_job(callback, True, checked.functions, checked.unions)
                 FiberEachJob(callback):
@@ -7882,7 +8285,7 @@ pure func emit_program(
                     index,
                     checked.unions,
                     records,
-                    fiber_blocks,
+                    sites.function_emission(function.label),
                     is_mocked
                 ):
                     Err(error):

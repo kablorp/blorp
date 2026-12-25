@@ -1068,7 +1068,7 @@ channel line, and cancels through each.
 | impure `concurrent:` | a stream and a channel block in a task | tasks share the line's sender and read its channels | a stopped reader cancels a writer line's nested tasks | a channel block whose line joins a nested block |
 | pure `concurrent:`, `parallel` | refused (R9), in the check suites | a reader line maps and filters each received batch | — | — |
 | `concurrently` | a block per callback | `each` and `map` callbacks capture the line's ends | a stopped reader cancels a writer's workers | a deadlock counts its 4 stuck workers |
-| `first:` | a block in a work branch | commits and work branches in one race; a race over an inner and an outer block's channels | a losing branch's block is cancelled; a deadline cancels a branch's channel block | a race of commits with no deadline is stuck |
+| `first:` | a block in a work branch | commits and work branches in one race; a race over an inner and an outer block's channels | a losing branch's block is cancelled; a deadline cancels a branch's channel block | a race with a send commit and a work branch, no deadline, is stuck |
 | `simulate` | a block in the body, under several seeds | `simulate` in a line; a body that captures an end is refused (R2) | — | a deadlock inside `simulate` gives the same report |
 | `serve` | a stream block per connection: one new case in the network suite's server fixture | — | `serve`'s shutdown cancels a handler's block | — |
 | `stream` | a stream block in a stream line; 50 deep in `streams` | the same | the inner block's writer is cancelled with the outer line | — |
@@ -1088,7 +1088,7 @@ knots and the text is the same at every thread count and seed.
 | a ring of three relays with full buffers | three sends |
 | a knot through a join: a line waits for its nested block, whose tasks wait to send to a line that waits on the first | the join and the sends |
 | a knot that a `concurrently` worker's return completes, not a line's | the report, at once |
-| a race of commits with no deadline, all stuck | the race's site, "to send on work or to receive from found" |
+| a race with no deadline, a send commit and a work branch, all stuck | the race's site, "to send on work, or for its branches to finish" |
 | four `concurrently` workers stuck sending | one site, "4 tasks" |
 | an inner channel block that knots while an outer line waits on the line holding it | the inner block's `Err`; the outer block is `Ok` |
 | a knot across an inner and an outer block | the outer block's `Err`; the inner block is cancelled |
@@ -1102,6 +1102,12 @@ knots and the text is the same at every thread count and seed.
 | a receiver waits while its writer reads a file on a blocking helper | `ok` |
 | stuck tasks beside a `first:` whose deadline then wakes the writer | `ok` |
 | 10,000 rendezvous round trips between two lines, and a 64-worker feedback pool over 100,000 items | `ok` at every thread count: no torn view reports a knot |
+
+A stuck race's receive commit is never in a deadlock's knot, so no case
+has one: a channel has one writer line and a line reaches at most one
+sender (R4), so from a receive commit only receivers and joiners can be
+reached, and such a knot is the natural end. The runtime's text for a race
+of several commits is the probe's to test.
 
 The stuck-state backstop, for a stall outside every channel block, keeps its
 existing case, the scheduler probe's `input_finish_simulate_console_deadlock`
@@ -1543,6 +1549,21 @@ union CommitOperation:
   and `receive` passes a static site, the call's position and function, for
   the report. `receive`'s `Option` is built from the returned flag, as
   `ListGet`'s is, and `ChannelReceiverIteration` is a loop that leaves on 0.
+- **A channel block** is the stream block's path with three differences:
+  its open (`blorp_channel_block_open`, with its sites), its close
+  (`blorp_channel_block_close`, which gives the report or `NULL`), and its
+  value, `Ok` of the last line's result or `Err` of the report, with every
+  other line's result released. Specialize carries the block's kind with
+  its concrete `Result[t, Deadlock]`; `Deadlock` is a union of one private
+  variant holding the text, which the compiler already stores as its
+  payload, so `Err` holds the report string and verify checks that.
+- **Sites exist only in a program with a channel block.** There every
+  send, receive, race with commits, channel block and line has a static
+  `blorp_site`, every block opens through the region runtime with its line
+  index storage in its frame, and every channel is named. Emit takes the
+  program's source text for the positions, and a function's name from its
+  label, which is declared, a lambda's or derived. A program without a
+  channel block passes `NULL` and lays out none of it.
 
 ```c
 /* stream lines: Channel[String](64): read_all(paths, lines.sender); total = sum_scores(lines)   (names illustrative) */
@@ -1796,9 +1817,10 @@ type ChannelSender[t: Sendable] = builtin
 
 
 ---
-What a channel block gives when its tasks deadlock: the stuck waits.
+What a channel block gives when its tasks deadlock: the stuck waits, one line each.
 ---
-type Deadlock = builtin
+union Deadlock:
+    private Report(String)
 
 
 ---
@@ -1823,20 +1845,23 @@ many tasks, and what each waits for.
 ---
 implements Stringable for Deadlock:
     pure func to_string(value: Self) -> String:
-        builtin("channel.deadlock_text", runtime)
+        match value:
+            Report(text): text
 ```
 
-`builtin_type` gains `Channel`, `ChannelSender`, `ChannelReceiver` and
-`Deadlock`, and `trait_declaration` gains `= builtin`, a trait whose
-implementations check derives; each is accepted only in the channel home, as
-4f's `Guarded` was.
+`builtin_type` gains `Channel`, `ChannelSender` and `ChannelReceiver`, and
+`trait_declaration` gains `= builtin`, a trait whose implementations check
+derives; each is accepted only in the channel home, as 4f's `Guarded` was.
+`Deadlock` is an ordinary union with a private variant, so only the
+compiler's channel block makes one, and it needed no builtin type, no
+builtin operation and no seed rotation (6i2).
 
 ### New types and targets
 
 | Name | Phase | Producer | Consumers |
 | --- | --- | --- | --- |
 | `stream_block`, `channel_block`, `channel_decl` | syntax | parse | check, format, language server |
-| `Channel`, `ChannelSender`, `ChannelReceiver`, `Deadlock` builtins; `trait ... = builtin` | syntax | parse | namespace |
+| `Channel`, `ChannelSender`, `ChannelReceiver` builtins; `trait ... = builtin` | syntax | parse | namespace |
 | the library's modules, by import name | cli | `library_modules` | `blorp doc`; the import hint of `compile`, `run` and `test` (6b) |
 | `channel_path`, `channel_home` | load, assembly | the loader | namespace; check's home rule |
 | `ChannelHead`, `ChannelSenderHead`, `ChannelReceiverHead`, `ChannelCall` | namespace | builtins | check (the header, R6; elsewhere, R7), specialize |
@@ -1886,9 +1911,9 @@ without a later one's.
 | 6g2. Commits in `first:`, through the compiler | 760 | 870 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
 | 6i1. The detector, in C | 1,075 | 1,580 |
-| 6i2. Channel blocks and `Deadlock`, through the compiler | 1,130 | 1,540 |
+| 6i2. Channel blocks and `Deadlock`, through the compiler | 1,130 | 1,770 |
 | 6j. TU-F | 0 | 235 |
-| **Total** | **7,310** | **10,985** |
+| **Total** | **7,310** | **11,215** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -2516,6 +2541,42 @@ specialize through emit, `Deadlock` and the fixtures.
     code review read each against the code.
 - **6i1 follow-up:** a cost counter that leaves out idle carriers'
   spinning, so that multi-carrier figures can be compared.
+
+- **6i2 ceilings:** production 1,130; tests 1,540, which Keith raised to
+  1,770 on 2026-12-25 ("Accept"), shown the growth audit: `channels.brp`
+  holds each program and each deadlock row of "Tests" once, at about 18
+  lines a case, and the estimate had undercounted them.
+- **6i2 results:** production 1,130 lines net, tests 1,766, documents 78 (the
+  README's section and the grammar).
+  - **Two halves.** Syntax through check was built and reviewed against
+    main while 6i1 was built; specialize through emit followed on 6i1's
+    runtime.
+  - **The rules share the stream block's code.** `ChannelBlockKind` gains
+    `ChannelKind`, and the rules both blocks share take the kind, so each
+    message says "channel block" or "stream block" from one place. Two
+    helps are the channel block's own: an unused line value and a line
+    that uses another line's binding.
+  - **`Deadlock`** is a library union with a private variant, not a builtin
+    type ("The library").
+  - **A stuck join** is reported at the channel block line it is under.
+  - **Fixtures.** `channels.brp`'s cases each print `ok` or the report's
+    exact text, the same on 20 runs at each of 1, 4 and 8 threads, with a
+    balanced strict leak check. Of the fixtures compiled by 6i1 and by
+    this, 48 differ only in a comment of the scheduler section and 8 by
+    the `NULL` site argument and the runtime sections; nothing else
+    differs.
+  - **Bites:** build `Ok` when a report is present (the deadlock cases
+    print `ok`); pass the wrong line's site (the join case's position
+    changes); open a channel block as a stream block (the scheduler's
+    broken-invariant stop); omit the region requirement (the C does not
+    compile).
+  - **Self-compile:** fixed-input allocations +0.0039%, peak heap -0.0046%, instructions
+    +0.10% (median of 3), and the same C; the compiler's own, larger
+    source costs 0.85% more allocations.
+- **6i2 follow-ups:** `value_line`, `task_lambda` and `race_branch` are
+  three copies of one lambda scaffold; in a `Void` function a bound
+  `outcome = channel …:` at the end of the body ends it on a binding, as
+  `first:` does; the header help quotes a bare `Path`.
 
 **6j. TU-F.** Worked example 3 as a PTY fixture, the README's loops, and
 TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests

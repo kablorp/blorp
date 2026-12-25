@@ -352,21 +352,43 @@ record FiberTasks {
 }
 
 
--- A stream block's lines, each its lambda's instance, started in source order
--- as fibers of one scope, which the call waits for, and its channels in header
--- order. The call's arguments are each channel's capacity, then the
--- environment of each line whose instance takes one; its value is the tuple
--- of the lines' results.
+-- A stream or channel block's lines, each its lambda's instance, started in
+-- source order as fibers of one scope, which the call waits for, and its
+-- channels in header order. The call's arguments are each channel's capacity,
+-- then the environment of each line whose instance takes one; its value is
+-- what `kind` says.
 record StreamLines {
     first: FunctionInstanceId,
     more: List[FunctionInstanceId],
-    channels: List[StreamChannel]
+    channels: List[StreamChannel],
+    kind: LinesKind
 }
 
 
--- A stream block's channel: the runtime bindings of its ends, its element,
--- and its writer and reader lines by position among the block's lines.
+-- A stream block's value is the tuple of its lines' results; a channel
+-- block's is Result[t, Deadlock].
+union LinesKind:
+    StreamBlockLines
+    ChannelBlockLines(ChannelBlockValue)
+
+
+-- A channel block's concrete Result[t, Deadlock], with the positions of its
+-- Ok and Err, and its lines' spans, by line, which a deadlock report names
+-- for a task that waits under one. Deadlock's one variant holds one String,
+-- so Deadlock is erased to that report and Err holds the String itself.
+record ChannelBlockValue {
+    result: UnionInstanceId,
+    ok: Int,
+    err: Int,
+    lines: List[Span]
+}
+
+
+-- A stream block's channel: its name in the header, the runtime bindings of
+-- its ends, its element, and its writer and reader lines by position among
+-- the block's lines.
 record StreamChannel {
+    name: String,
     receiver: BindingId,
     sender: BindingId,
     element: TypeRef,
@@ -436,6 +458,14 @@ pure func race_instances(race: TaskRace) -> List[FunctionInstanceId]:
             CommitInstance(_): void
 
     instances
+
+
+pure func channel_block_ok(value: ChannelBlockValue) -> VariantInstanceId:
+    VariantInstanceId.Underlying({ owner = value.result, position = value.ok })
+
+
+pure func channel_block_err(value: ChannelBlockValue) -> VariantInstanceId:
+    VariantInstanceId.Underlying({ owner = value.result, position = value.err })
 
 
 pure func race_finished(result: RaceResult) -> VariantInstanceId:
@@ -3620,7 +3650,7 @@ private record CallLink {
 -- called value's types precede the operands', so a value call ends a chain.
 private pure func chained_operand(call: model.CheckedCall) -> Option[CallLink]:
     match call.target:
-        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_) | model.RaceTasks(_) | model.StartStream(_):
+        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_) | model.RaceTasks(_) | model.StartChannelBlock(_):
             None
         model.TraitMethod(_) | model.UserFunction(_, _) | model.CallableParameter(_) | model.RuntimeFunction(_):
             match call.operands:
@@ -3761,7 +3791,7 @@ private pure func append_node_types(
                             .block_captures()
                     ):
                         types = types.append_value_types(capture)
-                model.StartStream(block):
+                model.StartChannelBlock(block):
                     for capture in block.lines.block_captures():
                         types = types.append_value_types(capture)
                 model.RaceTasks(block):
@@ -5097,7 +5127,7 @@ private pure func prepare_call(
                 )
 
             each
-        model.StartStream(block):
+        model.StartChannelBlock(block):
             var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
 
             for task in block.lines:
@@ -5857,9 +5887,9 @@ private pure func translate_call(
             context
                 .fiber_tasks(block)
                 .map(pure func(tasks): StartFibers(tasks))
-        model.StartStream(block):
+        model.StartChannelBlock(block):
             context
-                .stream_lines(block, call.span)
+                .stream_lines(block, result_type, call.span)
                 .map(pure func(lines): StartStream(lines))
         model.RaceTasks(block):
             context
@@ -6300,6 +6330,7 @@ private pure func fiber_tasks(
 private pure func stream_lines(
     context: TranslationContext,
     block: model.ChannelBlock,
+    result_type: TypeRef,
     span: Span
 ) -> Result[StreamLines, Diagnostic]:
     lines ?= block.lines.translated_list(
@@ -6312,9 +6343,38 @@ private pure func stream_lines(
             context.stream_channel(channel, span)
     )
 
+    kind: LinesKind ?= match block.kind:
+        model.StreamKind:
+            Ok(StreamBlockLines)
+        model.ChannelKind(designation):
+            context
+                .channel_block_value(designation, block.lines, result_type, span)
+                .map(ChannelBlockLines)
+
     match lines:
-        [first, ...more]: Ok({ first = first, more = more, channels = channels })
+        [first, ...more]: Ok({ first = first, more = more, channels = channels, kind = kind })
         []: Err(internal_error(span, "a stream block has no line"))
+
+
+-- Check sealed Result's constructors; the call's concrete Result[t, Deadlock]
+-- owns Ok and Err. Verify checks that Err holds the erased report's String.
+private pure func channel_block_value(
+    context: TranslationContext,
+    designation: builtins.DesignatedDeadlock[VariantId],
+    lines: List[model.BlockTask],
+    result_type: TypeRef,
+    span: Span
+) -> Result[ChannelBlockValue, Diagnostic]:
+    owner ?= result_type.concrete_union_owner(span)
+    ok ?= designation.result.ok.translate_variant(owner, context.unions, span)
+    err ?= designation.result.err.translate_variant(owner, context.unions, span)
+
+    Ok({
+        result = owner,
+        ok = ok.variant_number(),
+        err = err.variant_number(),
+        lines = lines.map(pure func(line: model.BlockTask) -> Span: line.span)
+    })
 
 
 private pure func stream_channel(
@@ -6327,6 +6387,7 @@ private pure func stream_channel(
     element ?= context.translated_type(channel.element, span)
 
     Ok({
+        name = channel.name,
         receiver = receiver,
         sender = sender,
         element = element,
@@ -6351,6 +6412,31 @@ private pure func channel_ends(statement: ConcreteStatement) -> List[ConcreteSta
                     []
         _:
             []
+
+
+-- `statements`, then the channel ends of a channel block that is the value
+-- they precede, a body's or an arm's (C1), as `channel_ends` puts a bound
+-- block's before its statement. Any other value leaves them as they are.
+private pure func before_value(
+    statements: List[ConcreteStatement],
+    value: ConcreteExpr
+) -> List[ConcreteStatement]:
+    match value.form:
+        InvokeFunction(call, _):
+            match call.target:
+                StartStream(lines): statements.concat(lines.stream_ends(call.span))
+                _: statements
+        _:
+            statements
+
+
+private pure func before_exit(
+    statements: List[ConcreteStatement],
+    exit: ConcreteExit
+) -> List[ConcreteStatement]:
+    match exit:
+        ReturnExpression(value): statements.before_value(value)
+        RecurWith(_, _): statements
 
 
 private pure func stream_ends(lines: StreamLines, span: Span) -> List[ConcreteStatement]:
@@ -7533,7 +7619,7 @@ private pure func translate_call_arguments(
             context.task_environments([left, right])
         model.StartFibers(block):
             context.task_environments(block.fiber_block_tasks())
-        model.StartStream(block):
+        model.StartChannelBlock(block):
             context
                 .task_environments(block.lines)
                 .map(pure func(environments): values.concat(environments))
@@ -8083,7 +8169,8 @@ private pure func translate_join_arm(
     statements ?= translate_statements(context, arm.statements)
     value ?= translate_expr(context, arm.value)
     inputs ?= context.callables.runtime_bindings(arm.inputs, span)
-    Ok({ id = arm.id, inputs = inputs, statements = statements, value = value })
+
+    Ok({ id = arm.id, inputs = inputs, statements = statements.before_value(value), value = value })
 
 
 private pure func translate_exit(
@@ -8616,7 +8703,8 @@ private pure func translate_match_arm(
     statements ?= translate_statements(context, arm.statements)
     body ?= translate_exit(context, arm.body)
     inputs ?= context.callables.runtime_bindings(arm.inputs, span)
-    Ok({ id = arm.id, inputs = inputs, statements = statements, body = body })
+
+    Ok({ id = arm.id, inputs = inputs, statements = statements.before_exit(body), body = body })
 
 
 private pure func translate_match(
@@ -8693,13 +8781,17 @@ private pure func translate_function(
         model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
             function.base_label
 
+    prefixed = match body:
+        ConcreteValueBody(exit): statements.before_exit(exit)
+        ConcreteMatchBody(_): statements
+
     concrete: ConcreteFunction = {
         origin = key.body,
         label = label,
         execution = function.execution,
         signature = { parameters = parameters, return_type = return_type },
         bindings = bindings,
-        statements = statements,
+        statements = prefixed,
         body = body
     }
 

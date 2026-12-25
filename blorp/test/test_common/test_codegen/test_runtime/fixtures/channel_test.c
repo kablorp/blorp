@@ -96,14 +96,14 @@ static const struct blorp_site OPERATION_SITE = {"probe.brp", 1, 1, "probe"};
 /* A send of a new box, which the sender releases once the send returns, since a send borrows its value. */
 static int send_box(struct blorp_channel *channel, int64_t value) {
     struct box *box = box_new(value);
-    const int sent = blorp_channel_send_at(channel, &box, &OPERATION_SITE);
+    const int sent = blorp_channel_send(channel, &box, &OPERATION_SITE);
     box_release(&box);
     return sent;
 }
 /* A receive's box's value, after the receiver releases the box, or NOTHING. */
 static int64_t receive_box(struct blorp_channel *channel) {
     struct box *box = NULL;
-    if (!blorp_channel_receive_at(channel, &box, &OPERATION_SITE)) return NOTHING;
+    if (!blorp_channel_receive(channel, &box, &OPERATION_SITE)) return NOTHING;
     const int64_t value = box->value;
     box_release(&box);
     return value;
@@ -456,7 +456,7 @@ static void send_while_cancelled(size_t line) {
     while (!blorp_task_cancelled()) yield();
     struct box *two = box_new(2);
     for (; atomic_load(&receives_refused) < CANCELLED_OPERATIONS; atomic_fetch_add(&sends_refused, 1))
-        assert(blorp_channel_send(FIRST, &two) == 0);
+        assert(blorp_channel_send(FIRST, &two, NULL) == 0);
     assert(atomic_load(&two->count) == 1);
     box_release(&two);
 }
@@ -590,14 +590,14 @@ static atomic_long race_sent, race_received;
 static void race_send(void *argument) {
     const size_t sender = *(const size_t *)argument;
     for (int64_t index = 0; index < RACE_VALUES; index++) {
-        if (!blorp_channel_send_at(FIRST, &race_boxes[sender][index], &OPERATION_SITE)) break;
+        if (!blorp_channel_send(FIRST, &race_boxes[sender][index], &OPERATION_SITE)) break;
         atomic_fetch_add(&race_sent, 1);
     }
 }
 static void race_receive(void *argument) {
     (void)argument;
     int64_t last[RACE_SENDERS] = {-1, -1, -1};
-    for (struct box *box = NULL; blorp_channel_receive_at(FIRST, &box, &OPERATION_SITE); box_release(&box)) {
+    for (struct box *box = NULL; blorp_channel_receive(FIRST, &box, &OPERATION_SITE); box_release(&box)) {
         const int64_t sender = box->value / RACE_VALUES, index = box->value % RACE_VALUES;
         assert(index > last[sender]);
         last[sender] = index;
@@ -675,7 +675,7 @@ static void branch_entry(void *argument) {
 static ptrdiff_t run_race(struct blorp_race_commit *commits, size_t count, struct branch *branch, const int64_t *timeout) {
     struct blorp_race race;
     blorp_race_open(&race, NULL);
-    if (blorp_race_offer_at(&race, commits, count, &OPERATION_SITE) == BLORP_RACE_UNDECIDED) {
+    if (blorp_race_offer(&race, commits, count, &OPERATION_SITE) == BLORP_RACE_UNDECIDED) {
         if (branch != NULL) blorp_scope_start(&race.scope, &branch->task, branch_entry, branch);
         if (timeout != NULL) blorp_race_arm(&race, timeout);
     }
@@ -760,7 +760,7 @@ static void race_zero_deadlines(size_t line) {
         struct blorp_race race;
         blorp_race_open(&race, NULL);
         for (volatile int spin = 0; spin < STALL_SPINS; spin++) {}
-        if (blorp_race_offer(&race, commit, 1) == BLORP_RACE_UNDECIDED) blorp_race_arm(&race, &ZERO_DEADLINE);
+        if (blorp_race_offer(&race, commit, 1, NULL) == BLORP_RACE_UNDECIDED) blorp_race_arm(&race, &ZERO_DEADLINE);
         blorp_race_park(&race);
         assert(blorp_race_wait(&race) == 0 && commit[0].done && taken(&slot) == value);
     }
@@ -1077,7 +1077,7 @@ static void start_branch_once_decided(size_t line) {
     struct branch branch = {.index = 1};
     struct blorp_race race;
     blorp_race_open(&race, NULL);
-    assert(blorp_race_offer(&race, commit, 1) == BLORP_RACE_UNDECIDED);
+    assert(blorp_race_offer(&race, commit, 1, NULL) == BLORP_RACE_UNDECIDED);
     while (atomic_load(&race.winner) == BLORP_RACE_UNDECIDED) sched_yield();
     blorp_scope_start(&race.scope, &branch.task, branch_entry, &branch);
     while (!atomic_load(&branch.began)) sched_yield();
@@ -1103,7 +1103,7 @@ static int off_fiber(void) {
     static const struct channel_plan plan = {&INTEGERS, WIRING(0, READER_1, 1), 0};
     open_alone(&plan);
     const int64_t value = 1;
-    (void)blorp_channel_send(FIRST, &value);
+    (void)blorp_channel_send(FIRST, &value, NULL);
     return 1;
 }
 /* A capacity whose ring no memory can hold stops the program at the open. */
@@ -1119,7 +1119,7 @@ static void offer_after_the_deadline(void *argument) {
     struct blorp_race_commit commit[] = {RECEIVE(FIRST, &slot, 0)};
     struct blorp_race race;
     blorp_race_open(&race, &SLEEP_NANOSECONDS);
-    (void)blorp_race_offer(&race, commit, 1);
+    (void)blorp_race_offer(&race, commit, 1, NULL);
 }
 static int late_offer(void) {
     static const struct channel_plan plan = {&INTEGERS, WIRING(0, READER_1, 1), 0};
@@ -1378,8 +1378,8 @@ static void event_entry(void *argument) {
         if (op->kind == EVENT_WAIT) wait_until_parked(&events.scopes[0].block, events.line_count[0], 1);
         if (op->kind == EVENT_OPEN || op->kind == EVENT_WAIT) continue;
         struct blorp_channel *const channel = event_channel(op->target);
-        if (op->kind == EVENT_SEND) transferred = blorp_channel_send_at(channel, &value, &events.sites[task]);
-        else transferred = blorp_channel_receive_at(channel, &value, &events.sites[task]);
+        if (op->kind == EVENT_SEND) transferred = blorp_channel_send(channel, &value, &events.sites[task]);
+        else transferred = blorp_channel_receive(channel, &value, &events.sites[task]);
         const unsigned expected = transferred ? events.config->refusals : events.config->transfers;
         if (expected >> task & 1) {
             fprintf(stderr, "%s: %s's operation %zu %s\n", events.config->name, plan->name, index,
@@ -1425,7 +1425,7 @@ static void event_race(size_t scope, size_t opener) {
             commits[index] = (struct blorp_race_commit){
                 .channel = event_channel(plan->commits[index]), .value = &values[index], .index = (ptrdiff_t)index,
                 .direction = plan->sends >> index & 1 ? BLORP_CHANNEL_SEND : BLORP_CHANNEL_RECEIVE};
-        if (blorp_race_offer_at(race, commits, plan->commit_count, &events.sites[opener]) == BLORP_RACE_UNDECIDED) {
+        if (blorp_race_offer(race, commits, plan->commit_count, &events.sites[opener]) == BLORP_RACE_UNDECIDED) {
             event_start_all(scope, &race->scope);
             if (deadline != NULL) blorp_race_arm(race, deadline);
         }
@@ -1609,9 +1609,9 @@ enum { RING_RELAYS = 3 };
 static const struct blorp_site RING_BLOCK = {"ring.brp", 14, 5, "main"}, RELAY = {"ring.brp", 6, 12, "relay"};
 static void relay(size_t line) {
     int64_t value = (int64_t)line;
-    assert(blorp_channel_send_at(&stream.channels[line], &value, &RELAY) == 1);
-    assert(blorp_channel_send_at(&stream.channels[line], &value, &RELAY) == 0);
-    assert(blorp_channel_receive_at(&stream.channels[(line + RING_RELAYS - 1) % RING_RELAYS], &value, &RELAY) == 0);
+    assert(blorp_channel_send(&stream.channels[line], &value, &RELAY) == 1);
+    assert(blorp_channel_send(&stream.channels[line], &value, &RELAY) == 0);
+    assert(blorp_channel_receive(&stream.channels[(line + RING_RELAYS - 1) % RING_RELAYS], &value, &RELAY) == 0);
 }
 static int ring(const char *carriers) {
     setenv("BLORP_THREADS", carriers, 1);
@@ -1658,9 +1658,9 @@ enum { PING_PONG_TRIPS = 50000 };
 static void ping(size_t line) {
     int64_t value = 0;
     for (int trip = 0; trip < PING_PONG_TRIPS; trip++) {
-        if (line == 0) assert(blorp_channel_send_at(&stream.channels[0], &value, &OPERATION_SITE) == 1);
-        assert(blorp_channel_receive_at(&stream.channels[1 - line], &value, &OPERATION_SITE) == 1);
-        if (line == 1) assert(blorp_channel_send_at(&stream.channels[1], &value, &OPERATION_SITE) == 1);
+        if (line == 0) assert(blorp_channel_send(&stream.channels[0], &value, &OPERATION_SITE) == 1);
+        assert(blorp_channel_receive(&stream.channels[1 - line], &value, &OPERATION_SITE) == 1);
+        if (line == 1) assert(blorp_channel_send(&stream.channels[1], &value, &OPERATION_SITE) == 1);
     }
 }
 /* Three reader lines take 100, 200 and 300 values from a rendezvous and finish while the writer parks; the last
@@ -1757,7 +1757,7 @@ static void decider_branch(void) {
 static void decider_send(struct blorp_channel *channel, enum decider decider) {
     decider_turn(decider);
     int64_t value = 1;
-    atomic_store(&nested.sent[decider], blorp_channel_send_at(channel, &value, &OPERATION_SITE));
+    atomic_store(&nested.sent[decider], blorp_channel_send(channel, &value, &OPERATION_SITE));
 }
 static void inner_line(void *argument) {
     const size_t line = (size_t)((struct blorp_task *)argument - nested.tasks);

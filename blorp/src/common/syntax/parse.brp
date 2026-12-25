@@ -70,6 +70,7 @@ import:
             IfExpression,
             MatchExpression,
             FirstExpression,
+            ChannelExpression,
             CompletionNameHole
         ),
         ComparisonOperator(
@@ -222,7 +223,8 @@ import:
         ParsedFor,
         ParsedConcurrentBlock,
         ParsedChannelDeclaration,
-        ParsedStreamBlock,
+        ParsedChannelBlock,
+        channel_block_end,
         statement_end,
         statement_start,
         ParsedStatement(
@@ -364,7 +366,8 @@ private record ParserInput {
     concurrent_word: NameId,
     first_word: NameId,
     select_word: NameId,
-    stream_word: NameId
+    stream_word: NameId,
+    channel_block_word: NameId
 }
 
 
@@ -2994,6 +2997,11 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                                 )
                             else:
                                 start.consume_base_operand(token)
+                        Some(ChannelWord):
+                            if start.at_channel_head():
+                                start.consume_channel_expression()
+                            else:
+                                start.consume_base_operand(token)
                         Some(ConcurrentWord) | None:
                             start.consume_base_operand(token)
                 _:
@@ -4747,7 +4755,7 @@ private pure func consume_enclosed_member(
                 .or(state.at_wildcard())
         ):
             match state.contextual_block():
-                Some(FirstWord) | Some(SelectWord) | Some(StreamWord): False
+                Some(FirstWord) | Some(SelectWord) | Some(StreamWord) | Some(ChannelWord): False
                 Some(ConcurrentWord) | None: True
         else:
             False
@@ -6336,7 +6344,13 @@ private pure func consume_line_form(state: ParserState) -> Result[LineForm, Diag
             Some(SelectWord):
                 Err(state.reject_select_block())
             Some(StreamWord):
-                state.consume_stream_block("stream")
+                state
+                    .consume_channel_block("stream")
+                    .map(pure func(block): StatementForm(StreamBlock(block.item), block.next))
+            Some(ChannelWord):
+                state
+                    .consume_channel_expression()
+                    .map(pure func(value: ParsedValue): ValueForm(value))
             None:
                 if state.at_binding():
                     state.consume_binding()
@@ -6457,12 +6471,13 @@ private fixed union ContextualBlockWord:
     FirstWord
     SelectWord
     StreamWord
+    ChannelWord
 
 
 -- `concurrent`, `first` and `select` head a block only before `:` and a line
 -- end, so `concurrent: Int = 5`, `first: Int = 5` and `select: Int = 5` stay
 -- bindings, and `first:` / `select:` stay ordinary names inside control headers.
--- `stream` heads a block by the head rule (`at_channel_head`).
+-- `stream` and `channel` head a block by the head rule (`at_channel_head`).
 private pure func block_head_word(input: ParserInput, id: NameId) -> Option[ContextualBlockWord]:
     if id == input.concurrent_word:
         Some(ConcurrentWord)
@@ -6472,6 +6487,8 @@ private pure func block_head_word(input: ParserInput, id: NameId) -> Option[Cont
         Some(SelectWord)
     else if id == input.stream_word:
         Some(StreamWord)
+    else if id == input.channel_block_word:
+        Some(ChannelWord)
     else:
         None
 
@@ -6514,6 +6531,11 @@ private pure func contextual_block(state: ParserState) -> Option[ContextualBlock
                         Some(StreamWord):
                             if state.at_channel_head():
                                 Some(StreamWord)
+                            else:
+                                None
+                        Some(ChannelWord):
+                            if state.at_channel_head():
+                                Some(ChannelWord)
                             else:
                                 None
                         None:
@@ -6735,10 +6757,10 @@ private pure func consume_concurrent_block(state: ParserState) -> Result[LineFor
 -- `state` is at a block's word, which the head rule found, spelled `word`:
 -- its header, then each line of the indented block, read as a task as a
 -- `concurrent:` block reads its tasks. The task context ends with the block.
-private pure func consume_stream_block(
+private pure func consume_channel_block(
     state: ParserState,
     word: String
-) -> Result[LineForm, Diagnostic]:
+) -> Result[ParsedItem[ParsedChannelBlock], Diagnostic]:
     keyword = state.parser_span()
 
     header ?= state
@@ -6767,7 +6789,7 @@ private pure func consume_stream_block(
         Some(value): body.item.statements.append(ExpressionStatement(value))
         None: body.item.statements
 
-    block: ParsedStreamBlock = {
+    block: ParsedChannelBlock = {
         keyword = keyword,
         header = {
             channels = header.channels,
@@ -6777,7 +6799,28 @@ private pure func consume_stream_block(
         lines = lines
     }
 
-    Ok(StatementForm(StreamBlock(block), body.next.with_context(state.context)))
+    Ok({ item = block, next = body.next.with_context(state.context) })
+
+
+-- A `channel` block, which the head rule found at `state`, as a value
+-- (STREAMS_AND_CHANNELS_PLAN.md, C1). Check refuses it where no value is
+-- wanted, as it refuses a `first:` there.
+private pure func consume_channel_expression(state: ParserState) -> Result[ParsedValue, Diagnostic]:
+    block ?= state.consume_channel_block("channel")
+    span = { block.item.keyword | end = block.item.channel_block_end() }
+
+    Ok({
+        body = {
+            base = ChannelExpression(block.item),
+            base_span = span,
+            applications = [],
+            parentheses = [],
+            span = span
+        },
+        next = block.next,
+        ending = BlockEnding,
+        owed = 0
+    })
 
 
 -- A header's channels, the offset of the `)` that closes a parenthesized
@@ -10959,7 +11002,8 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
             concurrent_word = words.concurrent_word,
             first_word = words.first_word,
             select_word = words.select_word,
-            stream_word = words.stream_word
+            stream_word = words.stream_word,
+            channel_block_word = words.channel_block_word
         },
         position = 0,
         context = FunctionBody,

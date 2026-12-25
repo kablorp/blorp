@@ -1,0 +1,692 @@
+---
+Channel blocks (STREAMS_AND_CHANNELS_PLAN.md, "Tests"): the program types,
+then a case per kind of deadlock and per near miss. Each case prints one
+line, or a deadlock's report, and flushes it. Every case's wiring reaches
+the same knot, or none, on every schedule, so each report names the same
+waits at every thread count; the sites are this file's lines.
+---
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send, receive
+    console/output: flush
+    files/read: read_text
+    first: First(Finished, Timeout), simulate
+    list: get, repeat
+    path: to_path
+    set: Set, contains, from_list, insert
+    time: milliseconds, seconds, sleep
+
+
+-- One dispatcher turn: the frontier's next item went to a worker, or a
+-- worker reported an item's links.
+union Step:
+    -- False: no worker reads any more.
+    Handed(Bool)
+    -- None: the work is done.
+    Reported(Option[List[Int]])
+
+
+func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+func text_of[t: Stringable](outcome: Result[t, Deadlock]) -> String:
+    match outcome:
+        Ok(value): "ok ${value}"
+        Err(deadlock): deadlock.to_string()
+
+
+func void_text(outcome: Result[Void, Deadlock]) -> String:
+    match outcome:
+        Ok(_): "ok"
+        Err(deadlock): deadlock.to_string()
+
+
+-- Sends 1 and 2, then each value it receives: into a capacity-1 channel
+-- that no one reads in time, the second send waits.
+func relay_twice(source: ChannelReceiver[Int], target: ChannelSender[Int]) -> Void:
+    first_sent = target.send(1)
+    second_sent = target.send(2)
+
+    for value in source:
+        sent = target.send(value)
+
+    void
+
+
+-- Sends each value it receives.
+func relay(source: ChannelReceiver[Int], target: ChannelSender[Int]) -> Void:
+    for value in source:
+        sent = target.send(value)
+
+    void
+
+
+func sum_all(values: ChannelReceiver[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+
+    total
+
+
+-- Sends `count` values from one place.
+func send_many(count: Int, out: ChannelSender[Int]) -> Void:
+    for value in 0..count:
+        sent = out.send(value)
+
+    void
+
+
+-- Passes the token on, plus one, until it reaches `limit`; the first relay
+-- starts it. Gives the last token it saw.
+func relay_token(
+    source: ChannelReceiver[Int],
+    target: ChannelSender[Int],
+    starts: Bool,
+    limit: Int
+) -> Int:
+    started = if starts:
+        target.send(0)
+    else:
+        False
+
+    var last = 0
+
+    for token in source:
+        last = token
+
+        if token < limit:
+            sent = target.send(token + 1)
+
+    last
+
+
+-- Four relays pass a token round ten times; then every line waits to
+-- receive, which is the natural end.
+func ring() -> Void:
+    outcome = channel (
+        a: Channel[Int](1),
+        b: Channel[Int](1),
+        c: Channel[Int](1),
+        d: Channel[Int](1)
+    ):
+        first_last = relay_token(d, a.sender, True, 40)
+        second_last = relay_token(a, b.sender, False, 40)
+        third_last = relay_token(b, c.sender, False, 40)
+        relay_token(c, d.sender, False, 40)
+
+    say("ring: ${outcome.text_of()}")
+
+
+-- Asks `count` questions in order, then stops; the answers' sum, and
+-- whether each was the double of its question.
+func ask(count: Int, questions: ChannelSender[Int], answers: ChannelReceiver[Int]) -> String:
+    var total = 0
+    var ordered = True
+
+    for question in 0..count:
+        sent = questions.send(question)
+
+        match answers.receive():
+            Some(answer):
+                ordered = ordered.and(answer == question * 2)
+                total = total + answer
+            None:
+                ordered = False
+
+    "${total} ${ordered}"
+
+
+-- Answers each question with its double; a counted String of how many, which
+-- the block drops, since only its last line's value leaves it.
+func answer_all(questions: ChannelReceiver[Int], answers: ChannelSender[Int]) -> String:
+    var count = 0
+
+    for question in questions:
+        sent = answers.send(question * 2)
+        count = count + 1
+
+    "${count} answered"
+
+
+-- Takes one question and finishes without answering it.
+func walk_away(questions: ChannelReceiver[Int], answers: ChannelSender[Int]) -> Void:
+    taken = questions.receive()
+    void
+
+
+func ask_once(questions: ChannelSender[Int], answers: ChannelReceiver[Int]) -> String:
+    sent = questions.send(1)
+
+    match answers.receive():
+        Some(value): "answered ${value}"
+        None: "None"
+
+
+func request_reply() -> Void:
+    answered = channel questions: Channel[Int](0), answers: Channel[Int](0):
+        served = answer_all(questions, answers.sender)
+        ask(1000, questions.sender, answers)
+
+    unanswered = channel questions: Channel[Int](0), answers: Channel[Int](0):
+        walk_away(questions, answers.sender)
+        ask_once(questions.sender, answers)
+
+    match (answered, unanswered):
+        (Ok(sums), Ok(lone)): say("request and reply: ${sums} ${lone}")
+        _: say("request and reply: deadlock")
+
+
+-- Items are `item * 4 + tries`. Hands out 0 to 9, then each retry it is sent.
+func feed(work: ChannelSender[Int], retries: ChannelReceiver[Int]) -> Void:
+    for item in 0..10:
+        sent = work.send(item * 4)
+
+    for retry in retries:
+        resent = work.send(retry)
+
+    void
+
+
+-- Every third item fails three times before it succeeds.
+func attempt(work: ChannelReceiver[Int], retries: ChannelSender[Int]) -> String:
+    var done = 0
+    var attempts = 0
+
+    for job in work:
+        attempts = attempts + 1
+        tries = job % 4
+
+        if (job / 4 % 3 == 0).and(tries < 3):
+            sent = retries.send(job + 1)
+        else:
+            done = done + 1
+
+    "${done} done in ${attempts} attempts"
+
+
+func retry_queue() -> Void:
+    outcome = channel work: Channel[Int](16), retries: Channel[Int](16):
+        feed(work.sender, retries)
+        attempt(work, retries.sender)
+
+    match outcome:
+        Ok(text): say("retry queue: ${text}")
+        Err(deadlock): say(deadlock.to_string())
+
+
+-- Answers every question; its one reader takes one answer and finishes, so
+-- the rest are refused, and it counts them.
+func keep_answering(questions: ChannelReceiver[Int], out: ChannelSender[Int]) -> Int:
+    var refused = 0
+
+    for question in questions:
+        if (
+            out
+                .send(question)
+                .not()
+        ):
+            refused = refused + 1
+
+    refused
+
+
+func take_one(values: ChannelReceiver[Int]) -> Option[Int]:
+    values.receive()
+
+
+func abandonment() -> Void:
+    outcome = channel questions: Channel[Int](0), out: Channel[Int](0):
+        send_many(10, questions.sender)
+        taken = take_one(out)
+        keep_answering(questions, out.sender)
+
+    say("abandonment: ${outcome.text_of()} refused")
+
+
+-- Woken by the natural end, it sends once more.
+func send_after_end(woken: ChannelReceiver[Int], out: ChannelSender[Int]) -> Bool:
+    got = woken.receive()
+    out.send(1)
+
+
+func receive_one(values: ChannelReceiver[Int], out: ChannelSender[Int]) -> Void:
+    got = values.receive()
+    void
+
+
+func after_the_end() -> Void:
+    outcome = channel a: Channel[Int](1), b: Channel[Int](1):
+        receive_one(a, b.sender)
+        send_after_end(b, a.sender)
+
+    match outcome:
+        Ok(sent): say("after the end: ${sent}")
+        Err(deadlock): say(deadlock.to_string())
+
+
+func fetch_all(
+    work: ChannelReceiver[Int],
+    found: ChannelSender[List[Int]],
+    links: pure (Int) -> List[Int]
+) -> Void:
+    for page in work:
+        if (
+            found
+                .send([page].concat(links(page)))
+                .not()
+        ):
+            break
+
+    void
+
+
+func next_step(next: Int, work: ChannelSender[Int], found: ChannelReceiver[List[Int]]) -> Step:
+    raced: First[Step] = first:
+        Handed(work.send(next))
+        Reported(found.receive())
+
+    match raced:
+        Finished(step): step
+        Timeout: Reported(None)
+
+
+-- Keeps the frontier, handing out its next page or taking a report, until
+-- nothing is in flight: then every worker waits on work and this on found,
+-- the natural end, and found's receive gives None. The count and sum of pages.
+func dispatch(start: Int, found: ChannelReceiver[List[Int]], work: ChannelSender[Int]) -> String:
+    var frontier = [start]
+    var next = 0
+    var seen: Set[Int] = from_list([start])
+    var pages = 0
+    var total = 0
+    var crawling = True
+
+    while crawling:
+        step = match frontier.get(next):
+            Some(page): next_step(page, work, found)
+            None: Reported(found.receive())
+
+        match step:
+            Handed(True):
+                next = next + 1
+            Handed(False):
+                crawling = False
+            Reported(Some(report)):
+                pages = pages + 1
+
+                for (index, link) in report.enumerate():
+                    if index == 0:
+                        total = total + link
+                    else if (
+                        seen
+                            .contains(link)
+                            .not()
+                    ):
+                        seen = seen.insert(link)
+                        frontier = frontier.append(link)
+            Reported(None):
+                crawling = False
+
+    "${pages} pages ${total}"
+
+
+func crawl(workers: Int, links: pure (Int) -> List[Int]) -> Result[String, Deadlock]:
+    channel work: Channel[Int](16), found: Channel[List[Int]](16):
+        repeat(0, workers)
+            .concurrently(workers)
+            .each(func(_: Int) -> Void: fetch_all(work, found.sender, links))
+
+        dispatch(0, found, work.sender)
+
+
+pure func web_links(page: Int) -> List[Int]:
+    [(page * 7 + 3) % 50, (page * 3 + 1) % 50]
+
+
+pure func tree_links(page: Int) -> List[Int]:
+    [page * 2 + 1, page * 2 + 2].filter(pure func(child: Int) -> Bool: child < 100000)
+
+
+func crawler() -> Void:
+    var simulated = ""
+
+    for seed in 1..6:
+        simulated = "${simulated} ${simulate(seed, func() -> String: crawl(8, web_links).text_of())}"
+
+    say("crawler: ${crawl(8, web_links).text_of()} /${simulated}")
+
+
+-- The block as a body's last expression, with a Void last line.
+func two_sends() -> Result[Void, Deadlock]:
+    channel left: Channel[Int](1), right: Channel[Int](1):
+        relay_twice(right, left.sender)
+        relay_twice(left, right.sender)
+
+
+func own_channel() -> Result[Void, Deadlock]:
+    channel alone: Channel[Int](1):
+        relay_twice(alone, alone.sender)
+
+
+func three_relays() -> Result[Void, Deadlock]:
+    channel a: Channel[Int](1), b: Channel[Int](1), c: Channel[Int](1):
+        relay_twice(c, a.sender)
+        relay_twice(a, b.sender)
+        relay_twice(b, c.sender)
+
+
+-- Two tasks fill `out`, whose reader first waits to hand over on `back`,
+-- which only this line reads once its tasks finish.
+func fill_then_read(out: ChannelSender[Int], back: ChannelReceiver[Int]) -> Int:
+    concurrent:
+        send_many(2, out)
+        send_many(2, out)
+
+    sum_all(back)
+
+
+func hand_then_read(back: ChannelSender[Int], values: ChannelReceiver[Int]) -> Int:
+    handed = back.send(1)
+    sum_all(values)
+
+
+func join_knot() -> Result[Int, Deadlock]:
+    channel out: Channel[Int](1), back: Channel[Int](0):
+        filled = fill_then_read(out.sender, back)
+        hand_then_read(back.sender, out)
+
+
+-- A worker per flag fills `out`, or sleeps and finishes; then the line reads `back`.
+func workers_then_read(
+    flags: List[Bool],
+    out: ChannelSender[Int],
+    back: ChannelReceiver[Int]
+) -> Int:
+    flags
+        .concurrently(flags.length())
+        .each(func(sleeps: Bool) -> Void:
+            if sleeps:
+                sleep(milliseconds(20))
+            else:
+                send_many(2, out)
+        )
+
+    sum_all(back)
+
+
+-- One worker finishes late: the knot of the other, its line's join and the
+-- reader forms only at that finish, so nothing is reported while it sleeps.
+func late_worker_knot() -> Result[Int, Deadlock]:
+    channel out: Channel[Int](1), back: Channel[Int](0):
+        filled = workers_then_read([True, False], out.sender, back)
+        hand_then_read(back.sender, out)
+
+
+-- Fills `work`, then races a send against a work branch that sends too, with
+-- no deadline, and only then reads `idle`, on which the other line first
+-- waits to hand over. A receive commit cannot be stuck in a knot: its
+-- channel's writers would have to wait on this race, which receives.
+func stuck_race(work: ChannelSender[Int], idle: ChannelReceiver[Int]) -> Void:
+    filled = work.send(0)
+
+    raced = first:
+        work.send(1)
+        work.send_twice()
+
+    drained = sum_all(idle)
+    void
+
+
+func send_twice(work: ChannelSender[Int]) -> Bool:
+    first_sent = work.send(2)
+    work.send(3)
+
+
+func hand_then_drain(idle: ChannelSender[Int], work: ChannelReceiver[Int]) -> Void:
+    handed = idle.send(1)
+    drained = sum_all(work)
+    void
+
+
+func race_knot() -> Result[Void, Deadlock]:
+    channel work: Channel[Int](1), idle: Channel[Int](0):
+        stuck_race(work.sender, idle)
+        hand_then_drain(idle.sender, work)
+
+
+-- Four workers send from one place, so a report groups their waits.
+func four_workers() -> Result[Int, Deadlock]:
+    channel out: Channel[Int](1), back: Channel[Int](0):
+        filled = workers_then_read(repeat(False, 4), out.sender, back)
+        hand_then_read(back.sender, out)
+
+
+-- The inner block knots on its own channels and gives Err; the outer lines
+-- go on: the holder sends the report's length and the reader acknowledges it.
+func hold_inner(out: ChannelSender[Int], acks: ChannelReceiver[Int]) -> Int:
+    inner = two_sends()
+
+    length = match inner:
+        Ok(_):
+            0
+        Err(deadlock):
+            deadlock
+                .to_string()
+                .length()
+
+    sent = out.send(length)
+    sum_all(acks)
+
+
+func acknowledge(values: ChannelReceiver[Int], acks: ChannelSender[Int]) -> Int:
+    match values.receive():
+        Some(length):
+            sent = acks.send(1)
+            length
+        None:
+            0
+
+
+func inner_knot() -> Result[Int, Deadlock]:
+    channel out: Channel[Int](1), acks: Channel[Int](1):
+        held = hold_inner(out.sender, acks)
+        acknowledge(out, acks.sender)
+
+
+-- The inner line sends twice on the outer `up`, whose reader first sends
+-- twice on the outer `down`, which the holder reads only after the inner
+-- block: a knot over the outer block's channels.
+func hold_across(up: ChannelSender[Int], down: ChannelReceiver[Int]) -> Int:
+    inner = channel step: Channel[Int](1):
+        moved = send_after(step, up)
+        send_many(1, step.sender)
+
+    sum_all(down)
+
+
+func send_after(step: ChannelReceiver[Int], up: ChannelSender[Int]) -> Void:
+    taken = step.receive()
+    send_many(2, up)
+
+
+func across_knot() -> Result[Int, Deadlock]:
+    channel up: Channel[Int](1), down: Channel[Int](1):
+        held = hold_across(up.sender, down)
+        fill_then_drain(down.sender, up)
+
+
+func fill_then_drain(down: ChannelSender[Int], up: ChannelReceiver[Int]) -> Int:
+    send_many(2, down)
+    sum_all(up)
+
+
+-- The last line has finished before the others knot; the first line's
+-- counted String is dropped with the report.
+func after_last() -> Result[Int, Deadlock]:
+    channel left: Channel[Int](1), right: Channel[Int](1):
+        slow = slow_relay(right, left.sender)
+        other = relay_twice(left, right.sender)
+        5
+
+
+func slow_relay(source: ChannelReceiver[Int], target: ChannelSender[Int]) -> String:
+    sleep(milliseconds(20))
+    relay_twice(source, target)
+
+    "relayed ${target.send(0)}"
+
+
+-- A worker's block in each of three workers, and a block in a work branch.
+func elsewhere() -> Void:
+    var simulated = ""
+
+    for seed in 1..6:
+        reported = simulate(seed, func() -> String: two_sends().void_text())
+
+        simulated = if reported == two_sends().void_text():
+            "${simulated} same"
+        else:
+            "${simulated} differs"
+
+    reports = [0, 1, 2]
+        .concurrently(3)
+        .map(func(_: Int) -> Bool: two_sends().is_err())
+        .filter(pure func(failed: Bool) -> Bool: failed)
+        .length()
+
+    raced = first:
+        timeout(seconds(10))
+        two_sends()
+
+    branch = match raced:
+        Finished(Err(_)): "Err"
+        Finished(Ok(_)): "Ok"
+        Timeout: "timeout"
+
+    say("elsewhere: simulate${simulated}; ${reports} reports; first: ${branch}")
+
+
+-- Two lines that only receive from each other end naturally; the third line's
+-- value is then read.
+func receive_knot() -> Result[Int, Deadlock]:
+    channel a: Channel[Int](1), b: Channel[Int](1), c: Channel[Int](0):
+        send_many(1, c.sender)
+        receive_one(a, b.sender)
+        wait_then_read(b, c, a.sender)
+
+
+func wait_then_read(b: ChannelReceiver[Int], c: ChannelReceiver[Int], a: ChannelSender[Int]) -> Int:
+    got = b.receive()
+    sum_all(c) + 7
+
+
+func sleepy_writer(out: ChannelSender[Int], acks: ChannelReceiver[Int]) -> Void:
+    sleep(milliseconds(50))
+    sent = out.send(1)
+    drained = sum_all(acks)
+    void
+
+
+func file_writer(out: ChannelSender[Int], acks: ChannelReceiver[Int]) -> Void:
+    length = match "/dev/null".to_path():
+        Ok(path):
+            match path.read_text():
+                Ok(text): text.length()
+                Err(_): 0
+        Err(_):
+            0
+
+    sent = out.send(length + 1)
+    drained = sum_all(acks)
+    void
+
+
+-- Races a receive that never comes against a deadline, then sends.
+func deadline_writer(out: ChannelSender[Int], quiet: ChannelReceiver[Int]) -> Void:
+    raced = first:
+        timeout(milliseconds(50))
+        quiet.receive()
+
+    sent = out.send(1)
+    void
+
+
+func read_one(values: ChannelReceiver[Int], acks: ChannelSender[Int]) -> Int:
+    match values.receive():
+        Some(value): value
+        None: 0
+
+
+func near_misses() -> Void:
+    natural = channel a: Channel[Int](1), b: Channel[Int](1):
+        relay(a, b.sender)
+        relay(b, a.sender)
+
+    sleepy = channel out: Channel[Int](0), acks: Channel[Int](0):
+        sleepy_writer(out.sender, acks)
+        read_one(out, acks.sender)
+
+    filed = channel out: Channel[Int](0), acks: Channel[Int](0):
+        file_writer(out.sender, acks)
+        read_one(out, acks.sender)
+
+    timed = channel out: Channel[Int](0), quiet: Channel[Int](0):
+        deadline_writer(out.sender, quiet)
+        read_one(out, quiet.sender)
+
+    texts = [
+        receive_knot().text_of(),
+        natural.void_text(),
+        sleepy.text_of(),
+        filed.text_of(),
+        timed.text_of()
+    ]
+
+    say("near misses: ${texts.join(" / ")}")
+
+
+func ping(count: Int, pings: ChannelSender[Int], pongs: ChannelReceiver[Int]) -> Int:
+    var total = 0
+
+    for value in 0..count:
+        sent = pings.send(value)
+
+        match pongs.receive():
+            Some(back): total = total + back
+            None: void
+
+    total
+
+
+func busy() -> Void:
+    trips = channel pings: Channel[Int](0), pongs: Channel[Int](0):
+        relay(pings, pongs.sender)
+        ping(10000, pings.sender, pongs)
+
+    say("busy: ${trips.text_of()} ${crawl(64, tree_links).text_of()}")
+
+
+func main() -> Void:
+    allow Console, Clock, FileRead:
+        ring()
+        request_reply()
+        retry_queue()
+        abandonment()
+        after_the_end()
+        crawler()
+        say(two_sends().void_text())
+        say(own_channel().void_text())
+        say(three_relays().void_text())
+        say(join_knot().text_of())
+        say(late_worker_knot().text_of())
+        say(race_knot().void_text())
+        say(four_workers().text_of())
+        say("inner: ${inner_knot().text_of()}")
+        say(across_knot().text_of())
+        say(after_last().text_of())
+        elsewhere()
+        near_misses()
+        busy()

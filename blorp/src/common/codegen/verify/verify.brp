@@ -117,6 +117,10 @@ import:
         SimulatedBody(DirectBody, ClosureBody),
         FiberTasks,
         StreamLines,
+        LinesKind(StreamBlockLines, ChannelBlockLines),
+        ChannelBlockValue,
+        channel_block_err,
+        channel_block_ok,
         stream_instances,
         PureTaskCall(JoinedPureCall),
         TaskJoin,
@@ -618,7 +622,7 @@ private pure func call_signature(
         StartFibers(block):
             block.fiber_signature(value_type, span, functions, records)
         StartStream(block):
-            block.stream_signature(value_type, span, functions, records)
+            block.stream_signature(value_type, span, functions, unions, records)
         ReadChannelSlot(_):
             match value_type:
                 ChannelEndType(_, _): Ok({ parameters = [], return_type = value_type })
@@ -752,12 +756,14 @@ private pure func fiber_signature(
 
 
 -- The arguments are each channel's Int capacity, then the lines'
--- environments; the result is the tuple of the lines' results.
+-- environments; the result is the tuple of the lines' results for a stream
+-- block, and Result[t, Deadlock] for a channel block.
 private pure func stream_signature(
     block: StreamLines,
     value_type: TypeRef,
     span: Span,
     functions: List[OwnedFunction],
+    unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
 ) -> Result[FunctionSignature, Diagnostic]:
     slots ?= block
@@ -766,18 +772,69 @@ private pure func stream_signature(
             line.task_slot(functions, span)
         )
 
-    if (
-        value_type.tuple_fields(records)
-        == Some(slots.map(pure func(slot) -> TypeRef: slot.return_type))
+    _: Void ?= match block.kind:
+        StreamBlockLines:
+            if (
+                value_type.tuple_fields(records)
+                == Some(slots.map(pure func(slot) -> TypeRef: slot.return_type))
+            ):
+                Ok(void)
+            else:
+                Err(
+                    verification_error(
+                        span,
+                        "a stream block's result does not hold its lines' results"
+                    )
+                )
+        ChannelBlockLines(value):
+            value.verify_channel_value(value_type, slots, unions, span)
+
+    var parameters: List[TypeRef] = repeat(IntegerType(Int64Format), block.channels.length())
+
+    for slot in slots:
+        parameters = parameters.concat(slot.parameters.map(parameter_type))
+
+    Ok({ parameters = parameters, return_type = value_type })
+
+
+-- Ok and Err are the two variants of the block's result, which is its value:
+-- Ok holds the last line's result, or nothing when t is Void, since a last
+-- line that is not an expression still returns its bindings; Err holds the
+-- Deadlock, erased to its report's String.
+private pure func verify_channel_value(
+    value: ChannelBlockValue,
+    value_type: TypeRef,
+    slots: List[OwnedFunction],
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[Void, Diagnostic]:
+    last ?= slots
+        .last()
+        .or_verification_error(span, "a channel block has no line")
+
+    kept: TypeRef = match (
+        value
+            .channel_block_ok()
+            .variant_type([VoidType], unions, span)
     ):
-        var parameters: List[TypeRef] = repeat(IntegerType(Int64Format), block.channels.length())
+        Ok(_): VoidType
+        Err(_): last.return_type
 
-        for slot in slots:
-            parameters = parameters.concat(slot.parameters.map(parameter_type))
+    _: Void ?= value
+        .channel_block_ok()
+        .verify_two_variant_union(
+            [kept],
+            value.channel_block_err(),
+            [StringType],
+            unions,
+            span,
+            "a channel block's Ok and Err do not cover one union"
+        )
 
-        Ok({ parameters = parameters, return_type = value_type })
+    if (value_type == UnionType(value.result)).and(value.lines.length() == slots.length()):
+        Ok(void)
     else:
-        Err(verification_error(span, "a stream block's result does not hold its lines' results"))
+        Err(verification_error(span, "a channel block's result is not its designated Result"))
 
 
 -- A race lends its work branches' environments, then takes each commit's

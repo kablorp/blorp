@@ -1,0 +1,213 @@
+---
+`channel` heads a block by the stream block's head rule
+(STREAMS_AND_CHANNELS_PLAN.md, "Syntax"), and the block is an expression:
+a binding's value, a body's last expression, or an expression statement,
+which check refuses. Everywhere else `channel` is a name. The header's
+messages are the stream block's, saying "a channel block's". Rejections mark
+the exact diagnostic span with `[[` and `]]`.
+---
+import:
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(ChannelExpression),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement, ExpressionStatement),
+        ParsedBody(ParsedValueBody),
+        ValueExpression
+    ./parse_rejection: parsed, parse_rejects
+
+
+-- A value written back as a channel block's line count, or "value".
+private pure func value_kind(value: ValueExpression) -> String:
+    match value.base:
+        ChannelExpression(block): "channel block of ${block.lines.length()} lines"
+        _: "value"
+
+
+-- The one function's statements, then its final value, each written back.
+private pure func written_back(source: String) -> Result[List[String], String]:
+    module ?= parsed(source).map_err(pure func(error) -> String:
+        "refused: ${error.message} / ${error.help}"
+    )
+
+    match module_contents(module).functions:
+        [FreeFunction(function)]:
+            statements = function.statements.map(pure func(statement) -> String:
+                match statement:
+                    BindingStatement(binding): "binding of ${binding.initializer.value_kind()}"
+                    ExpressionStatement(value): "statement of ${value.value_kind()}"
+                    _: "other"
+            )
+
+            tail = match function.body:
+                ParsedValueBody(value): "tail of ${value.value_kind()}"
+                _: "other tail"
+
+            Ok(statements.append(tail))
+        _:
+            Err("expected one function")
+
+
+test "a channel block is a binding's value":
+    source: String =
+        |func run() -> Int:
+        |    pages = channel work: Channel[Int](4), found: Channel[Int](4):
+        |        fetch_all(work, found.sender)
+        |        dispatch(found, work.sender)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["binding of channel block of 2 lines", "tail of value"])
+
+
+test "a channel block is a body's last expression, with a wrapped header":
+    source: String =
+        |func run() -> Result[Int, Deadlock]:
+        |    channel (
+        |        left: Channel[Int](1),
+        |        right: Channel[Int](1),
+        |    ):
+        |        relay(right, left.sender)
+        |        relay(left, right.sender)
+        |
+
+    assert written_back(source) == Ok(["tail of channel block of 2 lines"])
+
+
+-- Check, not the parser, refuses a block whose value is unused.
+test "a channel block at a statement's start is an expression statement":
+    source: String =
+        |func run() -> Int:
+        |    channel ring: Channel[Int](1):
+        |        relay(ring, ring.sender)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["statement of channel block of 1 lines", "tail of value"])
+
+
+test "a name channel reads as before":
+    source: String =
+        |func run(next: Bool) -> Int:
+        |    channel = 5
+        |    other: Int = channel
+        |    channel (5)
+        |    channel(5)
+        |    channel.next()
+        |    if channel:
+        |        1
+        |    else:
+        |        0
+        |
+
+    assert (
+        written_back(source)
+        == Ok([
+            "binding of value",
+            "binding of value",
+            "statement of value",
+            "statement of value",
+            "statement of value",
+            "tail of value"
+        ])
+    )
+
+
+test "a loop over a name channel reads as before":
+    source: String =
+        |func run() -> Int:
+        |    for x in channel:
+        |        work(x)
+        |    0
+        |
+
+    assert written_back(source) == Ok(["other", "tail of value"])
+
+
+test "a channel block's header declares each channel with a colon":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel paths [[=]] Channel[Path](0):\n        work(paths)\n    0\n",
+        "a channel block's header declares each channel with ':', not '='",
+        "write ':' in place of '=', as paths: Channel[Path](0)"
+    )
+
+
+test "a channel in a channel block's header needs a capacity":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel paths: [[Path]]:\n        work(paths)\n    0\n",
+        "a channel in a channel block's header needs a capacity",
+        "give one, as paths: Path(64), or (0) for each send to wait for a receive"
+    )
+
+
+test "a channel in a channel block's header names its type":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel [[paths]](16):\n        work(paths)\n    0\n",
+        "a channel in a channel block's header names the type it carries",
+        "write paths: Channel[String](16)"
+    )
+
+
+test "each channel in a channel block's header gives its own type and capacity":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel paths[[,]] lines: Channel[Path](0):\n        work(paths)\n    0\n",
+        "each channel in a channel block's header gives its own type and capacity",
+        "write paths: Channel[Path](0), lines: Channel[Path](0)"
+    )
+
+
+test "an unparenthesized channel block header has no trailing comma":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel paths: Channel[Path](0)[[,]]:\n        work(paths)\n    0\n",
+        "an unparenthesized header does not allow a trailing comma",
+        "remove the trailing ',', or wrap the channels in parentheses: channel (...):"
+    )
+
+
+test "a parenthesized channel block header follows a space":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel[[(]]paths: Channel[Int](0)):\n        work(paths)\n    0\n",
+        "expected a space between `channel` and `(`",
+        "write `channel (...):` with a space before `(`"
+    )
+
+
+test "a channel block declares its channels in its header":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = [[channel]]:\n        work(paths)\n    0\n",
+        "a channel block declares its channels in its header",
+        "write channel paths: Channel[String](64):, then use paths in its lines; tasks without channels go in concurrent:"
+    )
+
+
+test "a channel block's body starts on the next line":
+    assert parse_rejects(
+        "func run() -> Int:\n    x = channel paths: Channel[Int](0): [[work]](paths)\n    0\n",
+        "`channel` blocks must be indented on the next line",
+        "put the body on an indented line under `channel ...:`"
+    )
+
+
+test "a channel block's line cannot leave its task with ?=":
+    source: String =
+        |func run() -> Result[Int, String]:
+        |    x = channel paths: Channel[Int](0):
+        |        walk(paths.sender)
+        |        total [[?=]] count(paths)
+        |    Ok(0)
+        |
+
+    assert parse_rejects(
+        source,
+        "`?=` cannot leave a concurrent task",
+        "match the result inside the task, or use ?= after the block"
+    )
+
+
+-- A control header has no head rule, so there `channel` is a name.
+test "a channel block is not an if condition":
+    assert parse_rejects(
+        "func run() -> Int:\n    if channel [[ring]]: Channel[Int](1):\n        relay(ring, ring.sender)\n    0\n",
+        "expected `:` after if condition",
+        "a block header ends with `:` before its indented body, as in `if condition:` or `func name() -> Type:`"
+    )

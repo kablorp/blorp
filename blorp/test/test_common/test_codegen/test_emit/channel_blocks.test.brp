@@ -1,0 +1,144 @@
+---
+Emit's half of the `channel` block (STREAMS_AND_CHANNELS_PLAN.md, "The
+deadlock detector"): a program with one carries the region's runtime and
+names each site a deadlock report shows, its path the loaded file's; a
+program with only stream blocks carries neither and passes no site; and a
+program compiled without its files cannot name a site, so it is refused.
+---
+import:
+    testing: TestFailure, fail
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages)
+    ../../../../src/common/codegen/generate_c: generate_c, generate_c_with_release
+    ../../../../src/common/codegen/runtime/region: REGION_HEADER_RUNTIME, REGION_RUNTIME
+    ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
+    ../../../support/text_search: find_text, has_text
+
+
+private ROOT: String = "build/channel-blocks-emit/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private RING: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send
+    |
+    |func relay(source: ChannelReceiver[Int], target: ChannelSender[Int]) -> Void:
+    |    sent = target.send(1)
+    |    void
+    |
+    |func ring() -> Result[Void, Deadlock]:
+    |    channel left: Channel[Int](1), right: Channel[Int](1):
+    |        relay(right, left.sender)
+    |        relay(left, right.sender)
+    |
+    |func main() -> Int:
+    |    match ring():
+    |        Ok(_): 0
+    |        Err(_): 1
+
+
+private PIPE: String =
+    |import:
+    |    channel: Channel, ChannelReceiver, ChannelSender, send
+    |
+    |func produce(out: ChannelSender[Int]) -> Void:
+    |    sent = out.send(1)
+    |    void
+    |
+    |func main() -> Int:
+    |    stream numbers: Channel[Int](1):
+    |        produce(numbers.sender)
+    |        got = numbers.receive().get_or(0)
+    |
+    |    got
+
+
+-- `source`'s C, compiled with its loaded files when `with_files`.
+private test func emitted(source: String, with_files: Bool) -> Result[String, String]:
+    match load_program_with_sources_in_fs(
+        empty_fs().add_standard_library_at(LIBRARY),
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Ok(loaded):
+            compiled = if with_files:
+                loaded.program.generate_c_with_release(loaded.sources, False)
+            else:
+                loaded.program.generate_c()
+
+            compiled.map_err(pure func(failure) -> String: failure.first.message)
+        Err(_):
+            Err("the test's source did not load")
+
+
+-- The C's first send call, from its callee to its closing parenthesis.
+private pure func sent_call(c: String) -> String:
+    match find_text(c, "=blorp_channel_send(", 0):
+        Some(start):
+            c
+                .byte_slice(start, find_text(c, ")", start).get_or(start) + 1)
+                .get_or("")
+        None:
+            ""
+
+
+-- Whether `first` occurs in `text` and `second` after it.
+private pure func in_order(text: String, first: String, second: String) -> Bool:
+    match find_text(text, first, 0):
+        Some(start): find_text(text, second, start).is_some()
+        None: False
+
+
+private test func holds_all(text: String, parts: List[String]) -> Result[Void, TestFailure]:
+    match parts.filter(
+        pure func(part: String) -> Bool: text
+            .has_text(part)
+            .not()
+    ):
+        []: Ok(void)
+        [missing, ..._]: fail("expected the C to hold ${missing.byte_slice(0, 60).get_or("")}")
+
+
+test "a channel block's program carries the region's runtime and a site per block, line and send, and opens its block before closing it":
+    match emitted(RING, True):
+        Ok(c):
+            assert holds_all(c, [
+                REGION_HEADER_RUNTIME,
+                REGION_RUNTIME,
+                "_block={\"${ROOT}\",9,5,\"ring\"};",
+                "_lines[2]={{\"${ROOT}\",10,9,\"ring\"},{\"${ROOT}\",11,9,\"ring\"}};",
+                "={\"${ROOT}\",5,19,\"relay\"};",
+                ",1,\"left\"};"
+            ])
+
+            assert c.in_order("blorp_channel_block_open(", "blorp_channel_block_close(")
+        Err(message):
+            assert fail(message)
+
+
+test "a stream block's program carries no region runtime and passes no site":
+    match emitted(PIPE, True):
+        Ok(c):
+            assert (
+                c
+                    .has_text("#define BLORP_REGION_RUNTIME")
+                    .not()
+            ).and(
+                c
+                    .sent_call()
+                    .ends_with(",NULL)")
+            )
+        Err(message):
+            assert fail(message)
+
+
+test "a channel block compiled without its files is refused, since no site can be named":
+    assert (
+        emitted(RING, False)
+        == Err("internal compiler error: a channel block's site has no loaded source file to name")
+    )

@@ -31,7 +31,7 @@ import:
         Purity(Pure),
         IntegerFormat(Int64Format),
         UnionKind(OrdinaryUnion, FixedUnion),
-        VariantVisibility(PublicVariant),
+        VariantVisibility(PublicVariant, HiddenVariant),
         Visibility(Public),
         Span,
         WrittenName,
@@ -70,9 +70,11 @@ import:
     ../namespace/builtins:
         CheckedFoundation,
         DesignatedUnions,
+        DesignatedDeadlock,
         DesignatedRace,
+        DesignatedResult,
         BuiltinTypeErrorKind(MissingDesignatedUnion, MalformedDesignatedUnion),
-        DesignatedUnionRole(FirstUnion, DurationUnion),
+        DesignatedUnionRole(FirstUnion, DurationUnion, DeadlockUnion),
         ParsedProgram methods
     ../namespace/namespace:
         Namespace,
@@ -100,7 +102,7 @@ import:
         namespace_rejection,
         signature_error
     ./model:
-        TypeRef(ParameterType, IntegerType),
+        TypeRef(ParameterType, IntegerType, StringType),
         TypeUse,
         AcceptedTraits,
         BindingDefinition,
@@ -501,6 +503,54 @@ private pure func designate_race(
     Ok({ first = { finished = finished.id, timeout = timeout.id }, duration = variant })
 
 
+-- The channel module's Deadlock beside Result's constructors, which a channel
+-- block's value is built from. This is the only Deadlock-shape admission.
+private pure func designate_deadlock(
+    parsed: ParsedContents,
+    home: ModuleId,
+    unions: List[CheckedUnion],
+    result: DesignatedResult[VariantId]
+) -> Result[DesignatedDeadlock[VariantId], CheckError]:
+    deadlock_word = parsed.names.foundation_words().deadlock_word
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    deadlock ?= unions
+        .find(pure func(row: CheckedUnion) -> Bool:
+            (row.module == home).and(row.name.id == deadlock_word)
+        )
+        .to_result(
+            builtin_error(
+                home_row.end,
+                BuiltinTypesRejected({
+                    span = home_row.end,
+                    kind = MissingDesignatedUnion(DeadlockUnion)
+                })
+            )
+        )
+
+    malformed = builtin_error(
+        deadlock.name.span,
+        BuiltinTypesRejected({
+            span = deadlock.name.span,
+            kind = MalformedDesignatedUnion(DeadlockUnion)
+        })
+    )
+
+    match (deadlock.type_parameters, deadlock.requirements, deadlock.variants):
+        ([], [], [report]):
+            match (
+                report.visibility,
+                report.fields.map(pure func(field) -> TypeRef: field.value_type)
+            ):
+                (HiddenVariant(_), [StringType]): Ok({ result = result, report = report.id })
+                _: Err(malformed)
+        _:
+            Err(malformed)
+
+
 private pure func designated_functions(parsed: ParsedContents) -> DesignatedFunctions:
     {
         -- The first-resource race admits these as the one call that holds a resource.
@@ -663,7 +713,16 @@ private pure func analyze_program(
                 .map(Some)
                 .map_err(fail_scoped)
 
-    foundation: CheckedFoundation = { primitives | race = race }
+    deadlock: Option[DesignatedDeadlock[VariantId]] ?= match parsed.channel_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_deadlock(home, type_declarations.unions, primitives.designated.result)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    foundation: CheckedFoundation = { primitives | race = race, deadlock = deadlock }
     callable_facts = type_declarations.nominal_callable_facts()
 
     annotations ?= parsed
@@ -786,6 +845,7 @@ private pure func analyze_program(
             foundation.designated.boolean,
             foundation.designated.option,
             foundation.race,
+            foundation.deadlock,
             parsed.first_home,
             parsed.channel_home,
             test_bodies,

@@ -2631,8 +2631,80 @@ or a `for` over a receiver, is refused:
 | `this send is part of a larger first: branch, so the branch can lose after the value is delivered` | make the send the whole branch, as in `Sent(out.send(value))`, or send after the race |
 | `this loop receives inside a first: branch, so a value it took is lost if the branch loses` | race one receive at a time: put the `first:` inside the loop, with `values.receive()` as a branch |
 
-The `channel` block, whose lines may wait on each other and which reports a
-deadlock, is not supported yet.
+#### The channel block
+
+A `channel` block has a stream block's header and lines, but its lines may
+wait on each other: any line may read any channel of the block, its own
+included. A cycle of lines can deadlock, so the block is an expression of type
+`Result[t, Deadlock]` (`channel: Deadlock`): `Ok` of its last line's value,
+`t`, once every line has finished, or `Err` if the runtime found a deadlock in
+it. `t` is `Void` when the last line is not an expression, and no line's
+binding leaves the block. This program's `two_sends` is the ring of
+[`channels/channels`](../blorp/test/test_compile/fixtures/channels/channels.brp):
+two relays over capacity-1 channels, each of which sends twice before it reads.
+
+```blorp
+import:
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send
+
+func relay_twice(source: ChannelReceiver[Int], target: ChannelSender[Int]) -> Void:
+    first_sent = target.send(1)
+    second_sent = target.send(2)
+    for value in source:
+        sent = target.send(value)
+    void
+
+func two_sends() -> Result[Void, Deadlock]:
+    channel left: Channel[Int](1), right: Channel[Int](1):
+        relay_twice(right, left.sender)
+        relay_twice(left, right.sender)
+
+func main() -> Void:
+    allow Console:
+        match two_sends():
+            Ok(_): print("ok")
+            Err(deadlock): print(deadlock.to_string())
+```
+
+A block's lines end in one of two ways:
+
+- **Every stuck task waits to receive.** No value can arrive, so the channels
+  they wait on end, their receives give `None`, and the lines carry on. This is
+  the natural end of work that feeds itself, such as a crawler whose workers
+  report links to a dispatcher that hands out more: no counter, no close.
+- **A stuck group has a task waiting to send.** That is a deadlock. The runtime
+  cancels the innermost channel block that encloses every channel the group
+  waits on, and that block gives `Err`. Here each relay's second send waits on
+  a full channel that only the other relay reads.
+
+A `Deadlock` is `Stringable`. Its text names the block, then each stuck wait
+by the place it waits and the function it is in, sorted, with the tasks that
+wait at one place counted together. Saved as `two_sends.brp` and compiled as
+`blorp compile two_sends.brp`, the program prints:
+
+```text
+deadlock in the channel block at two_sends.brp:12:5
+  two_sends.brp:6:26 in relay_twice: a task waits to send on left, which is full
+  two_sends.brp:6:26 in relay_twice: a task waits to send on right, which is full
+```
+
+Paths are the ones the compiler was given, as its diagnostics show them. A
+line waiting for the tasks it started is named by the block's line, and a race
+by its `first:`. When the last reader line of a channel finishes, its sends
+give `False`; nothing is cancelled except by a deadlock. A block with no cycle
+cannot deadlock, so it is refused, and is a stream block instead.
+
+| Message | Cause |
+| --- | --- |
+| `this channel block cannot deadlock: no line waits, through its channels, on itself` | a block whose lines form no cycle; write `stream` |
+| `a channel block stands only as a binding's value or a body's last expression` | a block passed as an argument or inside an expression |
+| `this channel block's value is unused` | a block written as a statement |
+| `this channel block's line gives a value that is unused` | a line other than the last whose value is not bound |
+| `x is bound by a line of this channel block, which gives only its last line's value` | a line's binding used after the block |
+| `x is bound by this channel block, so the other lines cannot use it` | a line that uses another line's binding |
+
+A channel block shares the stream block's other rules and messages, with
+"channel block" in place of "stream block".
 
 ### Modules, imports and the prelude
 

@@ -1,10 +1,10 @@
 ---
-Stream blocks inside and around the other concurrency forms
+Stream and channel blocks inside and around the other concurrency forms
 (STREAMS_AND_CHANNELS_PLAN.md, "Every concurrency form, nested both ways"),
 and cancels through each. Each case prints one line and flushes it.
 ---
 import:
-    channel: Channel, ChannelReceiver, ChannelSender, send, receive
+    channel: Channel, ChannelReceiver, ChannelSender, Deadlock, send, receive
     console/output: flush
     first: First(Finished, Timeout), simulate
     time: milliseconds, seconds, sleep
@@ -418,6 +418,110 @@ func receiving_tasks() -> Void:
     say("drained: ${drained}")
 
 
+-- A channel block's value, or -1 for a deadlock.
+func value_of(outcome: Result[Int, Deadlock]) -> Int:
+    match outcome:
+        Ok(value): value
+        Err(_): -1
+
+
+-- Sends 0 to count - 1, each after the last one's acknowledgement, until a
+-- send is refused or `count` is reached.
+func count_acked(count: Int, out: ChannelSender[Int], acks: ChannelReceiver[Int]) -> Void:
+    var next = 0
+    var sending = True
+
+    while sending.and(next != count):
+        sending = out.send(next)
+        acked = acks.receive()
+        next = next + 1
+
+    void
+
+
+-- The sum of the values received, acknowledging each.
+func sum_acked(values: ChannelReceiver[Int], acks: ChannelSender[Int]) -> Int:
+    var total = 0
+
+    for value in values:
+        total = total + value
+        acked = acks.send(1)
+
+    total
+
+
+-- Buffers `count` counted Strings, then waits for an acknowledgement its
+-- reader, asleep for an hour, never sends: only a cancel ends the block, and
+-- its channel then drops the Strings still buffered.
+func channel_naps(count: Int) -> Int:
+    outcome = channel names: Channel[String](4), acks: Channel[Int](1):
+        buffer_then_wait(count, names.sender, acks)
+        nap_then_read(names, acks.sender)
+
+    outcome.value_of()
+
+
+func buffer_then_wait(count: Int, out: ChannelSender[String], acks: ChannelReceiver[Int]) -> Void:
+    for index in 0..count:
+        sent = out.send("name ${index}")
+
+    acked = acks.receive()
+    void
+
+
+func nap_then_read(names: ChannelReceiver[String], acks: ChannelSender[Int]) -> Int:
+    sleep(seconds(3600))
+
+    match names.receive():
+        Some(name):
+            acked = acks.send(1)
+            name.byte_length()
+        None:
+            0
+
+
+-- A channel block whose value is the sum of 0 to count - 1.
+func channel_sum(count: Int) -> Int:
+    outcome = channel numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(count, numbers.sender, acks)
+        sum_acked(numbers, acks.sender)
+
+    outcome.value_of()
+
+
+-- A channel block in a concurrent task, in a channel line and in a stream
+-- line; a stream block in a channel line; and a deadline that cancels a work
+-- branch's endless channel block.
+func channel_nesting() -> Void:
+    concurrent:
+        inside = channel_sum(10)
+        beside = channel_sum(5)
+
+    in_channel = channel numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(channel_sum(4), numbers.sender, acks)
+        sum_acked(numbers, acks.sender)
+
+    stream numbers: Channel[Int](1):
+        count_up(channel_sum(3), numbers.sender)
+        in_stream = sum_all(numbers)
+
+    stream_inside = channel numbers: Channel[Int](1), acks: Channel[Int](1):
+        count_acked(block_sum(4), numbers.sender, acks)
+        sum_acked(numbers, acks.sender)
+
+    lost = first:
+        timeout(milliseconds(20))
+        channel_naps(2)
+
+    lost_text = match lost:
+        Finished(_): "finished"
+        Timeout: "timeout"
+
+    say(
+        "channel: ${inside} ${beside} ${in_channel.value_of()} ${in_stream} ${stream_inside.value_of()} ${lost_text}"
+    )
+
+
 func main() -> Void:
     allow Console, Clock:
         concurrent_nesting()
@@ -427,3 +531,4 @@ func main() -> Void:
         concurrently_nesting()
         commit_nesting()
         receiving_tasks()
+        channel_nesting()
