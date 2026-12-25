@@ -967,6 +967,8 @@ answered in two walks, each listing every node's children.
     was the per-node child lists, not the flatten.
 - **Not done.** The plain and `--release` walkers stay two functions; one
   would put a predicate call on every node of the plain path.
+- **Follow-up** 2026-12-24: `function_calls`, which only tests called, is
+  gone (production −8); tests read `function_uses(function).calls`.
 
 ## Decisions for Keith
 
