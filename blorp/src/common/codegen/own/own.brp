@@ -4400,6 +4400,52 @@ private pure func row_at(rows: List[t], index: Int) -> Result[t, Diagnostic]:
         None: Err(internal_error(COMPILER_SPAN, "ownership inference row is missing"))
 
 
+-- An acquisition of `value` waiting for the carrier `source`, an owner number, to drop.
+private fixed record PendingAcquisition {
+    source: Int,
+    value: ValueId
+}
+
+
+-- Whether `operations` defines `value` before position `end`.
+private pure func defines_before(
+    operations: List[OwnershipOperation],
+    end: Int,
+    value: ValueId
+) -> Bool:
+    var defined = False
+    var position = 0
+
+    while (position < end).and(defined.not()):
+        match operations.get(position):
+            Some(DefineValue(definition)): defined = definition.id == value
+            _: void
+
+        position = position + 1
+
+    defined
+
+
+-- A static empty row, so the many owners that carry nothing allocate nothing.
+private NO_PARAMETERS: List[Int] = []
+
+
+-- `known` with the parameters of `added` it lacks, sharing `added` when `known` is empty.
+private pure func with_parameters(known: List[Int], added: List[Int]) -> List[Int]:
+    var joined = known
+
+    if known.is_empty():
+        joined = added
+    else:
+        for parameter in added:
+            already_joined = joined.contains(parameter)
+
+            if already_joined.not():
+                joined = joined.append(parameter)
+
+    joined
+
+
 -- Parameter p reaches reuse when its owner, or an owner carrying its
 -- obligation, is consumed at a reusing runtime operand, an owned user
 -- position, or when a drop of it is one of `pairings`, whose
@@ -4409,14 +4455,22 @@ private pure func row_at(rows: List[t], index: Int) -> Result[t, Diagnostic]:
 -- carrier that is then dropped before the acquisition is consumed: the
 -- acquisition may then hold the only reference. An acquisition consumed while
 -- its carrier is still live, or a carrier that is only returned or dropped
--- without a pairing, reaches nothing.
+-- without a pairing, reaches nothing. An owner carries every obligation it
+-- takes, as a record storing two parameters does, so facts only add labels.
+--
+-- `backing` names the owner each value is borrowed from. When a carrier drops
+-- in the list that defines a value an acquisition took from it, the
+-- acquisition backs that value from then on, as `box.items` does after `box`
+-- drops. A drop in another list keeps the backing: the walk shares its tables
+-- between alternatives, so on another arm the carrier may still hold the value.
 private pure func reached_parameters(
     inserted: InsertedFunction,
     pairings: List[ReusePairing]
 ) -> Result[List[Bool], Diagnostic]:
     unset: Option[Int] = None
-    var carrier = repeat(unset, inserted.owner_count)
-    var pending = repeat(unset, inserted.owner_count)
+    not_pending: Option[PendingAcquisition] = None
+    var carrier = repeat(NO_PARAMETERS, inserted.owner_count)
+    var pending = repeat(not_pending, inserted.owner_count)
     -- An upper bound on the pending rows, so a drop can skip scanning them.
     var pending_count = 0
     var backing = repeat(unset, inserted.value_count)
@@ -4448,22 +4502,27 @@ private pure func reached_parameters(
                                         Some(owner.owner_number())
                                     )
 
+                                    -- Nested, not a tuple: a tuple of rows allocates.
                                     match carrier.row_at(source.owner_number()):
-                                        Ok(Some(origin)):
-                                            carrier = carrier.set(
-                                                owner.owner_number(),
-                                                Some(origin)
-                                            )
-                                        Ok(None):
+                                        Ok([]):
                                             void
+                                        Ok(origins):
+                                            match carrier.row_at(owner.owner_number()):
+                                                Ok(known):
+                                                    carrier = carrier.set(
+                                                        owner.owner_number(),
+                                                        known.with_parameters(origins)
+                                                    )
+                                                Err(error):
+                                                    failure = Some(error)
                                         Err(error):
                                             failure = Some(error)
 
                                     match pending.row_at(source.owner_number()):
-                                        Ok(Some(acquired_from)):
+                                        Ok(Some(waiting_on)):
                                             pending = pending.set(
                                                 owner.owner_number(),
-                                                Some(acquired_from)
+                                                Some({ waiting_on | value = value.id })
                                             )
 
                                             pending_count = pending_count + 1
@@ -4545,10 +4604,7 @@ private pure func reached_parameters(
                                 ParameterDefinition(position):
                                     match definition.result:
                                         OwnedResult(owner):
-                                            carrier = carrier.set(
-                                                owner.owner_number(),
-                                                Some(position)
-                                            )
+                                            carrier = carrier.set(owner.owner_number(), [position])
                                         _:
                                             void
                                 CallDefinition(_, arguments):
@@ -4556,28 +4612,25 @@ private pure func reached_parameters(
                                         match argument:
                                             ConsumedArgument(_, owner):
                                                 match carrier.row_at(owner.owner_number()):
-                                                    Ok(Some(origin)):
-                                                        reached = reached.set(origin, True)
-                                                    Ok(None):
-                                                        void
+                                                    Ok(origins):
+                                                        for origin in origins:
+                                                            reached = reached.set(origin, True)
                                                     Err(error):
                                                         failure = Some(error)
                                             _:
                                                 void
                                 ConstructRecordDefinition(_, _, _) | ConstructDefinition(_, _, _) | ConstructListDefinition(_) | CapturedCallableDefinition(_, _):
-                                    match carrier.stored_carried(definition.operation):
-                                        Err(error):
-                                            failure = Some(error)
-                                        Ok(CarriesParameter(origin)):
-                                            match definition.result:
-                                                OwnedResult(owner):
+                                    match definition.result:
+                                        OwnedResult(owner):
+                                            match carrier.stored_carried(definition.operation):
+                                                Ok(origins):
                                                     carrier = carrier.set(
                                                         owner.owner_number(),
-                                                        Some(origin)
+                                                        origins
                                                     )
-                                                _:
-                                                    void
-                                        Ok(CarriesNothing) | Ok(CarriesSeveral):
+                                                Err(error):
+                                                    failure = Some(error)
+                                        _:
                                             void
                                 _:
                                     void
@@ -4594,15 +4647,15 @@ private pure func reached_parameters(
                                     void
                                 Ok(Some(source)):
                                     match carrier.row_at(source):
-                                        Ok(Some(_)):
+                                        Ok([]):
+                                            void
+                                        Ok(_):
                                             pending = pending.set(
                                                 owner.owner_number(),
-                                                Some(source)
+                                                Some({ source = source, value = borrow.value })
                                             )
 
                                             pending_count = pending_count + 1
-                                        Ok(None):
-                                            void
                                         Err(error):
                                             failure = Some(error)
                         -- Dropping a carrier leaves the acquisitions still pending
@@ -4611,29 +4664,43 @@ private pure func reached_parameters(
                             match carrier.row_at(owner.owner_number()):
                                 Err(error):
                                     failure = Some(error)
-                                Ok(None):
+                                Ok([]):
                                     void
-                                Ok(Some(origin)):
+                                Ok(origins):
                                     -- A paired drop consumes its owner, as a
                                     -- consumed argument does.
                                     for pairing in pairings:
                                         if pairing.owner == owner:
-                                            reached = reached.set(origin, True)
+                                            for origin in origins:
+                                                reached = reached.set(origin, True)
 
                                     if pending_count > 0:
                                         var acquired = 0
 
-                                        for acquired_from in pending:
-                                            match acquired_from:
-                                                Some(source):
-                                                    if source == owner.owner_number():
-                                                        carrier = carrier.set(
-                                                            acquired,
-                                                            Some(origin)
-                                                        )
+                                        for row in pending:
+                                            match row:
+                                                Some(waiting_on):
+                                                    if waiting_on.source == owner.owner_number():
+                                                        match carrier.row_at(acquired):
+                                                            Ok(known):
+                                                                carrier = carrier.set(
+                                                                    acquired,
+                                                                    known.with_parameters(origins)
+                                                                )
+                                                            Err(error):
+                                                                failure = Some(error)
 
                                                         pending = pending.set(acquired, None)
                                                         pending_count = pending_count - 1
+
+                                                        if operations.defines_before(
+                                                            index,
+                                                            waiting_on.value
+                                                        ):
+                                                            backing = backing.set(
+                                                                waiting_on.value.value_number(),
+                                                                Some(acquired)
+                                                            )
                                                 None:
                                                     void
 
@@ -4731,13 +4798,13 @@ private pure func reached_parameters(
         None: Ok(reached)
 
 
--- The one parameter obligation a construction's stored owners carry, if any;
--- an owner acquired for the store while its source lives carries none yet.
+-- The parameter obligations a construction's stored owners carry; an owner
+-- acquired for the store while its source lives carries none yet.
 private pure func stored_carried(
-    carrier: List[Option[Int]],
+    carrier: List[List[Int]],
     operation: OwnedValueOperation
-) -> Result[Carried, Diagnostic]:
-    var stored: Result[Carried, Diagnostic] = Ok(CarriesNothing)
+) -> Result[List[Int], Diagnostic]:
+    var stored: Result[List[Int], Diagnostic] = Ok(NO_PARAMETERS)
 
     match operation:
         ConstructRecordDefinition(_, fields, _):
@@ -4756,10 +4823,10 @@ private pure func stored_carried(
 
 -- `stored` joined with what one stored payload's owner carries now.
 private pure func carried_with(
-    carrier: List[Option[Int]],
-    stored: Result[Carried, Diagnostic],
+    carrier: List[List[Int]],
+    stored: Result[List[Int], Diagnostic],
     payload: StoredPayload
-) -> Result[Carried, Diagnostic]:
+) -> Result[List[Int], Diagnostic]:
     known ?= stored
 
     match payload:
@@ -4767,8 +4834,7 @@ private pure func carried_with(
             Ok(known)
         OwnedPayload(_, owner):
             match carrier.row_at(owner.owner_number()):
-                Ok(Some(origin)): Ok(known.carried_union(CarriesParameter(origin)))
-                Ok(None): Ok(known)
+                Ok(origins): Ok(known.with_parameters(origins))
                 Err(error): Err(error)
 
 

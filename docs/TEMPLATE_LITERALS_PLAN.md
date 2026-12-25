@@ -2,8 +2,12 @@
 
 **Status:** revision 2, 2026-12-22; landing 1 landed (see "Landing 1
 results"), landing 2, the multi-line form, landed as `8b8b97631` (see
-"Landing 2 results"), and landing 3, `raw` under the deeper rule, landed as
-`3098f619d` (see "Landing 3 results"). Revision 1 recorded a design
+"Landing 2 results"), landing 3, `raw` under the deeper rule, landed as
+`3098f619d` (see "Landing 3 results"), and landing 4, editor and `blorp doc`
+support, as `517d8eb91` (see "Landing 4 results"). Landing 5's spike chose
+the flat pieces representation and set landings 6 and 7's ceilings (see
+"Landing 5 results"), and `own` then learned the ownership it found missing
+(see "The `own` fix"). Revision 1 recorded a design
 conversation. Keith
 chose per-language prefixes, `html"..."` and `sql"..."`, over a single
 `t"..."`, and asked that they work with multi-line pipe Strings. Revision 2
@@ -609,8 +613,8 @@ Keith, 2026-12-22, on revision 2:
 | 3 | the pipe-String token records `raw` | 100 |
 | 4 | language server and `blorp doc` | 250 |
 | 5 | spike of the pieces representation | — |
-| 6 | the html module | set by landing 5 |
-| 7 | the sql module, without a driver | set by landing 5 |
+| 6 | the html module | 910, set by landing 5 (710–910) |
+| 7 | the sql module, without a driver | 670, set by landing 5 (540–670) |
 
 - **Line estimates** come from uncompiled sketches, so exceeding one stops the
   landing for a growth audit (`AGENTS.md`).
@@ -618,7 +622,7 @@ Keith, 2026-12-22, on revision 2:
   instructions: landing 1, +0.1% and +0.3%; landing 2, +0.05% and +0.15%;
   landings 3 and 4, +0% and +0.05%. Landings 6 and 7 add library code the
   compiler does not import, so they are measured by the spike's ceilings
-  instead.
+  instead ("Landing 5 results", "Ceilings").
 - **Landing 1 carries the parser-specialist role.** The soundness review
   already probed the lexing (p06) and the ergonomics review the surface, so
   the implementer records the token and node design in landing 1's results
@@ -1144,6 +1148,427 @@ not, a walk of the parsed bodies run only for the language server, would
 resolve each name a second time in an estimated 80 to 150 more lines. The
 coordinator corrected landing 4's instruction ceiling from +0.05% to +0.08%
 under the standing delegation for routine corrections.
+
+## Landing 5 results (2026-12-24)
+
+**Provenance.** Host: Apple M4, macOS 26.7.1 (25G241), Apple clang 21.0.0
+(clang-2100.3.34.2), arm64. Compiler: `blorp/build/blorp` built with
+`make -C blorp` at `4a266048c` (origin/main) in the `template-literals`
+worktree, seed `blorp-seed-e8fad17d6300`. Each program was compiled with
+`blorp compile P.brp --library-root blorp/standard_library -o P.c`, then built
+twice: `clang -std=c11 -O2` for retired instructions and max RSS
+(`/usr/bin/time -l`), and `clang -std=c11 -O0 -DBLORP_MEMORY_DIAGNOSTICS=1`,
+run with `BLORP_LEAK_CHECK=strict`, for exact allocations and peak heap.
+Resizes were counted from `BLORP_ALLOCATION_SITES` reports; the leak check does
+not count them as allocations (`blorp_memory_resize` never increments
+`allocations`). Slopes come from N = 10,000 and N = 100,000; instructions are
+the median of 3 runs at each N; max RSS, footprint and peak heap are at
+N = 200,000. Every run balanced its allocations and releases. Probes are in
+`build/template-pieces/probe/` in the `template-literals` worktree: `r0/`
+(the plan's List form), `a/` (candidate A as measured), `a_natural/` (A with
+the brief's `add`), `b/` (candidate B), `b_stack/` (B with a render that walks
+an explicit stack), `string/` (baselines), `sql_a/` and `sql_b/`, `common/`
+(the shared byte-level render pieces, escaping and checksum), `micro/` and
+`own_repro/`. Each candidate directory holds the same workload sources
+(`rows.brp`, `page.brp`, `orders_page.brp`, `micro.brp`), byte for byte; only
+`html.brp` differs. Workloads use real `html"..."` and `sql` pipe literals.
+Harness: `build/template-pieces/tools/measure.py` and `tools/resizes.py`;
+raw results in `build/template-pieces/results/*.json`.
+
+### Workloads
+
+- **W1**: the 8-hole row
+  `html"<tr><td>${a}</td>...<td>${h}</td></tr>"`, four String and four Int
+  holes, N times, built only as the soundness review did; "W1 rendered" also
+  renders each row.
+- **W2**: a page of N rows `html"<tr><td>${name}</td><td>${total}</td></tr>"`,
+  spliced as `${rows}` into `html"<h1>Orders for ${customer}</h1><table>${rows}</table>"`,
+  built then rendered. The customer `Ada & <Bob>` exercises escaping.
+- **W3**: the plan's `orders_for` query with N customers, `Sort` and the limit,
+  written out to `$1, $2, ...` code plus the List of parameters.
+- **W4** (added): the plan's `order_row` and `orders_page` from "User code":
+  a link attribute, a total, and an optional `<em>` note fragment, so
+  fragments nest two deep.
+
+### Results
+
+| Workload | Program | Allocs/row | Fixed | Resizes/row | Instructions/row | Max RSS MB | Peak heap MB |
+|---|---|---|---|---|---|---|---|
+| W1 | String | 1 | 4 | 2 | 3,573 | 1.5 | 331 B |
+| W1 | R0 | 21 | 4 | 4 | 16,024 | 1.6 | 1,006 B |
+| W1 | A, natural `add` | 20 | 4 | — | 16,294 | 1.6 | 1,006 B |
+| W1 | **A** | **5** | 4 | 4 | **9,265** | 1.5 | 966 B |
+| W1 | **B** | **5** | 4 | 4 | **9,834** | 1.5 | 1,222 B |
+| W1 rendered | String, holes escaped | 1 | 5 | 2 | 3,818 | 1.5 | 404 B |
+| W1 rendered | R0 | 22 | 5 | 6 | 22,446 | 1.6 | 1,200 B |
+| W1 rendered | **A** | **6** | 5 | 6 | **15,593** | 1.6 | 1,200 B |
+| W1 rendered | **B** | **6** | 5 | 6 | **16,444** | 1.5 | 1,456 B |
+| W1 rendered | B, stack render | 8 | 5 | 7 | 21,053 | 1.6 | 1,592 B |
+| W2 | String, holes escaped | 1 | 11 | 1 | 2,021 | 41.5 | 29.9 |
+| W2 | R0 | 6 | 15 | 2 | 7,140 | 90.8 | 66.5 |
+| W2 | A, natural `add` | 6 | 13 | — | 347,423, slope from N = 1,000 to 4,000 (quadratic) | — | — |
+| W2 | **A** | **2** | 12 | 2 | **5,625** | 95.8 | 70.7 |
+| W2 | **B** | **2** | 12 | 2 | **5,638** | 81.4 | 70.9 |
+| W2 | B, stack render | 2 | 14 | 2 | 6,432 | 83.0 | 70.9 |
+| W2 built only | R0 / A / B | 6 / 2 / 2 | 11 / 8 / 8 | — | 5,856 / 4,332 / 4,162 | 85.1 / 88.5 / 74.0 | 66.5 / 70.7 / 68.8 |
+| W4 | String, holes escaped | 1.5 | 11 | 2 | 3,856 | 85.8 | 61.7 |
+| W4 | R0 | 13 | 15 | 3.5 | 15,306 | 201.3 | 139.0 |
+| W4 | **A** | **4.5** | 12 | 3.5 | **12,005** | 206.3 | **143.2** |
+| W4 | **B** | **4.5** | 12 | 3.5 | **11,863** | 186.7 | **172.4** |
+| W4 | B, stack render | 4.5 | 14 | 3.5 | 13,490 | 186.7 | 172.4 |
+| W4 built only | R0 / A / B | 13 / 4.5 / 4.5 | 11 / 8 / 8 | — | 12,103 / 8,569 / 8,340 | 181.7 / 185.0 / 165.5 | 139.0 / 143.2 / 145.2 |
+| W3 | **sql A** | **0** | **10** | 0 | **724** per customer | 30.8 | **27.3** |
+| W3 | **sql B** | **0** | **10** | 0 | **855** per customer | 24.4 | **23.3** |
+
+- **Noise.** Half the spread of the three samples is at most ±58
+  instructions per row for A and B, ±117 for `b_stack` in W4. Differences
+  under about 150 per row are noise.
+- **Per rendered byte.** W2 renders 36.0 bytes per row and W4 104.5. Render
+  alone, taken as the full run minus the built-only run, costs per row and
+  per byte: R0 1,284 and 35.7; A 1,294 and 35.9; B 1,475 and 41.0 (W2); R0
+  3,202 and 30.6; A 3,437 and 32.9; B 3,523 and 33.7 (W4). Whole-program
+  instructions per rendered byte: String 56.1, A 156.3, B 156.6 (W2); String
+  36.9, A 114.9, B 113.5 (W4).
+- **Output identity.** Every W2 program prints `33946 1628864004` at N = 1,000
+  and `7288946 3877304792` at N = 200,000; every W4 program `98224 419777942`
+  and `21166724 1976763522`; both W3 programs `6000 2825104668 1001` and
+  `1689004 185122052 200001` (`build/template-pieces/results/checksums.txt`).
+- **R0 reproduces the soundness review:** W1 21 allocations and 16,024
+  instructions per row (review: 21, ≈16,200); W2 built only 6 and 5,856
+  (review: 6, ≈5,900), RSS 85 MB (86 MB).
+- **Where A's allocations go** (allocation sites, W2 at N = 1,000): per row,
+  one `Int.to_string` and the row's List of two, grown in place twice. The
+  fixed 12 are the 3 argument allocations, `rows`, two page-level Lists (the
+  header's pair and the spliced rows' List), the output String, the printed
+  length's String, and four `byte_slice` segments from escaping the
+  customer's `&`, `<` and `>`.
+
+**Micro check.** A loop building `trusted_html("x")`, `word.to_html()` and
+`html"x"` each iteration makes 3 allocations in total at N = 1,000 and at
+N = 100,000, with A and with B: exactly the empty loop's 3, and the same
+170-byte peak heap. R0 makes 3 per iteration (3,003 and 300,003).
+
+### Generated C
+
+**`Html` is a by-value struct in both candidates.** A (`a/micro.c`):
+
+```c
+struct blorp_u_3{enum blorp_tag_3 tag;union{struct{struct blorp_string* blorp_uf_0;} blorp_up_0;struct{struct blorp_string* blorp_uf_0;} blorp_up_1;}payload;}; /* HtmlPiece */
+struct blorp_u_4{enum blorp_tag_4 tag;union{struct{struct blorp_u_3 blorp_uf_0;} blorp_up_0;struct{struct blorp_l_0_u3* blorp_uf_0;} blorp_up_1;}payload;}; /* HtmlPieces */
+struct blorp_r_0{struct blorp_u_4 blorp_rf_0_0;}; /* Html */
+```
+
+B (`b/micro.c`) differs only in the List's element type,
+`struct blorp_l_0_r0*`, a List of `Html` structs. B's recursion through a List
+is accepted and not boxed. A depth-1,000,000 B tree builds and drops cleanly.
+
+**Building a one-piece value calls no allocator** (A and B emit the same):
+
+```c
+/* html.trusted_html */ blorp_r_0 blorp_f_15(struct blorp_string* blorp_vl_0){
+blorp_string_retain(blorp_vl_0);
+const struct blorp_u_3 blorp_vl_1=((struct blorp_u_3){.tag=blorp_v_3_0,.payload.blorp_up_0={.blorp_uf_0=blorp_vl_0}});
+const struct blorp_u_4 blorp_vl_2=((struct blorp_u_4){.tag=blorp_v_4_0,.payload.blorp_up_0={.blorp_uf_0=blorp_vl_1}});
+const blorp_r_0 blorp_vl_3=((struct blorp_r_0){.blorp_rf_0_0=blorp_vl_2});
+return blorp_vl_3;
+}
+```
+
+**`sql` stays inline** (`sql_a/orders.c`): `Sql` is
+`struct blorp_r_2{struct blorp_u_5 blorp_rf_2_0;}`; `SqlPieces` (`u_5`) holds a
+`SqlPiece` (`u_4`) inline or a List pointer; `SqlPiece` holds a String, a
+`SqlValue` (`u_3`) or an `Identifier` (`struct blorp_r_1{struct blorp_string*
+blorp_rf_1_0;}`) inline; `SqlValue` holds an `int64_t`, a `double`, a String,
+the `Bool` enum or the `Bytes` List pointer inline. Only `Statement`, the
+writer's output with two counted fields, is a heap record: A builds it once,
+and B's recursive writer refills its cell in place at each piece.
+
+**Does `add` append in place?**
+
+- **B, as the brief writes it: yes.** `left` is stored whole in the
+  `OnePiece` arm, so it is owned. The `Joined` arm drops it before
+  appending, so the List is unique:
+
+  ```c
+  blorp_selection_3_arm_0:{blorp_record_drop_0(blorp_vl_0);
+  blorp_union_drop_4(blorp_vl_2);
+  struct blorp_l_0_r0* const blorp_vl_6=blorp_list_append_take_left_0_r0(blorp_vl_5,blorp_vl_1);
+  ```
+
+- **A, as the brief writes it (`match left.pieces` in `add`): no, it copies.**
+  `left` is inferred borrowed. The `Pieces` arm acquires the List, so the
+  List has two owners when `append_take_left` sees it, and every `+` copies
+  the whole List. The row costs 20 allocations instead of 5, and splicing N
+  rows is quadratic: the slope from N = 1,000 to 4,000 is 347,423
+  instructions per row, against an average of 87,214 per row at N = 1,000.
+
+  ```c
+  /* html.add */ blorp_r_0 blorp_f_20(blorp_r_0 blorp_vl_0,blorp_r_0 blorp_vl_1){  /* no drop of blorp_vl_0 anywhere */
+  blorp_selection_3_node_0:{struct blorp_l_0_u3* const blorp_vl_4=blorp_vl_2.payload.blorp_up_1.blorp_uf_0;
+  blorp_list_dup_0_u3(blorp_vl_4);
+  ...
+  blorp_selection_22_arm_0:{struct blorp_l_0_u3* const blorp_vl_26=blorp_list_append_take_left_0_u3(blorp_vl_20,blorp_vl_25);
+  ```
+
+- **A, as measured: yes.** `add` passes the field to a helper that matches
+  the union parameter itself:
+  `{ pieces = followed_by(left.pieces, right.pieces) }`. `add` then owns
+  `left` (`blorp_record_drop_0(blorp_vl_0)` before the call), and
+  `followed_by` drops its `left` at the start of each arm before
+  `blorp_list_append_take_left_0_u2` or `blorp_list_concat_take_left_0_u2`.
+
+**Smallest program showing the A gap** (`own_repro/`): `push(box: Box, value)`
+where `record Box { items: Items }` and `union Items: One(Int), Many(List[Int])`,
+with `match box.items: ... Many(items): { items = Many(items.append(value)) }`,
+makes one allocation per push (13 at n = 10, 1,003 at n = 1,000). The same
+match on a union parameter (`push_union.brp`) makes 4 in total at any n, and
+so does the record version if any arm stores `box` whole (`push_stored.brp`).
+`blorp/README.md` ("Own") says a parameter is owned "when its value can reach
+an in-place update". Here it reaches one through a match on its field, and is
+not owned. That looks like a gap in `own`'s parameter inference. It wastes
+work but never changes a result.
+
+**Render stand-in, read order.** `{ output = rendered.output + markup, state =
+step_markup(rendered.state, markup) }` copies the output String at every
+piece: 16 extra allocations per W1 row, and a render quadratic in pieces. The
+fix is to read `rendered.state` first, so that the output is the last read.
+This is `own`'s documented rule ("an acquisition consumed while its carrier is
+still live ... reaches nothing"), but a field's position in a record literal
+deciding between append and copy is a sharp edge. Every stand-in render,
+including R0's, uses the fixed order.
+
+### Findings beyond the hypotheses
+
+- **B's natural recursive render overflows the C stack.** A page built by
+  prepending, `page = html"<p>${i}</p>" + page`, nests one level per step. At
+  N = 100,000, B's `render_into` dies with SIGSEGV (exit 139, 8 MB main stack;
+  a fiber's stack is smaller). Building and dropping that tree is fine. An
+  explicit-stack render (`b_stack/`) fixes it, at +14% instructions on W2
+  and on W4 against B's recursive render, and 2 more allocations per render. B's recursive SQL writer has
+  the same exposure.
+- **A's prepend is quadratic.** The same loop at N = 100,000 retires 446 G
+  instructions in A, against 11.4 G for the String version and 0.41 G for B
+  with the stack render. A's `[first].concat(rest)` copies `rest`'s elements
+  with a retain each, then releases them. String's prepend is also quadratic,
+  but it copies bytes with `memcpy`.
+- **Escaping allocates per escaped run.** There is no way to append a byte
+  range of one String to another without `byte_slice`, so each escaped byte
+  in a hole costs one allocation (the 4 in W2's fixed part). User text full of
+  `'` or `&` pays this per hole.
+
+### Recommendation: candidate A
+
+Both candidates meet the goal. A one-piece value allocates nothing, `Html` and
+`Sql` stay structs, and the per-row allocations are identical: W1 5 (the four
+`Int.to_string` Strings and one List), W2 2, W4 4.5, W3 0. The hypotheses hold
+for both, with A needing the helper form of `add`. What decides between them:
+
+- **Instructions:** A is equal to or better than B wherever B's walk is safe.
+  Against B's recursive render: W1 −6%, W2 0%, W4 +1% (noise), W3 −15%.
+  Against B's stack-safe render, which B needs: W1 rendered −26%, W2 −13%,
+  W4 −11%.
+- **Memory:** B's one-element splice does not pay for B's per-node costs:
+  24-byte elements instead of 16, a List header and growth slack for every
+  nested fragment, and the whole tree held during render. Peak heap is equal
+  in W2 (70.7 against 70.9 MB), B is 20% higher in W4 (172.4 against 143.2),
+  and B is 15% lower only in W3 (23.3 against 27.3), where one large List is
+  spliced once.
+- **Simplicity and safety:** A's walks (render, the SQL writer, any test that
+  inspects pieces) are flat loops. Every B walk needs an explicit stack to
+  meet "no runtime panics".
+- **Against A:** prepending in a loop is quadratic, with 39 times String's
+  constant at N = 100,000. The html README should say to build left to right,
+  or splice a List, as it should for Strings. A later runtime change that
+  moves a uniquely owned right operand's elements in `concat` would bring it
+  down to String's cost and help every List.
+
+### Ceilings
+
+The spike proposed these and the coordinator set them unchanged. Counts are A's, from the stand-ins as measured. Allocation counts are exact
+and repeat from run to run, since these programs run no tasks. A fixture like
+`channels.test.brp` pins its own program's total; the per-row slopes are the
+design's invariants.
+
+**Landing 6, html:**
+
+| Ceiling | Value | Measured | Headroom |
+|---|---|---|---|
+| One-piece values | 0 allocations: total equals the empty loop's | 0 | none |
+| W1 row, built | 5 per row; 5,004 at N = 1,000 | 5 | none |
+| W1 row, rendered | 6 per row; 6,005 at N = 1,000 | 6 | none |
+| W2 page | 2 per row + 12; 2,012 at N = 1,000 | 2,012 | none |
+| W4 orders page | 9 per 2 rows + 12; 4,512 at N = 1,000 | 4,512 | none |
+| W1 instructions, built | ≤ 10,200 per row | 9,265 | +10% |
+| Build instructions in W2 / W4 | ≤ 4,770 / ≤ 9,430 per row | 4,332 / 8,569 | +10% |
+| Render instructions | ≤ 65 per rendered byte | 35.9 (W2), 32.9 (W4) | ×1.8 |
+| W2 / W4 total instructions | ≤ 7,110 / ≤ 16,220 per row | 5,625 / 12,005 | the two above |
+| W2 / W4 peak heap at N = 200,000 | ≤ 74.2 / ≤ 150.4 MB | 70.7 / 143.2 | +5% |
+
+**Landing 7, sql:**
+
+| Ceiling | Value | Measured | Headroom |
+|---|---|---|---|
+| W3 allocations | 0 per customer; 10 at any N | 10 | none |
+| W3 instructions | ≤ 800 per customer | 724 | +10% |
+| W3 peak heap at N = 200,000 | ≤ 28.6 MB | 27.3 | +5% |
+| Quote and comment scanner in `query` | ≤ 30 per code byte, an estimate: not measured | — | — |
+
+- **Why this headroom.** The build path (`trusted_html`, `to_html`, `add`)
+  is the stand-in's code, so +10% covers small differences. Render gets
+  ×1.8, because the context machine must track tag and attribute names to
+  find URL, `on*`, `style` and `srcdoc` attributes, `<script>`, `<style>`
+  and comments, where the stand-in's machine has 4 states. Allocations get
+  no headroom: the context machine must not allocate per piece, so a
+  higher count is a design change. Peak heap gets +5% for render state that
+  does not grow with N. The peak heap follows the List's power-of-two
+  growth, so it must be measured at exactly N = 200,000.
+
+**Production lines,** from the stand-ins as compiled:
+
+- html stand-in, A: 261 lines (180 not blank or comment):
+  `a/html.brp` 123 and the production part of `common/escape.brp` 138, which
+  leaves out the baseline-only `escaped` and `checksum`.
+- sql stand-in, A: `sql_a/sql.brp` 176 lines (109).
+- For comparison, B: html 246 with the recursive render, 265 with the stack
+  render; sql 168, recursive.
+
+Beyond the stand-in, estimates only:
+
+| Module | Addition | Estimate |
+|---|---|---|
+| html | context machine (Go's states: text, tag and attribute names, quoted and unquoted values, comments, raw text in `script`, `style`, `title` and `textarea`), replacing `step_markup` | 250–350 |
+| html | URL attribute check (rule 3: attribute list, literal text before the hole, scheme check, marker) | 80–120 |
+| html | rule 4's marker contexts beyond the machine | 40–80 |
+| html | `HtmlPart` for `Int32`, `UInt8`, `Float`, `Float32`, `Bool` and `Url`; `Stringable` for `Html` | 40 |
+| html | docstrings for the public surface | 40–60 |
+| html | **landing 6 total, estimated** | **710–910** |
+| sql | `SqlBindable` and `SqlPart` for `Int32`, `UInt8`, `Float`, `Float32`, `Bool` and `Bytes` | 60–70 |
+| sql | quote and comment scanner | 80–120 |
+| sql | readers: `Row`, `int`, `float`, `text`, `boolean`, `bytes`, `optional`, `DecodeError`, duplicate names | 150–200 |
+| sql | identifier error help, the SQLite `?` writer | 30–40 |
+| sql | docstrings | 40–60 |
+| sql | **landing 7 total, estimated** | **540–670** |
+
+### Not done
+
+- **`own` gap.** The spike changes no compiler code; "The `own` fix" below
+  closes the gap, so A's `add` can match `left.pieces` directly without the
+  `followed_by` helper (about 6 lines in each module).
+- **A's `followed_by` borrows `right`.** Each appended piece is acquired,
+  retained by `append`, then released: two atomic operations per `+` that B
+  does not pay. It is not investigated.
+- **Escaping.** An allocation-free way to append a byte range would be a new
+  primitive, which needs a seed rotation. It is not attempted.
+- **The SQL quote scanner** is not measured; its ceiling above is an
+  estimate.
+
+## The `own` fix (2026-12-24)
+
+Keith chose to fix `own` before landing 6 rather than land the html module
+with the `followed_by` helper. `own`'s reach walk already let an acquisition
+from a carrier hold the carrier's obligation when the carrier drops before the
+acquisition is consumed. It now also hands the carrier's backing to the
+acquired value, within the operation list that defines that value, so a
+function that matches its record parameter's field and updates the match in an
+arm owns the parameter. The spike's `own_repro/push.brp` makes 4 allocations
+at any n, down from 13 at n = 10 and 1,003 at n = 1,000.
+
+A wrong label changes where a program copies, never what it computes: the
+runtime checks that a List is unique before updating it in place
+(`blorp/README.md`, "Own"). So the risk in this pass is wasted copies or
+reference counts, not a freed value.
+
+Two corrections came from measuring and review:
+
+- **An owner carries every parameter it takes.** The walk held one parameter
+  per owner, and a record that stored two carried neither. With the new
+  carriers alone, 18 compiler functions lost an owned parameter: the
+  `read_compile_options` closures and their `result.and_then` callers.
+  Carriers are now sets of parameters, so a new fact only adds labels.
+- **A carrier's drop merges.** It replaced, rather than added to, the
+  parameters its acquisition already carried (review). A join of one
+  parameter and another parameter's field now owns both.
+
+`owned_parameters.test.brp` gains six tests: a matched, a bound and a nested
+field that an arm updates; a parameter read after its field is updated, which
+stays borrowed; the join above; and a record that stores two parameters.
+`two_parameters_stored_in_one_record_stay_borrowed` becomes
+`..._both_reach_its_consumer`. Each owning test failed before its fix. With
+`defines_before` replaced by `True`, the read-after test fails, so it covers
+the guard.
+
+**Lines.** Production +120 −54, net 66; tests +200 −6. The ceiling was 60,
+estimated from a sketch. The coordinator raised it to 66 as a routine
+correction: the 6 lines over it are the review's merge, written in the file's
+`row_at` form, which reports a missing row as an internal error.
+
+**Cost.** Allocations are deterministic. Measured on an Apple M4 with macOS
+26.7.1, with `blorp/scripts/self-compile-cost 3b5c8ad97 27953bda4 --stage2`
+and 11 alternating rounds:
+
+| Workload | Base | Candidate | Change |
+|---|---|---|---|
+| fixed input allocations | 21,127,372 | 21,125,361 | −0.0095% |
+| own source allocations | 21,127,372 | 21,134,352 | +0.0330% |
+| stage 2 allocations | 20,034,039 | 20,034,036 | −3 |
+| fixed input peak heap, bytes | 300,252,501 | 300,256,253 | +0.0012% |
+| own source peak heap, bytes | 300,252,500 | 300,401,513 | +0.0496% |
+
+The fixed-input C differs in 48 functions; stage 2's is identical.
+
+Retired instructions are exact under cachegrind. Measured on Linux arm64 at
+-O2, with `blorp/scripts/instruction-profile 3b5c8ad97 27953bda4`, they go
+from 18,376,466,471 to 18,395,951,082, +0.106%:
+
+| Function | Change, instructions |
+|---|---|
+| `own.reached_parameters` | +13.9 million |
+| atomic reference counts | +4.1 million |
+| `own.defines_before` | +2.1 million |
+| the carrier sets' helpers | +1.2 million |
+
+Small savings across the rest of `own` offset part of it. The ceiling was
++0.1%. The coordinator raised it to +0.11% as a routine correction: the
+excess is 0.006 points, and removing `defines_before`'s scan, a follow-up
+below, would bring the change back under the ceiling.
+
+On macOS, whole-program instruction medians stayed inside the machine's
+noise. Single rounds varied by 1% at a load average near 25, and the signs
+disagree across runs:
+
+| Workload | 3 rounds, `acddf0c23` | 3 rounds, final | 11 rounds, final |
+|---|---|---|---|
+| fixed input | −0.48% | +0.36% | +0.31% |
+| own source | −0.16% | +0.20% | −0.23% |
+| stage 2 | −0.79% | −0.38% | +0.21% |
+
+Stage 2's ceiling of no increase is therefore neither shown met nor broken;
+`instruction-profile` measures only stage 1. Raw samples are in
+`build/own-field-match/` (`cost3`, `cost4`, `cost5`, `profile`), which is
+not kept.
+
+**Review.** One soundness review: 0 blockers, 2 majors, 3 minors, 2 nits.
+The merge above fixed the first major. The second said the read-after test
+never reached the guard; the `defines_before` experiment above disproves it,
+and the reviewer's replacement shape owns its parameter on main too, because
+each arm reuses the parameter's cell.
+
+**Follow-ups, not done:**
+
+- The pending table holds one acquisition per owner, so a join that inherits
+  two from different arms keeps the last. It loses labels only.
+- An acquisition consumed into a container that stays live does not keep its
+  value counted as shared, so a parameter can be owned while its update still
+  copies. The same shape with a plain parameter already does this on main.
+- The new labels on `list.any`'s path through `model.implementation_table`'s
+  lambda add about 10 reference-count operations per element and buy no
+  in-place update, since `patterns_overlap` builds its work list fresh. The
+  self-compile still improves.
+- `defines_before` scans the operation list each time an acquisition
+  resolves: 2.1 million instructions, more than the change's excess over
+  its first instruction ceiling.
+- `instruction-profile` cannot count a stage-2 compiler, so an ownership
+  change's stage-2 instructions are only as exact as the machine is quiet.
 
 ## Reviews
 

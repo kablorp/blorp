@@ -393,6 +393,146 @@ pure test func a_parameter_rebuilt_by_a_record_update_reaches_its_consumer() -> 
     Ok(void)
 
 
+-- A union whose `Many` payload each `push` below appends to.
+ITEMS: String =
+    |union Items:
+    |    One(Int)
+    |    Many(List[Int])
+    |
+
+
+-- A record holding `Items`, and a caller of the `push` a test supplies.
+BOX: String =
+    |record Box {
+    |    items: Items
+    |}
+    |func main() -> Int:
+    |    box: Box = { items = One(0) }
+    |    match push(box, 1).items:
+    |        One(first): first
+    |        Many(values): length(values)
+    |
+
+
+-- `box` drops once `box.items` is read, so the matched union's own owner
+-- holds it alone, and the `Many` payload taken from it holds the List alone
+-- at the append: owning `box` lets the append update in place.
+pure test func a_parameter_whose_matched_field_an_arm_updates_owns() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func push(box: Box, value: Int) -> Box:
+        |    match box.items:
+        |        One(first): { items = Many([first, value]) }
+        |        Many(values): { items = Many(append(values, value)) }
+        |
+
+    program ?= inserted(ITEMS + BOX + body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
+-- The same `push` with the field bound to a name before the match.
+pure test func a_parameter_whose_bound_field_an_arm_updates_owns() -> Result[Void, TestFailure]:
+    body: String =
+        |pure func push(box: Box, value: Int) -> Box:
+        |    current = box.items
+        |    match current:
+        |        One(first): { items = Many([first, value]) }
+        |        Many(values): { items = Many(append(values, value)) }
+        |
+
+    program ?= inserted(ITEMS + BOX + body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
+-- Two fields deep: `shelf` drops once `shelf.box` is read, and that field's
+-- own owner once `shelf.box.items` is, so each read holds its value alone.
+pure test func a_parameter_whose_nested_field_an_arm_updates_owns() -> Result[Void, TestFailure]:
+    body: String =
+        |record Box {
+        |    items: Items
+        |}
+        |record Shelf {
+        |    box: Box
+        |}
+        |pure func push(shelf: Shelf, value: Int) -> Shelf:
+        |    match shelf.box.items:
+        |        One(first): { box = { items = Many([first, value]) } }
+        |        Many(values): { box = { items = Many(append(values, value)) } }
+        |func main() -> Int:
+        |    shelf: Shelf = { box = { items = One(0) } }
+        |    match push(shelf, 1).box.items:
+        |        One(first): first
+        |        Many(values): length(values)
+        |
+
+    program ?= inserted(ITEMS + body, own.InferredLabels)
+
+    assert has_rows(program, [True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
+-- Each arm reads `box.count` after the append, so `box` still holds the List
+-- when the `Many` arm appends, and owning `box` would not avoid the copy. The
+-- `One` arm drops `box` first in the walk; that drop must not make the
+-- `Many` payload look like the only reference.
+pure test func a_parameter_read_after_its_matched_field_is_updated_stays_borrowed() -> Result[Void, TestFailure]:
+    body: String =
+        |record Counted {
+        |    items: Items,
+        |    count: Int
+        |}
+        |pure func push(box: Counted, value: Int) -> Counted:
+        |    match box.items:
+        |        One(first): { items = Many([first, value]), count = box.count }
+        |        Many(values): { items = Many(append(values, value)), count = box.count }
+        |func main() -> Int:
+        |    box: Counted = { items = One(0), count = 0 }
+        |    match push(box, 1).items:
+        |        One(first): first
+        |        Many(values): length(values)
+        |
+
+    program ?= inserted(ITEMS + body, own.InferredLabels)
+
+    assert has_rows(program, [False, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
+-- `chosen` joins `left` from one arm with an acquisition of `box.values` from
+-- the other. `box` drops once `box.count` is read, so the join's owner holds
+-- both parameters' obligations when the append consumes it.
+pure test func a_join_of_a_parameter_and_another_parameters_field_owns_both() -> Result[Void, TestFailure]:
+    body: String =
+        |record Holder {
+        |    values: List[Int],
+        |    count: Int
+        |}
+        |pure func pick(left: List[Int], box: Holder, flag: Int) -> Int:
+        |    chosen = if less_than(0, flag):
+        |        left
+        |    else:
+        |        box.values
+        |    count = box.count
+        |    subtract(length(append(chosen, 1)), count)
+        |func main() -> Int:
+        |    box: Holder = { values = [1], count = 2 }
+        |    pick([3], box, 1)
+        |
+
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, True, False]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
 -- `values` is read after `extend`, so the store acquires: the stored value
 -- is shared at the call, and owning `values` would not avoid the copy.
 READ_AFTER_START: String =
@@ -573,9 +713,9 @@ pure test func a_loop_carried_output_only_returned_stays_borrowed() -> Result[Vo
     Ok(void)
 
 
--- A container carries one parameter's obligation at most: storing two
--- leaves both borrowed.
-pure test func two_parameters_stored_in_one_record_stay_borrowed() -> Result[Void, TestFailure]:
+-- A container carries the obligation of every parameter it stores, so both
+-- reach the appends `grow_pair` makes in place.
+pure test func two_parameters_stored_in_one_record_both_reach_its_consumer() -> Result[Void, TestFailure]:
     body: String =
         |record Pair {
         |    left: List[Int],
@@ -593,7 +733,37 @@ pure test func two_parameters_stored_in_one_record_stay_borrowed() -> Result[Voi
 
     program ?= inserted(body, own.InferredLabels)
 
-    assert has_rows(program, [False, False]), "functions have ${shown_rows(program)}"
+    assert has_rows(program, [True, True]), "functions have ${shown_rows(program)}"
+    _ ?= verify(program)
+    Ok(void)
+
+
+-- `holder` drops once `holder.options` is read, and that field's own owner
+-- once the update has read its fields, so the record `grow` consumes holds
+-- them alone, as well as `name`: it carries both parameters' obligations.
+pure test func a_record_storing_two_parameters_reaches_its_consumer_for_both() -> Result[Void, TestFailure]:
+    body: String =
+        |record Options {
+        |    words: List[String],
+        |    label: Option[String]
+        |}
+        |record Holder {
+        |    options: Options,
+        |    count: Int
+        |}
+        |pure func grow(options: Options) -> Options:
+        |    { options | words = append(options.words, "word") }
+        |pure func relabel(holder: Holder, name: String) -> Options:
+        |    current = holder.options
+        |    grow({ current | label = Some(name) })
+        |func main() -> Int:
+        |    holder: Holder = { options = { words = [], label = None }, count = 0 }
+        |    length(relabel(holder, "name").words)
+        |
+
+    program ?= inserted(body, own.InferredLabels)
+
+    assert has_rows(program, [True, True]), "functions have ${shown_rows(program)}"
     _ ?= verify(program)
     Ok(void)
 
@@ -905,6 +1075,26 @@ pure test "a parameter captured by a closure reaches its consumer":
     assert a_parameter_captured_by_a_closure_reaches_its_consumer()
 
 
+pure test "a parameter whose matched field an arm updates owns":
+    assert a_parameter_whose_matched_field_an_arm_updates_owns()
+
+
+pure test "a parameter whose bound field an arm updates owns":
+    assert a_parameter_whose_bound_field_an_arm_updates_owns()
+
+
+pure test "a parameter whose nested field an arm updates owns":
+    assert a_parameter_whose_nested_field_an_arm_updates_owns()
+
+
+pure test "a parameter read after its matched field is updated stays borrowed":
+    assert a_parameter_read_after_its_matched_field_is_updated_stays_borrowed()
+
+
+pure test "a join of a parameter and another parameter's field owns both":
+    assert a_join_of_a_parameter_and_another_parameters_field_owns_both()
+
+
 pure test "a stored parameter read after the call stays borrowed":
     assert a_stored_parameter_read_after_the_call_stays_borrowed()
 
@@ -913,8 +1103,12 @@ pure test "a source dropped between store and call stays borrowed":
     assert a_source_dropped_between_store_and_call_stays_borrowed()
 
 
-pure test "two parameters stored in one record stay borrowed":
-    assert two_parameters_stored_in_one_record_stay_borrowed()
+pure test "two parameters stored in one record both reach its consumer":
+    assert two_parameters_stored_in_one_record_both_reach_its_consumer()
+
+
+pure test "a record storing two parameters reaches its consumer for both":
+    assert a_record_storing_two_parameters_reaches_its_consumer_for_both()
 
 
 pure test "a loop carried output reaches its consumer":

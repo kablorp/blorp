@@ -687,9 +687,14 @@ done.
     `PipeString` token records that `raw` opened it. Landing 4 followed at
     +103: definition, references and hover for templates, the `macro` token
     type, the outline, completion and `blorp doc`'s `template` kind.
-  - **Next:** a spike of the pieces representation sets the html and sql
-    modules' cost ceilings; the formatter writes a raw block after `=` once a
-    seed lexes that form. The sql module also waits for a Postgres client.
+    Landing 5's spike chose flat pieces: a value holds one piece inline or a
+    List of them, so a one-piece value allocates nothing and an 8-hole row
+    makes 5 allocations rather than 21. It set the html and sql modules'
+    ceilings. `own` then learned that a parameter whose matched field an arm
+    updates in place is owned, so the html module's `add` needs no helper.
+  - **Next:** the html module (landing 6), then the sql module, which also
+    waits for a Postgres client. The formatter writes a raw block after `=`
+    once a seed lexes that form.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their
