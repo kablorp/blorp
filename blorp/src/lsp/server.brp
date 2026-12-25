@@ -56,7 +56,7 @@ import:
     ../common/syntax/documentation: WrittenDeclaration, module_documentation
     ../common/syntax/lex: lex
     ../common/syntax/names: PROGRAM_NAMES
-    ../common/syntax/parse: module_contents, parse_module
+    ../common/syntax/parse: ParsedModuleContents, module_contents, parse_module
     ../common/syntax/permissions: permission_name, permission_set_names
     ../common/syntax/positions:
         LineIndex,
@@ -80,10 +80,15 @@ import:
     ../common/syntax/syntax:
         Diagnostic,
         Diagnostics,
+        ParsedBinder(NamedBinder, DiscardBinder),
+        ParsedFunction,
+        ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        type_span,
         Purity(Pure, Impure),
         Span,
         COMPILER_SPAN,
         internal_error
+    ../common/utils/results: translated_list
     ./completion:
         Completion,
         CompletionPlan(Answered, Probing),
@@ -1204,11 +1209,15 @@ private pure func hover_markdown(
 
     shown: List[String] = match written:
         Some(row):
-            header = "```blorp\n${row.declaration}\n```"
+            header = "```blorp\n${row.written.declaration}\n```"
 
-            match row.documentation:
+            documented = match row.written.documentation:
                 Some(text): [header, text]
                 None: [header]
+
+            match row.gateway:
+                Some(fact): documented.append(fact)
+                None: documented
         None:
             []
 
@@ -1218,6 +1227,14 @@ private pure func hover_markdown(
         None
     else:
         Some(parts.join("\n\n"))
+
+
+-- A declaration as its module wrote it, and, for a gateway, what a predicate
+-- receives and what a refused call returns.
+private record ShownDeclaration {
+    written: WrittenDeclaration,
+    gateway: Option[String]
+}
 
 
 -- The module-level declaration `referent` names, from the text the analysis
@@ -1231,7 +1248,7 @@ private pure func written_declaration(
     sources: SourceInputs,
     referent: Referent,
     at: Span
-) -> Option[WrittenDeclaration]:
+) -> Option[ShownDeclaration]:
     declared: Option[Span] = match referent:
         FunctionReferent(_) | ConstantReferent(_) | TypeReferent(_) | TraitReferent(_) | TemplateReferent(_):
             analysis.declaration_span(referent)
@@ -1246,13 +1263,67 @@ private pure func written_declaration(
         Ok(lexed):
             match lexed.parse_module(module):
                 Ok(parsed):
+                    contents = parsed.module_contents()
+
                     lexed
-                        .module_documentation(parsed.module_contents(), at.source != span.source).declarations
+                        .module_documentation(contents, at.source != span.source).declarations
                         .find(pure func(row: WrittenDeclaration) -> Bool: row.name.span == span)
+                        .map(
+                            pure func(row: WrittenDeclaration) -> ShownDeclaration: {
+                                written = row,
+                                gateway = contents.gateway_fact(span, lexed.source_text)
+                            }
+                        )
                 Err(_):
                     None
         Err(_):
             None
+
+
+-- For the gateway named at `name`, the predicate type its clause derives from
+-- the written types of the parameters it names, and the denial a refused call
+-- returns when it is written on one line. A clause naming a non-parameter,
+-- which checking rejects, shows no fact.
+private pure func gateway_fact(
+    contents: ParsedModuleContents,
+    name: Span,
+    source: String
+) -> Option[String]:
+    written = pure func(span: Span) -> Option[String]: source.byte_slice(span.start, span.end)
+    var declared: Option[ParsedFunction] = None
+
+    for group in contents.functions:
+        match group:
+            FreeFunction(function):
+                if function.function_name.span == name:
+                    declared = Some(function)
+            ImplementationGroup(_, _):
+                void
+
+    function ?= declared
+    gateway ?= function.gateway
+
+    types ?= gateway.targets
+        .translated_list(pure func(target) -> Result[String, Void]:
+            function.parameters
+                .find(pure func(parameter) -> Bool:
+                    match parameter.binder:
+                        NamedBinder(binder): binder.id == target.id
+                        DiscardBinder(_): False
+                )
+                .map(pure func(parameter) -> Span: parameter.type_name.type_span())
+                .and_then(written)
+                .to_result(void)
+        )
+        .to_option()
+
+    denial ?= written(gateway.denial.span)
+    predicate = "Gateway: a predicate is `pure (${types.join(", ")}) -> Bool`"
+
+    if denial.contains("\n"):
+        Some(predicate)
+    else:
+        Some("${predicate}; a refused call returns `${denial}`")
 
 
 -- What analysis knows about `referent`. A function is named here only when

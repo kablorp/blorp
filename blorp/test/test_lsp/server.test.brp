@@ -3760,6 +3760,102 @@ test "hover reports function, trait method, and permission info":
     )
 
 
+-- A first-party package of one clause gateway.
+private NOTES_PACKAGES: String = "/work/pkgs"
+
+
+private NOTES_PACKAGE: String =
+    |import:
+    |    path: Path
+    |
+    |union NoteError:
+    |    Denied
+    |
+    |---
+    |The note at `path`.
+    |---
+    |func open_note(path: Path, name: String) -> Result[String, NoteError]:
+    |    guarded by FileRead(path, name) else NoteError.Denied
+    |
+    |    Ok(name)
+    |
+    |pure func refused(reason: String) -> NoteError:
+    |    NoteError.Denied
+    |
+    |func copy_note(path: Path) -> Result[String, NoteError]:
+    |    guarded by FileRead(path) else refused(
+    |        "copy refused"
+    |    )
+    |
+    |    Ok("copied")
+    |
+
+
+private GUARDED_ROOT: String =
+    |import:
+    |    notes as n: NoteError, open_note
+    |    path: Path
+    |
+    |func read(path: Path) -> Result[String, NoteError]:
+    |    allow FileRead:
+    |        open_note(path, "a")
+    |
+    |func copy(path: Path) -> Result[String, NoteError]:
+    |    allow FileRead:
+    |        n.copy_note(path)
+    |
+    |func aliased(path: Path) -> Result[String, NoteError]:
+    |    allow FileRead:
+    |        n.open_note(path, "b")
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+-- A gateway's hover adds what a predicate for it is and what a refused call
+-- returns, both from its clause; a denial written over several lines is left
+-- to the declaration above, and a gateway named through a module alias is the
+-- same gateway.
+test "hover on a clause gateway says what its predicate is and what a refusal returns":
+    analysis = document_analysis(
+        load_program_with_sources_in_fs(
+            empty_fs().add_file("${NOTES_PACKAGES}/notes/src/notes.brp", NOTES_PACKAGE),
+            ROOT,
+            EmbeddedLibrary,
+            PackagesDirectory(NOTES_PACKAGES),
+            [snapshot(ROOT, GUARDED_ROOT)],
+            None
+        )
+    )
+
+    assert loading(func(server: Server) -> Bool:
+        ready = server
+            .after([INITIALIZE, did_open(ROOT_URI, GUARDED_ROOT.escaped())]).server
+            .analysed_root(analysis).server
+
+        on_gateway = ready
+            .hover_at(6, 10)
+            .shows(
+                "```blorp\nfunc open_note(path: Path, name: String) -> Result[String, NoteError]\n    guarded by FileRead(path, name) else NoteError.Denied\n```\n\nThe note at `path`.\n\nGateway: a predicate is `pure (Path, String) -> Bool`; a refused call returns `NoteError.Denied`\n\nRequires permission: `FileRead`"
+            )
+
+        on_broken_denial = ready
+            .hover_at(10, 12)
+            .shows(
+                "```blorp\nfunc copy_note(path: Path) -> Result[String, NoteError]\n    guarded by FileRead(path) else refused(\n        \"copy refused\"\n    )\n```\n\nGateway: a predicate is `pure (Path) -> Bool`\n\nRequires permission: `FileRead`"
+            )
+
+        on_alias = ready
+            .hover_at(14, 12)
+            .has_text(
+                "Gateway: a predicate is `pure (Path, String) -> Bool`; a refused call returns `NoteError.Denied`"
+            )
+
+        and(on_gateway, and(on_broken_denial, on_alias))
+    )
+
+
 -- Hover shows a declaration as written, then its documentation, then what
 -- analysis knows. A method in an `implements` block has no declaration of its
 -- own, so the facts name it. A union hovered in its own module shows every
