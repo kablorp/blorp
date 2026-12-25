@@ -21,6 +21,10 @@ was:
 - `note-review/` held this note's review, with a model of the runtime's
   actions on a knot.
 
+6i1's design note, its model check and its measurements were in the
+coordinating session's notes folder and the implementer's ignored `build/`;
+what they established is in "The C runtime" and in 6i1's results.
+
 Spike 6a's evidence is on mac-studio, in `~/blorp-spikes/detector-6a/`. The
 spike met every ceiling once its review found the forward exit ("The deadlock
 detector"); Keith, shown the first pass's misses: "Measure it".
@@ -411,9 +415,21 @@ one gives `False`.
 
 **C4. A deadlock is found exactly.** A knot with a task that waits to send is
 a deadlock. The runtime evaluates whenever a task of the block parks or
-finishes, so it reports every deadlock, and nothing that is not one. A task
-that waits on a knot without being in it is neither: it moves, or is
-evaluated again, once the knot is resolved.
+finishes, so a block that can deadlock gives `Err` on every schedule, a
+block that cannot gives `Ok`, and no report names a task that something
+could still wake. A task that waits on a knot without being in it is
+neither: it moves, or is evaluated again, once the knot is resolved.
+
+Two things are not the same on every schedule (6i1's model check):
+- **Which knot a report names, when one block holds two independent
+  knots.** It names the one that formed first, since that knot's cancel
+  stops the other from forming.
+- **A knot completed by tasks whose cancel is decided but not yet marked.**
+  It is reported, to a block whose value reaches only code that is already
+  cancelled: a `first:` with a zero deadline whose branch deadlocks in its
+  own channel block and prints the result prints it on some schedules. A
+  losing branch can already observe whether its cancel has been marked, so
+  this adds no new kind of difference.
 
 **C5. The innermost block is cancelled.** On a deadlock, the runtime cancels
 the innermost channel block enclosing every channel the knot waits on.
@@ -564,7 +580,8 @@ never in F, so the common case costs one count per wait.
 - **Why it matters:** in a ring of 1,000 relays at 4 and 8 carriers, almost
   every park finds its writer parked, and an evaluation per hop cost 12 to 33×
   the baseline. With the exit, F is the one relay or none between the parker
-  and the token, and a hop costs 1.13 to 1.27× (6a).
+  and the token, and a hop costs 1.13 to 1.27× (6a). The runtime as built
+  costs 1.11 to 1.54× on that ring (6i1's results).
 - **Checked:** against the oracle's every record set, at every park; counting
   a waker in F as outside it gives 4,706,636 disagreements (6a).
 - **A finish** has its own exit, argued in 6a's `RESULTS.md`; otherwise it
@@ -613,6 +630,7 @@ control that must fail.
 | the runtime's actions: natural end and cancel (`note-review/soundness/runtime_model.py`, P1 to P5) | 5 shapes, every schedule | one outcome each under bottom components, the self-cancel and every finish evaluated | acting on K whole: 2 to 8 outcomes; skipping the parker's own cancel, or evaluating line finishes only: hangs |
 | the same actions, random (`random_search.py`, seed 2) | 5,000 | 0 programs whose outcome depends on the schedule | acting on K whole: 443 |
 | acyclic channel blocks in any line order, C6's claim (`note-review/soundness/round2/dag_search.py`) | 3,000, 1,512 with an inner block | 0 stuck sets, `Err`s or hangs on any schedule | an outer cycle allowed: 995 of 1,000 stick |
+| the runtime's records, locks and events as 6i1 builds them (`6i-runtime/review/model.py`) | 30 configurations, 131,516 states, every interleaving | six properties hold | 21 of 22 mutants fail one; without the unstarted-line rule, 21 of 30 configurations fail |
 
 The flat and nested tiers also classify every stuck end: some all-receive
 (the natural end), some with a waiting send (a deadlock). In race-free
@@ -1059,9 +1077,9 @@ channel line, and cancels through each.
 ### Deadlocks are reported properly
 
 `channels.brp`'s second half has a case per kind of knot and per near miss.
-Each prints the `Deadlock`'s text exactly, or `ok`. Every schedule reaches
-the same knots (C3, C4), so the text is the same at every thread count and
-seed.
+Each prints the `Deadlock`'s text exactly, or `ok`. No case holds two
+independent knots in one block (C4), so every schedule reaches the same
+knots and the text is the same at every thread count and seed.
 
 | Case | Expected |
 | --- | --- |
@@ -1649,33 +1667,74 @@ return blorp_channel_park(channel,self,BLORP_CHANNEL_SENDER,(void *)value);  /* 
     `blorp_race_commit` for each commit: its channel, the address of the
     send's value or of the receive's slot, its index and its direction.
 
-**The detector.** A region keeps, under its lock, a record per task: moving,
-parked on a wait it names, or finished, and per line its counts of
-unfinished and parked tasks. A park or a finish in the region runs the
-evaluation of "The deadlock detector" over those records alone, using
-intrusive fields of the records as its worklist, so it allocates nothing.
+**The detector** is `runtime/region.brp`, two sections
+(`REGION_HEADER_RUNTIME`, `REGION_RUNTIME`) that only a program with a
+channel block includes. Every hook in the scheduler and the channel core
+sits under `#ifdef BLORP_REGION_RUNTIME`, which only the header defines.
+- **A record per task,** in the task: moving, sending, receiving, joining,
+  racing or finished, with the wait a parked state names. It is written
+  only under the region's lock, in the critical section that changes the
+  task's state. The region's lock is the block lock shard keyed by the
+  region, so the lock order gains nothing: tree (6), task (7), shard (8).
+  Every block of a region keeps, per line, counts of unfinished and parked
+  tasks, which the exits read.
+- **A line not yet started is a moving waker.** A block's opener starts its
+  lines one at a time, so a line can park on a channel whose writer or
+  reader line has no task yet. Each block of a region, stream blocks
+  included, counts the lines it has `started`, and a line at or past that
+  count can end any wait on it. Without this the model reports a knot, or
+  ends channels, in a block whose remaining lines would have run.
+- **An evaluation** runs at every park and every finish, over the records
+  alone: the fixed point, then Tarjan's search over the stuck set, with
+  intrusive fields as their stacks, so it allocates nothing. Three exits
+  skip it: a parker with a moving waker, the forward exit, and a finish
+  that leaves a mover behind ("The deadlock detector"). Each has its
+  argument in a comment.
+- **A line's channels come from an index,** not a scan. For each line the
+  runtime derives, when a block of a region opens, the channels it writes
+  and the channels it reads, from the block's channel table, into storage
+  the opener's frame provides; it is read-only after. The table is the one
+  source of the wiring. A scan of the table per activation cost 2.65× a
+  stream block at 16 channels and 8 carriers.
+- **A cancel takes effect when it is marked.** The cancel walk moves a
+  task's record in the section that marks it, tree lock then region lock,
+  so no cancelled task is ever recorded parked. Between a cancel's decision
+  and its marking a doomed task is a running task and its record is true.
+- **A race** is recorded only when it has no deadline, every commit is on
+  the region's channels, it is undecided and its opener is not cancelled. A
+  counterpart moves the record in its claim; a work branch, the deadline or
+  the walk moves it before the opener's wait ends. A join on a timed race's
+  scope is never recorded. A race does not span two regions: one with a
+  commit outside the opener's region counts as moving.
+- **A finish** is recorded on the task's own fiber, after its work returns
+  and before it counts itself out of its scope.
 - **A deadlock** marks the block it cancels, so later events do not report it
-  again, builds the report from the knot's static sites, and cancels the
-  block after releasing the lock, since `blorp_scope_cancel` takes the tree
-  lock (level 6). A knot that a park completes holds the parker, which
-  `blorp_scope_cancel` skips as the running task, so when the cancelled block
-  encloses the parker, the parker marks itself cancelled and returns from
-  the park without waiting. In the critical section where it finds itself
-  in the knot, it unlinks its own waiter, clears its record and drops its
-  armed wait, as the cancel walk's channel case does for every other task,
-  so no later end or abandonment can claim a waiter whose frame has
-  returned. Otherwise a line that sends on a channel only it
-  reads would park forever (the model's P4b). Bottom components make the
-  window between unlocking and cancelling harmless: a later event finds the
-  same knot, already marked.
+  again, builds the report from the knot's static sites under the lock, and
+  cancels the block after releasing it, since `blorp_scope_cancel` takes the
+  tree lock. A knot that a park completes holds the parker, which
+  `blorp_scope_cancel` skips as the running task, so when the cancelled
+  block encloses the parker, the parker cancels itself in the section where
+  it finds itself in the knot: it unlinks its waiter, or moves its join's or
+  race's record, and returns from the park cancelled. Otherwise a line that
+  sends on a channel only it reads would park forever.
 - **The cancel after unlock runs before the evaluating task counts itself
-  out of its scope** (`blorp_task_finish`'s decrement of `children`). That
-  task is always under the block it cancels, since a new deadlock component
-  holds the parker or has the finisher as a waker of a member, so the block
-  cannot close before the walk reaches it. 6a's review checked it on
-  5,251,805 new deadlock knots.
+  out of its scope.** That task is always under the block it cancels, since
+  a new deadlock component holds the parker or has the finisher as a waker
+  of a member, so the block cannot close before the walk reaches it.
 - **The natural end** marks the channels a knot's receives wait on as ended
-  and wakes those receivers under the lock.
+  and wakes those receivers, in a second pass once every component of the
+  evaluation is known.
+- **The report** is text: `deadlock in the channel block at PATH:LINE:COLUMN`,
+  then a line per site, `  PATH:LINE:COLUMN in FUNCTION: a task waits …` or
+  `N tasks wait …`, sorted by position and grouped. A stuck join names the
+  line of the channel block it is under, since a join has no site of its
+  own in the source.
+- **The interface emit writes against:** a `struct blorp_site` per send,
+  receive, race, channel block and line; `blorp_channel_block_open(block,
+  scope, sites, index)` and `blorp_stream_block_open(block, scope, index)`
+  for the blocks of a program with a channel block; and
+  `blorp_channel_block_close(block)`, which gives the report or `NULL`. The
+  runtime finds a block's outer block and region from the running opener.
 
 **Finding a stuck state.** `blorp_carrier_run` breaks an invariant today when
 no fiber can run, nothing is in flight and no timer is armed. It now looks
@@ -1826,9 +1885,10 @@ without a later one's.
 | 6g1. A race's commits, in C | 275 | 600 |
 | 6g2. Commits in `first:`, through the compiler | 760 | 870 |
 | 6h. Ends in `concurrently`'s callbacks | 320 | 420 |
-| 6i. Channel blocks, the detector and `Deadlock` | 1,210 | 1,650 |
+| 6i1. The detector, in C | 1,075 | 1,580 |
+| 6i2. Channel blocks and `Deadlock`, through the compiler | 1,130 | 1,540 |
 | 6j. TU-F | 0 | 235 |
-| **Total** | **6,315** | **9,515** |
+| **Total** | **7,310** | **10,985** |
 
 
 **6a. The spike: what detection costs.** Before any production change. A
@@ -2260,7 +2320,8 @@ users: **6g1,** the runtime and the explicit index, driven by the probe, and
   rebuilt while iterating; under the nesting bite, a mode without an alarm
   waits out the harness's 300 s; 6i must choose which region records an
   opener whose race spans two, and must not count a decided race's queued
-  waiters as waiting.
+  waiters as waiting (6i1: no region records it, and the record, not the
+  queue, is what the detector reads).
 
 - **6g2 results:** production 758 lines net, tests 864, documents 43.
   - **What was wrong.** A loop polling a channel under a zero deadline took
@@ -2377,9 +2438,23 @@ callbacks ("Check").
   argument of `each` (6e1's follow-up; about 95 lines, a three-state fact
   in the admission's bindings).
 
-**6i. Channel blocks, the detector and `Deadlock`.** `ChannelKind`, C1 to C6
-with their messages, the region records, the detector, the natural end, the
-cancel of the innermost block, `Deadlock` and its text.
+**6i. Channel blocks, the detector and `Deadlock`,** in two sub-landings, as
+6g was: 6i1, the region records and the detector in the C runtime, tested
+by the probe; and 6i2, `ChannelKind`, C1 to C6 with their messages,
+specialize through emit, `Deadlock` and the fixtures.
+- **Ceilings.** This plan gave 6i production 1,210 and tests 1,650, from
+  uncompiled sketches. Sized against the code before it started, 6i came
+  to about 2,000 and 2,650: the sketch had no hooks for cancels in flight
+  or races, no sites, and no oracle beyond 6a's. Keith approved building it
+  at 6i1 production 1,075, tests 1,375, and 6i2 production 1,130, tests
+  1,540 ("Build 6i now", 2026-12-25). The coordinator then corrected 6i1's
+  test ceiling from 1,375 to 1,480, for two coverage gaps its code review
+  found (an event mode that could not catch the unstarted-line rule's
+  removal, and no interleaving test of a race recorded as waiting), and
+  from 1,480 to 1,580, for those tests written at normal density, the
+  line index's probe storage, a test of the unnamed-channel stop and a
+  fix to the new race mode's own scaffolding; the review audited the
+  growth and found about 7 lines to cut, which were.
 - **Tests:** `channels.brp` created; `nesting.brp`'s channel rows; the
   check suite's channel half; the probe's detector, events, report and
   ThreadSanitizer modes.
@@ -2392,15 +2467,55 @@ cancel of the innermost block, `Deadlock` and its text.
   disagrees); skip the parker's own cancel (the self-send case hangs);
   cancel the outermost block (the nested case's output changes); report a
   natural end as a deadlock (the crawler prints a report).
-- **Ceilings:** production 1,210 (runtime C raw 660 × 1.1 = 730, for the
-  records, the fixed point, bottom components, the self-cancel and the scope
-  hooks; other raw 330 × 1.45 = 480), tests 1,650 (raw 1,330 × 1.24). Programs
-  without a channel block emit no detector, so their C is identical to 6h's.
 - **From 6a:** the forward exit and the finish's exit, each with its argument
   in a comment; the cancel's invariant above; the probe's oracle extended to
   a race's join part and to nesting below one level, which 6a's did not
   cover; and a runtime deadlock case, since no 6a workload ran the deadlock
   action. Bite: count a waker in F as outside it (the oracle disagrees).
+
+- **6i1 results:** production 1,045 lines net, tests 1,577.
+  - **Designed before it was built.** A design note fixed each event's
+    locks, record change and whether it evaluates, and a model of it was
+    checked over every interleaving before any code ("Evidence"). The model
+    found one blocker, the line not yet started ("The C runtime"), and that
+    C4 promised more than holds with two knots in one block.
+  - **Probe.** The oracle compared 310,709 record sets with knots found by
+    trying every subset, at every park and finish: 0 disagreements. The
+    sets cover each wait kind, a race's join part, two levels of nesting,
+    unstarted lines, a walk part-way through its marking, and races
+    decided but still queued. The stress modes
+    ran 1,200 times in a row at 1, 4 and 8 carriers with no failure, and
+    the ThreadSanitizer suite passes with a mode that records untimed
+    races as waiting and decides them by a counterpart, a branch and a
+    cancel walk. On Linux that mode first reported a data race in its own
+    scaffolding, which read a racer's record before its line had started;
+    the runtime reads no record of a line it has not started.
+  - **Bites,** 14, each failing a test: the eight above, 6a's waker in F,
+    and five the design note added: the walk moves no record, a work
+    branch's decision moves no record, a timed race's join is recorded,
+    the natural end in one pass, and the unstarted-line rule dropped. Two
+    are caught by the oracle alone: the whole stuck set, and the walk's
+    record move.
+  - **What a program without a channel block pays.** Its status and output
+    are unchanged in all 435 fixtures. Its C differs in 57, only inside the
+    runtime sections: a site parameter that is `NULL`, two declarations
+    moved into the header and a helper for a lock's shard. The hot
+    functions compile to the same instructions, and a round trip measured
+    407 ns against 411.
+  - **What a channel block costs,** against the same wiring with the
+    detector compiled out, in instructions: a ring's hop 1.11 to 1.54× from
+    16 to 1,000 relays at 1, 4 and 8 carriers, where a scan of the block's
+    channel table per activation had cost 2.65× at 16 relays and 10.9× at
+    1,000; a 64-worker feedback pool's item 1.05 to 1.31×. The 8-carrier
+    counts include idle carriers spinning and vary between runs.
+  - **`struct blorp_task`** grows from 144 to 312 bytes in a program with a
+    channel block, and not otherwise.
+  - **Self-compile:** allocations, peak heap and the C unchanged.
+  - **Not modelled:** pool children, `serve`, `simulate`, several regions,
+    the offer as more than one step, and programs over about six tasks. The
+    code review read each against the code.
+- **6i1 follow-up:** a cost counter that leaves out idle carriers'
+  spinning, so that multi-carrier figures can be compared.
 
 **6j. TU-F.** Worked example 3 as a PTY fixture, the README's loops, and
 TU-F's row in `TUI_PLAN.md`; the TUI lane can take it. Production 0, tests

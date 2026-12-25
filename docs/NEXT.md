@@ -126,10 +126,11 @@ done.
     used without its import, 6c, the channel core in C, 6d, `Sendable`, and
     6e1, the channel ends, 6e2, stream blocks, and 6f, `for item in
     receiver:`, have landed, with 6g, commits in `first:`, 6h, ends in
-    `concurrently`'s callbacks, and 6j, the TUI loop run under a terminal.
-    What remains is 6i, channel blocks and the detector, sized against the
-    code at about 2,000 production and 2,650 test lines against this
-    plan's 1,210 and 1,650; its ceilings are Keith's to set.
+    `concurrently`'s callbacks, 6j, the TUI loop run under a terminal, and
+    6i1, the deadlock detector in the C runtime. What remains is 6i2, the
+    `channel` block through the compiler, which Keith approved with 6i1 on
+    2026-12-25 ("Build 6i now"); its front half, syntax through check, is
+    built and reviewed, and its back half is being built on 6i1's runtime.
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its

@@ -1,0 +1,898 @@
+-- The deadlock detector (STREAMS_AND_CHANNELS_PLAN.md, "The deadlock
+-- detector"): a channel block's region, which it shares with every block and
+-- task under it, one record per task of the region, kept under the region's
+-- lock in the section that changes the task's state, and the evaluation every
+-- park and finish runs on them: the least fixed point of the tasks that can
+-- move, Tarjan's search for the bottom components of the rest, the natural end
+-- of a component that only receives (C3), and the cancel and report of one
+-- that waits to send (C4, C5). Like the channel core, it comes in two parts:
+-- REGION_HEADER_RUNTIME after CHANNEL_HEADER_RUNTIME and before
+-- SCHEDULER_RUNTIME, whose structs it extends under BLORP_REGION_RUNTIME, which
+-- only it defines; and REGION_RUNTIME after CHANNEL_RUNTIME and STRING_RUNTIME.
+-- A program with no channel block emits neither, so every hook compiles out.
+
+
+-- The flag, the record a task of a region carries, the region, and the entries
+-- the scheduler's and the channel core's hooks call.
+REGION_HEADER_RUNTIME: String =
+    raw
+        |
+        |#define BLORP_REGION_RUNTIME 1
+        |struct blorp_region;
+        |struct blorp_block;
+        |struct blorp_scope;
+        |struct blorp_race;
+        |struct blorp_channel;
+        |struct blorp_region_after;
+        |/* What a task of a region is doing, as its region knows it. Written only under the region's lock, in the critical
+        |   section that changes the task's state. The parked states carry their wait in `wait`. */
+        |enum blorp_record_state {
+        |    BLORP_RECORD_MOVING,    /* running, or waiting on what ends without the region: a timer, I/O, the console, a job, a
+        |                               timed race, a race with a commit outside the region, a channel outside it; or cancelled */
+        |    BLORP_RECORD_SENDING,   /* parked on wait.channel, a channel of the region, to send */
+        |    BLORP_RECORD_RECEIVING, /* parked on wait.channel, to receive */
+        |    BLORP_RECORD_JOINING,   /* parked on wait.scope, which it opened, with a recorded task under it unfinished */
+        |    BLORP_RECORD_RACING,    /* parked on wait.race: untimed, every commit on the region's channels, undecided, or
+        |                               decided by a work branch that is still unfinished and moving */
+        |    BLORP_RECORD_FINISHED   /* its work returned and its finish was recorded; no longer in the region's live list */
+        |};
+        |union blorp_record_wait {
+        |    struct {struct blorp_channel *channel;const struct blorp_site *site;} channel; /* SENDING, RECEIVING */
+        |    struct blorp_scope *scope;                                                   /* JOINING */
+        |    struct blorp_race *race;                                                     /* RACING: its site is race->site */
+        |};
+        |/* One per task of a region, in the task. Every field is guarded by the region's lock. */
+        |struct blorp_record {
+        |    struct blorp_task *live_next,*live_previous; /* the region's unfinished tasks */
+        |    enum blorp_record_state state;
+        |    union blorp_record_wait wait;                /* meaningful in the parked states only */
+        |    uint32_t unfinished,parked;                  /* this task and every recorded task under it; the exits read them */
+        |    /* Evaluation scratch, intrusive, so that an evaluation allocates nothing. A stamp equal to the region's epoch
+        |       marks membership in this evaluation's set; epochs are 64 bits, so a stamp never comes round again. */
+        |    uint64_t moving,active,visited,forward;      /* in M; its subtree held a member of M; reached by the search; counted
+        |                                                    by this forward pass */
+        |    uint32_t forward_count,index,lowlink;
+        |    struct blorp_task *work_next,*stack_next,*member_next,*search_parent;
+        |    size_t search_part,search_index;             /* the search's cursor over its wait's parts */
+        |    struct blorp_task *search_task;              /* the next task of a joined scope to try */
+        |    uint8_t on_stack,escapes;
+        |    struct blorp_block *cancels;                 /* a bottom component's root: the block its deadlock cancels, or NULL
+        |                                                    when the component only receives and joins */
+        |};
+        |/* The outermost channel block's state for itself and every block and task under it on its scheduler. Its lock is the
+        |   block-lock shard keyed by its address; every field is guarded by it. */
+        |struct blorp_region {
+        |    struct blorp_scope *root;   /* its outermost channel block's scope: the count walk and the activation stop there;
+        |                                   root->unfinished counts the region's unfinished tasks */
+        |    struct blorp_task *live;    /* its unfinished tasks, through record.live_next */
+        |    uint64_t epoch;             /* evaluations and forward passes so far */
+        |};
+        |/* The channels one line of a block writes and reads. An index derived from the block's `channels`, which stay the
+        |   one source of its wiring: blorp_block_open builds it, and nothing writes it after, so that activating a line
+        |   costs that line's channels rather than its block's (AMENDMENTS A2). */
+        |struct blorp_line_channels {
+        |    struct blorp_channel **writes;
+        |    size_t write_count;
+        |    struct blorp_channel **reads;
+        |    size_t read_count;
+        |};
+        |/* Where a block's index is built: storage its opener provides beside the block, in the same frame, so that it lives
+        |   exactly as long as the block on every path, cancelled or not, with nothing to allocate or release. `lines` has
+        |   one entry per line, and `entries` one per channel and one per reader in each channel's wiring. */
+        |struct blorp_line_index_storage {
+        |    struct blorp_line_channels *lines;
+        |    size_t line_count;
+        |    struct blorp_channel **entries;
+        |    size_t entry_count;
+        |};
+        |static void blorp_record_start(struct blorp_region *region,struct blorp_task *task);
+        |static void blorp_record_claimed(const struct blorp_channel_waiter *waiter);
+        |static void blorp_record_cancelled(struct blorp_task *task);
+        |static void blorp_record_race_decided(struct blorp_task *opener,const struct blorp_race *race);
+        |static void blorp_region_park_channel(struct blorp_task *self,struct blorp_channel *channel,enum blorp_channel_direction direction,const struct blorp_site *site,struct blorp_region_after *after);
+        |static void blorp_region_park_join(struct blorp_task *self,struct blorp_scope *scope);
+        |static void blorp_region_park_race(struct blorp_task *self,struct blorp_race *race);
+        |static void blorp_region_finish(struct blorp_task *task);
+        |static void blorp_region_after_run(struct blorp_region_after *after);
+        |
+
+
+-- The records, the evaluation, the two outcomes, the report and the blocks'
+-- entries, after CHANNEL_RUNTIME, whose locks, queues and claims it uses.
+REGION_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <inttypes.h>
+        |#include <stdatomic.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |/* A channel block's static sites, which emit lays out: its own, for a report's first line, and each line's, for a
+        |   join under it. */
+        |struct blorp_channel_block_sites {
+        |    const struct blorp_site *block;
+        |    const struct blorp_site *lines;      /* by line index */
+        |};
+        |/* A region's lock: the block-lock shard of its address, which blorp_block_shard gives every block of the region. */
+        |static struct blorp_kernel_lock *blorp_region_lock_of(const struct blorp_region *region){
+        |return &blorp_block_locks[blorp_lock_shard(region)];
+        |}
+        |/* ---- records ---- */
+        |/* A count's delta of minus one: counts are modulo 2^32. */
+        |#define BLORP_COUNT_LESS_ONE UINT32_MAX
+        |/* Under the region's lock: adds to the counts of `task`'s subtree, its scope, its scope's opener's subtree and so on,
+        |   up to the region's root scope, so a walk is as long as the nesting is deep. */
+        |static void blorp_region_count(struct blorp_task *task,uint32_t unfinished,uint32_t parked){
+        |const struct blorp_scope *const root=task->scope->region->root;
+        |for(struct blorp_task *node=task;;){
+        |node->record.unfinished+=unfinished;
+        |node->record.parked+=parked;
+        |struct blorp_scope *const scope=node->scope;
+        |scope->unfinished+=unfinished;
+        |scope->parked+=parked;
+        |if(scope==root)return;
+        |node=scope->parent;
+        |}
+        |}
+        |/* Under the region's lock: whether `task`'s record is in a parked state, which names what it waits on. */
+        |static int blorp_record_parked(const struct blorp_task *task){
+        |return task->record.state!=BLORP_RECORD_MOVING&&task->record.state!=BLORP_RECORD_FINISHED;
+        |}
+        |/* Under blorp_tree_lock, as `task` starts in `region`, before it can run or a walk can reach it: records it moving.
+        |   Its record was zeroed with the task, so it is MOVING with zero scratch. A block's lines start in order, so that
+        |   `started` tells which lines have records. */
+        |static void blorp_record_start(struct blorp_region *region,struct blorp_task *task){
+        |struct blorp_block *const block=task->scope->block;
+        |blorp_kernel_lock(blorp_region_lock_of(region));
+        |if(block!=NULL&&block->started==block->line_count)blorp_scheduler_broken("a block started more lines than its line index storage holds");
+        |if(block!=NULL&&task!=&block->tasks[block->started++])blorp_scheduler_broken("a block's lines started out of order");
+        |task->record.live_next=region->live;
+        |if(region->live!=NULL)region->live->record.live_previous=task;
+        |region->live=task;
+        |blorp_region_count(task,1,0);
+        |blorp_kernel_unlock(blorp_region_lock_of(region));
+        |}
+        |/* Under the region's lock, in the section that parks `task` on `wait`. It checks I-Nest, which the search's collapse
+        |   to lines relies on: a parked task's only recorded tasks under it are those of the scope it waits on, since emit
+        |   runs no send, receive or second scope between a scope's starts and its wait. */
+        |static void blorp_record_park(struct blorp_task *task,enum blorp_record_state state,union blorp_record_wait wait){
+        |const uint32_t under=state==BLORP_RECORD_JOINING?wait.scope->unfinished:state==BLORP_RECORD_RACING?wait.race->scope.unfinished:0;
+        |if(task->record.unfinished!=1+under)blorp_scheduler_broken("a task parked with tasks under it outside the scope it waits on");
+        |task->record.state=state;
+        |task->record.wait=wait;
+        |blorp_region_count(task,0,1);
+        |}
+        |/* Under the region's lock: `task`'s wait ended, or will without the region's help. */
+        |static void blorp_record_move(struct blorp_task *task){
+        |task->record.state=BLORP_RECORD_MOVING;
+        |blorp_region_count(task,0,BLORP_COUNT_LESS_ONE);
+        |}
+        |/* Under the lock of `waiter`'s channel, which is its region's, as a claim ends its wait: a hand-over, an end, an
+        |   abandonment, a natural end, the cancel walk's channel case or a counterpart deciding a race. A plain waiter's task
+        |   is SENDING or RECEIVING on it, or already moved by a cancel; a race waiter is claimed only for its race's winner,
+        |   so its opener is RACING on that race, or not recorded parked yet. Any other parked record is a broken invariant. */
+        |static void blorp_record_claimed(const struct blorp_channel_waiter *waiter){
+        |struct blorp_task *const task=waiter->task;
+        |const struct blorp_record *const record=&task->record;
+        |if(task->scope->region!=waiter->channel->block->region)blorp_scheduler_broken("a channel waiter's task is of another region");
+        |if(record->state==BLORP_RECORD_MOVING)return;
+        |const int plain=record->state==BLORP_RECORD_SENDING||record->state==BLORP_RECORD_RECEIVING;
+        |const int waits=waiter->commit!=NULL?record->state==BLORP_RECORD_RACING&&record->wait.race==waiter->commit->race:plain&&record->wait.channel.channel==waiter->channel;
+        |if(!waits)blorp_scheduler_broken("a claimed waiter's task is recorded waiting on something else");
+        |blorp_record_move(task);
+        |}
+        |/* Under blorp_tree_lock, as the cancel walk marks `task`, whose `cancelled` it has just set. Every park reads
+        |   `cancelled` under the region's lock, so either the park sees the mark and records nothing, or its record is
+        |   moved here: a cancelled task is never recorded parked at a release of the lock. */
+        |static void blorp_record_cancelled(struct blorp_task *task){
+        |struct blorp_kernel_lock *const lock=blorp_region_lock_of(task->scope->region);
+        |blorp_kernel_lock(lock);
+        |if(blorp_record_parked(task))blorp_record_move(task);
+        |blorp_kernel_unlock(lock);
+        |}
+        |/* With no lock held, by whoever decided `race` without its region's lock: a work branch, before its finish is
+        |   recorded, the deadline or the walk, before the opener's wait ends. Until then a deciding branch is an unfinished
+        |   mover under the race's scope, so the opener, though decided, is in M through it. */
+        |static void blorp_record_race_decided(struct blorp_task *opener,const struct blorp_race *race){
+        |struct blorp_kernel_lock *const lock=blorp_region_lock_of(opener->scope->region);
+        |blorp_kernel_lock(lock);
+        |if(opener->record.state==BLORP_RECORD_RACING&&opener->record.wait.race==race)blorp_record_move(opener);
+        |blorp_kernel_unlock(lock);
+        |}
+        |/* Under the region's lock, as `task`'s work returns: takes it out of the live list and its counts, and moves the
+        |   joiner of a scope with no recorded task left, as the join will end without the region's help. */
+        |static void blorp_record_finish(struct blorp_region *region,struct blorp_task *task){
+        |struct blorp_record *const record=&task->record;
+        |record->state=BLORP_RECORD_FINISHED;
+        |if(record->live_previous==NULL)region->live=record->live_next;
+        |else record->live_previous->record.live_next=record->live_next;
+        |if(record->live_next!=NULL)record->live_next->record.live_previous=record->live_previous;
+        |blorp_region_count(task,BLORP_COUNT_LESS_ONE,0);
+        |struct blorp_scope *const scope=task->scope;
+        |if(scope->unfinished!=0||scope==region->root)return;
+        |struct blorp_task *const joiner=scope->parent;
+        |if(joiner->record.state==BLORP_RECORD_JOINING&&joiner->record.wait.scope==scope)blorp_record_move(joiner);
+        |}
+        |/* ---- the evaluation ---- */
+        |/* What an evaluation follows: a park or a finish, whose exits it may take, or none, the oracle's full evaluation. */
+        |enum blorp_region_event {BLORP_REGION_FULL,BLORP_REGION_PARK,BLORP_REGION_FINISH};
+        |/* A part of a recorded wait, which one waker's progress could end: a send or receive on a channel, or a join on a
+        |   scope. SENDING, RECEIVING and JOINING have one part; RACING one per commit, then its race's scope, the join part:
+        |   the work branches. */
+        |enum blorp_part_kind {BLORP_PART_END,BLORP_PART_CHANNEL,BLORP_PART_SCOPE};
+        |struct blorp_wait_part {
+        |    struct blorp_channel *channel;           /* a channel part's, with its direction */
+        |    enum blorp_channel_direction direction;
+        |    struct blorp_scope *scope;               /* a scope part's */
+        |};
+        |/* Part `index` of `task`'s recorded wait, or BLORP_PART_END past its last. A race's commits were set by its offer, under
+        |   blorp_tree_lock before the opener parked, and do not change while it waits. */
+        |static enum blorp_part_kind blorp_record_part(const struct blorp_task *task,size_t index,struct blorp_wait_part *part){
+        |const struct blorp_record *const record=&task->record;
+        |switch(record->state){
+        |case BLORP_RECORD_SENDING:
+        |case BLORP_RECORD_RECEIVING:
+        |if(index!=0)return BLORP_PART_END;
+        |part->channel=record->wait.channel.channel;
+        |part->direction=record->state==BLORP_RECORD_SENDING?BLORP_CHANNEL_SEND:BLORP_CHANNEL_RECEIVE;
+        |return BLORP_PART_CHANNEL;
+        |case BLORP_RECORD_JOINING:
+        |if(index!=0)return BLORP_PART_END;
+        |part->scope=record->wait.scope;
+        |return BLORP_PART_SCOPE;
+        |case BLORP_RECORD_RACING:
+        |if(index>record->wait.race->commit_count)return BLORP_PART_END;
+        |if(index==record->wait.race->commit_count){
+        |part->scope=&record->wait.race->scope;
+        |return BLORP_PART_SCOPE;
+        |}
+        |part->channel=record->wait.race->commits[index].channel;
+        |part->direction=record->wait.race->commits[index].direction;
+        |return BLORP_PART_CHANNEL;
+        |case BLORP_RECORD_MOVING:
+        |case BLORP_RECORD_FINISHED:
+        |break;
+        |}
+        |return BLORP_PART_END;
+        |}
+        |/* What a waker must be for an exit or a seed: a line its opener has not started yet, which has no record but will
+        |   run (review B1), and, beyond that, for the park's first exit, a line or scope holding a task that is unfinished
+        |   and not parked, or, for the forward exit, one holding an unfinished task that the forward pass did not count. */
+        |enum blorp_waker_test {BLORP_WAKER_UNSTARTED,BLORP_WAKER_MOVING,BLORP_WAKER_OUTSIDE};
+        |/* Whether a started line or a scope, by its counts, passes `test`: it holds an unfinished task that is not parked,
+        |   or one the forward pass of `epoch` did not count. No started line or scope is unstarted. */
+        |static int blorp_counts_pass(uint32_t unfinished,uint32_t parked,uint64_t forward,uint32_t forward_count,enum blorp_waker_test test,uint64_t epoch){
+        |if(test==BLORP_WAKER_MOVING)return unfinished>parked;
+        |if(test==BLORP_WAKER_OUTSIDE)return unfinished>(forward==epoch?forward_count:0);
+        |return 0;
+        |}
+        |/* Under the region's lock. Once a block has started every line, no index in its tables reaches `started`. */
+        |static int blorp_line_passes(const struct blorp_block *block,size_t line,enum blorp_waker_test test,uint64_t epoch){
+        |if(line>=block->started)return 1;
+        |const struct blorp_record *const record=&block->tasks[line].record;
+        |return blorp_counts_pass(record->unfinished,record->parked,record->forward,record->forward_count,test,epoch);
+        |}
+        |/* Whether one of `task`'s wait's wakers passes `test`: a receive's writer line, a send's reader lines, or the tasks of
+        |   a joined scope, which its opener started before it parked, so none is unstarted. */
+        |static int blorp_region_has_waker(const struct blorp_task *task,enum blorp_waker_test test,uint64_t epoch){
+        |struct blorp_wait_part part;
+        |for(size_t index=0;;index++){
+        |const enum blorp_part_kind kind=blorp_record_part(task,index,&part);
+        |if(kind==BLORP_PART_END)return 0;
+        |if(kind==BLORP_PART_SCOPE){
+        |const struct blorp_scope *const scope=part.scope;
+        |if(blorp_counts_pass(scope->unfinished,scope->parked,scope->forward,scope->forward_count,test,epoch))return 1;
+        |continue;
+        |}
+        |const struct blorp_channel_lines *const lines=part.channel->lines;
+        |if(part.direction==BLORP_CHANNEL_RECEIVE){
+        |if(blorp_line_passes(part.channel->block,lines->writer,test,epoch))return 1;
+        |continue;
+        |}
+        |for(size_t reader=0;reader<lines->reader_count;reader++)
+        |if(blorp_line_passes(part.channel->block,lines->readers[reader],test,epoch))return 1;
+        |}
+        |}
+        |/* `task` joins M, unless it is in it already. */
+        |static void blorp_region_admit(struct blorp_task *task,uint64_t epoch,struct blorp_task **work,uint32_t *moving){
+        |if(task->record.moving==epoch)return;
+        |task->record.moving=epoch;
+        |task->record.work_next=*work;
+        |*work=task;
+        |(*moving)++;
+        |}
+        |/* Admits each task waiting in `queue` whose record is parked. The queue is only an index of the records: a decided
+        |   race's stale waiter and a cancelled task's waiter not yet unlinked belong to moving tasks, which are skipped. */
+        |static void blorp_region_admit_parked(const struct blorp_channel_waiters *queue,uint64_t epoch,struct blorp_task **work,uint32_t *moving){
+        |for(const struct blorp_channel_waiter *waiter=queue->head;waiter!=NULL;waiter=waiter->next)
+        |if(blorp_record_parked(waiter->task))blorp_region_admit(waiter->task,epoch,work,moving);
+        |}
+        |/* Line `line` of `block` has a member of M under it: admits the recorded receivers of each channel it writes, and,
+        |   once per channel, the recorded senders of each channel it reads, found through the block's line index. */
+        |static void blorp_region_activate_line(const struct blorp_block *block,size_t line,uint64_t epoch,struct blorp_task **work,uint32_t *moving){
+        |const struct blorp_line_channels *const own=&block->line_channels[line];
+        |for(size_t index=0;index<own->write_count;index++)blorp_region_admit_parked(&own->writes[index]->receivers,epoch,work,moving);
+        |for(size_t index=0;index<own->read_count;index++){
+        |struct blorp_channel *const channel=own->reads[index];
+        |if(channel->readers_active==epoch)continue;
+        |channel->readers_active=epoch;
+        |blorp_region_admit_parked(&channel->senders,epoch,work,moving);
+        |}
+        |}
+        |/* Whether `opener`'s record waits on `scope`: JOINING it, or RACING with it as the race's join part. */
+        |static int blorp_record_waits_on(const struct blorp_task *opener,const struct blorp_scope *scope){
+        |const struct blorp_record *const record=&opener->record;
+        |return (record->state==BLORP_RECORD_JOINING&&record->wait.scope==scope)||(record->state==BLORP_RECORD_RACING&&&record->wait.race->scope==scope);
+        |}
+        |/* `task` joined M: marks every subtree and scope holding it active, up to the region's root, and admits each parked
+        |   task one of them could wake, through each line's channels and each scope's recorded opener. It stops at a subtree
+        |   or scope already active, so an evaluation marks each task, scope and channel once. */
+        |static void blorp_region_activate(const struct blorp_region *region,struct blorp_task *task,uint64_t epoch,struct blorp_task **work,uint32_t *moving){
+        |for(struct blorp_task *node=task;;){
+        |if(node->record.active==epoch)return;
+        |node->record.active=epoch;
+        |struct blorp_scope *const scope=node->scope;
+        |if(scope->block!=NULL)blorp_region_activate_line(scope->block,(size_t)(node-scope->block->tasks),epoch,work,moving);
+        |if(scope->active==epoch||scope==region->root)return;
+        |scope->active=epoch;
+        |struct blorp_task *const opener=scope->parent;
+        |if(blorp_record_waits_on(opener,scope))blorp_region_admit(opener,epoch,work,moving);
+        |node=opener;
+        |}
+        |}
+        |/* The park's second exit, once the first has failed. F is the parked tasks the parker could wake, directly or
+        |   through parked tasks: the activation from the parker alone, under a fresh epoch, with each member of F and the
+        |   parker tallied into `forward_count` up its chain. Any new bottom component holds the parker: a park only adds the
+        |   parker to K and the tasks whose derivation in M ran through it, and a bottom component among those has an edge to
+        |   a line holding the parker, so reaches it, so holds it. A bottom component holding the parker holds every waker w
+        |   of the parker, since from the parker's waker lines the search reaches every unfinished task under them; and,
+        |   being strongly connected, w reaches the parker, so the parker could wake w through the component's parked
+        |   members, so w is in F. A line not yet started is a seed of M, so it is never in a bottom component of K, nor in
+        |   F. So if the parker has a waker outside F that is not itself, including a line not yet started, no new bottom
+        |   component exists. Nothing about K before the park is assumed. A moving waker is never in F, so in the common case
+        |   this costs one tally walk per member of F. */
+        |static int blorp_region_forward_exit(struct blorp_region *region,struct blorp_task *parker){
+        |const uint64_t epoch=++region->epoch;
+        |struct blorp_task *work=NULL;
+        |uint32_t members=0;
+        |blorp_region_admit(parker,epoch,&work,&members);
+        |while(work!=NULL){
+        |struct blorp_task *const next=work;
+        |work=next->record.work_next;
+        |for(struct blorp_task *node=next;;node=node->scope->parent){
+        |struct blorp_record *const record=&node->record;
+        |record->forward_count=record->forward==epoch?record->forward_count+1:1;
+        |record->forward=epoch;
+        |struct blorp_scope *const scope=node->scope;
+        |scope->forward_count=scope->forward==epoch?scope->forward_count+1:1;
+        |scope->forward=epoch;
+        |if(scope==region->root)break;
+        |}
+        |blorp_region_activate(region,next,epoch,&work,&members);
+        |}
+        |return blorp_region_has_waker(parker,BLORP_WAKER_OUTSIDE,epoch);
+        |}
+        |/* The finish's exit. A finish takes f out of M's seeds, so M can only lose members; each task that had f as a waker
+        |   keeps another seed waker: a receiver on a channel f's line wrote was claimed when line-done ended it; one on a
+        |   channel written by a line above f has a mover in that line's subtree (the chain); a sender on a channel f's line
+        |   read was refused at its abandonment, or has a mover or a line not yet started among the other reader lines (the
+        |   first check, made for every such channel, so no queue is read); one on a channel read by a line above f, and a
+        |   joiner or race opener over a scope holding f, has a mover in that subtree or scope (the chain). An emptied scope's
+        |   joiner was moved in this section, and its race opener when a branch decided, so it is a seed. By induction over
+        |   M's old derivation, every old member but f stays, so K gains nobody. */
+        |static int blorp_region_left_movers(const struct blorp_region *region,const struct blorp_task *task){
+        |const struct blorp_scope *scope=task->scope;
+        |const struct blorp_block *const block=scope->block;
+        |const struct blorp_line_channels *const own=block!=NULL?&block->line_channels[task-block->tasks]:NULL;
+        |for(size_t index=0;own!=NULL&&index<own->read_count;index++){
+        |const struct blorp_channel *const channel=own->reads[index];
+        |const struct blorp_channel_lines *const lines=channel->lines;
+        |int moving=0;
+        |for(size_t reader=0;reader<lines->reader_count;reader++)
+        |moving|=blorp_line_passes(block,lines->readers[reader],BLORP_WAKER_MOVING,0);
+        |if(channel->open_readers!=0&&!moving)return 0;
+        |}
+        |if(scope->unfinished!=0&&scope->unfinished<=scope->parked)return 0;
+        |for(;scope!=region->root;scope=scope->parent->scope)
+        |if(scope->parent->record.unfinished<=scope->parent->record.parked)return 0;
+        |return 1;
+        |}
+        |/* The next task whose subtree could end one of `task`'s waits, or NULL: per part, a receive's writer line, a send's
+        |   reader lines, or a joined scope's tasks, from `scope->last` through `sibling`, skipping finished ones. A line that
+        |   has not started is never one: a task with such a waker is a seed, so it is not in K. A joined scope's `last` and
+        |   `sibling` are blorp_tree_lock's, but only its opener changes them, before its park section, which released this
+        |   lock, and not while it is recorded parked. */
+        |static struct blorp_task *blorp_region_next_successor(struct blorp_task *task){
+        |struct blorp_record *const record=&task->record;
+        |struct blorp_wait_part part;
+        |for(enum blorp_part_kind kind;(kind=blorp_record_part(task,record->search_part,&part))!=BLORP_PART_END;record->search_part++,record->search_index=0){
+        |struct blorp_task *next=NULL;
+        |if(kind==BLORP_PART_SCOPE){
+        |next=record->search_index++==0?part.scope->last:record->search_task;
+        |while(next!=NULL&&next->record.state==BLORP_RECORD_FINISHED)next=next->sibling;
+        |if(next!=NULL)record->search_task=next->sibling;
+        |}else if(part.direction==BLORP_CHANNEL_RECEIVE){
+        |if(record->search_index++==0)next=&part.channel->block->tasks[part.channel->lines->writer];
+        |if(next!=NULL&&next->record.state==BLORP_RECORD_FINISHED)next=NULL;
+        |}else{
+        |while(next==NULL&&record->search_index<part.channel->lines->reader_count){
+        |next=&part.channel->block->tasks[part.channel->lines->readers[record->search_index++]];
+        |if(next->record.state==BLORP_RECORD_FINISHED)next=NULL;
+        |}
+        |}
+        |if(next!=NULL)return next;
+        |}
+        |return NULL;
+        |}
+        |/* Tarjan's visit of `task`, reached from `parent`, or NULL for a start: numbers it, resets its cursor and pushes it. */
+        |static void blorp_region_search_enter(struct blorp_task *task,struct blorp_task *parent,uint64_t epoch,uint32_t *counter,struct blorp_task **stack){
+        |struct blorp_record *const record=&task->record;
+        |record->visited=epoch;
+        |record->index=record->lowlink=(*counter)++;
+        |record->search_parent=parent;
+        |record->search_part=0;
+        |record->search_index=0;
+        |record->on_stack=1;
+        |record->escapes=0;
+        |record->stack_next=*stack;
+        |*stack=task;
+        |}
+        |/* The innermost channel block at or above `block`, by `outer`, or NULL past the region's root. */
+        |static struct blorp_block *blorp_channel_block_at(struct blorp_block *block){
+        |while(block!=NULL&&block->sites==NULL)block=block->outer;
+        |return block;
+        |}
+        |/* Whether `inner` is `outer` or nested in it, by `outer` links within the region. */
+        |static int blorp_block_encloses(const struct blorp_block *outer,const struct blorp_block *inner){
+        |for(;inner!=NULL;inner=inner->outer)if(inner==outer)return 1;
+        |return 0;
+        |}
+        |/* Whether the component of `members`, through member_next, waits to send, and if so the block its deadlock cancels
+        |   (C5): the innermost channel block enclosing every channel it waits on. Its joins name no channel; a stream block
+        |   cannot knot, so the climb always ends at a channel block. NULL for a natural end. */
+        |static struct blorp_block *blorp_component_block(struct blorp_task *members){
+        |struct blorp_block *candidate=NULL;
+        |int sends=0;
+        |struct blorp_wait_part part;
+        |for(struct blorp_task *member=members;member!=NULL;member=member->record.member_next)
+        |for(size_t index=0;;index++){
+        |const enum blorp_part_kind kind=blorp_record_part(member,index,&part);
+        |if(kind==BLORP_PART_END)break;
+        |if(kind==BLORP_PART_SCOPE)continue;
+        |sends|=part.direction==BLORP_CHANNEL_SEND;
+        |if(candidate==NULL)candidate=blorp_channel_block_at(part.channel->block);
+        |else while(candidate!=NULL&&!blorp_block_encloses(candidate,part.channel->block))candidate=blorp_channel_block_at(candidate->outer);
+        |if(candidate==NULL)blorp_scheduler_broken("a knot whose channels no channel block of its region encloses");
+        |}
+        |return sends?candidate:NULL;
+        |}
+        |/* Tarjan's root `root` completed its component: pops it, the root last, so that its members follow the root through
+        |   member_next, and keeps it, through the roots' work_next, when no edge leaves it. */
+        |static void blorp_region_component_close(struct blorp_task *root,struct blorp_task **stack,struct blorp_task **components){
+        |int escapes=0;
+        |struct blorp_task *members=NULL;
+        |for(;;){
+        |struct blorp_task *const member=*stack;
+        |*stack=member->record.stack_next;
+        |member->record.on_stack=0;
+        |escapes|=member->record.escapes;
+        |member->record.member_next=members;
+        |members=member;
+        |if(member==root)break;
+        |}
+        |if(escapes)return;
+        |root->record.cancels=blorp_component_block(root);
+        |root->record.work_next=*components;
+        |*components=root;
+        |}
+        |/* Tarjan's algorithm over K, the live parked tasks outside M, iterative, with the records' intrusive fields as its
+        |   stacks: K's bottom components. A successor is a line or a scope's task standing for its subtree, and the collapse
+        |   is exact: every successor of a member of K is in K, since a moving one would be a waker in M, and a successor in K
+        |   with unfinished tasks under it is, by I-Nest, JOINING or RACING on a scope holding all of them, so the search
+        |   reaches each from it. */
+        |static struct blorp_task *blorp_region_bottom_components(const struct blorp_region *region,uint64_t epoch){
+        |struct blorp_task *components=NULL,*stack=NULL;
+        |uint32_t counter=0;
+        |for(struct blorp_task *start=region->live;start!=NULL;start=start->record.live_next){
+        |if(!blorp_record_parked(start)||start->record.moving==epoch||start->record.visited==epoch)continue;
+        |blorp_region_search_enter(start,NULL,epoch,&counter,&stack);
+        |for(struct blorp_task *node=start;node!=NULL;){
+        |struct blorp_task *const next=blorp_region_next_successor(node);
+        |if(next!=NULL){
+        |if(!blorp_record_parked(next)||next->record.moving==epoch)node->record.escapes=1;
+        |else if(next->record.visited!=epoch){
+        |blorp_region_search_enter(next,node,epoch,&counter,&stack);
+        |node=next;
+        |}else if(next->record.on_stack){
+        |if(next->record.index<node->record.lowlink)node->record.lowlink=next->record.index;
+        |}else node->record.escapes=1;
+        |continue;
+        |}
+        |if(node->record.lowlink==node->record.index)blorp_region_component_close(node,&stack,&components);
+        |struct blorp_task *const parent=node->record.search_parent;
+        |if(parent!=NULL){
+        |if(node->record.on_stack){
+        |if(node->record.lowlink<parent->record.lowlink)parent->record.lowlink=node->record.lowlink;
+        |}else parent->record.escapes=1;
+        |}
+        |node=parent;
+        |}
+        |}
+        |return components;
+        |}
+        |/* Under the region's lock, once `task`'s park or finish is recorded: K's bottom components, roots through work_next
+        |   and members through member_next from each root, or NULL when an exit or the fixed point shows that none can be
+        |   new. Allocates nothing. M is the least set holding every unfinished task that is not parked, every parked task
+        |   with a waker line not yet started, and every parked task a member could wake; K is the live tasks outside it.
+        |   Only a park and a finish can grow K: every other event moves a task or starts one, and a move creates no bottom
+        |   component, since one of K' within K has no edge into K \ K' and so was one of K, and was acted on. */
+        |static struct blorp_task *blorp_region_evaluate(struct blorp_region *region,enum blorp_region_event event,struct blorp_task *task){
+        |/* The park's first exit: the parker has a waker that is unfinished and not parked, or a line not yet started, so
+        |   it is in M through that waker. M, and with it K, is what it was before the park, whose bottom components were
+        |   all acted on. */
+        |if(event==BLORP_REGION_PARK&&(blorp_region_has_waker(task,BLORP_WAKER_MOVING,0)||blorp_region_forward_exit(region,task)))return NULL;
+        |if(event==BLORP_REGION_FINISH&&blorp_region_left_movers(region,task))return NULL;
+        |const uint64_t epoch=++region->epoch;
+        |struct blorp_task *work=NULL;
+        |uint32_t moving=0;
+        |for(struct blorp_task *live=region->live;live!=NULL;live=live->record.live_next)
+        |if(!blorp_record_parked(live)||blorp_region_has_waker(live,BLORP_WAKER_UNSTARTED,0))blorp_region_admit(live,epoch,&work,&moving);
+        |while(work!=NULL&&moving<region->root->unfinished){
+        |struct blorp_task *const next=work;
+        |work=next->record.work_next;
+        |blorp_region_activate(region,next,epoch,&work,&moving);
+        |}
+        |return moving==region->root->unfinished?NULL:blorp_region_bottom_components(region,epoch);
+        |}
+        |/* ---- the report ---- */
+        |/* Text, NUL-terminated, grown with realloc outside the Blorp allocator while a report is built; only the finished
+        |   report is a String. Running out of memory stops the program, as a scheduler worklist's growth does. */
+        |struct blorp_report_text {
+        |    char *bytes;
+        |    size_t length,capacity;
+        |};
+        |/* Appends `bytes`, a NUL-terminated string, to `text`, keeping it NUL-terminated. */
+        |static void blorp_report_add(struct blorp_report_text *text,const char *bytes){
+        |const size_t length=strlen(bytes);
+        |if(text->length+length>=text->capacity){
+        |const size_t capacity=2*(text->length+length+1);
+        |char *const grown=realloc(text->bytes,capacity);
+        |if(grown==NULL){
+        |fprintf(stderr,"error: cannot build a deadlock report: realloc failed: %s\n",strerror(ENOMEM));
+        |abort();
+        |}
+        |text->bytes=grown;
+        |text->capacity=capacity;
+        |}
+        |memcpy(text->bytes+text->length,bytes,length+1);
+        |text->length+=length;
+        |}
+        |/* Appends `site` as path:line:column. */
+        |static void blorp_report_site(struct blorp_report_text *text,const struct blorp_site *site){
+        |char position[sizeof ":4294967295:4294967295"];
+        |(void)snprintf(position,sizeof position,":%" PRIu32 ":%" PRIu32,site->line,site->column);
+        |blorp_report_add(text,site->path);
+        |blorp_report_add(text,position);
+        |}
+        |/* Appends what an operation in `direction` on `channel` waits to do, naming the channel. */
+        |static void blorp_report_wait(struct blorp_report_text *text,const struct blorp_channel *channel,enum blorp_channel_direction direction){
+        |blorp_report_add(text,direction==BLORP_CHANNEL_SEND?"to send on ":"to receive from ");
+        |blorp_report_add(text,channel->lines->name);
+        |}
+        |/* One member's entry: where it waits, and what for. A join's text is singular until its group says otherwise. */
+        |struct blorp_report_entry {
+        |    const struct blorp_site *site;
+        |    struct blorp_report_text text;
+        |    int join;
+        |};
+        |static struct blorp_report_entry blorp_report_entry_of(const struct blorp_task *member){
+        |struct blorp_report_entry entry={NULL,{NULL,0,0},0};
+        |const struct blorp_record *const record=&member->record;
+        |switch(record->state){
+        |case BLORP_RECORD_SENDING:
+        |case BLORP_RECORD_RECEIVING:{
+        |const struct blorp_channel *const channel=record->wait.channel.channel;
+        |entry.site=record->wait.channel.site;
+        |if(record->state==BLORP_RECORD_RECEIVING){
+        |blorp_report_wait(&entry.text,channel,BLORP_CHANNEL_RECEIVE);
+        |blorp_report_add(&entry.text,", which is empty");
+        |}else{
+        |blorp_report_wait(&entry.text,channel,BLORP_CHANNEL_SEND);
+        |blorp_report_add(&entry.text,channel->capacity>0?", which is full":", which has capacity 0 and no task receiving");
+        |}
+        |break;
+        |}
+        |case BLORP_RECORD_RACING:{
+        |const struct blorp_race *const race=record->wait.race;
+        |entry.site=race->site;
+        |for(size_t index=0;index<race->commit_count;index++){
+        |if(index>0)blorp_report_add(&entry.text,index+1==race->commit_count?" or ":", ");
+        |blorp_report_wait(&entry.text,race->commits[index].channel,race->commits[index].direction);
+        |}
+        |if(race->scope.unfinished!=0)blorp_report_add(&entry.text,", or for its branches to finish");
+        |break;
+        |}
+        |case BLORP_RECORD_JOINING:{
+        |/* A join names the line of the innermost channel block it is, or is under; the region's root is one. */
+        |const struct blorp_task *line=member;
+        |while(line->scope->block==NULL||line->scope->block->sites==NULL)line=line->scope->parent;
+        |entry.site=&line->scope->block->sites->lines[line-line->scope->block->tasks];
+        |entry.join=1;
+        |blorp_report_add(&entry.text,"for the tasks it started");
+        |break;
+        |}
+        |case BLORP_RECORD_MOVING:
+        |case BLORP_RECORD_FINISHED:
+        |blorp_scheduler_broken("a deadlock's member is not parked");
+        |}
+        |return entry;
+        |}
+        |/* By path, line, column, then text: equal entries are neighbours, and a group. */
+        |static int blorp_report_order(const void *left,const void *right){
+        |const struct blorp_report_entry *const first=left,*const second=right;
+        |int order=strcmp(first->site->path,second->site->path);
+        |if(order==0)order=(first->site->line>second->site->line)-(first->site->line<second->site->line);
+        |if(order==0)order=(first->site->column>second->site->column)-(first->site->column<second->site->column);
+        |return order!=0?order:strcmp(first->text.bytes,second->text.bytes);
+        |}
+        |/* Under the region's lock, where the members' records are consistent; deadlocks are rare. The report of the
+        |   component of `members` for `block`, which it cancels: a header line, then an entry per group of equal members,
+        |   joined with newlines and with no final one. */
+        |static struct blorp_string *blorp_region_report(const struct blorp_block *block,const struct blorp_task *members){
+        |size_t count=0;
+        |for(const struct blorp_task *member=members;member!=NULL;member=member->record.member_next)count++;
+        |struct blorp_report_entry *const entries=malloc(count*sizeof *entries);
+        |if(entries==NULL){
+        |fprintf(stderr,"error: cannot build a deadlock report: malloc failed: %s\n",strerror(ENOMEM));
+        |abort();
+        |}
+        |count=0;
+        |for(const struct blorp_task *member=members;member!=NULL;member=member->record.member_next)entries[count++]=blorp_report_entry_of(member);
+        |qsort(entries,count,sizeof *entries,blorp_report_order);
+        |struct blorp_report_text report={NULL,0,0};
+        |blorp_report_add(&report,"deadlock in the channel block at ");
+        |blorp_report_site(&report,block->sites->block);
+        |for(size_t first=0,next=1;first<count;first=next++){
+        |while(next<count&&blorp_report_order(&entries[first],&entries[next])==0)next++;
+        |char tasks[sizeof ": 18446744073709551615 tasks wait "];
+        |(void)snprintf(tasks,sizeof tasks,next-first==1?": a task waits ":": %zu tasks wait ",next-first);
+        |blorp_report_add(&report,"\n  ");
+        |blorp_report_site(&report,entries[first].site);
+        |blorp_report_add(&report," in ");
+        |blorp_report_add(&report,entries[first].site->function);
+        |blorp_report_add(&report,tasks);
+        |blorp_report_add(&report,entries[first].join&&next-first>1?"for the tasks they started":entries[first].text.bytes);
+        |}
+        |for(size_t index=0;index<count;index++)free(entries[index].text.bytes);
+        |free(entries);
+        |struct blorp_string *const text=blorp_string_from_bytes(report.bytes,(int64_t)report.length);
+        |free(report.bytes);
+        |return text;
+        |}
+        |/* ---- the two outcomes ---- */
+        |/* Under the region's lock: C3, the natural end of the component of `members`, which only receives and joins, so no
+        |   value can reach the channels it receives on: they end, as a writer's line-done ends them, and their receivers get
+        |   nothing, the parker's own included, whose park then consumes the permit. In two passes, so that the order of the
+        |   members does not matter: a claim moves a RACING member, whose record then no longer names its other commits. */
+        |static void blorp_region_end_naturally(uint64_t epoch,struct blorp_task *members,struct blorp_region_after *after){
+        |struct blorp_channel *ending=NULL;
+        |struct blorp_wait_part part;
+        |for(struct blorp_task *member=members;member!=NULL;member=member->record.member_next)
+        |for(size_t index=0;;index++){
+        |const enum blorp_part_kind kind=blorp_record_part(member,index,&part);
+        |if(kind==BLORP_PART_END)break;
+        |if(kind==BLORP_PART_SCOPE||part.channel->ending==epoch)continue;
+        |part.channel->ending=epoch;
+        |part.channel->ending_next=ending;
+        |ending=part.channel;
+        |}
+        |for(struct blorp_channel *channel=ending;channel!=NULL;channel=channel->ending_next){
+        |channel->ended=1;
+        |for(struct blorp_channel_waiter *waiter;(waiter=blorp_channel_first_live(&channel->receivers))!=NULL;)blorp_channel_claim(waiter,BLORP_CHANNEL_NOTHING,&after->woken);
+        |}
+        |}
+        |/* Whether `task` is under `block`, in its scope or below it. */
+        |static int blorp_region_under(const struct blorp_region *region,const struct blorp_task *task,const struct blorp_block *block){
+        |for(const struct blorp_scope *scope=task->scope;;scope=scope->parent->scope){
+        |if(scope==block->scope)return 1;
+        |if(scope==region->root)return 0;
+        |}
+        |}
+        |/* In the action's section, which holds the parker's locks: a parker under the block a deadlock cancels marks itself,
+        |   since the walk skips the running task, and settles its wait. A channel wait ends here, so its park consumes the
+        |   permit and gives nothing; a join or a race moves, and its walk then cancels the tasks under it, which end it. */
+        |static void blorp_region_cancel_self(struct blorp_task *parker){
+        |atomic_store_explicit(&parker->cancelled,1,memory_order_release);
+        |switch(parker->record.state){
+        |case BLORP_RECORD_SENDING:
+        |case BLORP_RECORD_RECEIVING:
+        |/* Unlinks the waiter, moves the record through the claim's hook, and ends the parker's own armed wait. */
+        |(void)blorp_channel_end_wait(parker->channel_waiter,BLORP_CHANNEL_NOTHING);
+        |break;
+        |case BLORP_RECORD_JOINING:
+        |case BLORP_RECORD_RACING:
+        |blorp_record_move(parker);
+        |break;
+        |case BLORP_RECORD_MOVING:
+        |case BLORP_RECORD_FINISHED:
+        |blorp_scheduler_broken("a deadlock's parker is not parked");
+        |}
+        |}
+        |/* Under the region's lock: acts on each bottom component, `parker` being the task whose park evaluated, or NULL at a
+        |   finish. A deadlock marks the block it cancels with its report, unless an earlier event marked it, whose cancel is
+        |   on its way; the report names the knots found before the cancel takes effect, so when two knots form in one block,
+        |   which it names depends on the schedule, but not that it gives Err. Every member is under the block, and so is the
+        |   evaluator: at a park the parker is a member, and at a finish some member had the finisher as a waker. So the
+        |   block cannot join before the evaluator's walk pins it. A new deadlock at a park holds the parker, which must
+        |   resume cancelled. */
+        |static void blorp_region_act(struct blorp_region *region,struct blorp_task *components,struct blorp_task *parker,struct blorp_region_after *after){
+        |for(struct blorp_task *root=components;root!=NULL;root=root->record.work_next){
+        |struct blorp_block *const block=root->record.cancels;
+        |if(block==NULL){
+        |blorp_region_end_naturally(region->epoch,root,after);
+        |continue;
+        |}
+        |if(block->report!=NULL)continue;
+        |block->report=blorp_region_report(block,root);
+        |block->cancel_next=after->cancel;
+        |after->cancel=block;
+        |/* The mark is read to skip the parker's own cancel when it is set: by an earlier component of this action, under
+        |   another block enclosing the parker, so the waiter is not ended twice; or by a walk after the park's check, which
+        |   ends the wait itself once these locks are released, its record move waiting on this lock. Either way the
+        |   parker resumes cancelled, so relaxed suffices. */
+        |if(parker!=NULL&&!atomic_load_explicit(&parker->cancelled,memory_order_relaxed)&&blorp_region_under(region,parker,block))blorp_region_cancel_self(parker);
+        |}
+        |}
+        |/* With no lock held: makes ready what the section claimed, then cancels each block it marked. */
+        |static void blorp_region_after_run(struct blorp_region_after *after){
+        |blorp_channel_wake(after->woken);
+        |for(struct blorp_block *block=after->cancel;block!=NULL;block=block->cancel_next)blorp_scope_cancel(block->scope);
+        |}
+        |/* ---- the entries ---- */
+        |/* With `self`'s lock and its region's held, in blorp_channel_park, once its waiter is linked and `cancelled` was read
+        |   clear: records the wait, evaluates and acts, which may end this wait. */
+        |static void blorp_region_park_channel(struct blorp_task *self,struct blorp_channel *channel,enum blorp_channel_direction direction,const struct blorp_site *site,struct blorp_region_after *after){
+        |if(site==NULL)blorp_scheduler_broken("a channel operation in a channel block has no site");
+        |struct blorp_region *const region=channel->block->region;
+        |blorp_record_park(self,direction==BLORP_CHANNEL_SEND?BLORP_RECORD_SENDING:BLORP_RECORD_RECEIVING,(union blorp_record_wait){.channel={channel,site}});
+        |blorp_region_act(region,blorp_region_evaluate(region,BLORP_REGION_PARK,self),self,after);
+        |}
+        |/* On the opener's fiber, in blorp_scope_wait once its join is armed, in a section of its own: records the join unless
+        |   the opener is cancelled, no recorded task under the scope is unfinished, as when only pool work is left, or the
+        |   scope is a timed race's, whose deadline ends it without the region's help. Never ends the join. */
+        |static void blorp_region_park_join(struct blorp_task *self,struct blorp_scope *scope){
+        |struct blorp_region *const region=self->scope->region;
+        |if(region==NULL||(scope->race!=NULL&&scope->race->timed))return;
+        |struct blorp_region_after after={{NULL,NULL},NULL};
+        |blorp_kernel_lock(blorp_region_lock_of(region));
+        |if(!atomic_load_explicit(&self->cancelled,memory_order_acquire)&&scope->unfinished!=0){
+        |blorp_record_park(self,BLORP_RECORD_JOINING,(union blorp_record_wait){.scope=scope});
+        |blorp_region_act(region,blorp_region_evaluate(region,BLORP_REGION_PARK,self),self,&after);
+        |}
+        |blorp_kernel_unlock(blorp_region_lock_of(region));
+        |blorp_region_after_run(&after);
+        |}
+        |/* On the opener's fiber, in blorp_race_park, once the offer armed the race and emit started its branches and perhaps
+        |   armed its deadline. Records the race parked unless it is timed, has a commit outside the region, is decided or
+        |   the opener is cancelled; then evaluates and acts. A counterpart decides under this lock, and a branch, the
+        |   deadline or the walk before blorp_record_race_decided's section, so a decision before this section is seen here,
+        |   and one after it moves the record. */
+        |static void blorp_region_park_race(struct blorp_task *self,struct blorp_race *race){
+        |struct blorp_region *const region=self->scope->region;
+        |if(region==NULL||race->timed)return;
+        |for(size_t index=0;index<race->commit_count;index++)if(race->commits[index].channel->block->region!=region)return;
+        |if(race->site==NULL)blorp_scheduler_broken("a race in a channel block has no site");
+        |struct blorp_region_after after={{NULL,NULL},NULL};
+        |blorp_kernel_lock(blorp_region_lock_of(region));
+        |if(!atomic_load_explicit(&self->cancelled,memory_order_acquire)&&atomic_load_explicit(&race->winner,memory_order_acquire)==BLORP_RACE_UNDECIDED){
+        |blorp_record_park(self,BLORP_RECORD_RACING,(union blorp_record_wait){.race=race});
+        |blorp_region_act(region,blorp_region_evaluate(region,BLORP_REGION_PARK,self),self,&after);
+        |}
+        |blorp_kernel_unlock(blorp_region_lock_of(region));
+        |blorp_region_after_run(&after);
+        |}
+        |/* On `task`'s fiber as its work returns, after a line's line-done: records the finish, evaluates and acts, and runs
+        |   the action's cancel before the fiber's last switch, so before blorp_task_finish counts the task out. */
+        |static void blorp_region_finish(struct blorp_task *task){
+        |struct blorp_region *const region=task->scope->region;
+        |struct blorp_region_after after={{NULL,NULL},NULL};
+        |blorp_kernel_lock(blorp_region_lock_of(region));
+        |blorp_record_finish(region,task);
+        |blorp_region_act(region,blorp_region_evaluate(region,BLORP_REGION_FINISH,task),NULL,&after);
+        |blorp_kernel_unlock(blorp_region_lock_of(region));
+        |blorp_region_after_run(&after);
+        |}
+        |/* The innermost block whose lines `opener` is, or is under, in its region; NULL off every region. A region's root
+        |   scope runs a block's lines, so the climb never passes it. */
+        |static struct blorp_block *blorp_block_around(const struct blorp_task *opener){
+        |if(opener==NULL)return NULL;
+        |for(const struct blorp_scope *scope=opener->scope;scope->region!=NULL;scope=scope->parent->scope)
+        |if(scope->block!=NULL)return scope->block;
+        |return NULL;
+        |}
+        |/* Builds `block`'s line index in `storage`, from its channels, which must be open, and checks that the storage fits
+        |   them exactly and that every line they name is one of the block's. */
+        |static void blorp_block_index_build(struct blorp_block *block,struct blorp_line_index_storage storage){
+        |size_t entries=block->channel_count;
+        |for(size_t index=0;index<block->channel_count;index++)entries+=block->channels[index].lines->reader_count;
+        |if(entries!=storage.entry_count)blorp_scheduler_broken("a block's line index storage does not fit its wiring");
+        |struct blorp_line_channels *const lines=storage.lines;
+        |for(size_t line=0;line<storage.line_count;line++)lines[line]=(struct blorp_line_channels){NULL,0,NULL,0};
+        |for(size_t index=0;index<block->channel_count;index++){
+        |const struct blorp_channel_lines *const wiring=block->channels[index].lines;
+        |if(wiring->writer>=storage.line_count)blorp_scheduler_broken("a channel's writer is not a line of its block");
+        |lines[wiring->writer].write_count++;
+        |for(size_t reader=0;reader<wiring->reader_count;reader++){
+        |if(wiring->readers[reader]>=storage.line_count)blorp_scheduler_broken("a channel's reader is not a line of its block");
+        |lines[wiring->readers[reader]].read_count++;
+        |}
+        |}
+        |/* Each line's writes, then its reads, in turn; the second pass counts them again as it fills them in. */
+        |struct blorp_channel **next=storage.entries;
+        |for(size_t line=0;line<storage.line_count;line++){
+        |lines[line].writes=next;
+        |next+=lines[line].write_count;
+        |lines[line].reads=next;
+        |next+=lines[line].read_count;
+        |lines[line].write_count=0;
+        |lines[line].read_count=0;
+        |}
+        |for(size_t index=0;index<block->channel_count;index++){
+        |struct blorp_channel *const channel=&block->channels[index];
+        |struct blorp_line_channels *const writer=&lines[channel->lines->writer];
+        |writer->writes[writer->write_count++]=channel;
+        |for(size_t reader=0;reader<channel->lines->reader_count;reader++){
+        |struct blorp_line_channels *const own=&lines[channel->lines->readers[reader]];
+        |own->reads[own->read_count++]=channel;
+        |}
+        |}
+        |block->line_channels=lines;
+        |block->line_count=storage.line_count;
+        |}
+        |/* Opens `scope` as the scope `block`'s lines run in. The block's region is its opener's, and its outer block is the
+        |   innermost block above the opener in that region, since a line may call a function that opens a block. */
+        |static void blorp_block_open(struct blorp_block *block,struct blorp_scope *scope,const struct blorp_channel_block_sites *sites,struct blorp_line_index_storage index,int roots){
+        |blorp_block_index_build(block,index);
+        |blorp_scope_open(scope);
+        |if(roots&&scope->region==NULL){
+        |block->own_region=(struct blorp_region){.root=scope};
+        |scope->region=&block->own_region;
+        |}
+        |block->sites=sites;
+        |block->scope=scope;
+        |block->outer=blorp_block_around(scope->parent);
+        |block->region=scope->region;
+        |/* A knot's report may name the channels of any block of its region, stream blocks included. */
+        |for(size_t channel=0;block->region!=NULL&&channel<block->channel_count;channel++)
+        |if(block->channels[channel].lines->name==NULL)blorp_scheduler_broken("a channel of a block in a region has no name");
+        |block->report=NULL;
+        |block->cancel_next=NULL;
+        |block->started=0;
+        |scope->block=block;
+        |}
+        |/* On the opener, after its channels are opened and before its first line starts, in a program with a channel block:
+        |   `index` is storage in the opener's frame beside the block, sized by emit from the block's wiring. In a channel
+        |   block's region, a report prints the block's channels' names, so each must be set. */
+        |void blorp_stream_block_open(struct blorp_block *block,struct blorp_scope *scope,struct blorp_line_index_storage index){
+        |blorp_block_open(block,scope,NULL,index,0);
+        |}
+        |/* As above, for a channel block, whose channels must all be named. Outside every region it roots a new one, in
+        |   block->own_region. */
+        |void blorp_channel_block_open(struct blorp_block *block,struct blorp_scope *scope,const struct blorp_channel_block_sites *sites,struct blorp_line_index_storage index){
+        |blorp_block_open(block,scope,sites,index,1);
+        |}
+        |/* On the opener, after its scope's wait: the deadlock report, moved to the caller, or NULL, when the block's value is
+        |   Ok of its last line's. At a region's root it also checks that the region has no task left. */
+        |struct blorp_string *blorp_channel_block_close(struct blorp_block *block){
+        |struct blorp_kernel_lock *const lock=blorp_region_lock_of(block->region);
+        |blorp_kernel_lock(lock);
+        |struct blorp_string *const report=block->report;
+        |block->report=NULL;
+        |const int left=block->region==&block->own_region&&block->region->live!=NULL;
+        |blorp_kernel_unlock(lock);
+        |if(left)blorp_scheduler_broken("a channel block closed with tasks of its region unfinished");
+        |return report;
+        |}
+        |

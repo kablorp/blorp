@@ -1,9 +1,11 @@
 ---
 Native runtime probe suite for the channel core (`fixtures/channel_test.c`):
 a stream block's queues, its lines' finishes, the cancels that reach its
-waiters and the stuck-state stop. Each case runs on an ASan and UBSan probe
-with the strict leak check, and at -O2 as a program is built; a stop runs on
-both. ThreadSanitizer cases live in `channel_tsan.test.brp`.
+waiters and the stuck-state stop, and the deadlock detector's regions. Each
+case runs on an ASan and UBSan probe with the strict leak check, and at -O2 as
+a program is built; a stop runs on both. Every core case runs with the region
+runtime compiled out and in, and the detector's cases with it in.
+ThreadSanitizer cases live in `channel_tsan.test.brp`.
 ---
 import:
     process: Exit(Exited, Signaled)
@@ -43,6 +45,9 @@ private RACE_CARRIERS: String = "4"
 private OFF_FIBER_MESSAGE: String = "error: scheduler invariant broken: a channel operation ran off a fiber\n"
 
 
+private UNNAMED_CHANNEL_MESSAGE: String = "error: scheduler invariant broken: a channel of a block in a region has no name\n"
+
+
 private LATE_OFFER_MESSAGE: String = "error: scheduler invariant broken: a race offered its commits after starting a branch or arming its deadline; the offer comes first\n"
 
 
@@ -58,15 +63,53 @@ private CONSOLE_STALL_REPORT: String = "deadlock: every task is waiting\n  a tas
 private PRINTED_BEFORE_STOP: String = "printed before the stop\n"
 
 
+-- The fixture's switch for the region runtime (REGION_RUNTIME).
+private REGIONS: List[String] = ["-DPROBE_REGIONS"]
+
+
+-- The carriers each detector case that schedules runs on.
+private CARRIER_COUNTS: List[String] = ["1", "4", "8"]
+
+
+private func build_probes_with(
+    c_compiler: CCompiler,
+    directory: String,
+    flags: List[String]
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, CHANNEL_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, CHANNEL_PROBE, "", SANITIZED.concat(flags))
+
+        optimized ?= build_probe(
+            c_compiler,
+            directory,
+            CHANNEL_PROBE,
+            "_optimized",
+            OPTIMIZED.concat(flags)
+        )
+
+        Ok((sanitized, optimized))
+
+
 private func build_probes(
     c_compiler: CCompiler,
     directory: String
 ) -> Result[(String, String), String]:
-    allow Clock, Console, FileWrite, Process:
-        _ ?= write_runtimes(directory, CHANNEL_PROBE)
-        sanitized ?= build_probe(c_compiler, directory, CHANNEL_PROBE, "", SANITIZED)
-        optimized ?= build_probe(c_compiler, directory, CHANNEL_PROBE, "_optimized", OPTIMIZED)
-        Ok((sanitized, optimized))
+    build_probes_with(c_compiler, directory, [])
+
+
+private func build_region_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    build_probes_with(c_compiler, directory, REGIONS)
+
+
+-- Both probe pairs: the region runtime compiled out, then in.
+private func both_pairs() -> Result[List[(String, String)], TestFailure]:
+    plain ?= cached_probe_pair("channel_runtime", build_probes)
+    regions ?= cached_probe_pair("channel_runtime_regions", build_region_probes)
+    Ok([plain, regions])
 
 
 -- A run with `arguments` under the strict leak check that must end as `exit`
@@ -105,17 +148,52 @@ private func matches(
         )
 
 
--- A run with `arguments` passes on both probes: the sanitized one's strict
--- leak check counts `allocations`, each released, and the optimized one,
--- without memory diagnostics, prints nothing.
-private func check_passes(arguments: List[String], allocations: Int) -> Result[Void, TestFailure]:
-    probes ?= cached_probe_pair("channel_runtime", build_probes)
-    (sanitized, optimized) = probes
+-- A run with `arguments` passes on each pair's two probes: the sanitized
+-- one's strict leak check counts `allocations`, each released, and the
+-- optimized one, without memory diagnostics, prints nothing.
+private func passes_on(
+    pairs: List[(String, String)],
+    arguments: List[String],
+    allocations: Int
+) -> Result[Void, TestFailure]:
     balanced = "blorp: leak check: ${allocations} allocs, ${allocations} releases, 0 leaked, 0 bytes\n"
+    var passed: Result[Void, String] = Ok(void)
 
     allow Clock, Console, Process:
-        _ ?= from_harness_error(matches(sanitized, arguments, True, Exited(0), "", balanced))
-        from_harness_error(matches(optimized, arguments, False, Exited(0), "", ""))
+        for (sanitized, optimized) in pairs:
+            if passed.is_ok():
+                passed = matches(sanitized, arguments, True, Exited(0), "", balanced)
+
+            if passed.is_ok():
+                passed = matches(optimized, arguments, False, Exited(0), "", "")
+
+    from_harness_error(passed)
+
+
+-- A core case passes with the region runtime compiled out and in.
+private func check_passes(arguments: List[String], allocations: Int) -> Result[Void, TestFailure]:
+    pairs ?= both_pairs()
+    passes_on(pairs, arguments, allocations)
+
+
+-- A detector case passes with the region runtime compiled in.
+private func check_region(arguments: List[String], allocations: Int) -> Result[Void, TestFailure]:
+    regions ?= cached_probe_pair("channel_runtime_regions", build_region_probes)
+    passes_on([regions], arguments, allocations)
+
+
+-- A detector case passes on 1, 4 and 8 carriers.
+private func check_region_carriers(
+    arguments: List[String],
+    allocations: Int
+) -> Result[Void, TestFailure]:
+    var passed: Result[Void, TestFailure] = Ok(void)
+
+    for carriers in CARRIER_COUNTS:
+        if passed.is_ok():
+            passed = check_region(arguments.concat([carriers]), allocations)
+
+    passed
 
 
 -- `mode` stops the program on both probes, having printed `stdout`, with
@@ -125,17 +203,31 @@ private func check_stops(
     stdout: String,
     message: String
 ) -> Result[Void, TestFailure]:
-    probes ?= cached_probe_pair("channel_runtime", build_probes)
-    (sanitized, optimized) = probes
+    pairs ?= both_pairs()
+    stops_on(pairs, mode, stdout, message)
+
+
+-- As above, with the region runtime compiled in.
+private func check_region_stops(mode: String, message: String) -> Result[Void, TestFailure]:
+    regions ?= cached_probe_pair("channel_runtime_regions", build_region_probes)
+    stops_on([regions], mode, "", message)
+
+
+private func stops_on(
+    pairs: List[(String, String)],
+    mode: String,
+    stdout: String,
+    message: String
+) -> Result[Void, TestFailure]:
+    var stopped: Result[Void, String] = Ok(void)
 
     allow Clock, Console, Process:
-        _ ?= from_harness_error(
-            matches(sanitized, [mode], False, Signaled(ABORT_SIGNAL), stdout, message)
-        )
+        for (sanitized, optimized) in pairs:
+            for probe in [sanitized, optimized]:
+                if stopped.is_ok():
+                    stopped = matches(probe, [mode], False, Signaled(ABORT_SIGNAL), stdout, message)
 
-        from_harness_error(
-            matches(optimized, [mode], False, Signaled(ABORT_SIGNAL), stdout, message)
-        )
+    from_harness_error(stopped)
 
 
 test "receivers and senders each take their turn in the order they parked":
@@ -264,3 +356,111 @@ test "a race offered after its deadline is armed stops the program":
 
 test "a nested simulate's console stall with a channel reader waiting is reported after what was printed":
     assert check_stops("console_stall", PRINTED_BEFORE_STOP, CONSOLE_STALL_REPORT)
+
+
+test "a stream block in a channel block's region whose channel has no name stops the program":
+    assert check_region_stops("unnamed_stream_channel", UNNAMED_CHANNEL_MESSAGE)
+
+
+test "the oracle's record sets agree with brute force in full, at every park and at every finish":
+    assert check_region(["oracle"], 0)
+
+
+test "a deadlock report gives each member's wait in order, grouping equal ones":
+    assert check_region(["report"], 1)
+
+
+test "a ring of three full buffers reports its three sends, and every task finishes":
+    assert check_region_carriers(["ring"], 80)
+
+
+test "a knot that only a line's finish completes is found at the finish":
+    assert check_region_carriers(["events", "finish_knot"], 20)
+
+
+test "a knot that a worker's finish completes is found, its joiner named":
+    assert check_region_carriers(["events", "worker_knot"], 20)
+
+
+test "a task that sends to itself is cancelled in its own park":
+    assert check_region_carriers(["events", "self_send"], 20)
+
+
+test "a knot through a join cancels the joiner in its own park":
+    assert check_region_carriers(["events", "join_knot"], 20)
+
+
+test "a knot through a race cancels the racer in its own park":
+    assert check_region_carriers(["events", "race_knot"], 20)
+
+
+test "a send parked before its reader line starts is no deadlock":
+    assert check_region_carriers(["events", "producer_consumer"], 0)
+
+
+test "a receive parked before its writer line starts takes its value, and lines that only receive from each other end naturally":
+    assert check_region_carriers(["events", "all_receive"], 0)
+
+
+test "a race a work branch decides is no deadlock while its other branch waits, and its value arrives":
+    assert check_region_carriers(["events", "race_work"], 0)
+
+
+test "a race's only branch deciding it as it finishes last moves its opener first":
+    assert check_region_carriers(["events", "race_decided"], 0)
+
+
+test "a timed race's branch waiting on its opener is no deadlock":
+    assert check_region_carriers(["events", "race_timed"], 0)
+
+
+test "a timed race with a commit waits on its timer, not on the task that waits on it":
+    assert check_region_carriers(["events", "race_timed_commit"], 0)
+
+
+test "a stream block's abandonment in a region reaches its writer's tasks before any knot":
+    assert check_region_carriers(["events", "s2_jwt"], 0)
+
+
+test "a natural end ends both receive commits' channels of a race, so later operations take nothing":
+    assert check_region_carriers(["events", "natural_race"], 0)
+
+
+test "a knot inside a nested channel block cancels only that block":
+    assert check_region_carriers(["events", "inner_knot"], 20)
+
+
+test "a knot across a nested channel block cancels the outer block":
+    assert check_region_carriers(["events", "across_knot"], 20)
+
+
+test "two knots in one block give one report naming one of them":
+    assert check_region_carriers(["events", "two_knots"], 20)
+
+
+test "a rendezvous storm in a channel block reports no knot":
+    assert check_region(["region_storm", RACE_CARRIERS], 20002)
+
+
+test "parks and claims in a channel block racing the cancel walk report no knot":
+    assert check_region(["region_cancel_race", RACE_CARRIERS], 60050)
+
+
+test "nested channel blocks whose walk starts inside the region report no knot":
+    assert check_region(["region_nested_cancel_walk", RACE_CARRIERS], 60050)
+
+
+test "an untimed race over nested blocks' channels, recorded racing, is decided by each of a counterpart, a branch and the walk":
+    assert check_region(["region_race_deciders", RACE_CARRIERS], 0)
+
+
+test "races in a channel block whose cancels land around their offers report no knot":
+    assert check_region(["region_race_cancel_storm", RACE_CARRIERS], 2)
+
+
+test "100,000 parks in a channel block, each evaluated, report no knot":
+    assert check_region(["region_ping_pong", RACE_CARRIERS], 0)
+
+
+test "reader lines finishing while their writer parks report no knot":
+    assert check_region(["region_finishes", RACE_CARRIERS], 12020)

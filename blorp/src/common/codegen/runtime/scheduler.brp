@@ -36,6 +36,10 @@ SCHEDULER_RUNTIME: String =
         |      carrier->queue_lock, blorp_ready_lock, blorp_inbox.lock, blorp_blocking_pool.lock, blorp_fiber_cache_lock.
         |      The one exception: blorp_race_offer (CHANNEL_RUNTIME) holds blorp_tree_lock and its own task lock while it takes
         |      the shards of its commits' blocks in ascending order, each once, since two blocks can share a shard.
+        |      blorp_block_locks are keyed by a block's region when it has one (REGION_RUNTIME); the cancel walk and a start take
+        |      one under blorp_tree_lock, and a park takes one under its task lock. Under a block lock, blorp_memory_lock, the
+        |      allocator's spin lock, may be taken: blorp_block_line_done grows pointer arrays, and a deadlock builds its
+        |      report (REGION_RUNTIME). Nothing is taken under blorp_memory_lock.
         |   9. blorp_carrier_idle.mutex (pure leaf: never acquires any lock 1-8 inside it). */
         |#define BLORP_LOCK_4 BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER,BLORP_KERNEL_LOCK_INITIALIZER
         |#define BLORP_LOCK_16 BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4,BLORP_LOCK_4
@@ -112,6 +116,9 @@ SCHEDULER_RUNTIME: String =
         |    atomic_int cancelled;          /* set by a cancel of its scope, or at its start in a cancelled one; never a stop */
         |    int finished;                  /* set under blorp_tree_lock once the carrier has destroyed its fiber */
         |    int in_place_pool;             /* set after uncancelled read_input in a race so wrappers stay yield-free (5k) */
+        |#ifdef BLORP_REGION_RUNTIME
+        |    struct blorp_record record;    /* in a region: what its region knows of it, under the region's lock */
+        |#endif
         |};
         |_Static_assert(offsetof(struct blorp_task,turn)==0,"a task's record starts with its turn");
         |static struct blorp_kernel_lock *blorp_task_lock_of(const struct blorp_task *task){
@@ -132,6 +139,16 @@ SCHEDULER_RUNTIME: String =
         |    int open;                      /* 1 from open until wait begins */
         |    int parent_waiting;            /* 1 while parent has armed `join` and awaits completion */
         |    int cancelled;                 /* once set, every task it starts starts cancelled */
+        |#ifdef BLORP_REGION_RUNTIME
+        |    /* Set by its opener before its first start, and immutable after: its parent's scope's region, or at a region's
+        |       root its own block's (blorp_channel_block_open), and NULL off every region; and the block whose lines it runs,
+        |       NULL for a plain scope or a race's. */
+        |    struct blorp_region *region;
+        |    struct blorp_block *block;
+        |    uint32_t unfinished,parked;    /* region lock: the recorded tasks under it */
+        |    uint64_t active,forward;       /* region lock, evaluation scratch, as a record's */
+        |    uint32_t forward_count;
+        |#endif
         |};
         |/* Where a race's deadline is. It counts among the race's children until it is spent, so the race's wait returns only
         |   once the deadline has left its scheduler's heap, batch and ready queue. Guarded exclusively by blorp_timers_lock. */
@@ -156,6 +173,10 @@ SCHEDULER_RUNTIME: String =
         |    size_t commit_count;
         |    uint64_t generation;           /* its opener's race wait, once armed */
         |    int armed;                     /* 1 once the offer armed that wait and linked every commit's waiter */
+        |#endif
+        |#ifdef BLORP_REGION_RUNTIME
+        |    int timed;                     /* written and read only on its opener's fiber: 1 once blorp_race_arm armed it */
+        |    const struct blorp_site *site; /* its first: line's, set by blorp_race_offer_at under blorp_tree_lock */
         |#endif
         |};
         |_Static_assert(offsetof(struct blorp_race,deadline)==0,"a race's record starts with its deadline's turn");
@@ -648,6 +669,10 @@ SCHEDULER_RUNTIME: String =
         |static void blorp_task_enter(void *argument){
         |struct blorp_task *const task=argument;
         |task->entry(task->argument);
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* On the fiber, before its last switch, so that a deadlock's cancel runs before blorp_task_finish counts it out. */
+        |if(task->scope->region!=NULL)blorp_region_finish(task);
+        |#endif
         |}
         |/* Makes `scope` `task`'s innermost open scope under blorp_tree_lock. */
         |static void blorp_scope_push_locked(struct blorp_task *task,struct blorp_scope *scope){
@@ -674,6 +699,10 @@ SCHEDULER_RUNTIME: String =
         |return;
         |}
         |*scope=(struct blorp_scope){.parent=parent,.scheduler=parent->scope->scheduler,.race=race,.open=1};
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* Always on the parent's scheduler, so a region stops where a scheduler does: simulate's root has none. */
+        |scope->region=parent->scope->region;
+        |#endif
         |blorp_kernel_lock(&blorp_tree_lock);
         |blorp_scope_push_locked(parent,scope);
         |if(race!=NULL&&scope->cancelled)atomic_store_explicit(&race->winner,BLORP_RACE_TIMEOUT,memory_order_release);
@@ -713,6 +742,10 @@ SCHEDULER_RUNTIME: String =
         |#endif
         |scope->last=task;
         |scope->children++;
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* Recorded before it can run, and before a walk can reach it, which takes blorp_tree_lock. */
+        |if(scope->region!=NULL)blorp_record_start(scope->region,task);
+        |#endif
         |blorp_kernel_unlock(&blorp_tree_lock);
         |blorp_scheduler_enqueue_turn(scope->scheduler,&task->turn);
         |}
@@ -953,6 +986,10 @@ SCHEDULER_RUNTIME: String =
         |   whether it queued the opener. */
         |static int blorp_race_end_wait(struct blorp_race *race){
         |struct blorp_task *const opener=race->scope.parent;
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* Before the wait ends, and on a branch before its finish is recorded: the opener stops being parked. */
+        |if(opener->scope->region!=NULL)blorp_record_race_decided(opener,race);
+        |#endif
         |const enum blorp_wait_claim claim=blorp_wait_end(opener->fiber,race->generation,0);
         |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a race's wait was ended by a party that did not decide it");
         |if(claim!=BLORP_WAIT_QUEUE)return 0;
@@ -1011,6 +1048,10 @@ SCHEDULER_RUNTIME: String =
         |if(task->finished)return;
         |if(task!=walk->self){
         |atomic_store_explicit(&task->cancelled,1,memory_order_release);
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* The cancel is in the records from this moment: under the region's lock, a parked record moves. */
+        |if(task->scope->region!=NULL)blorp_record_cancelled(task);
+        |#endif
         |blorp_ptr_array_push(&walk->tasks,task);
         |}
         |for(struct blorp_scope *open=task->innermost;open!=NULL;open=open->outer)blorp_cancel_walk_scope(walk,open);
@@ -1611,6 +1652,9 @@ SCHEDULER_RUNTIME: String =
         |}
         |blorp_kernel_unlock(&blorp_tree_lock);
         |if(park){
+        |#ifdef BLORP_REGION_RUNTIME
+        |blorp_region_park_join(self,scope);
+        |#endif
         |blorp_fiber_park(self->fiber);
         |(void)blorp_wait_outcome(self->fiber,join);
         |blorp_task_lock(self);
@@ -1642,6 +1686,9 @@ SCHEDULER_RUNTIME: String =
         |tightened=blorp_timers_push_locked(scheduler,&race->deadline);
         |race->deadline_place=BLORP_DEADLINE_ARMED;
         |race->scope.children++;
+        |#ifdef BLORP_REGION_RUNTIME
+        |race->timed=1;
+        |#endif
         |blorp_kernel_unlock(&blorp_timers_lock);
         |blorp_kernel_unlock(&blorp_tree_lock);
         |if(tightened){

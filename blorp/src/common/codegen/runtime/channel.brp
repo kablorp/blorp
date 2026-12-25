@@ -15,15 +15,25 @@
 CHANNEL_TAG_RUNTIME: String = "struct blorp_channel;\n"
 
 
--- The feature flag and the cancel walk's entry, before SCHEDULER_RUNTIME.
+-- The feature flag and the cancel walk's entry, before SCHEDULER_RUNTIME, and
+-- what REGION_HEADER_RUNTIME's records name: a direction and a site.
 CHANNEL_HEADER_RUNTIME: String =
     raw
         |
+        |#include <stdint.h>
         |#define BLORP_CHANNEL_RUNTIME 1
         |struct blorp_task;
         |struct blorp_channel_waiter;
         |struct blorp_race_commit;
         |static enum blorp_wait_claim blorp_channel_cancel_wait(struct blorp_task *task);
+        |enum blorp_channel_direction {BLORP_CHANNEL_SEND,BLORP_CHANNEL_RECEIVE};
+        |/* A source position a deadlock report names. Emit lays one out statically per send, receive, first: with commits,
+        |   channel block and channel block line. */
+        |struct blorp_site {
+        |    const char *path;          /* as diagnostics print it */
+        |    uint32_t line,column;      /* from 1 */
+        |    const char *function;      /* the source name of the function it is in */
+        |};
         |
 
 
@@ -52,6 +62,9 @@ CHANNEL_RUNTIME: String =
         |    size_t writer;
         |    const size_t *readers;
         |    size_t reader_count;
+        |#ifdef BLORP_REGION_RUNTIME
+        |    const char *name;                    /* its name in its block's header, which a deadlock report names */
+        |#endif
         |};
         |/* A channel's parked sends or receives, the first to park first, linked through their waiters. */
         |struct blorp_channel_waiters {
@@ -86,17 +99,42 @@ CHANNEL_RUNTIME: String =
         |    size_t open_readers;                 /* its reader lines still running */
         |    int ended;                           /* its writer line has finished */
         |    size_t dropped;                      /* the values at `head` its last reader's finish took from the ring */
+        |#ifdef BLORP_REGION_RUNTIME
+        |    uint64_t readers_active,ending;      /* region lock, evaluation scratch: the epoch in which a reader line's subtree
+        |                                            held a member of M, and in which a natural end linked it */
+        |    struct blorp_channel *ending_next;   /* a natural end's channels to end, in its second pass */
+        |#endif
         |};
-        |/* A stream block, in its runtime slots: its lines' tasks, by index, and its channels. */
+        |/* A stream or channel block, in its runtime slots: its lines' tasks, by index, and its channels. */
         |struct blorp_block {
         |    struct blorp_task *tasks;
         |    struct blorp_channel *channels;
         |    size_t channel_count;
+        |#ifdef BLORP_REGION_RUNTIME
+        |    /* Set by blorp_stream_block_open or blorp_channel_block_open before the first line starts; immutable after but for
+        |       `report`, `cancel_next` and `started`. */
+        |    const struct blorp_channel_block_sites *sites; /* a channel block's sites; NULL exactly for a stream block, which
+        |                                                      is how the runtime tells the two kinds apart (S2 or C2) */
+        |    struct blorp_scope *scope;           /* the scope its lines run in */
+        |    struct blorp_block *outer;           /* the innermost block enclosing its opener in its region; NULL at the
+        |                                            region's root or outside every region */
+        |    struct blorp_region *region;         /* scope->region, cached since every operation on its channels reads it to
+        |                                            find their lock, and scope is NULL until it opens. NULL for a stream
+        |                                            block outside every channel block */
+        |    struct blorp_line_channels *line_channels; /* by line: its index of `channels`, built at open (REGION_RUNTIME) */
+        |    size_t line_count;                   /* the entries of line_channels, which bound the lines it may start */
+        |    struct blorp_string *report;         /* region lock: set once, by the deadlock that cancels this block, which is
+        |                                            its mark; taken by blorp_channel_block_close */
+        |    struct blorp_block *cancel_next;     /* region lock: an action's list of blocks to cancel after unlock */
+        |    size_t started;                      /* region lock: lines started so far, bumped by blorp_record_start. Its
+        |                                            opener starts them in order, so lines 0 .. started-1 have records, and a
+        |                                            line at or past `started` will run */
+        |    struct blorp_region own_region;      /* `region` points here when this block is its region's root */
+        |#endif
         |};
         |/* What an operation did: nothing, since its channel ended, its readers finished or its task was cancelled; its
         |   transfer; or neither yet, so that it would park. A claim ends a parked operation with one of the first two. */
         |enum blorp_channel_result {BLORP_CHANNEL_NOTHING,BLORP_CHANNEL_DONE,BLORP_CHANNEL_WOULD_PARK};
-        |enum blorp_channel_direction {BLORP_CHANNEL_SEND,BLORP_CHANNEL_RECEIVE};
         |/* One send or receive of a first: block, in its opener's frame beside the race. Emit writes the first four fields and
         |   leaves the rest zero. */
         |struct blorp_race_commit {
@@ -111,14 +149,22 @@ CHANNEL_RUNTIME: String =
         |    struct blorp_channel_waiter waiter;  /* linked from its offer's registration until blorp_race_park withdraws it */
         |};
         |/* A block's channels share its lock: static sharded leaf locks at the scheduler's level 8, keyed by the block's
-        |   address as blorp_task_locks are by a task's. A task that parks takes its task lock, level 7, and then its block's.
-        |   Only blorp_race_offer holds two block locks: the shards of its commits' blocks, in ascending order, each once,
-        |   the one exception that level 8 of the lock order in SCHEDULER_RUNTIME names. */
+        |   address as blorp_task_locks are by a task's, or by its region's when it has one, so that a region has one lock.
+        |   A task that parks takes its task lock, level 7, and then its block's. Only blorp_race_offer holds two block locks:
+        |   the shards of its commits' blocks, in ascending order, each once, the one exception that level 8 of the lock
+        |   order in SCHEDULER_RUNTIME names. */
         |enum {BLORP_BLOCK_LOCK_SHARDS=64};
         |_Static_assert(BLORP_BLOCK_LOCK_SHARDS==64,"blorp_block_locks initializer expects 64 shards");
         |static struct blorp_kernel_lock blorp_block_locks[BLORP_BLOCK_LOCK_SHARDS]={BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16,BLORP_LOCK_16};
+        |/* The block-lock shard of `key`, a block's or a region's address: its bits above a 64-byte line. */
+        |static unsigned blorp_lock_shard(const void *key){
+        |return (unsigned)(((uintptr_t)key>>6)&(BLORP_BLOCK_LOCK_SHARDS-1));
+        |}
         |static unsigned blorp_block_shard(const struct blorp_block *block){
-        |return (unsigned)(((uintptr_t)block>>6)&(BLORP_BLOCK_LOCK_SHARDS-1));
+        |#ifdef BLORP_REGION_RUNTIME
+        |if(block->region!=NULL)return blorp_lock_shard(block->region);
+        |#endif
+        |return blorp_lock_shard(block);
         |}
         |static struct blorp_kernel_lock *blorp_block_lock_of(const struct blorp_block *block){
         |return &blorp_block_locks[blorp_block_shard(block)];
@@ -148,6 +194,10 @@ CHANNEL_RUNTIME: String =
         |   nothing reads the waiter after its wait ends. */
         |static enum blorp_wait_claim blorp_channel_end_wait(struct blorp_channel_waiter *waiter,enum blorp_channel_result outcome){
         |blorp_channel_unlink(waiter);
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* Only a region channel's waiter has a region record, and only then is this lock the region's. */
+        |if(waiter->channel->block->region!=NULL)blorp_record_claimed(waiter);
+        |#endif
         |uint64_t generation=waiter->generation;
         |if(waiter->commit!=NULL){
         |waiter->commit->done=outcome==BLORP_CHANNEL_DONE;
@@ -233,8 +283,18 @@ CHANNEL_RUNTIME: String =
         |/* With `self`'s lock and its block's held, as its operation would park: links a waiter at the back of the queue for
         |   `direction`, records the wait, releases both locks and parks until a claim or the cancel walk ends the wait. The
         |   cancel walk marks a task before it takes the task's lock, so either the walk finds this wait or this finds the
-        |   mark, and a cancelled task yields once and takes nothing. */
-        |static int blorp_channel_park(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,struct blorp_task *self){
+        |   mark, and a cancelled task yields once and takes nothing. In a region it records the wait and evaluates before
+        |   unlocking, and once unlocked it wakes what the evaluation's natural end claimed and cancels what its deadlock
+        |   marked, before it parks. */
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* What a region's section leaves for after its locks: claimed tasks to make ready, and marked blocks to cancel. It is
+        |   here, not in REGION_HEADER_RUNTIME, since a task queue is SCHEDULER_RUNTIME's. */
+        |struct blorp_region_after {
+        |    struct blorp_task_queue woken;
+        |    struct blorp_block *cancel;          /* through cancel_next */
+        |};
+        |#endif
+        |static int blorp_channel_park(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,const struct blorp_site *site,struct blorp_task *self){
         |struct blorp_kernel_lock *const lock=blorp_block_lock_of(channel->block);
         |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
         |blorp_kernel_unlock(lock);
@@ -246,9 +306,23 @@ CHANNEL_RUNTIME: String =
         |blorp_channel_link(channel,direction,&waiter);
         |self->wait=BLORP_TASK_WAIT_CHANNEL;
         |self->channel_waiter=&waiter;
-        |/* 6i: in a channel block, the park records the wait in its region and evaluates here. */
+        |#ifdef BLORP_REGION_RUNTIME
+        |struct blorp_region_after after={{NULL,NULL},NULL};
+        |if(channel->block->region!=NULL){
+        |/* R2: a task reaches only its own region's channels, so this lock is its region's. */
+        |if(self->scope->region!=channel->block->region)blorp_scheduler_broken("a task parked on a channel of another region");
+        |blorp_region_park_channel(self,channel,direction,site,&after);
+        |}else if(self->scope->region!=NULL&&channel->block->scope==NULL){
+        |blorp_scheduler_broken("a stream block in a channel block was opened without blorp_stream_block_open");
+        |}
+        |#else
+        |(void)site;
+        |#endif
         |blorp_kernel_unlock(lock);
         |blorp_task_unlock(self);
+        |#ifdef BLORP_REGION_RUNTIME
+        |blorp_region_after_run(&after);
+        |#endif
         |blorp_fiber_park(self->fiber);
         |const int64_t outcome=blorp_wait_outcome(self->fiber,waiter.generation);
         |if(waiter.queue!=NULL)blorp_scheduler_broken("a channel waiter resumed still linked");
@@ -263,7 +337,7 @@ CHANNEL_RUNTIME: String =
         |   take its task lock and then the block's, and try again, so that the park writes the task's wait under its lock.
         |   Spike 6a measured taking the task lock first on every operation at 1.5x on a buffered pipeline, and this order at
         |   2 to 4% slower than none on a rendezvous. */
-        |static int blorp_channel_operate(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value){
+        |static int blorp_channel_operate(struct blorp_channel *channel,enum blorp_channel_direction direction,void *value,const struct blorp_site *site){
         |struct blorp_task *const self=blorp_task_running_get();
         |if(self==NULL)blorp_scheduler_broken("a channel operation ran off a fiber");
         |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
@@ -280,7 +354,7 @@ CHANNEL_RUNTIME: String =
         |blorp_kernel_lock(lock);
         |result=blorp_channel_try(channel,direction,value,&woken);
         |/* Both tries would park, and a try that would park claims nothing, so `woken` is empty. */
-        |if(result==BLORP_CHANNEL_WOULD_PARK)return blorp_channel_park(channel,direction,value,self);
+        |if(result==BLORP_CHANNEL_WOULD_PARK)return blorp_channel_park(channel,direction,value,site,self);
         |blorp_task_unlock(self);
         |}
         |blorp_kernel_unlock(lock);
@@ -288,7 +362,8 @@ CHANNEL_RUNTIME: String =
         |return result==BLORP_CHANNEL_DONE;
         |}
         |/* The cancel walk's channel case, under `task`'s lock, which keeps the waiter's frame alive: unlinks the waiter unless
-        |   a claim has, and ends its wait with nothing done. 6i: in a channel block, it also updates the waiter's record. */
+        |   a claim has, and ends its wait with nothing done. In a region the walk moved the task's record as it marked the
+        |   task, so the end's record hook finds it moving. */
         |static enum blorp_wait_claim blorp_channel_cancel_wait(struct blorp_task *task){
         |struct blorp_channel_waiter *const waiter=task->channel_waiter;
         |struct blorp_kernel_lock *const lock=blorp_block_lock_of(waiter->channel->block);
@@ -316,14 +391,22 @@ CHANNEL_RUNTIME: String =
         |blorp_memory_release(channel->ring);
         |}
         |/* send's C: 1 once the value is buffered or handed over, and 0 once the channel has ended, every reader line has
-        |   finished, or the task was cancelled. */
-        |int blorp_channel_send(struct blorp_channel *channel,const void *value){
-        |return blorp_channel_operate(channel,BLORP_CHANNEL_SEND,(void *)value);
+        |   finished, or the task was cancelled. `site` is the send's, which a deadlock report names; a channel block's
+        |   operations need one. */
+        |int blorp_channel_send_at(struct blorp_channel *channel,const void *value,const struct blorp_site *site){
+        |return blorp_channel_operate(channel,BLORP_CHANNEL_SEND,(void *)value,site);
         |}
         |/* receive's C: 1 with the oldest value in *value, or 0 once the channel has ended and its ring has drained, or the
         |   task was cancelled. */
+        |int blorp_channel_receive_at(struct blorp_channel *channel,void *value,const struct blorp_site *site){
+        |return blorp_channel_operate(channel,BLORP_CHANNEL_RECEIVE,value,site);
+        |}
+        |/* The forms without a site, which emit writes until 6i2 moves it to the sites. */
+        |int blorp_channel_send(struct blorp_channel *channel,const void *value){
+        |return blorp_channel_send_at(channel,value,NULL);
+        |}
         |int blorp_channel_receive(struct blorp_channel *channel,void *value){
-        |return blorp_channel_operate(channel,BLORP_CHANNEL_RECEIVE,value);
+        |return blorp_channel_receive_at(channel,value,NULL);
         |}
         |/* After its block's lock is released: releases the values its last reader's finish took from the ring, so that no
         |   value's release runs under a lock that other blocks share. Nothing else touches the ring once every reader has
@@ -342,8 +425,9 @@ CHANNEL_RUNTIME: String =
         |   dropped, and S2 cancels the writer line and every task under it, since the cancel walk takes blorp_tree_lock.
         |   Each queue's first live waiter is found again after each claim, under the one lock. The writer is not this line, which reads its channel (S1); it
         |   has started, since a stream block's lines read only channels written above them and emit starts lines in order;
-        |   and its record outlives the walk, since the block cannot join before this line finishes. 6i: a channel block has
-        |   no S2. */
+        |   and its record outlives the walk, since the block cannot join before this line finishes. A channel block has no
+        |   S2. In a region, the line's finish is recorded later, as its fiber's work returns (REGION_RUNTIME), so that this
+        |   line is an unfinished, moving task of the region until its walk is done. */
         |void blorp_block_line_done(struct blorp_block *block,size_t line){
         |struct blorp_kernel_lock *const lock=blorp_block_lock_of(block);
         |struct blorp_task_queue woken={NULL,NULL};
@@ -365,10 +449,14 @@ CHANNEL_RUNTIME: String =
         |channel->dropped=channel->count;
         |channel->count=0;
         |blorp_ptr_array_push(&abandoned,channel);
+        |#ifdef BLORP_REGION_RUNTIME
+        |/* S2 is a stream block's. A channel block's writer goes on, its sends refused (C2). */
+        |if(!channel->ended&&block->sites==NULL)blorp_ptr_array_push(&writers,&block->tasks[channel->lines->writer]);
+        |#else
         |if(!channel->ended)blorp_ptr_array_push(&writers,&block->tasks[channel->lines->writer]);
+        |#endif
         |}
         |}
-        |/* 6i: in a channel block, the finish is recorded in its region and evaluated here. */
         |blorp_kernel_unlock(lock);
         |blorp_channel_wake(woken);
         |for(size_t index=0;index<abandoned.count;index++)blorp_channel_drop(abandoned.items[index]);
@@ -397,8 +485,9 @@ CHANNEL_RUNTIME: String =
         |   walk decides under blorp_tree_lock, the branches and the deadline start after the offer, and a counterpart finds the
         |   race only through a linked waiter. Returns the winner, or BLORP_RACE_UNDECIDED when the race parked, when emit then
         |   starts its branches and arms its deadline. Only a cancel decides a race before its offer, which then takes nothing
-        |   and yields once, as a cancelled send or receive does, so a loop of them cannot hold a carrier. */
-        |ptrdiff_t blorp_race_offer(struct blorp_race *race,struct blorp_race_commit *commits,size_t count){
+        |   and yields once, as a cancelled send or receive does, so a loop of them cannot hold a carrier. `site` is the
+        |   first: line's, which a deadlock report names; a race in a channel block needs one. */
+        |ptrdiff_t blorp_race_offer_at(struct blorp_race *race,struct blorp_race_commit *commits,size_t count,const struct blorp_site *site){
         |struct blorp_task *const self=blorp_task_running_get();
         |if(self==NULL||self!=race->scope.parent)blorp_scheduler_broken("a race offered its commits off its opener's fiber");
         |const size_t first=blorp_race_draw(self->scope->scheduler,count);
@@ -422,6 +511,11 @@ CHANNEL_RUNTIME: String =
         |}
         |race->commits=commits;
         |race->commit_count=count;
+        |#ifdef BLORP_REGION_RUNTIME
+        |race->site=site;
+        |#else
+        |(void)site;
+        |#endif
         |blorp_task_lock(self);
         |for(unsigned shard=0;shard<BLORP_BLOCK_LOCK_SHARDS;shard++)if(shards>>shard&1)blorp_kernel_lock(&blorp_block_locks[shard]);
         |for(size_t tried=0;tried<count&&winner==BLORP_RACE_UNDECIDED;tried++){
@@ -449,6 +543,9 @@ CHANNEL_RUNTIME: String =
         |blorp_channel_wake(woken);
         |return winner;
         |}
+        |ptrdiff_t blorp_race_offer(struct blorp_race *race,struct blorp_race_commit *commits,size_t count){
+        |return blorp_race_offer_at(race,commits,count,NULL);
+        |}
         |/* On the opener's fiber, after the offer and, when it parked, the branches' starts and blorp_race_arm: parks until
         |   the race is decided, then withdraws its commits' waiters, one shard at a time, as a decided race's waiters are
         |   never claimed, and, when a commit won, cancels the branches and the deadline, which its claimer could not, holding
@@ -457,6 +554,9 @@ CHANNEL_RUNTIME: String =
         |void blorp_race_park(struct blorp_race *race){
         |if(!race->armed)return;
         |struct blorp_task *const self=race->scope.parent;
+        |#ifdef BLORP_REGION_RUNTIME
+        |blorp_region_park_race(self,race);
+        |#endif
         |blorp_fiber_park(self->fiber);
         |(void)blorp_wait_outcome(self->fiber,race->generation);
         |blorp_task_lock(self);
