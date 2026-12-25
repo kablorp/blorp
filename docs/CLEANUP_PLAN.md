@@ -937,8 +937,14 @@ and specialize each carried about 27 arms that passed one through unchanged.
     before the rename): emitted C identical; instructions −0.0020%
     (18,208,113,651 to 18,207,742,004). `evaluate.apply_operation` +248k and
     `emit.c_callable` +84k pay for the nested match.
-- **Not done.** `runtime_contract` restates `PureEffect` and `ValueResult` in
-  about 20 arms that the family now guarantees.
+- **Follow-up** 2026-12-24: `runtime_contract` has one `PlainCall` arm that
+  states `PureEffect` and `ValueResult` once; `plain_signature` gives each
+  member's parameters and result. Production +77 −118 (net −41).
+  - `blorp/scripts/instruction-profile 3b5c8ad97 a6ed42691`: emitted C
+    identical; instructions +0.0165% (18,376,466,471 to 18,379,502,323).
+  - `blorp/scripts/self-compile-cost 3b5c8ad97 a6ed42691 --rounds 2`:
+    allocations +0.046% (21,127,372 to 21,137,132), peak heap unchanged. The
+    signature record and its mapped parameter list are the cost.
 
 ### One walk for a body's calls and creations
 
