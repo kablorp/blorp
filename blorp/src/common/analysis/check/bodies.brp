@@ -4069,16 +4069,20 @@ private pure func resolve_for(
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    iterated ?= written.iterable.resolve_iteration(block, context)
+    resolved ?= written.iterable.resolve_iteration(block, context)
 
-    _: Void ?= match iterated.iteration:
+    lambdas: List[LambdaRow] ?= match resolved.iteration:
         ChannelReceiverIteration(_, _, _):
             if context.caller.purity == Pure:
                 Err(statement_error(written.iterable.span, ReceivingForInPure))
             else:
-                Ok(void)
+                -- A receiving loop calls nothing, yet it receives: without this mark a
+                -- task holding only the loop is inferred pure and runs off a fiber.
+                resolved.block.lambdas.record_impure_call(context.caller, written.iterable.span)
         ListIteration(_, _) | AscendingIntRange(_, _, _):
-            Ok(void)
+            Ok(resolved.block.lambdas)
+
+    iterated = { resolved | block = { resolved.block | lambdas = lambdas } }
 
     item ?= written.binder.bind_for_binder(
         iterated.element,
@@ -4467,7 +4471,8 @@ private pure func race_branch(
         site.context
     )
 
-    -- A receiving loop calls nothing, so the teaching rule comes first.
+    -- The refusals do not overlap: a branch that does anything impure, a receiving loop
+    -- included, is impure, so only a branch with no impure operation is refused as pure.
     match resolved.value.channel_use(site.context.signatures):
         Some(refused):
             Err(refused)

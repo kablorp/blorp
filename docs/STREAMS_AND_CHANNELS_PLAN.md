@@ -2295,11 +2295,20 @@ users: **6g1,** the runtime and the explicit index, driven by the probe, and
     `-O2`, -0.028%, and -0.0003% with inlining off (`instruction-profile`,
     before the rebase over 6h); against 6h, fixed-input allocations
     21,130,727 on both, peak heap unchanged, and the same C.
-- **6g2 follow-ups:** a receiving loop does not make the lambda that holds
-  it impure, which 6f left and this landing found; a race of commits alone
-  emits an empty `if(...){}`; `channel_end_captures.brp`'s header still
-  says no block opens a channel; the teaching walk could share a walker
-  with the other body walks.
+- **6g2 follow-ups:** a race of commits alone emits an empty `if(...){}`;
+  `channel_end_captures.brp`'s header still says no block opens a channel;
+  the teaching walk could share a walker with the other body walks.
+- **A receiving loop's task, fixed after 6g2.** Check infers a task's
+  purity from its calls, and a `for` over a receiver calls nothing, so a
+  `concurrent:` task or a `first:` branch whose only effect was that loop
+  was inferred pure. `concurrent:` ran it on a pool thread, and at 4 or
+  more carriers the program stopped with "a channel operation ran off a
+  fiber". 6f left the gap and 6g2's implementer found it. The loop now
+  records an impure call on its task, as the impure block forms do:
+  production 5 lines net, tests 90. `nesting.brp` gains two tasks that
+  only drain a channel each, which stop without the fix; its compile cost
+  is 162,617 allocations. No other fixture's C changed, so none had a
+  wrongly pure task.
 
 **6h. Ends in `concurrently`'s callbacks.** Check designates `each` and
 `map` over a `ConcurrentList` and applies a task's capture rule to their
