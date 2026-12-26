@@ -633,9 +633,6 @@ static void close_full(int listener) {
     for (int index = 0; index < filler_count; index++) assert(close(fillers[index]) == 0);
     assert(close(listener) == 0);
 }
-/* Fixed buffer sizes for a filled connection: setting either locks Linux's automatic tuning, so the buffers cannot
- * grow while a test waits for a send to park. Small, so that filling is quick. */
-enum { PINNED_BUFFER_BYTES = 65536, SETTLE_MILLISECONDS = 5, SETTLE_DEADLINE_MILLISECONDS = 10000 };
 /* Sends from `fd` until it would block; returns the bytes taken. */
 static size_t send_until_blocked(int fd, size_t chunk_length) {
     uint8_t chunk[4096];
@@ -654,6 +651,9 @@ static size_t send_until_blocked(int fd, size_t chunk_length) {
     }
 }
 #if defined(__linux__)
+/* Fixed buffer sizes for a filled connection: setting either locks Linux's automatic tuning, so the buffers cannot
+ * grow while a test waits for a send to park. Small, so that filling is quick. */
+enum { PINNED_BUFFER_BYTES = 65536, SETTLE_MILLISECONDS = 5, SETTLE_DEADLINE_MILLISECONDS = 10000 };
 /* Waits until every byte sent from `fd` is acknowledged, so that no ACK can still free send-buffer space. Fails the
  * test after a deadline instead of waiting forever. */
 static void wait_until_acknowledged(int fd) {
@@ -666,12 +666,19 @@ static void wait_until_acknowledged(int fd) {
     assert(!"sent bytes were never acknowledged");
 }
 #endif
-/* Leaves `fd` unable to take even one more byte until `peer` reads, and returns the bytes queued. A send then parks
- * for certain: the peer's window is closed and the send buffer is full. */
+/* Leaves `fd` unable to take even one more byte until `peer` reads, and returns the bytes queued. On Linux a send then
+ * parks for certain: the peer's window is closed and the send buffer is full. Elsewhere it parks in practice, trusting
+ * the first EAGAIN as before. */
 static size_t fill_send_buffer(int fd, int peer) {
+#if defined(__linux__)
     const int pinned = PINNED_BUFFER_BYTES;
     assert(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &pinned, sizeof pinned) == 0);
     assert(setsockopt(peer, SOL_SOCKET, SO_RCVBUF, &pinned, sizeof pinned) == 0);
+#else
+    /* Other platforms keep their default buffers. On macOS, pinning both made the send after the fill complete instead
+     * of parking (system_job_suite failed 3 of 3 runs); the cause is not diagnosed. */
+    (void)peer;
+#endif
     size_t total = send_until_blocked(fd, 4096);
     /* Top up past SO_SNDLOWAT (2048 B on macOS) so even a small subsequent send() hits EAGAIN. */
     total += send_until_blocked(fd, 1);
