@@ -840,12 +840,13 @@ done.
     later change (2026-12-25) names a gateway in an `allow` item by its module
     path (`allow Network(network/http_client.send):`), so that the
     missing-permission helps print items to paste.
-  - **Next:** the gateway clause. Landing 1 (2026-12-25) made the compiler
-    accept `guarded by Domain(params) else denial` on the first line of a
-    gateway's body and deleted `builtin(..., deny = ...)`. Next: rotate the
-    seed to one that parses the clause, then move the library's 23 gateways
-    to it and delete `check_permission` (the plan's "Gateway clause" section
-    lists what goes). L5's +0.2% instructions
+  - **Gateway clause (2026-12-25):** a gateway is declared by
+    `guarded by Domain(params) else denial` on the first line of its body.
+    The seed is `blorp-seed-d631432e7e86`, the library's 23 gateways use the
+    clause, and the two older forms named above, the `check_permission`
+    statement and `builtin(..., deny = ...)`, are gone (the plan's "Gateway
+    clause" section).
+  - **Next:** none planned. L5's +0.2% instructions
     stay: Keith dropped the compiler layout work that would have removed them
     on 2026-12-23. Follow-ups, with their options in the plan's "Help for a
     missing permission" and "Gateways in `allow` are named by module path":

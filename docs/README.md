@@ -2958,24 +2958,19 @@ reserved for future operations).
   refused call returns; it is built from the parameters with pure functions
   and has the type of the `Result`'s error. The clause is checked before the
   body runs, a builtin body included. `guarded` and `by` are keywords only
-  there and stay ordinary names elsewhere. Until the library migrates, a
-  gateway may instead start its body with
-  `_ ?= check_permission(Domain, target, denial)`, whose target is one
-  parameter or a tuple of distinct parameters; a gateway declares its check
-  one way or the other, never both. Transitive private helpers in that domain
-  seal into the gateway while cross-domain effects and callback requirements
-  stay visible; a gateway may not call another distinct public gateway in the
-  same domain, and thin wrappers inherit the underlying gateway
-  automatically. A gateway cannot be `@tail_recursive`, since each of its
+  there and stay ordinary names elsewhere. Transitive private helpers in that
+  domain seal into the gateway while cross-domain effects and callback
+  requirements stay visible; a gateway may not call another distinct public
+  gateway in the same domain, and thin wrappers inherit the underlying
+  gateway automatically. A gateway cannot be `@tail_recursive`, since each of its
   calls is checked once: check in a gateway that calls a private
   `@tail_recursive` helper instead.
 - **Runtime predicates**: `allow FileRead(files/read.read_text(in_etc)):` lets
   `read_text` run only when `in_etc` returns `True`. A predicate is a `pure`
-  function returning `Bool` that takes the parameters the gateway's clause (or
-  `check_permission` target) names, in order: one argument for one parameter,
-  one per parameter for several. A refused call returns the
-  gateway's denial without running its body, so a refused read never opens
-  its file:
+  function returning `Bool` that takes the parameters the gateway's clause
+  names, in order: one argument for one parameter, one per parameter for
+  several. A refused call returns the gateway's denial without running its
+  body, so a refused read never opens its file:
 
   ```blorp
   import:

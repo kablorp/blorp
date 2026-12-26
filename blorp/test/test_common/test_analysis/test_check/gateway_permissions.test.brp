@@ -6,11 +6,11 @@ Tests for Landing 2 permission checking:
 - `ScopeBound.DisallowedOnly` soundness rules (direct callbacks, indirect args,
   generic trait calls with `MethodPermissionCallee` help, closure creation,
   `constrain_params_scope` non-corruption, `has_scoped_flows` Pass-2 activation)
-- flat gateways (`_ ?= check_permission(...)` and a `guarded by` clause):
+- flat gateways declared by a `guarded by` clause:
   isolation, private helper sealing, cross-domain & `param_flows` preservation,
   flat-gateway ban, thin wrapper inheritance + teaching errors, `Console(print)`
   rejection, wrong-domain rejection, an accepted predicate, full C erasure
-- all `CheckPermissionRejection` validation diagnostics
+- a package gateway's placement and return type, and its denial's lambdas
 - `blorp.toml` manifest gateway `restrict_to` enforcement (target & dep ceilings,
   loaded `ManifestUnknownGateway`, unloaded synthetic gateway labels)
 - `mock` + gateway interactions (including generic/instantiation mocks & `DisallowedOnly`)
@@ -451,11 +451,6 @@ test "standalone idempotent disallow enforces all ScopeBound.DisallowedOnly soun
         ["callback requires permission `Console`, which is disallowed here"]
     )
 
-    -- User-defined `check_permission` shadows the contextual form and works as a normal function.
-    shadowed_check_permission_ok = accepts_inline(
-        "pure func check_permission(a: Int, b: Int) -> Result[Int, Int]:\n    Ok(a + b)\nfunc run() -> Result[Int, Int]:\n    v ?= check_permission(1, 2)\n    Ok(v)\nfunc main() -> Void:\n    ignored = run()\n    void\n"
-    )
-
     -- `allow Network(my_fn):` names the program's own function: no module path, no gateway.
     non_gw_in_gateway_domain = rejects_inline(
         "func my_fn() -> Void:\n    void\nfunc main() -> Void:\n    allow Network(my_fn):\n        my_fn()\n",
@@ -476,12 +471,11 @@ test "standalone idempotent disallow enforces all ScopeBound.DisallowedOnly soun
     assert generic_trait_blocked
     assert uncalled_helper_disallowed_checked
     assert callback_internal_allow_blocked
-    assert shadowed_check_permission_ok
     assert non_gw_in_gateway_domain
 
 
--- Shared synthetic package `netgw` declaring Blorp-bodied `_ ?= check_permission(...)`
--- gateways over residual stdlib operations plus private helpers, wrappers, and a
+-- Shared synthetic package `netgw` declaring Blorp-bodied `guarded by` gateways
+-- over residual stdlib operations plus private helpers, wrappers, and a
 -- cross-domain gateway.
 private NETGW_SOURCE: String =
     |import:
@@ -511,30 +505,30 @@ private NETGW_SOURCE: String =
     |        _: 0
     |
     |func connect(host: String) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    guarded by Network(host) else GwError.PermissionDenied
     |    Ok(priv_connect(host))
     |
     |func listen(port: Int) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, port, GwError.PermissionDenied)
+    |    guarded by Network(port) else GwError.PermissionDenied
     |    Ok(priv_listen(port))
     |
     |func read_cfg(key: String) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Environment, key, GwError.PermissionDenied)
+    |    guarded by Environment(key) else GwError.PermissionDenied
     |    Ok(priv_read(key))
     |
     |func connect_timed(host: String) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    guarded by Network(host) else GwError.PermissionDenied
     |    now = elapsed()
     |    Ok(priv_connect(host))
     |
     |func with_conn(host: String, cb: () -> Void) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    guarded by Network(host) else GwError.PermissionDenied
     |    v = priv_connect(host)
     |    cb()
     |    Ok(v)
     |
     |func connect_self_rec(host: String, n: Int) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    guarded by Network(host) else GwError.PermissionDenied
     |    if n <= 0:
     |        Ok(priv_connect(host))
     |    else:
@@ -549,7 +543,7 @@ private NETGW_SOURCE: String =
     |    listen(port)
     |
     |func connect_and_read(host: String, key: String) -> Result[Int, GwError]:
-    |    _ ?= check_permission(Network, host, GwError.PermissionDenied)
+    |    guarded by Network(host) else GwError.PermissionDenied
     |    ignored = read_cfg(key)
     |    Ok(priv_connect(host))
     |
@@ -788,7 +782,7 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
         bad_flat_written = write_fixture(
             dir,
             "packages/badflat/src/badflat.brp",
-            "import:\n    netgw: GwError, connect\nfunc combo(host: String) -> Result[Int, GwError]:\n    _ ?= check_permission(Network, host, GwError.PermissionDenied)\n    connect(host)\n"
+            "import:\n    netgw: GwError, connect\nfunc combo(host: String) -> Result[Int, GwError]:\n    guarded by Network(host) else GwError.PermissionDenied\n    connect(host)\n"
         )
 
         flat_ban_err = rejects_pkg(
@@ -831,26 +825,10 @@ test "flat gateways isolate domains, seal private helpers, preserve cross-domain
     )
 
 
--- 4. All `CheckPermissionRejection` validation errors, and a clause's denial lambdas
---    (permission_guards.test.brp covers the rest of the clause's rules).
-test "check_permission and a clause's denial reject every invalid placement, arity, domain, and return contract":
-    -- User module cannot call `check_permission` (neither `_ ?=` nor bare expression).
-    user_mod_prop = rejects_inline(
-        "func f() -> Result[Int, Int]:\n    _ ?= check_permission(Network, \"h\", 1)\n    Ok(0)\nfunc main() -> Void:\n    ignored = f()\n    void\n",
-        [
-            "only standard library and package modules can declare a permission gateway",
-            "help: use `allow` in application code to grant or narrow permissions"
-        ]
-    )
-
-    user_mod_bare = rejects_inline(
-        "func f() -> Int:\n    ignored = check_permission(Network, \"h\", 1)\n    0\nfunc main() -> Void:\n    ignored = f()\n    void\n",
-        [
-            "only standard library and package modules can declare a permission gateway",
-            "help: use `allow` in application code to grant or narrow permissions"
-        ]
-    )
-
+-- 4. A package gateway's placement and return type, and a clause's denial
+--    lambdas (permission_guards.test.brp covers the clause's other rules in
+--    library modules).
+test "a package clause gateway is public, impure and returns Result, and its denial's lambdas are checked":
     -- A lambda inside a clause's denial containing `allow` or `mock` must still be rejected.
     e_clause_lam_allow = rejects_with_overrides(
         "import:\n    test_clause_lam_allow: bad\nfunc main() -> Void:\n    ignored = bad(\"/tmp/a\")\n    void\n",
@@ -884,67 +862,19 @@ test "check_permission and a clause's denial reject every invalid placement, ari
         w1 = write_fixture(
             dir,
             "packages/badpriv/src/badpriv.brp",
-            "private func hidden(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    Ok(0)\nfunc call_it() -> Result[Int, Int]:\n    hidden(\"a\")\n"
+            "private func hidden(h: String) -> Result[Int, Int]:\n    guarded by Network(h) else 1\n    Ok(0)\nfunc call_it() -> Result[Int, Int]:\n    hidden(\"a\")\n"
         )
 
         w2 = write_fixture(
             dir,
             "packages/badpure/src/badpure.brp",
-            "pure func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    Ok(0)\n"
+            "pure func p(h: String) -> Result[Int, Int]:\n    guarded by Network(h) else 1\n    Ok(0)\n"
         )
 
         w3 = write_fixture(
             dir,
-            "packages/badbind/src/badbind.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    x ?= check_permission(Network, h, 1)\n    Ok(0)\n"
-        )
-
-        w4 = write_fixture(
-            dir,
-            "packages/badbare/src/badbare.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    ignored = check_permission(Network, h, 1)\n    Ok(0)\n"
-        )
-
-        w5 = write_fixture(
-            dir,
             "packages/badret/src/badret.brp",
-            "func p(h: String) -> Int:\n    _ ?= check_permission(Network, h, 1)\n    0\n"
-        )
-
-        w6 = write_fixture(
-            dir,
-            "packages/badarity/src/badarity.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h)\n    Ok(0)\n"
-        )
-
-        w7 = write_fixture(
-            dir,
-            "packages/baddom/src/baddom.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Magic, h, 1)\n    Ok(0)\n"
-        )
-
-        w8 = write_fixture(
-            dir,
-            "packages/baddup/src/baddup.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, 1)\n    _ ?= check_permission(Network, h, 2)\n    Ok(0)\n"
-        )
-
-        w9 = write_fixture(
-            dir,
-            "packages/baddenial/src/baddenial.brp",
-            "func p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, \"not an int\")\n    Ok(0)\n"
-        )
-
-        w10 = write_fixture(
-            dir,
-            "packages/badlamtarget/src/badlamtarget.brp",
-            "private func run_cb(cb: () -> String) -> String:\n    cb()\nfunc p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, run_cb(func() -> String:\n        allow Console:\n            h\n    ), 1)\n    Ok(0)\n"
-        )
-
-        w11 = write_fixture(
-            dir,
-            "packages/badlamdenial/src/badlamdenial.brp",
-            "private pure func helper() -> Int:\n    1\nprivate pure func run_cb(cb: pure () -> Int) -> Int:\n    cb()\nfunc p(h: String) -> Result[Int, Int]:\n    _ ?= check_permission(Network, h, run_cb(pure func() -> Int:\n        mock helper = pure func() -> Int: 2:\n            helper()\n    ))\n    Ok(0)\n"
+            "func p(h: String) -> Int:\n    guarded by Network(h) else 1\n    0\n"
         )
 
         e_priv = rejects_pkg(
@@ -965,24 +895,6 @@ test "check_permission and a clause's denial reject every invalid placement, ari
             ]
         )
 
-        e_bind = rejects_pkg(
-            dir,
-            "import:\n    badbind: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "`check_permission` must be written as `_ ?= check_permission(Domain, target, denial)`",
-                "help: use `_ ?= check_permission(...)` at the top level of a function returning `Result`"
-            ]
-        )
-
-        e_bare = rejects_pkg(
-            dir,
-            "import:\n    badbare: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "`check_permission` must be written as `_ ?= check_permission(Domain, target, denial)`",
-                "help: use `_ ?= check_permission(...)` at the top level of a function returning `Result`"
-            ]
-        )
-
         e_ret = rejects_pkg(
             dir,
             "import:\n    badret: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
@@ -992,81 +904,10 @@ test "check_permission and a clause's denial reject every invalid placement, ari
             ]
         )
 
-        e_arity = rejects_pkg(
-            dir,
-            "import:\n    badarity: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "`check_permission` takes 3 arguments: `(Domain, target, denial)`",
-                "help: write `_ ?= check_permission(FileRead, path, ReadError.PermissionDenied)`"
-            ]
+        and(
+            and(and(w1, w2), w3),
+            and(and(e_priv, e_pure), and(e_ret, and(e_clause_lam_allow, e_clause_lam_mock)))
         )
-
-        e_dom = rejects_pkg(
-            dir,
-            "import:\n    baddom: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "first argument of `check_permission` must be a coarse permission domain",
-                "help: write a domain name such as `FileRead`, `FileWrite`, `Network`, or `Process`"
-            ]
-        )
-
-        e_dup = rejects_pkg(
-            dir,
-            "import:\n    baddup: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "a gateway function can declare at most one `check_permission`",
-                "help: remove the duplicate `check_permission` call"
-            ]
-        )
-
-        e_denial = rejects_pkg(
-            dir,
-            "import:\n    baddenial: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "expression does not match the expected type",
-                "help: use an expression of type Int here"
-            ]
-        )
-
-        -- A target is a parameter, so a lambda in one is refused for that first.
-        e_lam_target = rejects_pkg(
-            dir,
-            "import:\n    badlamtarget: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "badlamtarget.brp:4:36: error: a permission check's target must be a parameter or a tuple of distinct parameters",
-                "help: check the parameters themselves, such as `check_permission(FileRead, path, ...)`, so that a predicate in `allow` can inspect them"
-            ]
-        )
-
-        e_lam_denial = rejects_pkg(
-            dir,
-            "import:\n    badlamdenial: p\nfunc main() -> Void:\n    ignored = p(\"a\")\n    void\n",
-            [
-                "a `mock` block cannot appear inside another expression",
-                "help: bind its result to a local first, or put the block on its own line"
-            ]
-        )
-
-        all_written = and(
-            and(and(w1, w2), and(w3, w4)),
-            and(and(w5, w6), and(w7, and(w8, and(w9, and(w10, w11)))))
-        )
-
-        all_checks = and(
-            and(and(user_mod_prop, user_mod_bare), and(e_priv, e_pure)),
-            and(
-                and(and(e_bind, e_bare), and(e_ret, e_arity)),
-                and(
-                    and(e_dom, e_dup),
-                    and(
-                        and(e_denial, and(e_clause_lam_allow, e_clause_lam_mock)),
-                        and(e_lam_target, e_lam_denial)
-                    )
-                )
-            )
-        )
-
-        and(all_written, all_checks)
     )
 
 
@@ -1078,7 +919,7 @@ test "manifest gateway restrict_to enforces target and dependency ceilings for l
         w_sub_pkg = write_fixture(
             dir,
             "packages/netgw/src/sub.brp",
-            "import:\n    environment/variables: get_variable\nfunc read_cfg(raw: String) -> Result[String, Int]:\n    _ ?= check_permission(Environment, raw, 9)\n    match get_variable(raw):\n        Ok(Some(v)): Ok(v)\n        _: Err(2)\n"
+            "import:\n    environment/variables: get_variable\nfunc read_cfg(raw: String) -> Result[String, Int]:\n    guarded by Environment(raw) else 9\n    match get_variable(raw):\n        Ok(Some(v)): Ok(v)\n        _: Err(2)\n"
         )
 
         w_dep_ok = write_fixture(
@@ -1419,7 +1260,7 @@ test "mock blocks erase gateway requirements for mocked gateways without silenci
         )
 
         -- A manifest `[tests.*]` target with default empty `restrict_to` mocking an
-        -- unallowed package gateway passes both `check_permissions` and `verify_restrict_to_policy`.
+        -- unallowed package gateway passes both `solve_permissions` and `verify_restrict_to_policy`.
         w_manifest_test = and(
             write_fixture(dir, "blorp.toml", "[tests.mock_gw]\npaths = [\"mock_gw.test.brp\"]\n"),
             write_fixture(

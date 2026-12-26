@@ -49,12 +49,12 @@ private GATEWAY_SOURCE: String =
     |
     |
     |func open_named(name: String) -> Result[Int, GuardError]:
-    |    _ ?= check_permission(FileRead, name, GuardError.Denied)
+    |    guarded by FileRead(name) else GuardError.Denied
     |    Ok(1)
     |
     |
     |func copy_named(source: Path, destination: Path) -> Result[Int, GuardError]:
-    |    _ ?= check_permission(FileWrite, (source, destination), GuardError.Denied)
+    |    guarded by FileWrite(source, destination) else GuardError.Denied
     |    Ok(0)
     |
     |
@@ -63,19 +63,13 @@ private GATEWAY_SOURCE: String =
     |
     |
     |func run_impure(action: (Int) -> Bool) -> Result[Int, GuardError]:
-    |    _ ?= check_permission(FileRead, action, GuardError.Denied)
+    |    guarded by FileRead(action) else GuardError.Denied
     |    Ok(1)
     |
     |
     |func run_scoped(action: scoped pure (Int) -> Bool) -> Result[Int, GuardError]:
-    |    _ ?= check_permission(FileRead, action, GuardError.Denied)
+    |    guarded by FileRead(action) else GuardError.Denied
     |    Ok(2)
-    |
-    |
-    |func copy_clause(source: Path, destination: Path) -> Result[Int, GuardError]:
-    |    guarded by FileWrite(source, destination) else GuardError.Denied
-    |
-    |    Ok(0)
     |
 
 
@@ -152,11 +146,6 @@ private test func rejected_with(
 
 private test func rejects(source: String, error: String, help: String) -> Result[Void, TestFailure]:
     rejects_in(source, with_gateways(GATEWAY_SOURCE), error, help)
-
-
--- A gateway module whose `open_bad` takes `parameters` and starts with `first_statements`.
-private pure func bad_gateway(parameters: String, first_statements: String) -> String:
-    open_bad_gateway(parameters, "${first_statements}    Ok(0)\n")
 
 
 -- A gateway module whose `open_bad` takes `parameters` and is `body`.
@@ -241,7 +230,7 @@ test "a predicate of the wrong type names the type the gateway checks":
     assert rejects(
         source,
         "main.brp:9:52: error: the predicate for `copy_named` must be `pure (Path, Path) -> Bool`, got `pure (String) -> Bool`",
-        "a predicate receives the arguments `copy_named` checks, in order, and returns `True` to allow the call"
+        "a predicate receives the parameters named in `copy_named`'s `guarded by` clause, in order"
     )
 
 
@@ -419,215 +408,6 @@ test "a predicate expression may use what an enclosing allow grants":
     )
 
 
-test "a gateway's target must be its parameters":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    _ ?= check_permission(FileRead, label(name), GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:21:37: error: a permission check's target must be a parameter or a tuple of distinct parameters",
-        "check the parameters themselves, such as `check_permission(FileRead, path, ...)`, so that a predicate in `allow` can inspect them"
-    )
-
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    _ ?= check_permission(FileRead, (name, name), GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:21:37: error: a permission check's target must be a parameter or a tuple of distinct parameters",
-        "check the parameters themselves, such as `check_permission(FileRead, path, ...)`, so that a predicate in `allow` can inspect them"
-    )
-
-
-test "a gateway's target cannot depend on its type parameters":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "value: List[t]",
-                "    _ ?= check_permission(FileRead, value, GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:20:22: error: a gateway's target cannot depend on its type parameters",
-        "use a parameter whose type is the same in every call, so that one predicate type fits every instance of the gateway"
-    )
-
-
-test "a gateway's target cannot be a resource":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "reader: Reader",
-                "    _ ?= check_permission(FileRead, reader, GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:20:23: error: a gateway's target cannot be a resource",
-        "a predicate is pure and cannot take a resource; use a plain value that names it, such as its path"
-    )
-
-
--- Signatures defer a bad target, so where the check may not stand at all,
--- checking bodies says so first.
-test "a misplaced check's placement error comes before its target's":
-    assert rejects_in(
-        REACHES_OPEN_BAD,
-        with_gateways(
-            |import:
-            |    _base: Int, Result(Ok), String
-            |
-            |union GuardError:
-            |    Denied
-            |
-            |func label(name: String) -> String:
-            |    name
-            |
-            |private func open_inner(name: String) -> Result[Int, GuardError]:
-            |    _ ?= check_permission(FileRead, label(name), GuardError.Denied)
-            |    Ok(0)
-            |
-            |func open_bad(name: String) -> Result[Int, GuardError]:
-            |    open_inner(name)
-        ),
-        "test_guard_gateways.brp:11:10: error: a permission gateway must be a public module function",
-        "declare the gateway on the public function; private helpers inherit its gateway automatically"
-    )
-
-
-test "a gateway's check is its first statement":
-    assert rejects_in(
-        REACHES_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    size = 1\n    _ ?= check_permission(FileRead, name, GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:22:10: error: `check_permission` must be the gateway's first statement",
-        "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-    )
-
-
-test "a guard on a gateway whose check comes late reports the misplaced check":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    size = 1\n    _ ?= check_permission(FileRead, name, GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:22:10: error: `check_permission` must be the gateway's first statement",
-        "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-    )
-
-
--- `?=` is admitted only at a function's top level and inside the `allow`
--- and `disallow` blocks written there: as a statement, or as the value a
--- binding or `?=` takes. A check in one is later than the first statement.
-private NESTED_CHECKS: List[(String, String)] = [
-    (
-        "    allow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n",
-        "22:14"
-    ),
-    (
-        "    disallow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n",
-        "22:14"
-    ),
-    (
-        "    allow Console:\n        allow FileWrite:\n            _ ?= check_permission(FileRead, name, GuardError.Denied)\n",
-        "23:18"
-    ),
-    (
-        "    _ ?= allow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n        Ok(0)\n",
-        "22:14"
-    ),
-    (
-        "    opened = allow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n        Ok(0)\n",
-        "22:14"
-    ),
-    (
-        "    (first, second) = allow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n        (0, 0)\n",
-        "22:14"
-    )
-]
-
-
-test "a guard on a gateway whose check sits inside an allow reports the misplaced check":
-    for (statements, location) in NESTED_CHECKS:
-        assert rejects_in(
-            GUARDS_OPEN_BAD,
-            with_gateways(bad_gateway("name: String", statements)),
-            "test_guard_gateways.brp:${location}: error: `check_permission` must be the gateway's first statement",
-            "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-        )
-
-
-test "a reached gateway whose check sits inside an allow is told the check is misplaced":
-    for (statements, location) in NESTED_CHECKS:
-        assert rejects_in(
-            REACHES_OPEN_BAD,
-            with_gateways(bad_gateway("name: String", statements)),
-            "test_guard_gateways.brp:${location}: error: `check_permission` must be the gateway's first statement",
-            "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-        )
-
-
--- A `mock` block admits `?=` as well. It is rejected in a library module when
--- its function is checked, so only the guard, which does not check it, reaches
--- the check.
-test "a guard on a gateway whose check sits inside a mock reports the misplaced check":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    mock label = pure func(value: String) -> String: value:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n"
-            )
-        ),
-        "test_guard_gateways.brp:22:14: error: `check_permission` must be the gateway's first statement",
-        "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-    )
-
-
--- A function's value is its last statement, so a gateway that is only an
--- `allow` block has its check in a block too.
-test "a guard on a gateway that is only an allow block reports the misplaced check":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            open_bad_gateway(
-                "name: String",
-                "    allow Console:\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n        Ok(0)\n"
-            )
-        ),
-        "test_guard_gateways.brp:22:14: error: `check_permission` must be the gateway's first statement",
-        "move `_ ?= check_permission(...)` to the start of the function, so the check runs before anything else"
-    )
-
-
--- A binding that takes the contextual word makes a later call an ordinary one,
--- inside a block as at the top.
-test "a guard on a function whose block calls its own check_permission is not told of a misplaced check":
-    assert rejects_in(
-        GUARDS_OPEN_BAD,
-        with_gateways(
-            bad_gateway(
-                "name: String",
-                "    allow Console:\n        check_permission = 1\n        _ ?= check_permission(FileRead, name, GuardError.Denied)\n"
-            )
-        ),
-        "main.brp:4:20: error: `test_guard_gateways.open_bad` is not a permission gateway, so it cannot take a predicate",
-        "give the predicate to the gateway that `test_guard_gateways.open_bad` calls"
-    )
-
-
 -- A guarded `allow` is placed as an `allow`: its guard frame adds no rule.
 test "a guarded allow in a pure function is reported as an allow":
     source: String =
@@ -681,71 +461,6 @@ test "a guarded allow in a package module is reported as an allow":
         )
 
 
--- A tail call would loop back past the guard test.
-test "a gateway cannot be @tail_recursive":
-    assert rejects_in(
-        "import:\n    test_guard_gateways: walk\nfunc main() -> Int:\n    allow FileRead:\n        ignored = walk(3, 0)\n    0\n",
-        with_gateways(
-            |import:
-            |    _base: Int, Result, String
-            |
-            |union GuardError:
-            |    Denied
-            |
-            |@tail_recursive
-            |func walk(depth: Int, total: Int) -> Result[Int, GuardError]:
-            |    _ ?= check_permission(FileRead, depth, GuardError.Denied)
-            |    walk(depth - 1, total + 1)
-        ),
-        "test_guard_gateways.brp:7:1: error: a permission gateway cannot be @tail_recursive",
-        "check the permission in a gateway that calls a private @tail_recursive helper, so each call is checked once"
-    )
-
-
-test "a gateway's denial must be pure":
-    assert rejects_in(
-        REACHES_OPEN_BAD,
-        with_gateways(
-            bad_gateway("name: String", "    _ ?= check_permission(FileRead, name, noisy())\n")
-        ),
-        "test_guard_gateways.brp:21:43: error: a gateway's denial must be pure",
-        "the denial is returned when a predicate in `allow` refuses the call; build it from the parameters with pure functions"
-    )
-
-
-test "a predicate for a clause gateway takes the clause's targets, in order":
-    assert accepts(
-        |import:
-        |    path: Path
-        |    test_guard_gateways: copy_clause
-        |
-        |func main() -> Int:
-        |    allow FileWrite(test_guard_gateways.copy_clause(pure func(source, destination) -> Bool: source == destination)):
-        |        void
-        |    0
-        |
-    )
-
-    source: String =
-        |import:
-        |    path: Path
-        |    test_guard_gateways: copy_clause
-        |
-        |pure func short(name: String) -> Bool:
-        |    name.length() < 20
-        |
-        |func main() -> Int:
-        |    allow FileWrite(test_guard_gateways.copy_clause(short)):
-        |        void
-        |    0
-
-    assert rejects(
-        source,
-        "main.brp:9:53: error: the predicate for `copy_clause` must be `pure (Path, Path) -> Bool`, got `pure (String) -> Bool`",
-        "a predicate receives the parameters named in `copy_clause`'s `guarded by` clause, in order"
-    )
-
-
 -- A gateway module whose `open_bad` takes `parameters` and declares `clause`,
 -- on line 21.
 private pure func clause_gateway(parameters: String, clause: String) -> String:
@@ -796,20 +511,6 @@ test "a clause's denial is pure and has the gateway's error type":
         with_gateways(clause_gateway("name: String", "FileRead(name) else 1")),
         "test_guard_gateways.brp:21:36: error: expression does not match the expected type",
         "use an expression of type GuardError here"
-    )
-
-
-test "a gateway declares its check once, by a clause or by check_permission":
-    assert rejects_in(
-        REACHES_OPEN_BAD,
-        with_gateways(
-            open_bad_gateway(
-                "name: String",
-                "    guarded by FileRead(name) else GuardError.Denied\n\n    _ ?= check_permission(FileRead, name, GuardError.Denied)\n    Ok(0)\n"
-            )
-        ),
-        "test_guard_gateways.brp:23:10: error: a gateway with a `guarded by` clause cannot also call `check_permission`",
-        "remove `_ ?= check_permission(...)`; the clause already checks the permission"
     )
 
 

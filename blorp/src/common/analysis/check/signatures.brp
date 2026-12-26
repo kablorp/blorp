@@ -20,9 +20,7 @@ import:
     ../../syntax/syntax:
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
         COMPILER_SPAN,
-        ExpressionBase(DirectApplication, NameExpression, TupleExpression),
         ParsedBinder(DiscardBinder, NamedBinder),
-        ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding),
         FloatFormat(Float32Format),
         IntegerFormat(Int64Format, UInt8Format),
         SystemOperation(
@@ -38,7 +36,6 @@ import:
         Purity(Pure, Impure),
         binder_span,
         is_for_tests,
-        with_block_statements,
         TypeSyntax,
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
@@ -197,18 +194,16 @@ import:
             AudioNative
         ),
         builtin_error,
-        CheckPermissionRejection(
-            CheckPermissionGenericTarget,
-            CheckPermissionInNonPublicFunction,
-            CheckPermissionInPureFunction,
-            CheckPermissionInTailRecursion,
-            CheckPermissionInUserModule,
-            CheckPermissionNeedsResultReturn,
-            CheckPermissionNotFirst,
-            CheckPermissionResourceTarget,
-            CheckPermissionTargetNotParameter
+        GatewayRejection(
+            GatewayGenericTarget,
+            GatewayInNonPublicFunction,
+            GatewayInPureFunction,
+            GatewayInTailRecursion,
+            GatewayInUserModule,
+            GatewayNeedsResultReturn,
+            GatewayResourceTarget
         ),
-        PermissionError(CheckPermissionInvalid, GatewayTargetNotParameter),
+        PermissionError(GatewayInvalid, GatewayTargetNotParameter),
         permission_error
     ./model:
         AcceptedTrait,
@@ -271,33 +266,9 @@ record AcceptedFunction {
     signature: FunctionSignature,
     body_types: TypeScope,
     body: AcceptedBody,
-    gateway_target: GatewayTarget
+    -- The function's `guarded by` clause, if it is a gateway.
+    gateway: Option[AcceptedGateway]
 }
-
-
--- What a gateway inspects, the parameters a predicate in `allow` receives:
--- those its `guarded by` clause names, or the target of its leading
--- `check_permission`, which the standard library still writes.
-union GatewayTarget:
-    NoGatewayTarget
-    DeclaredByClause(AcceptedGateway)
-    TargetParameters(List[Int])
-    -- A target that breaks a rule. Checking bodies reports it once it accepts
-    -- the check's placement, so a misplaced check's message comes first.
-    RejectedTarget(CheckError)
-
-
--- The target positions of a gateway whose check checking bodies accepts.
-pure func admitted_target(
-    target: GatewayTarget,
-    function: FunctionId,
-    span: Span
-) -> Result[List[Int], CheckError]:
-    match target:
-        DeclaredByClause(clause): Ok(clause.targets)
-        TargetParameters(positions): Ok(positions)
-        RejectedTarget(error): Err(error)
-        NoGatewayTarget: Err(checker_invariant(span, InvalidResolvedFunction(function)))
 
 
 private pure func function_label(
@@ -475,7 +446,6 @@ private pure func resolve_signature(
     id: FunctionId,
     label: FunctionLabel,
     is_entry: Bool,
-    written_target: GatewayTarget,
     scope: TypeScope,
     parameters: List[TypeParameterId],
     requirements: List[TraitRequirement],
@@ -553,9 +523,9 @@ private pure func resolve_signature(
 
     _: Void ?= admitted
 
-    gateway_target ?= match function.gateway:
-        Some(gateway):
-            gateway
+    gateway: Option[AcceptedGateway] ?= match function.gateway:
+        Some(written):
+            written
                 .accept_gateway(
                     function,
                     id,
@@ -564,9 +534,9 @@ private pure func resolve_signature(
                     scope.inventory,
                     designated
                 )
-                .map(DeclaredByClause)
+                .map(Some)
         None:
-            written_target.admit_gateway_target(formal_parameters.types, scope.inventory)
+            Ok(None)
 
     signature: FunctionSignature = {
         type_parameters = parameters,
@@ -589,7 +559,7 @@ private pure func resolve_signature(
                 parameter_context = OrdinaryTypePosition
             },
             body = body,
-            gateway_target = gateway_target
+            gateway = gateway
         },
         uses = formal_parameters.uses
     })
@@ -1279,12 +1249,10 @@ private pure func resolve_implementation_function(
         })
     }
 
-    -- An implementation function has a receiver, so it is never a gateway.
     row.declaration.resolve_signature(
         row.id,
         label,
         is_entry,
-        NoGatewayTarget,
         normalized,
         identities,
         header.parameter_bounds.parameter_requirements(FunctionDeclaration(row.id)),
@@ -1351,7 +1319,7 @@ private pure func resolve_default_function(
             },
             body = body,
             -- A trait default has a receiver, so it is never a gateway.
-            gateway_target = NoGatewayTarget
+            gateway = None
         },
         uses = []
     })
@@ -1501,20 +1469,6 @@ private pure func resolve_function(
                     row.invalid_function()
 
 
--- The parameters a gateway's `check_permission` inspects, as written. A
--- `guarded by` clause is accepted with the signature instead.
-private pure func written_gateway_target(
-    function: ParsedFunction,
-    names: NameTable,
-    namespace: Namespace
-) -> GatewayTarget:
-    match function.body:
-        ParsedBuiltinBody(_):
-            NoGatewayTarget
-        ParsedValueBody(_) | ParsedMatchBody(_):
-            function.check_statement_target(function.statements, names, namespace)
-
-
 -- Where a gateway clause may stand, which its words are blamed for: on a
 -- public, impure free function of the standard library or a package that
 -- tests do not own, and not @tail_recursive, since its guard test would have
@@ -1541,22 +1495,22 @@ private pure func admit_gateway_placement(
         _:
             False
 
-    rejection: Option[(Span, CheckPermissionRejection)] = if in_library.not():
-        Some((words, CheckPermissionInUserModule))
+    rejection: Option[(Span, GatewayRejection)] = if in_library.not():
+        Some((words, GatewayInUserModule))
     else if public_free.not():
-        Some((words, CheckPermissionInNonPublicFunction))
+        Some((words, GatewayInNonPublicFunction))
     else if function.purity == Pure:
-        Some((words, CheckPermissionInPureFunction))
+        Some((words, GatewayInPureFunction))
     else:
         function.tail_annotation.map(
-            pure func(annotation: Span) -> (Span, CheckPermissionRejection): (
+            pure func(annotation: Span) -> (Span, GatewayRejection): (
                 annotation,
-                CheckPermissionInTailRecursion
+                GatewayInTailRecursion
             )
         )
 
     match rejection:
-        Some((span, reason)): Err(permission_error(span, CheckPermissionInvalid(reason), []))
+        Some((span, reason)): Err(permission_error(span, GatewayInvalid(reason), []))
         None: Ok(void)
 
 
@@ -1594,121 +1548,13 @@ private pure func accept_gateway(
         _:
             Err(gateway.needs_result())
 
-    admitted ?= targets.admit_target_positions(parameters, inventory)
+    _: Void ?= targets.admit_target_positions(parameters, inventory)
 
-    match admitted:
-        RejectedTarget(error): Err(error)
-        _: Ok({ written = gateway, targets = targets, error_type = error_type })
+    Ok({ written = gateway, targets = targets, error_type = error_type })
 
 
 private pure func needs_result(gateway: ParsedGateway) -> CheckError:
-    permission_error(
-        gateway.gateway_words(),
-        CheckPermissionInvalid(CheckPermissionNeedsResultReturn),
-        []
-    )
-
-
--- The target of `_ ?= check_permission(Domain, target, denial)` written as the
--- first statement. A later check is rejected as misplaced, so a guarded `allow`
--- naming the function reports that, not a function with no check. Few
--- functions have a check, so the search allocates nothing: one Bool notes when
--- a parameter or earlier binding takes the contextual word, ending the search.
-private pure func check_statement_target(
-    function: ParsedFunction,
-    statements: List[ParsedStatement],
-    names: NameTable,
-    namespace: Namespace
-) -> GatewayTarget:
-    word = names.contextual_words().check_permission_word
-    var shadowed: Bool = False
-
-    for parameter in function.parameters:
-        shadowed = shadowed.or(parameter.binder.binds_name(word))
-
-    var target: GatewayTarget = NoGatewayTarget
-    var position: Int = 0
-
-    for statement in statements:
-        if shadowed:
-            break
-
-        match statement:
-            PropagatingBinding(written):
-                match written.value.bare_check_call(names, namespace, function.module):
-                    Some((name, arguments)):
-                        target = match (position, written.binder, written.annotation, arguments):
-                            (0, DiscardBinder(_), None, [_, checked, _]):
-                                checked.target_positions(function.parameters)
-                            (0, _, _, _):
-                                NoGatewayTarget
-                            _:
-                                RejectedTarget(
-                                    permission_error(
-                                        name.span,
-                                        CheckPermissionInvalid(CheckPermissionNotFirst),
-                                        []
-                                    )
-                                )
-
-                        break
-                    None:
-                        shadowed = written.binder.binds_name(word)
-            BindingStatement(binding):
-                shadowed = binding.name.id == word
-            TupleBinding(binders, _, _):
-                for binder in binders:
-                    shadowed = shadowed.or(binder.binds_name(word))
-            _:
-                void
-
-        position = position + 1
-
-    target
-
-
--- The error for a check `check_statement_target` does not find among the
--- function's own statements but finds among those of the blocks they open
--- (`with_block_statements`), the only blocks that admit `?=`: it is misplaced.
--- Only checking bodies asks, for a function that a predicate was given to and
--- that has no check of its own, so the search above stays as it was. A binding
--- that takes the contextual word ends the search for what follows it, outside
--- its block too, which can only miss a check.
-pure func misplaced_check_error(
-    function: ParsedFunction,
-    names: NameTable,
-    namespace: Namespace
-) -> Option[CheckError]:
-    statements = match function.body:
-        ParsedValueBody(written): function.statements.append(ExpressionStatement(written))
-        _: function.statements
-
-    match function.check_statement_target(statements.with_block_statements(), names, namespace):
-        RejectedTarget(error): Some(error)
-        _: None
-
-
--- `check_permission(...)` as a bare call under its contextual name that no
--- module value takes, tested name first since almost no call is a check. Each
--- caller also rules out a binding in scope that takes the name.
-pure func bare_check_call(
-    written: ValueExpression,
-    names: NameTable,
-    namespace: Namespace,
-    module: ModuleId
-) -> Option[(WrittenName, List[ValueExpression])]:
-    match written.base:
-        DirectApplication(name, arguments):
-            if name.id != names.contextual_words().check_permission_word:
-                None
-            else if written.is_bare():
-                match namespace.named_value(module, name.id):
-                    None: Some((name, arguments))
-                    Some(_): None
-            else:
-                None
-        _:
-            None
+    permission_error(gateway.gateway_words(), GatewayInvalid(GatewayNeedsResultReturn), [])
 
 
 private pure func binds_name(binder: ParsedBinder, name: NameId) -> Bool:
@@ -1717,73 +1563,15 @@ private pure func binds_name(binder: ParsedBinder, name: NameId) -> Bool:
         DiscardBinder(_): False
 
 
-private pure func is_bare(written: ValueExpression) -> Bool:
-    written.applications
-        .is_empty()
-        .and(written.parentheses.is_empty())
-
-
--- The positions of the parameters `target` names: one parameter, or a tuple
--- of distinct ones, so that a predicate can be given exactly those.
-private pure func target_positions(
-    target: ValueExpression,
-    parameters: List[ParsedParameter]
-) -> GatewayTarget:
-    elements: List[ValueExpression] = match target.base:
-        TupleExpression(values): values
-        _: [target]
-
-    var positions: List[Int] = []
-
-    for element in elements:
-        for (position, parameter) in parameters.enumerate():
-            match element.base:
-                NameExpression(name):
-                    if (
-                        element
-                            .is_bare()
-                            .and(parameter.binder.binds_name(name.id))
-                            .and(
-                                positions
-                                    .contains(position)
-                                    .not()
-                            )
-                    ):
-                        positions = positions.append(position)
-                _:
-                    void
-
-    if positions.length() == elements.length():
-        TargetParameters(positions)
-    else:
-        RejectedTarget(
-            permission_error(
-                target.span,
-                CheckPermissionInvalid(CheckPermissionTargetNotParameter),
-                []
-            )
-        )
-
-
--- A gateway's written target, once its parameters' types are known: the first
--- target parameter that breaks a rule rejects it. Every instance of a generic
--- gateway checks the same frames, so one predicate type must fit them all; and
--- a predicate is pure, so it cannot take a resource.
-private pure func admit_gateway_target(
-    written: GatewayTarget,
-    parameters: List[TypeUse],
-    inventory: DeclarationInventory
-) -> Result[GatewayTarget, CheckError]:
-    match written:
-        TargetParameters(positions): positions.admit_target_positions(parameters, inventory)
-        NoGatewayTarget | DeclaredByClause(_) | RejectedTarget(_): Ok(written)
-
-
+-- A gateway's targets, once its parameters' types are known: the first target
+-- parameter that breaks a rule rejects it. Every instance of a generic gateway
+-- checks the same frames, so one predicate type must fit them all; and a
+-- predicate is pure, so it cannot take a resource.
 private pure func admit_target_positions(
     positions: List[Int],
     parameters: List[TypeUse],
     inventory: DeclarationInventory
-) -> Result[GatewayTarget, CheckError]:
+) -> Result[Void, CheckError]:
     rejections ?= positions.translated_list(
         pure func(position: Int) -> Result[Option[CheckError], CheckError]:
             match parameters.get(position):
@@ -1792,8 +1580,8 @@ private pure func admit_target_positions(
     )
 
     match rejections.find(pure func(rejection) -> Bool: rejection.is_some()):
-        Some(Some(error)): Ok(RejectedTarget(error))
-        _: Ok(TargetParameters(positions))
+        Some(Some(error)): Err(error)
+        _: Ok(void)
 
 
 -- The rule `parameter` breaks as a gateway's target, if any.
@@ -1803,16 +1591,16 @@ private pure func target_rejection(
 ) -> Result[Option[CheckError], CheckError]:
     held ?= parameter.value_type.as_resource(inventory, parameter.span)
 
-    reason: Option[CheckPermissionRejection] = if parameter.value_type.contains_parameter():
-        Some(CheckPermissionGenericTarget)
+    reason: Option[GatewayRejection] = if parameter.value_type.contains_parameter():
+        Some(GatewayGenericTarget)
     else if held.is_some():
-        Some(CheckPermissionResourceTarget)
+        Some(GatewayResourceTarget)
     else:
         None
 
     Ok(
         reason.map(pure func(rejected) -> CheckError:
-            permission_error(parameter.span, CheckPermissionInvalid(rejected), [])
+            permission_error(parameter.span, GatewayInvalid(rejected), [])
         )
     )
 
@@ -1843,8 +1631,6 @@ private pure func resolve_free_function(
 ) -> Result[AcceptedSignature, CheckError]:
     owner: TypeParameterOwner = FunctionDeclaration(row.id)
 
-    written_target = row.declaration.written_gateway_target(parsed.names, scope.namespace)
-
     explicit ?= row.declaration.type_parameters.local_type_parameters(owner, scope)
     var gathered = explicit.parameters
 
@@ -1871,7 +1657,6 @@ private pure func resolve_free_function(
         row.id,
         label,
         is_entry,
-        written_target,
         parameters,
         parameters.declared_parameters(),
         bounds.bounds.parameter_requirements(owner),

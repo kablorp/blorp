@@ -13,7 +13,6 @@ import:
         PermissionSet,
         add_permission,
         intersect_permissions,
-        permission_from_name,
         subtract_permissions
     ../../syntax/positions: written_text
     ../../syntax/source:
@@ -289,22 +288,9 @@ import:
             UnknownValue
         ),
         value_error,
-        CheckPermissionRejection(
-            CheckPermissionBesideGatewayClause,
-            CheckPermissionInNonPublicFunction,
-            CheckPermissionInPureFunction,
-            CheckPermissionInUserModule,
-            CheckPermissionInvalidDomain,
-            CheckPermissionNeedsResultReturn,
-            CheckPermissionRequiresDiscardPropagation,
-            CheckPermissionWrongArity,
-            DuplicateCheckPermission,
-            CheckPermissionNotFirst,
-            CheckPermissionInTailRecursion,
-            CheckPermissionImpureDenial
-        ),
+        GatewayRejection(GatewayImpureDenial),
         PermissionError(
-            CheckPermissionInvalid,
+            GatewayInvalid,
             NonFunctionGateway,
             UnresolvedGatewayPath,
             PredicateWithoutCheck,
@@ -622,14 +608,7 @@ import:
         lookup_binding,
         scoped_definition,
         CallableBinding
-    ./signatures:
-        AcceptedBody(BuiltinBody, MatchBody, ValueBody),
-        AcceptedFunction,
-        AcceptedGateway,
-        GatewayTarget(DeclaredByClause, NoGatewayTarget, RejectedTarget, TargetParameters),
-        admitted_target,
-        bare_check_call,
-        misplaced_check_error
+    ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction, AcceptedGateway
     ./templates: as_template_error
     ./traits: TraitAvailability
     ./well_formed: prove_well_formed
@@ -1132,17 +1111,9 @@ private pure func resolve_guard_predicate(
         .get(gateway.function.function_number())
         .or_checker_invariant(gateway.span, InvalidResolvedFunction(gateway.function))
 
-    targets: List[Int] ?= match accepted.gateway_target:
-        NoGatewayTarget:
-            -- Signatures searched only the function's own statements; a check
-            -- written inside an `allow` block is there, and misplaced.
-            match accepted.declaration.misplaced_check_error(context.names, context.namespace):
-                Some(error):
-                    Err(error)
-                None:
-                    Err(permission_error(gateway.span, PredicateWithoutCheck(gateway.function), []))
-        _:
-            accepted.gateway_target.admitted_target(gateway.function, gateway.span)
+    targets: List[Int] ?= match accepted.gateway:
+        Some(clause): Ok(clause.targets)
+        None: Err(permission_error(gateway.span, PredicateWithoutCheck(gateway.function), []))
 
     target_types ?= targets.translated_list(pure func(position: Int) -> Result[TypeRef, CheckError]:
         accepted.signature.parameters
@@ -1251,7 +1222,7 @@ private pure func guarded_value(
         }
 
 
-private pure func check_permission_owner(
+private pure func admit_permission_owner(
     written: ParsedPermissionBlock,
     context: ResolutionContext
 ) -> Result[Void, CheckError]:
@@ -1291,7 +1262,7 @@ private pure func resolve_permission_value(
 ) -> Result[ResolvedValue, CheckError]:
     _: Void ?= match expectation:
         ConditionValue(_): Err(unsupported_form(written.span, PermissionInExpression))
-        _: written.check_permission_owner(context)
+        _: written.admit_permission_owner(context)
 
     header ?= written.resolve_permission_header(block, context)
 
@@ -3362,7 +3333,7 @@ private pure func resolve_permission_statement(
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    _: Void ?= written.check_permission_owner(context)
+    _: Void ?= written.admit_permission_owner(context)
     header ?= written.resolve_permission_header(block, context)
 
     inner ?= written.body.resolve_statement_block(
@@ -6486,7 +6457,7 @@ private pure func resolve_denial(
         .map_err(pure func(error) -> CheckError:
             match error.kind:
                 CallRejection(ImpureCall(_, _)) | CallRejection(ImpureCallableCall(_)):
-                    check_perm_err(denial.span, CheckPermissionImpureDenial)
+                    permission_error(denial.span, GatewayInvalid(GatewayImpureDenial), [])
                 _:
                     error
         )
@@ -6566,14 +6537,12 @@ private pure func resolve_body(
     clause ?= accepted.resolve_gateway_clause(block, result, context)
     (guarded, declared) = clause
 
-    output ?= if asserting:
+    resolved ?= if asserting:
         accepted.finish_propagating_function(0, guarded, result, context)
     else:
         accepted.resolve_function_prefix(0, guarded, result, context)
 
-    match declared:
-        Some(_): Ok({ output | declared_gateway = declared })
-        None: Ok(output)
+    Ok({ body = resolved, declared_gateway = declared })
 
 
 private pure func resolve_gateway_clause(
@@ -6582,15 +6551,15 @@ private pure func resolve_gateway_clause(
     result: DesignatedResult[VariantId],
     context: ResolutionContext
 ) -> Result[(ResolvedStatements, Option[GatewayDeclaration]), CheckError]:
-    match accepted.gateway_target:
-        DeclaredByClause(clause): accepted.declare_clause_gateway(clause, block, result, context)
-        NoGatewayTarget | TargetParameters(_) | RejectedTarget(_): Ok((block, None))
+    match accepted.gateway:
+        Some(clause): accepted.declare_clause_gateway(clause, block, result, context)
+        None: Ok((block, None))
 
 
--- A `guarded by` clause declares the gateway as a leading `check_permission`
--- does, before anything else: its denial, over the parameters alone, becomes
--- the refusal, and the clause leaves nothing in the body. Specialization puts
--- the guard test there for a gateway a reached guarded `allow` names.
+-- A `guarded by` clause declares the gateway before anything else: its
+-- denial, over the parameters alone, becomes the refusal, and the clause
+-- leaves nothing in the body. Specialization puts the guard test there for a
+-- gateway a reached guarded `allow` names.
 private pure func declare_clause_gateway(
     accepted: AcceptedFunction,
     clause: AcceptedGateway,
@@ -6734,13 +6703,8 @@ private pure func finish_propagating_function(
     block: ResolvedStatements,
     result: DesignatedResult[VariantId],
     context: ResolutionContext
-) -> Result[CheckedFunctionOutput, CheckError]:
-    stream: ScopedStreamContext = {
-        accepted = accepted,
-        result = result,
-        context = context,
-        declared_gateway = None
-    }
+) -> Result[ResolvedBody, CheckError]:
+    stream: ScopedStreamContext = { accepted = accepted, result = result, context = context }
 
     value ?= stream.resolve_scoped_stream(
         accepted.declaration.statements,
@@ -6755,15 +6719,12 @@ private pure func finish_propagating_function(
         None: Ok(void)
 
     Ok({
-        body = {
-            lambdas = value.lambdas,
-            bindings = value.bindings,
-            statements = value.statements,
-            body = CheckedValueBody(ReturnExpression(value.value)),
-            uses = value.uses,
-            scopes = value.scopes
-        },
-        declared_gateway = value.declared_gateway
+        lambdas = value.lambdas,
+        bindings = value.bindings,
+        statements = value.statements,
+        body = CheckedValueBody(ReturnExpression(value.value)),
+        uses = value.uses,
+        scopes = value.scopes
     })
 
 
@@ -7624,7 +7585,7 @@ private pure func resolve_function_prefix(
     block: ResolvedStatements,
     result: DesignatedResult[VariantId],
     context: ResolutionContext
-) -> Result[CheckedFunctionOutput, CheckError]:
+) -> Result[ResolvedBody, CheckError]:
     match accepted.declaration.statements.get(position):
         None:
             match accepted.body:
@@ -7648,7 +7609,7 @@ private pure func finish_body(
     accepted: AcceptedFunction,
     prefix: ResolvedStatements,
     context: ResolutionContext
-) -> Result[CheckedFunctionOutput, CheckError]:
+) -> Result[ResolvedBody, CheckError]:
     signature = accepted.signature
 
     match accepted.body:
@@ -7657,17 +7618,14 @@ private pure func finish_body(
             parameters = prefix.bindings.definitions.take(signature.parameters.length())
 
             Ok({
-                body = {
-                    lambdas = prefix.lambdas,
-                    bindings = prefix.bindings,
-                    statements = prefix.statements,
-                    body = CheckedValueBody(
-                        ReturnExpression(signature.builtin_value(parameters, operation, span))
-                    ),
-                    uses = prefix.uses,
-                    scopes = prefix.scopes
-                },
-                declared_gateway = None
+                lambdas = prefix.lambdas,
+                bindings = prefix.bindings,
+                statements = prefix.statements,
+                body = CheckedValueBody(
+                    ReturnExpression(signature.builtin_value(parameters, operation, span))
+                ),
+                uses = prefix.uses,
+                scopes = prefix.scopes
             })
         ValueBody(body):
             match prefix.resolve_value(body, signature.return_type.return_expectation(), context):
@@ -7675,15 +7633,12 @@ private pure func finish_body(
                     scopes = merge_scopes(prefix.scopes, value.scopes)
 
                     Ok({
-                        body = {
-                            lambdas = value.lambdas,
-                            bindings = value.bindings,
-                            statements = prefix.statements,
-                            body = CheckedValueBody(ReturnExpression(value.value)),
-                            uses = prefix.uses.concat(value.uses),
-                            scopes = scopes
-                        },
-                        declared_gateway = None
+                        lambdas = value.lambdas,
+                        bindings = value.bindings,
+                        statements = prefix.statements,
+                        body = CheckedValueBody(ReturnExpression(value.value)),
+                        uses = prefix.uses.concat(value.uses),
+                        scopes = scopes
                     })
                 Err(error):
                     Err(error)
@@ -7725,15 +7680,12 @@ private pure func finish_body(
                     scopes = merge_scopes(prefix.scopes, matched.scopes)
 
                     Ok({
-                        body = {
-                            lambdas = matched.lambdas,
-                            bindings = matched.bindings,
-                            statements = prefix.statements,
-                            body = checked_body,
-                            uses = prefix.uses.concat(matched.uses),
-                            scopes = scopes
-                        },
-                        declared_gateway = None
+                        lambdas = matched.lambdas,
+                        bindings = matched.bindings,
+                        statements = prefix.statements,
+                        body = checked_body,
+                        uses = prefix.uses.concat(matched.uses),
+                        scopes = scopes
                     })
                 Err(error):
                     Err(error)
@@ -7790,8 +7742,7 @@ private record ResolvedFunctionValue {
     -- Every use from the block it continues to the function's end.
     uses: List[NameUse],
     scopes: BodyScopes,
-    propagation_span: Option[Span],
-    declared_gateway: Option[GatewayDeclaration]
+    propagation_span: Option[Span]
 }
 
 
@@ -7803,8 +7754,7 @@ private record ResolvedFunctionValue {
 private record ScopedStreamContext {
     accepted: AcceptedFunction,
     result: DesignatedResult[VariantId],
-    context: ResolutionContext,
-    declared_gateway: Option[GatewayDeclaration]
+    context: ResolutionContext
 }
 
 
@@ -8142,202 +8092,7 @@ private pure func continue_scoped_stream(
     stream.resolve_scoped_stream(next.statements, next.position, next.tail, frames, block)
 
 
-private pure func check_perm_err(span: Span, reason: CheckPermissionRejection) -> CheckError:
-    permission_error(span, CheckPermissionInvalid(reason), [])
-
-
-private pure func check_permission_domain(
-    written: ValueExpression,
-    names: NameTable
-) -> Result[(Permission, Span), CheckError]:
-    found: Option[(Permission, Span)] = if (
-        written.applications
-            .is_empty()
-            .and(written.parentheses.is_empty())
-    ):
-        match written.base:
-            NameExpression(name):
-                names
-                    .name_spelling(name.id)
-                    .and_then(permission_from_name)
-                    .map(
-                        pure func(permission: Permission) -> (Permission, Span): (
-                            permission,
-                            name.span
-                        )
-                    )
-            _:
-                None
-    else:
-        None
-
-    found.to_result(check_perm_err(written.span, CheckPermissionInvalidDomain))
-
-
-private pure func resolve_check_permission_statement(
-    stream: ScopedStreamContext,
-    written: ParsedPropagation,
-    fn_name: WrittenName,
-    args: List[ValueExpression],
-    statements: List[ParsedStatement],
-    next_position: Int,
-    tail: Option[ValueExpression],
-    frames: List[ScopeContinuation],
-    block: ResolvedStatements
-) -> Result[ResolvedFunctionValue, CheckError]:
-    -- Signatures accepted the clause; the gateway declares one check.
-    _: Void ?= match stream.accepted.declaration.gateway:
-        Some(_): Err(check_perm_err(fn_name.span, CheckPermissionBesideGatewayClause))
-        None: Ok(void)
-
-    allowed_module = match stream.context.module_role:
-        LibraryModule | PackageModule: True
-        _: False
-
-    _: Void ?= if allowed_module:
-        Ok(void)
-    else:
-        Err(check_perm_err(fn_name.span, CheckPermissionInUserModule))
-
-    is_public_function = (stream.accepted.declaration.visibility == Public)
-        .and(stream.accepted.body_types.self_binding.is_none())
-        .and(
-            stream.accepted.declaration
-                .is_for_tests()
-                .not()
-        )
-
-    _: Void ?= if is_public_function:
-        Ok(void)
-    else:
-        Err(check_perm_err(fn_name.span, CheckPermissionInNonPublicFunction))
-
-    _: Void ?= if stream.accepted.signature.purity == Impure:
-        Ok(void)
-    else:
-        Err(check_perm_err(fn_name.span, CheckPermissionInPureFunction))
-
-    -- A guard test would have to run again before every self call.
-    _: Void ?= match stream.accepted.declaration.tail_annotation:
-        Some(annotation): Err(check_perm_err(annotation, CheckPermissionInTailRecursion))
-        None: Ok(void)
-
-    is_discard = match written.binder:
-        DiscardBinder(_): written.annotation.is_none()
-        NamedBinder(_): False
-
-    _: Void ?= if is_discard:
-        Ok(void)
-    else:
-        Err(check_perm_err(written.span, CheckPermissionRequiresDiscardPropagation))
-
-    returned = stream.accepted.signature.return_type
-
-    payloads ?= returned.value_type
-        .result_payloads(stream.result)
-        .to_result(check_perm_err(fn_name.span, CheckPermissionNeedsResultReturn))
-
-    triple: (ValueExpression, ValueExpression, ValueExpression) ?= match args:
-        [a0, a1, a2]: Ok((a0, a1, a2))
-        _: Err(check_perm_err(written.value.span, CheckPermissionWrongArity))
-
-    (domain_arg, target_arg, denial_arg) = triple
-    resolved_domain ?= domain_arg.check_permission_domain(stream.context.names)
-    (domain, domain_span) = resolved_domain
-
-    _: Void ?= match stream.declared_gateway:
-        Some(_): Err(check_perm_err(fn_name.span, DuplicateCheckPermission))
-        None: Ok(void)
-
-    -- The guard test takes the target's place, before anything else runs, so a
-    -- check inside an `allow` block is not first either.
-    _: Void ?= if (next_position == 1).and(frames.is_empty()):
-        Ok(void)
-    else:
-        Err(check_perm_err(fn_name.span, CheckPermissionNotFirst))
-
-    -- Signatures recorded the target of every check placed here; it reads
-    -- only parameters, so it is resolved for its name uses alone.
-    _ ?= stream.accepted.gateway_target.admitted_target(stream.accepted.id, fn_name.span)
-
-    target_resolved ?= block.resolve_value(target_arg, UntypedValue, stream.context)
-
-    denial_resolved ?= block.resolve_denial(
-        denial_arg,
-        { value_type = payloads.error, span = returned.span },
-        stream.context
-    )
-
-    domain_uses: List[NameUse] = if stream.context.collect_uses:
-        [{ span = domain_span, referent = PermissionReferent(domain) }]
-    else:
-        []
-
-    -- The statement itself leaves nothing in the body: specialization puts the
-    -- guard test there for a gateway a reached guarded `allow` names.
-    next_block: ResolvedStatements = { block |
-        lambdas = denial_resolved.lambdas,
-        bindings = denial_resolved.bindings,
-        uses = block.uses
-            .concat(domain_uses)
-            .concat(target_resolved.uses)
-            .concat(denial_resolved.uses)
-    }
-
-    next_stream: ScopedStreamContext = { stream |
-        declared_gateway = Some({
-            declared = { function = stream.accepted.id, domain = domain, span = fn_name.span },
-            refusal = denial_resolved.value.refusal(returned.value_type, stream.result)
-        })
-    }
-
-    next_stream.resolve_scoped_stream(statements, next_position, tail, frames, next_block)
-
-
 private pure func resolve_scoped_propagation(
-    stream: ScopedStreamContext,
-    written: ParsedPropagation,
-    statements: List[ParsedStatement],
-    next_position: Int,
-    tail: Option[ValueExpression],
-    frames: List[ScopeContinuation],
-    block: ResolvedStatements
-) -> Result[ResolvedFunctionValue, CheckError]:
-    context = stream.context
-
-    -- A binding in scope that takes the name makes the call an ordinary one.
-    check = match written.value.bare_check_call(context.names, context.namespace, context.module):
-        Some((fn_name, args)):
-            match block.scope.lookup_binding(fn_name.id):
-                None: Some((fn_name, args))
-                Some(_): None
-        None:
-            None
-
-    match check:
-        Some((fn_name, args)):
-            stream.resolve_check_permission_statement(
-                written,
-                fn_name,
-                args,
-                statements,
-                next_position,
-                tail,
-                frames,
-                block
-            )
-        None:
-            stream.resolve_ordinary_propagation(
-                written,
-                statements,
-                next_position,
-                tail,
-                frames,
-                block
-            )
-
-
-private pure func resolve_ordinary_propagation(
     stream: ScopedStreamContext,
     written: ParsedPropagation,
     statements: List[ParsedStatement],
@@ -8535,8 +8290,7 @@ private pure func resolve_scoped_stream(
 
 private pure func tail_function_value(
     block: ResolvedStatements,
-    resolved: ResolvedValue,
-    declared_gateway: Option[GatewayDeclaration]
+    resolved: ResolvedValue
 ) -> ResolvedFunctionValue:
     scopes = merge_scopes(block.scopes, resolved.scopes)
 
@@ -8547,8 +8301,7 @@ private pure func tail_function_value(
         value = resolved.value,
         uses = block.uses.concat(resolved.uses),
         scopes = scopes,
-        propagation_span = None,
-        declared_gateway = declared_gateway
+        propagation_span = None
     }
 
 
@@ -8580,12 +8333,12 @@ private pure func finish_outer_tail(
                             else:
                                 resolved
 
-                            Ok(block.tail_function_value(spelled, stream.declared_gateway))
+                            Ok(block.tail_function_value(spelled))
                         Err(error):
                             Err(error)
         MatchBody(body):
             match block.resolve_join(body, expectation, stream.context):
-                Ok(resolved): Ok(block.tail_function_value(resolved, stream.declared_gateway))
+                Ok(resolved): Ok(block.tail_function_value(resolved))
                 Err(error): Err(error)
         -- Builtin bodies have no prefix statements and never enter a scoped stream.
         BuiltinBody(_, span):
@@ -8807,8 +8560,7 @@ private pure func complete_value_scope(
                 value = scoped_expr,
                 uses = outer.uses.concat(scoped_value.uses),
                 scopes = merge_scopes(outer.scopes, inner_scopes),
-                propagation_span = None,
-                declared_gateway = outer_stream.declared_gateway
+                propagation_span = None
             })
         AfterStatementScope(_):
             Err(checker_invariant(outer_scope_span(outer.kind), InvalidInferenceWorklist))
@@ -9218,7 +8970,6 @@ private pure func finish_propagation(
         uses = pre_uses.concat(continuation.uses),
         scopes = merge_scopes(prefix_scopes, continuation.scopes),
         propagation_span = Some(written.span),
-        declared_gateway = continuation.declared_gateway,
         value = {
             form = Match({
                 scrutinee = {
@@ -9317,7 +9068,7 @@ record CheckedBodies {
     mock_scoped_lambdas: List[LambdaId],
     mocked_targets: List[CheckedMockTarget],
     -- Public library/package functions that declared a flat permission gateway
-    -- with a `guarded by` clause or `_ ?= check_permission(...)`.
+    -- with a `guarded by` clause.
     declared_gateways: List[DeclaredGateway],
     guarded_gateways: List[GuardedGateway]
 }
@@ -10456,7 +10207,10 @@ private pure func guarded_gateway(
         .get(binding.gateway.function_number())
         .or_checker_invariant(binding.span, InvalidResolvedFunction(binding.gateway))
 
-    targets ?= accepted.gateway_target.admitted_target(binding.gateway, binding.span)
+    clause ?= accepted.gateway.or_checker_invariant(
+        binding.span,
+        InvalidResolvedFunction(binding.gateway)
+    )
 
     declaration ?= declared
         .find(pure func(row: GatewayDeclaration) -> Bool:
@@ -10466,7 +10220,7 @@ private pure func guarded_gateway(
 
     Ok({
         gateway = binding.gateway,
-        targets = targets,
+        targets = clause.targets,
         refusal = declaration.refusal,
         named_in = [owner]
     })
