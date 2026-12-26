@@ -60,7 +60,7 @@ TEMP_DIR=$(mktemp -d)
 trap "rm -rf $TEMP_DIR" EXIT
 
 # Ordered benchmark list (determines display order)
-ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees rbtree rbtree_ck compiler_ast compiler_emit word_count nbody json mandelbrot"
+ALL_BENCHMARKS="numeric_loop fib dict_ops list_ops binary_trees rbtree rbtree_ck compiler_ast compiler_emit word_count nbody json mandelbrot base64"
 EXTRA_BENCHMARKS="control_flow_accumulators helper_accumulators"
 
 die() { echo "error: $1" >&2; exit 1; }
@@ -641,7 +641,7 @@ run_one() {
             notes="${notes}$lang: $(cat "$resource_stats")"
         done
         case "$name" in
-            list_ops|compiler_emit) notes="${notes:+$notes }(provisional: current libraries)" ;;
+            list_ops|compiler_emit|base64) notes="${notes:+$notes }(provisional: current libraries)" ;;
         esac
         # A speedup is that language's elapsed time divided by Blorp's: a value
         # above 1.0x means Blorp was faster.

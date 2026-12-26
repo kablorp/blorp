@@ -713,3 +713,101 @@ What the Blorp column shows (read from `blorp compile`, not profiled):
   which uses the same compiler flags. It was not investigated; the C column's
   `long long` row and column counters and `popcount` are the visible
   differences.
+
+### base64
+
+Rules (RFC 4648 section 4: the standard alphabet, padded with `=`; every port
+is written afresh):
+
+- The input is a deterministic buffer of B bytes: a 32-bit LCG,
+  `state = state * 1664525 + 1013904223 mod 2^32` from state 12345, each byte
+  being bits 16 to 23 of the state after it steps.
+- Work: R times, encode the buffer to base64 text, decode the text back, and
+  compare the decoded bytes with the original.
+- Contract (`EXPECTED_OUTPUTS`): B and R, the encoded length, 64-bit FNV-1a of
+  the last encoded text and of the decoded bytes, printed as signed integers,
+  and the number of rounds whose decoded bytes equalled the original. The
+  encoded length is `4 * ceil(B / 3)`.
+- Size: `benchmarks/args/base64.txt` is `1000001 100`. B is not a multiple of
+  three, so the buffer ends in one `=`. 100 rounds take Blorp, the slowest
+  compiled column, about 0.9 s, above the 0.3 s floor; Python takes 0.6 s.
+  Every round is identical, so a compiler could in principle hoist the pure
+  encode out of the loop; Blorp's and C's instruction counts scale with R, so
+  neither did.
+
+Columns (the benchmark is provisional: current libraries):
+
+| Column | Codec | Acceleration |
+|--------|-------|--------------|
+| Blorp  | `base64` module (`to_base64`, `from_base64`), which also validates strictly | none; Blorp code |
+| C      | hand-written from the RFC, three bytes to four digits, a 256-entry decode table | none; plain scalar C |
+| Go     | `encoding/base64` `StdEncoding` | portable Go with no assembly, unrolled over wider groups |
+| OCaml  | hand-written from the RFC, as C | none |
+| Python | `base64.b64encode`, `b64decode(validate=True)` (`binascii`, C) | native code in CPython |
+
+Python's total includes the Python-level generator and two FNV passes over
+1.3 MB, about 0.4 s of its 0.6 s, so its column mostly measures the
+interpreter, not the codec. C and OCaml leave the buffer, text and decoded
+bytes in preallocated arrays; Blorp and Go allocate fresh ones each round.
+
+Measurement:
+
+- Host: MacBook Air (Apple M4), shared and loaded: `uptime` showed load
+  averages `5.77 6.41 8.10` before and `7.85 6.88 8.23` after the run.
+- Revision: `05f43e8ca` plus this change, compiler built from `05f43e8ca`.
+  Clang 21.0.0, Go 1.27.1, OCaml 4.14.2, Python 3.14.4.
+- Command: `BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh base64`
+  (with `BENCH_ALLOC_STATS=1` added for the allocation line).
+
+| Language | Seconds | Peak RSS | Instructions retired |
+|----------|--------:|---------:|---------------------:|
+| blorp    | 0.932 | 11.3 MB | 18.35 G |
+| C        | 0.104 | 4.8 MB  | 2.48 G  |
+| Go       | 0.117 | 19.2 MB | 2.53 G  |
+| OCaml    | 0.500 | 27.0 MB | 7.58 G  |
+| Python   | 0.612 | 28.5 MB | 11.78 G |
+
+Blorp retires 7.4 times C's instructions and 7.3 times Go's, and takes 9 times
+C's elapsed time.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check passed): 211 allocations,
+211 releases, 0 leaked, over 100 rounds. The inner loops allocate nothing
+beyond the buffers: a `String` or `List` grows by doubling and
+`concat_take_left` and `append_take_left` extend it in place.
+
+#### What the Blorp column shows
+
+Instruction split, from a scratch copy that stops after the encode
+(`/usr/bin/time -l`, whole process; the setup, generating the buffer and two
+hashes, is 0.03 G):
+
+| Phase | Instructions per round | Per input byte |
+|-------|-----------------------:|---------------:|
+| encode | 117 M | 117 |
+| decode | 66 M | 66 |
+| C, encode and decode and compare | 25 M | 25 |
+
+- Encode is `base64.encode`'s loop over 3-byte groups. For each group the
+  generated C calls `group_at` (three `list.get_or` calls on the UInt8 List,
+  each its own function returning through an `Option`), then `digit` four
+  times. `digit` looks the digit up in a `List[String]`, so each one is a
+  `list_get`, a `string_retain` of the one-byte String, a
+  `blorp_string_concat_take_left` (a call that checks capacity and copies one
+  byte) and a `string_release`. The two padding tests go through `f_30`, a
+  `greater_than_or_equal` function, and a field read of `padded`. That is about 350
+  instructions for a group where C's loop body is a dozen: three loads, shifts,
+  and four table loads and stores.
+- Decode is one pass per byte of text: `symbol_at` calls `byte_at` into an
+  `Option`, looks the byte up in a `List[Symbol]` (a tagged union copied by
+  value), matches the three variants, and appends each finished byte with
+  `list_append_take_left`. The `% 4` and the position arithmetic are calls to
+  the checked `blorp_int_remainder` and friends. About 50 instructions per text
+  character against C's table lookup and three shifts.
+- Both loops are as the library's source says: a table of one-character Strings
+  and a Symbol table, with no `UInt8` buffer to write into. A `Bytes` builder
+  that appends to a byte list, or a digit table of `UInt8` written into a
+  preallocated list, would drop the String traffic; that is a library design
+  question and not something the benchmark works around.
+- No library gap needed a workaround. The one friction: `Bytes` has no way to
+  build a value of a known length, so `generate` appends one `UInt8` at a time,
+  which costs 0.03 G once.

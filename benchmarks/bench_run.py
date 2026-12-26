@@ -53,6 +53,14 @@ EXPECTED_OUTPUTS = {
         "json mean x: 499699747 y: 500773651 z: 500208605\n"
         "json rendered bytes: 26865645\n"
     ),
+    # Generated in each port from a 32-bit LCG; encoded length is 4 * ceil(B / 3).
+    "base64": (
+        "base64 bytes: 1000001 rounds: 100\n"
+        "base64 encoded length: 1333336\n"
+        "base64 encoded checksum: -6481131430284019228\n"
+        "base64 decoded checksum: -4181690450849202674\n"
+        "base64 verified rounds: 100\n"
+    ),
     "compiler_ast": "compiler_ast checksum: 2390849568879\n",
     "compiler_emit": (
         "compiler_emit checksum: -4239430305840994758\n"

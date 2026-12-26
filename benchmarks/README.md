@@ -51,7 +51,7 @@ compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
 `list_ops`, `compiler_emit`, `word_count`, `nbody`, `mandelbrot`, `rbtree`, `rbtree_ck`,
-`json` and `dict_ops` (over the `dict` module, iterating `D.values` because a
+`json`, `base64` and `dict_ops` (over the `dict` module, iterating `D.values` because a
 Dict has no `for` loop yet). They share inputs, iteration counts and result
 checksums with whichever of the C, Go, OCaml and Python counterparts exist. The two accumulator probes under Extra
 Benchmarks are Blorp-only: they compare no other language. The `vs C`, `vs Go`,
@@ -76,12 +76,15 @@ The tree and AST ports declare their trees as unions that contain themselves,
 which Blorp stores on the heap, one counted node per tree node, leaves
 included.
 
-`list_ops` and `compiler_emit` compare the current libraries as well as code
+`list_ops`, `compiler_emit` and `base64` compare the current libraries as well as code
 generation. Blorp List updates copy, its filter/reverse/sort helpers use
 temporary immutable algorithms, and the fold port uses an explicit summing loop
 instead of `fold_left`. Its String emitter has no capacity reservation and uses
 fresh concatenations and temporary integer strings. These comparisons are
 provisional. They do not isolate compiler quality.
+`base64` times each language's codec: Blorp's `base64` module, Go's
+`encoding/base64` and Python's `base64` (native code in `binascii`) against
+hand-written C and OCaml loops.
 
 ## Default Benchmark Suite
 
@@ -102,6 +105,7 @@ These run when the filter is omitted or set to `all`.
 | `nbody` | Float arithmetic over a List of five plain records (n-body simulation, 5M steps) | blorp, C, Go, OCaml, Python |
 | `mandelbrot` | Float escape-time loop over a 3000 by 3000 bitmap (at most 50 iterations a pixel), packed 8 pixels to a byte and checksummed with FNV-1a; one thread | blorp, C, Go, OCaml, Python |
 | `json` | Read a generated 27 MB compact JSON document (230,000 coordinate entries), parse it into the language's generic JSON tree, sum x, y and z over the entries, render the tree back to compact JSON (byte for byte the input). Blorp's `json` module keeps each number's exact spelling, so its walk parses each float and its render writes the spelling back, where Go and Python convert floats once at parse and format them at render; Go decodes into `any` and its `Marshal` sorts keys, which the input already has sorted; Python's `json` speedups run in C. OCaml and C are left out: neither has JSON in its standard library, and a hand-written parser would compare a different thing | blorp, Go, Python |
+| `base64` | Encode a generated 1,000,001-byte buffer to RFC 4648 base64 text and decode it back, 100 times, checking each round-trip (provisional: current libraries). Blorp, Go and Python use their standard libraries (Python's `binascii` is C; Go's codec is portable Go); C and OCaml have none, so each writes the three-bytes-to-four-digits loop from the RFC | blorp, C, Go, OCaml, Python |
 
 `nbody` prints its two energies as integers scaled by 10^9 and rounded to
 nearest, because Blorp has no fixed-decimal Float formatting. All ports use one
@@ -150,7 +154,8 @@ This excludes shell overhead, process launch time, and dynamic-loader startup
 from the measured result.
 
 For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`,
-`compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck` and `json`, the
+`compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck`, `json` and
+`base64`, the
 sample runner checks exact stdout on every warmup and timed run before
 accepting its `BENCH` marker. Their expected outputs are recorded in
 `benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing
