@@ -81,6 +81,10 @@ static int probe_epoll_create1(int flags) {
 #include <poll.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
+#endif
 
 /* ---- values ---------------------------------------------------------------------------------------------------- */
 
@@ -629,31 +633,58 @@ static void close_full(int listener) {
     for (int index = 0; index < filler_count; index++) assert(close(fillers[index]) == 0);
     assert(close(listener) == 0);
 }
-static size_t fill_send_buffer(int fd) {
+/* Fixed buffer sizes for a filled connection: setting either locks Linux's automatic tuning, so the buffers cannot
+ * grow while a test waits for a send to park. Small, so that filling is quick. */
+enum { PINNED_BUFFER_BYTES = 65536, SETTLE_MILLISECONDS = 5, SETTLE_DEADLINE_MILLISECONDS = 10000 };
+/* Sends from `fd` until it would block; returns the bytes taken. */
+static size_t send_until_blocked(int fd, size_t chunk_length) {
     uint8_t chunk[4096];
     memset(chunk, 0x41, sizeof chunk);
+    assert(chunk_length <= sizeof chunk);
     size_t total = 0;
     for (;;) {
-        const ssize_t wrote = send(fd, chunk, sizeof chunk, BLORP_TCP_SEND_FLAGS);
+        const ssize_t wrote = send(fd, chunk, chunk_length, BLORP_TCP_SEND_FLAGS);
         if (wrote > 0) {
             total += (size_t)wrote;
             continue;
         }
         if (wrote < 0 && errno == EINTR) continue;
         assert(wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-        break;
+        return total;
     }
+}
+#if defined(__linux__)
+/* Waits until every byte sent from `fd` is acknowledged, so that no ACK can still free send-buffer space. Fails the
+ * test after a deadline instead of waiting forever. */
+static void wait_until_acknowledged(int fd) {
+    for (int waited = 0; waited < SETTLE_DEADLINE_MILLISECONDS; waited += SETTLE_MILLISECONDS) {
+        int queued = 0, unsent = 0;
+        assert(ioctl(fd, SIOCOUTQ, &queued) == 0 && ioctl(fd, SIOCOUTQNSD, &unsent) == 0);
+        if (queued == unsent) return;
+        usleep(SETTLE_MILLISECONDS * 1000);
+    }
+    assert(!"sent bytes were never acknowledged");
+}
+#endif
+/* Leaves `fd` unable to take even one more byte until `peer` reads, and returns the bytes queued. A send then parks
+ * for certain: the peer's window is closed and the send buffer is full. */
+static size_t fill_send_buffer(int fd, int peer) {
+    const int pinned = PINNED_BUFFER_BYTES;
+    assert(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &pinned, sizeof pinned) == 0);
+    assert(setsockopt(peer, SOL_SOCKET, SO_RCVBUF, &pinned, sizeof pinned) == 0);
+    size_t total = send_until_blocked(fd, 4096);
     /* Top up past SO_SNDLOWAT (2048 B on macOS) so even a small subsequent send() hits EAGAIN. */
+    total += send_until_blocked(fd, 1);
+#if defined(__linux__)
+    /* EAGAIN alone is not stable on Linux: an ACK for data in flight frees send-buffer space. Settle until a send
+     * blocks with nothing in flight; then no ACK can arrive, because the peer's window is closed. */
     for (;;) {
-        const ssize_t wrote = send(fd, chunk, 1, BLORP_TCP_SEND_FLAGS);
-        if (wrote > 0) {
-            total += (size_t)wrote;
-            continue;
-        }
-        if (wrote < 0 && errno == EINTR) continue;
-        assert(wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-        break;
+        wait_until_acknowledged(fd);
+        const size_t more = send_until_blocked(fd, 1);
+        if (more == 0) break;
+        total += more;
     }
+#endif
     return total;
 }
 
@@ -675,7 +706,7 @@ static void network_jobs_without_helpers(void *argument) {
     atomic_store(&fail_starts, 1);
     assert(!blorp_tcp_connect_call(loopback, full_port, SECOND, &refused, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
-    (void)fill_send_buffer((int)connection);
+    (void)fill_send_buffer((int)connection, peer);
     assert(!blorp_tcp_send_call(connection, data, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
     assert(!blorp_tcp_discard_input_call(connection, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
@@ -1005,7 +1036,7 @@ static void cancelled_send(void *argument) {
     struct cancelled_send_state state = {
         .connection = connection,
         .peer = peer,
-        .filled = fill_send_buffer((int)connection),
+        .filled = fill_send_buffer((int)connection, peer),
         .ping = ping
     };
     struct blorp_race race;
