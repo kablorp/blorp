@@ -567,6 +567,202 @@ recommendation on each:
 - **C3 (a):** accept second 60 where a leap second may fall, read as
   `23:59:59.999999999Z`; refuse it elsewhere.
 
+## LD9's check (2026-12-25)
+
+**Status:** landing 1, the test migration, is landed (2026-12-25; record
+below). Landing 2 waits on Keith's decision D1. A local prototype on
+`c97a12e1b` measured what the check breaks.
+
+**Problem.** A user module may still declare a pure builtin body.
+`resolve_function` in `src/common/analysis/check/signatures.brp` refuses only
+impure ones (`ImpureBuiltinInUserModule`):
+
+```blorp
+pure func my_length(text: String) -> Int:
+    builtin("string.codepoint_length")
+
+func main() -> Int:
+    my_length("héllo")   -- compiles, and exits with 5
+```
+
+A wrong label's help (`BUILTIN_LABEL_HELP`, `src/common/syntax/parse.brp`)
+lists all of the runtime's 200 or so labels, which teaches user code to bind
+them.
+
+**The compiler's own builtins.** `src/common/codegen/evaluate/evaluate.brp`
+declares eight `host_*` builtin bodies:
+- `string.to_bytes` and `bytes.to_text`, added by `CTFE_PLAN.md` L3 on
+  2026-11-29;
+- Float's and Float32's `floor`, `ceil` and `round`, added by L5 on
+  2026-12-21.
+
+`blorp/AGENTS.md`'s Scope permits a compiler module to declare a builtin body.
+LD9 said on 2026-12-02 that the compiler's builtins move to library functions
+("Use library functions"). L5 added six after that, because nothing checked.
+The compiler is a user program, so the check refuses all eight. The test
+driver imports compiler source, so it stops building too.
+- `host_to_bytes` and `host_to_text` become `text.to_bytes().to_list()` and
+  `data.from_list().to_text()`, which are `bytes`' public functions.
+- The six roundings are decision D1 below.
+
+**The rule.** `check` accepts a `builtin(...)` body only in standard library,
+foundation and first-party package modules; dependency modules are refused
+already. One variant, `BuiltinInUserModule(operation)`, replaces
+`ImpureBuiltinInUserModule`:
+
+```
+error: builtin "string.codepoint_length" can only be declared in the standard library
+help: call the standard library function that provides it
+```
+
+The parser's help for an unknown label stops listing labels, and
+`BUILTIN_LABEL_HELP` goes. The parser cannot tell user code from library code,
+so the help is the same for both.
+
+**What the prototype breaks.** The prototype is the check plus `evaluate` on
+library functions, run on macOS.
+- **Components:** 341 tests in 52 suites. 32 of the suites declare 117
+  primitives in their own sources. The other 20 fail only through constants in
+  `blorp/test/support`, which holds 45 declarations in 10 modules, some of them
+  already in library modules.
+- **Platform e2e:** 41 tests in 4 suites. Three runtime suites declare
+  primitives in their probes. `console.test.brp` fails its allocation ceiling
+  by 6 (see D1).
+- **Language e2e:** 11 tests in 9 suites:
+  - seven fixtures that declare primitives;
+  - the mock of a builtin function;
+  - `int32/reject_bit_signature`'s contract diagnostic;
+  - three allocation ceilings, each exceeded by 6.
+
+**Test migration.** A program's root must be a user module (`seal_program`,
+`src/common/analysis/assemble.brp`). So a test that needs a primitive puts it
+in a library module beside its root:
+- `blorp/test/support/module_input.brp` gains
+  `TestOperations { declarations, selection }` and
+  `parse_with_operations(body, operations)`. The declarations go in a library
+  module, and the test prelude selects them, so test bodies keep naming them
+  unchanged.
+- The support constants (`UPDATE_DECLARATIONS`, `INTEGER_OPERATIONS` and the
+  rest) become `TestOperations`.
+- Expected spans that counted the declarations before the body shift.
+- The e2e fixtures call library functions, and the mock test mocks a library
+  builtin function.
+- The contract diagnostic moves to one of the test library roots under
+  `test/test_compile/*_inputs/library/`, which already exist.
+
+**D1, the compiler's Float roundings.** The library keeps its Float-valued
+roundings private and exposes only `floor`, `ceiling` and `round` to `Int`.
+
+- **(a)** Make the library's six Float-valued roundings public, and have
+  `evaluate` call them:
+
+  ```blorp
+  -- float64.brp, private today
+  ---
+  Rounds `value` toward negative infinity and keeps it a `Float`: whole
+  values, infinities, NaN and `-0.0` come back unchanged.
+  ---
+  pure func floor_float(value: Float) -> Float:
+      builtin("float.floor")
+
+  -- evaluate.brp
+  (Floor, [FloatConstant(value)]):
+      FloatConstant(value.floor_float()).in_float_format(format, Float64Format, span)
+  ```
+
+  It is one implementation, the same primitive at compile time and run time.
+  It costs about 30 lines of docstrings and six new public functions. The four
+  e2e allocation ceilings the prototype failed were each exceeded by exactly
+  6, most likely by the six new exports; that is not yet confirmed apart from
+  the check.
+- **(b)** Add no API. `evaluate` derives each rounding from the public one
+  that returns an `Int`:
+
+  ```blorp
+  -- A Float of magnitude below 2^52 rounds to an exact Int; one at or above
+  -- it, an infinity or NaN is whole already. Rounding never changes a nonzero
+  -- value's sign, and copysign gives a zero result the operand's sign, as C's
+  -- floor, ceil and round do.
+  private pure func whole_float(value: Float, rounded: pure (Float) -> Int) -> Float:
+      if value.is_finite().and(value.abs() < FLOAT_WHOLE_BOUND):
+          rounded(value).to_float().copysign(value)
+      else:
+          value
+  ```
+
+  Float32 gets a twin with a 2^23 bound. That is about 20 lines in `evaluate`,
+  with no library change and no allocation change. It is a second derivation
+  of C's roundings. The constant oracle in `calls.test.brp` checks every
+  rounding against run time, edge cases included.
+
+**Landings.**
+1. **Test migration.** It preserves semantics: every test that declares a
+   primitive does so in a library module, and production does not change.
+2. **The check.** This landing carries the check, `evaluate` on library
+   functions, the parser's help, and the docs: `blorp/AGENTS.md`'s Scope,
+   `docs/README.md`'s builtin paragraphs, `CTFE_PLAN.md`'s pointer and
+   `NEXT.md`.
+
+**Ceilings.**
+- **Landing 1:** no production lines. Test lines are reported, with rewritten
+  and new lines kept apart.
+- **Landing 2:**
+  - production at most +40 net;
+  - self-compile fixed-input allocations: no increase;
+  - instructions: at most +0.05%;
+  - e2e compile-allocation ceilings unchanged under D1 (b), or raised by 6
+    with this evidence under (a).
+
+**Landing 1 record (2026-12-25).**
+- **Shape.** `blorp/test/support/module_input.brp` has
+  `TestOperations { declarations, selection: List[String] }` and
+  `parse_modules_with_operations`. The library module imports the base types
+  (`LIBRARY_BASE_IMPORT`), and the prelude selects `selection` from it; an
+  empty selection declares without selecting, for the contract rejections.
+  Each support helper and its one `_with` form share a private core that takes
+  `Option[TestOperations]`. The reduced base keeps its fixed layout, so its
+  library is at `OPERATIONS_POSITION = 5`, against
+  `ONE_ROOT_OPERATIONS_POSITION = 1` for a one-root program.
+- **Size.** 77 files under `blorp/test`, +1,776 / −791, of which
+  `blorp/test/support` is +384 / −50. Production is unchanged, so self-compile
+  cost is unchanged and was not measured.
+- **What changed in what tests prove:**
+  - `float32/native_ops` observes the Float32 roundings through the
+    Int-returning `floor`, `ceiling` and `round`, because the Float32-valued
+    ones are private, so a saturating `truncate` would mask an out-of-range or
+    NaN result. Interpolating an `Int` doesn't allocate, so the expected run-time
+    allocations went from 30 to 24 (Keith, 2026-12-25: "Yes, dropping
+    allocations sounds good").
+  - `option_input/all.brp`'s 32 local `parse_N` declarations became one
+    `parse_int` wrapper and 32 direct call sites. Its `check_imported`, which
+    became identical to `check_parse_int`, was removed.
+  - The mock e2e mocks the library's `list.length`.
+  - `int32`'s contract diagnostic is asserted in
+    `test_compile/native_inputs/library/wrong_signatures.brp`.
+  - The constant oracle reaches `list.slice` through the library's `slice`,
+    which is the same primitive. It now reaches `to_bytes` and `to_text`
+    through `Bytes`.
+- **Review:** approve with fixes, with 3 major and 4 minor findings, all
+  fixed:
+  - `child_expressions`' hand-kept count;
+  - the duplicate fixture check;
+  - the `native_ops` comment;
+  - one helper family;
+  - named positions;
+  - the `int32` comment;
+  - the commit message.
+- **Gates** (macOS, on this tree):
+  - `format-check`, the components and `test-e2e-language` pass.
+  - `test-e2e-platform` fails only `system_job_suite`'s `cancelled_send`, which
+    fails the same way on `main` since `efd7d51d7`. This change leaves that suite
+    and its probe as `main` has them. With the probe from before that commit,
+    the suite passed three runs of three.
+- **With the prototype check on,** five e2e compile-allocation ceilings fail,
+  and landing 2 inherits them: four by 6 (`console.test.brp:303`,
+  `float32.test.brp:50`, `data.test.brp:340` and `:426`), and `native_ops` by
+  94. Under D1 (a) these come from the published roundings. Under (b) they are
+  to be measured again.
+
 ## Measurements
 
 ### The calendar port

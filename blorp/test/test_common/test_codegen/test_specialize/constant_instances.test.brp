@@ -9,13 +9,13 @@ rejected with each hop named (CTFE_PLAN.md, K3 and K6).
 import:
     bool: and
     testing: TestFailure
-    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/check: CheckedProgram, check
     ../../../../src/common/analysis/ids: constant_number
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/syntax/source: label_text
     ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticNote(NoteLines)
-    ../../../support/input: checked_source, setup_diagnostic
-    ../../../support/module_input: parse_modules_with_libraries
+    ../../../support/input: checked_source, checked_source_with, setup_diagnostic
+    ../../../support/module_input: TestOperations, parse_modules_with_libraries, test_base
     ../../../support/text_search: find_text
 
 
@@ -38,7 +38,20 @@ private SOURCE: String =
 private pure func specialized_source(
     source: String
 ) -> Result[specialized.SpecializedContents, Diagnostic]:
-    checked_source(source)
+    contents_of(checked_source(source))
+
+
+private pure func specialized_source_with(
+    source: String,
+    operations: TestOperations
+) -> Result[specialized.SpecializedContents, Diagnostic]:
+    contents_of(checked_source_with(source, operations))
+
+
+private pure func contents_of(
+    checked: Result[CheckedProgram, Diagnostic]
+) -> Result[specialized.SpecializedContents, Diagnostic]:
+    checked
         .and_then(specialized.specialize)
         .map(specialized.specialized_contents)
 
@@ -158,6 +171,16 @@ private pure func reached_constants(program: specialized.SpecializedProgram) -> 
     )
 
 
+-- The test base has no operators, so the constants add through the builtin.
+private ADD_DECLARATIONS: String =
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+private ADD_OPERATIONS: TestOperations = { declarations = ADD_DECLARATIONS, selection = ["add"] }
+
+
 -- LATER reads EARLIER through `twice`, so EARLIER is computed first, though
 -- LATER is reached first.
 private ORDERED: String =
@@ -165,23 +188,17 @@ private ORDERED: String =
     |EARLIER: Int = 4
     |pure func twice() -> Int:
     |    add(EARLIER, EARLIER)
-    |pure func add(left: Int, right: Int) -> Int:
-    |    builtin("int.add")
     |func main() -> Int:
     |    LATER
     |
 
 
 pure test func dependencies_come_first_in_evaluation_order() -> Result[Void, TestFailure]:
-    contents ?= specialized_source(ORDERED)
+    contents ?= specialized_source_with(ORDERED, ADD_OPERATIONS)
     order = contents.evaluation_order.map(specialized.constant_instance_number)
     expected: List[Int] = [1, 0]
     assert order == expected
     Ok(void)
-
-
--- The test base has no operators, so the cycles add through the builtin.
-private ADD: String = "pure func add(left: Int, right: Int) -> Int:\n    builtin(\"int.add\")\n"
 
 
 -- The cycle's diagnostic: its message, help and span, and the note at the
@@ -193,7 +210,7 @@ private pure func rejects_cycle(
     read: String,
     declared: String
 ) -> Bool:
-    match specialized_source(source):
+    match specialized_source_with(source, ADD_OPERATIONS):
         Ok(_):
             False
         Err(error):
@@ -237,7 +254,8 @@ pure test "a function only an initializer holds is an instance":
 pure test "a library constant is reached only when read":
     reached = parse_modules_with_libraries(
         [{ source = USER, targets = [1] }, { source = LIBRARY, targets = [] }],
-        1
+        1,
+        test_base()
     )
         .and_then(pure func(parsed): check(parsed).map_err(setup_diagnostic))
         .and_then(specialized.specialize)
@@ -253,7 +271,7 @@ pure test "dependencies come first in evaluation order":
 
 pure test "a direct cycle reads through each constant":
     assert rejects_cycle(
-        "ALPHA: Int = add(BETA, 1)\nBETA: Int = add(ALPHA, 1)\n${ADD}func main() -> Int:\n    0\n",
+        "ALPHA: Int = add(BETA, 1)\nBETA: Int = add(ALPHA, 1)\nfunc main() -> Int:\n    0\n",
         "constant `ALPHA` depends on itself: `ALPHA` reads `BETA`, which reads `ALPHA` here",
         "a constant is computed while compiling, so it cannot depend on itself; compute one of these constants without reading the other",
         "ALPHA, 1",
@@ -263,7 +281,7 @@ pure test "a direct cycle reads through each constant":
 
 pure test "a one-hop cycle names the held function":
     assert rejects_cycle(
-        "pure func show_help(code: Int) -> Int:\n    add(count(HANDLERS), code)\npure func count(handlers: List[pure (Int) -> Int]) -> Int:\n    1\nHANDLERS: List[pure (Int) -> Int] = [show_help]\n${ADD}func main() -> Int:\n    0\n",
+        "pure func show_help(code: Int) -> Int:\n    add(count(HANDLERS), code)\npure func count(handlers: List[pure (Int) -> Int]) -> Int:\n    1\nHANDLERS: List[pure (Int) -> Int] = [show_help]\nfunc main() -> Int:\n    0\n",
         "constant `HANDLERS` depends on itself: `HANDLERS` holds `show_help`, which reads `HANDLERS` here",
         "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass `HANDLERS` to `show_help` as a parameter",
         "HANDLERS), code",

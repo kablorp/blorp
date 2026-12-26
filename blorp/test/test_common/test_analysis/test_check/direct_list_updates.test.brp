@@ -7,23 +7,36 @@ import:
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
-    ../../../support/module_input: parse_modules
+    ../../../support/module_input: TestOperations, parse_modules_with_operations, test_base
 
 
-private APPEND: String =
+private APPEND_DECLARATIONS: String =
     |pure func append(values: List[element], value: element) -> List[element]:
     |    builtin("list.append")
     |
 
 
+private APPEND_OPERATIONS: TestOperations = {
+    declarations = APPEND_DECLARATIONS,
+    selection = ["append"]
+}
+
+
 private MAIN: String = "func main() -> Int:\n    0\n"
 
 
+-- The function at `position` of the root's source and then the library
+-- module of `operations`, in declaration order.
 private pure func checked_function(
     source: String,
+    operations: TestOperations,
     position: Int
 ) -> Option[checked.CheckedFunction]:
-    match parse_modules([{ source = source, targets = [] }]):
+    match parse_modules_with_operations(
+        [{ source = source, targets = [] }],
+        test_base(),
+        operations
+    ):
         Err(_):
             None
         Ok(parsed):
@@ -83,9 +96,9 @@ private pure func concrete_call(
     element: checked.TypeRef,
     expression: String
 ) -> Bool:
-    source = "${APPEND}pure func caller(values: List[${element_name}], value: ${element_name}) -> List[${element_name}]:\n    ${expression}\n${MAIN}"
+    source = "pure func caller(values: List[${element_name}], value: ${element_name}) -> List[${element_name}]:\n    ${expression}\n${MAIN}"
 
-    match checked_function(source, 1):
+    match checked_function(source, APPEND_OPERATIONS, 0):
         Some(function): append_operands(function, element, 0, 1)
         None: False
 
@@ -93,9 +106,9 @@ private pure func concrete_call(
 private pure func generic_call(expression: String) -> Bool:
     -- The caller element is its second parameter, owned by another declaration.
     -- Callee parameter position zero must never leak into the checked operation.
-    source = "${APPEND}pure func caller(ignored: ignored, values: List[payload], value: payload) -> List[payload]:\n    ${expression}\n${MAIN}"
+    source = "pure func caller(ignored: ignored, values: List[payload], value: payload) -> List[payload]:\n    ${expression}\n${MAIN}"
 
-    match checked_function(source, 1):
+    match checked_function(source, APPEND_OPERATIONS, 0):
         Some(function):
             match function.signature.type_parameters:
                 [_, element]: append_operands(function, checked.ParameterType(element), 1, 2)
@@ -110,7 +123,7 @@ pure test func expected_list_type_reaches_the_runtime_operation() -> Result[Void
         |    append([], None)
         |
 
-    function ?= checked_function("${APPEND}${source}${MAIN}", 1)
+    function ?= checked_function("${source}${MAIN}", APPEND_OPERATIONS, 0)
     call ?= returned_call(function)
 
     match (call.target, call.operands):
@@ -136,11 +149,11 @@ pure test func user_wrapper_retains_its_declared_target() -> Result[Void, TestFa
         |    wrapper(values, value)
         |
 
-    function ?= checked_function("${APPEND}${source}${MAIN}", 2)
+    function ?= checked_function("${source}${MAIN}", APPEND_OPERATIONS, 1)
     call ?= returned_call(function)
 
     match call.target:
-        checked.UserFunction(id, []): assert function_number(id) == 1
+        checked.UserFunction(id, []): assert function_number(id) == 0
         _: assert False, "expected a call of a user function without type arguments"
 
     Ok(void)
@@ -154,13 +167,14 @@ pure test func named_append_callable_retains_its_declared_wrapper() -> Result[Vo
         |    apply(append, values, value)
         |
 
-    function ?= checked_function("${APPEND}${source}${MAIN}", 2)
+    function ?= checked_function("${source}${MAIN}", APPEND_OPERATIONS, 1)
     call ?= returned_call(function)
 
     match (call.target, call.operands):
         (checked.UserFunction(apply_id, []), [checked.CallableOperand(_, checked.NamedCallable(append_id, [element]), _), checked.ValueOperand(_), checked.ValueOperand(_)]):
-            assert function_number(apply_id) == 1
-            assert function_number(append_id) == 0
+            assert function_number(apply_id) == 0
+            -- The root's `apply`, `caller` and `main` come first; `append` is the library's.
+            assert function_number(append_id) == 3
             assert element == checked.IntegerType(Int64Format)
         _:
             assert False, "expected apply called with the named append callable and two values"
@@ -174,12 +188,13 @@ pure test func stored_append_callable_retains_its_declared_wrapper() -> Result[V
         |    append
         |
 
-    function ?= checked_function("${APPEND}${source}${MAIN}", 1)
+    function ?= checked_function("${source}${MAIN}", APPEND_OPERATIONS, 0)
     value ?= returned_value(function)
 
     match value.form:
         checked.MakeCallable(checked.NamedCallable(id, [element])):
-            assert function_number(id) == 0
+            -- The root's `stored` and `main` come first; `append` is the library's.
+            assert function_number(id) == 2
             assert element == checked.StringType
         _:
             assert False, "expected the returned value to make a named callable"
@@ -188,6 +203,7 @@ pure test func stored_append_callable_retains_its_declared_wrapper() -> Result[V
 
 
 private pure func rejects(
+    operations: TestOperations,
     prefix: String,
     marked: String,
     suffix: String,
@@ -196,7 +212,11 @@ private pure func rejects(
 ) -> Bool:
     source = "${prefix}${marked}${suffix}${MAIN}"
 
-    match parse_modules([{ source = source, targets = [] }]):
+    match parse_modules_with_operations(
+        [{ source = source, targets = [] }],
+        test_base(),
+        operations
+    ):
         Err(_):
             False
         Ok(parsed):
@@ -217,12 +237,18 @@ private pure func rejects(
                         .and(diagnostics.remaining.is_empty())
 
 
-private BOUNDED_APPEND: String =
+private BOUNDED_APPEND_DECLARATIONS: String =
     |trait Allowed:
     |    pure func permit(value: Self) -> Int
     |pure func append[element: Allowed](values: List[element], value: element) -> List[element]:
     |    builtin("list.append")
     |
+
+
+private BOUNDED_APPEND_OPERATIONS: TestOperations = {
+    declarations = BOUNDED_APPEND_DECLARATIONS,
+    selection = ["Allowed", "append"]
+}
 
 
 private BOUND_MESSAGE: String = "type does not satisfy the required trait bound"
@@ -237,7 +263,7 @@ pure test func runtime_call_accepts_proved_generic_signature_bounds() -> Result[
         |    append(values, value)
         |
 
-    function ?= checked_function("${BOUNDED_APPEND}${source}${MAIN}", 1)
+    function ?= checked_function("${source}${MAIN}", BOUNDED_APPEND_OPERATIONS, 0)
     parameters = function.signature.type_parameters
 
     match parameters:
@@ -247,16 +273,34 @@ pure test func runtime_call_accepts_proved_generic_signature_bounds() -> Result[
     Ok(void)
 
 
-private pure func update_declaration(is_set: Bool, bounded: Bool) -> String:
+-- The library module's declarations: `set` or `concat`, with the trait its bound
+-- names when `bounded`.
+private pure func update_operations(is_set: Bool, bounded: Bool) -> TestOperations:
     parameters = if bounded:
         "[element: Allowed]"
     else:
         ""
 
-    if is_set:
-        "pure func set${parameters}(values: List[element], index: Int, value: element) -> List[element]:\n    builtin(\"list.set\")\n"
+    trait_declaration = if bounded:
+        ALLOWED_TRAIT
     else:
-        "pure func concat${parameters}(left: List[element], right: List[element]) -> List[element]:\n    builtin(\"list.concat\")\n"
+        ""
+
+    trait_selection: List[String] = if bounded:
+        ["Allowed"]
+    else:
+        []
+
+    if is_set:
+        {
+            declarations = "${trait_declaration}pure func set${parameters}(values: List[element], index: Int, value: element) -> List[element]:\n    builtin(\"list.set\")\n",
+            selection = trait_selection.append("set")
+        }
+    else:
+        {
+            declarations = "${trait_declaration}pure func concat${parameters}(left: List[element], right: List[element]) -> List[element]:\n    builtin(\"list.concat\")\n",
+            selection = trait_selection.append("concat")
+        }
 
 
 private pure func binding_at(value: checked.CheckedExpr, position: Int) -> Bool:
@@ -322,7 +366,7 @@ private pure func checked_update(is_set: Bool, generic: Bool, receiver: Bool) ->
         else:
             "pure func caller(values: List[String], right: List[String]) -> List[String]:\n    ${expression}\n"
 
-    match checked_function("${update_declaration(is_set, False)}${caller}${MAIN}", 1):
+    match checked_function("${caller}${MAIN}", update_operations(is_set, False), 0):
         None:
             False
         Some(function):
@@ -342,7 +386,7 @@ private pure func update_stored_wrapper(is_set: Bool) -> Bool:
     else:
         "pure func stored() -> pure (List[String], List[String]) -> List[String]:\n    concat\n"
 
-    match checked_function("${update_declaration(is_set, False)}${body}${MAIN}", 1):
+    match checked_function("${body}${MAIN}", update_operations(is_set, False), 0):
         None:
             False
         Some(function):
@@ -350,8 +394,9 @@ private pure func update_stored_wrapper(is_set: Bool) -> Bool:
                 Some(value):
                     match value.form:
                         checked.MakeCallable(checked.NamedCallable(id, [element])):
+                            -- The root's `stored` and `main` come first; `set` or `concat` is the library's.
                             function_number(id)
-                                .equals(0)
+                                .equals(2)
                                 .and(element == checked.StringType)
                         _:
                             False
@@ -365,7 +410,7 @@ private pure func update_named_wrapper(is_set: Bool) -> Bool:
     else:
         "pure func apply(callback: pure (List[Int], List[Int]) -> List[Int], values: List[Int], right: List[Int]) -> List[Int]:\n    callback(values, right)\npure func caller(values: List[Int], right: List[Int]) -> List[Int]:\n    apply(concat, values, right)\n"
 
-    match checked_function("${update_declaration(is_set, False)}${body}${MAIN}", 2):
+    match checked_function("${body}${MAIN}", update_operations(is_set, False), 1):
         None:
             False
         Some(function):
@@ -373,8 +418,9 @@ private pure func update_named_wrapper(is_set: Bool) -> Bool:
                 Some(call):
                     match call.operands.get(0):
                         Some(checked.CallableOperand(_, checked.NamedCallable(id, [element]), _)):
+                            -- The root's `apply`, `caller` and `main` come first; `set` or `concat` is the library's.
                             function_number(id)
-                                .equals(0)
+                                .equals(3)
                                 .and(element == checked.IntegerType(Int64Format))
                         _:
                             False
@@ -401,13 +447,7 @@ private pure func update_bound_rejects(is_set: Bool, generic: Bool) -> Bool:
     else:
         "(values, right)\n"
 
-    rejects(
-        "${ALLOWED_TRAIT}${update_declaration(is_set, True)}${header}",
-        name,
-        arguments,
-        BOUND_MESSAGE,
-        BOUND_HELP
-    )
+    rejects(update_operations(is_set, True), header, name, arguments, BOUND_MESSAGE, BOUND_HELP)
 
 
 private pure func update_bound_accepts(is_set: Bool) -> Bool:
@@ -416,7 +456,7 @@ private pure func update_bound_accepts(is_set: Bool) -> Bool:
     else:
         "pure func caller[ignored: Allowed, payload: Allowed](ignored: ignored, values: List[payload], right: List[payload]) -> List[payload]:\n    concat(values, right)\n"
 
-    match checked_function("${ALLOWED_TRAIT}${update_declaration(is_set, True)}${body}${MAIN}", 1):
+    match checked_function("${body}${MAIN}", update_operations(is_set, True), 0):
         None:
             False
         Some(function):
@@ -538,9 +578,10 @@ pure test "stored callable retains borrowed wrapper":
 
 
 pure test "mismatched element rejects with exact diagnostic":
-    prefix = "${APPEND}pure func caller(values: List[Int]) -> List[Int]:\n    append(values, "
+    prefix = "pure func caller(values: List[Int]) -> List[Int]:\n    append(values, "
 
     assert rejects(
+        APPEND_OPERATIONS,
         prefix,
         "\"wrong\"",
         ")\n",
@@ -550,9 +591,10 @@ pure test "mismatched element rejects with exact diagnostic":
 
 
 pure test "direct arity rejects with exact diagnostic":
-    prefix = "${APPEND}pure func caller(values: List[Int]) -> List[Int]:\n    "
+    prefix = "pure func caller(values: List[Int]) -> List[Int]:\n    "
 
     assert rejects(
+        APPEND_OPERATIONS,
         prefix,
         "append",
         "(values)\n",
@@ -562,9 +604,10 @@ pure test "direct arity rejects with exact diagnostic":
 
 
 pure test "UFCS arity rejects with exact diagnostic":
-    prefix = "${APPEND}pure func caller(values: List[Int]) -> List[Int]:\n    values."
+    prefix = "pure func caller(values: List[Int]) -> List[Int]:\n    values."
 
     assert rejects(
+        APPEND_OPERATIONS,
         prefix,
         "append",
         "()\n",
@@ -574,13 +617,29 @@ pure test "UFCS arity rejects with exact diagnostic":
 
 
 pure test "runtime target proves concrete signature bounds":
-    prefix = "${BOUNDED_APPEND}pure func caller(values: List[Int], value: Int) -> List[Int]:\n    "
-    assert rejects(prefix, "append", "(values, value)\n", BOUND_MESSAGE, BOUND_HELP)
+    prefix = "pure func caller(values: List[Int], value: Int) -> List[Int]:\n    "
+
+    assert rejects(
+        BOUNDED_APPEND_OPERATIONS,
+        prefix,
+        "append",
+        "(values, value)\n",
+        BOUND_MESSAGE,
+        BOUND_HELP
+    )
 
 
 pure test "runtime target proves generic signature bounds":
-    prefix = "${BOUNDED_APPEND}pure func caller(values: List[payload], value: payload) -> List[payload]:\n    values."
-    assert rejects(prefix, "append", "(value)\n", BOUND_MESSAGE, BOUND_HELP)
+    prefix = "pure func caller(values: List[payload], value: payload) -> List[payload]:\n    values."
+
+    assert rejects(
+        BOUNDED_APPEND_OPERATIONS,
+        prefix,
+        "append",
+        "(value)\n",
+        BOUND_MESSAGE,
+        BOUND_HELP
+    )
 
 
 pure test "runtime target accepts caller's proved bounds":

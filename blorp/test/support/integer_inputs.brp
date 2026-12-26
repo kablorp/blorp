@@ -3,9 +3,11 @@ Programs over a reduced base and library, so that each phase suite checks UInt8
 and Int32 without the standard library's cost. Each program has five modules:
 the root at 0, a library at 1 that implements the operator traits for Int,
 UInt8 and Int32, the base at 2, its prelude at 3 and an empty foundation
-methods module at 4. The check, specialization, lowering, ownership,
-verification and emission suites share them; a suite that checks Int32 uses
-the same entry points, since the base declares both types.
+methods module at 4. A program that names primitives of its own
+(`TestOperations`) has them in a library module at 5, which the prelude selects
+from. The check, specialization, lowering, ownership, verification and emission
+suites share them; a suite that checks Int32 uses the same entry points, since
+the base declares both types.
 ---
 import:
     ../../src/common/analysis/assemble:
@@ -33,10 +35,14 @@ import:
         ROOT_MODULE_ID
     ../../src/common/syntax/syntax: Diagnostic, Diagnostics, diagnostic
     ./input: setup_diagnostic
-    ./module_input: FOUNDATION_TYPES, sealed
+    ./module_input: FOUNDATION_TYPES, LIBRARY_BASE_IMPORT, TestOperations, sealed, selecting_import
 
 
 private BASE_POSITION: Int = 2
+-- The reduced base's fixed layout: the root, then the traits and the library
+-- modules `reduced_program` assembles, put the operations library at 5. It is
+-- not `ONE_ROOT_OPERATIONS_POSITION`, which a program without that base uses.
+private OPERATIONS_POSITION: Int = 5
 
 
 -- The traits the operators call, after the base's types and unions.
@@ -128,10 +134,17 @@ private INTEGER_PRELUDE: String =
     |
 
 
--- `byte` returns a UInt8 literal, and main converts it to its exit status.
-UINT8_LITERAL: String =
+private UINT8_DECLARATIONS: String =
     |pure func to_int(value: UInt8) -> Int:
     |    builtin("uint8.to_int")
+    |
+
+
+UINT8_OPERATIONS: TestOperations = { declarations = UINT8_DECLARATIONS, selection = ["to_int"] }
+
+
+-- `byte` returns a UInt8 literal, and main converts it to its exit status.
+UINT8_LITERAL: String =
     |pure func byte() -> UInt8:
     |    200
     |func main() -> Int:
@@ -160,21 +173,40 @@ private pure func append_source(
 
 -- `source` is the root module; it sees the base through the prelude.
 pure func integer_program(source: String) -> Result[ParsedProgram, Diagnostic]:
+    reduced_integers(source, None)
+
+
+-- The same, whose root also names `operations`.
+pure func integer_program_with(
+    source: String,
+    operations: TestOperations
+) -> Result[ParsedProgram, Diagnostic]:
+    reduced_integers(source, Some(operations))
+
+
+private pure func reduced_integers(
+    source: String,
+    operations: Option[TestOperations]
+) -> Result[ParsedProgram, Diagnostic]:
     source.reduced_program(
         INTEGER_TRAITS,
         INTEGER_LIBRARY_IMPORTS + INTEGER_IMPLEMENTATIONS,
-        INTEGER_PRELUDE
+        INTEGER_PRELUDE,
+        operations
     )
 
 
 -- `source` as the root module over FOUNDATION_TYPES followed by `traits`, with
 -- `library` and `prelude` at their fixture positions, so that another
--- format's support can extend this one's base and library.
+-- format's support can extend this one's base and library. With `operations`,
+-- a library module of their own follows the foundation, and the prelude
+-- selects them after its other imports.
 pure func reduced_program(
     source: String,
     traits: String,
     library: String,
-    prelude: String
+    prelude: String,
+    operations: Option[TestOperations]
 ) -> Result[ParsedProgram, Diagnostic]:
     invalid = diagnostic(
         { source = module_source(ROOT_MODULE_ID), start = 0, end = 0 },
@@ -194,31 +226,103 @@ pure func reduced_program(
         FoundationTypesModule
     )
 
-    with_prelude ?= append_source(types, 3, prelude, [base], FoundationPreludeModule)
+    library_operations ?= module_id(OPERATIONS_POSITION).to_result(invalid)
+
+    selection: List[String] = match operations:
+        Some(declared): declared.selection
+        None: []
+
+    prelude_targets: List[ModuleId] = if selection.is_empty():
+        [base]
+    else:
+        [base, library_operations]
+
+    prelude_source = if selection.is_empty():
+        prelude
+    else:
+        prelude + selecting_import(selection)
+
+    with_prelude ?= append_source(
+        types,
+        3,
+        prelude_source,
+        prelude_targets,
+        FoundationPreludeModule
+    )
+
     methods ?= append_source(with_prelude, 4, "", [], FoundationMethodsModule)
-    sealed(methods)
+    complete ?= append_operations(methods, operations, base)
+    sealed(complete)
+
+
+-- The library module of `operations`, which sees the base's types.
+private pure func append_operations(
+    assembly: ParsedAssembly,
+    operations: Option[TestOperations],
+    base: ModuleId
+) -> Result[ParsedAssembly, Diagnostic]:
+    match operations:
+        None:
+            Ok(assembly)
+        Some(declared):
+            append_source(
+                assembly,
+                OPERATIONS_POSITION,
+                LIBRARY_BASE_IMPORT + declared.declarations,
+                [base],
+                LibraryModule
+            )
 
 
 pure func checked_integers(source: String) -> Result[CheckedProgram, Diagnostic]:
-    parsed ?= integer_program(source)
+    checked_program(integer_program(source))
+
+
+pure func checked_integers_with(
+    source: String,
+    operations: TestOperations
+) -> Result[CheckedProgram, Diagnostic]:
+    checked_program(integer_program_with(source, operations))
+
+
+private pure func checked_program(
+    program: Result[ParsedProgram, Diagnostic]
+) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= program
     check(parsed).map_err(setup_diagnostic)
 
 
-pure func lowered_integers(source: String) -> Result[LoweredProgram, Diagnostic]:
-    checked ?= checked_integers(source)
+pure func lowered_integers_with(
+    source: String,
+    operations: TestOperations
+) -> Result[LoweredProgram, Diagnostic]:
+    checked ?= checked_integers_with(source, operations)
     concrete ?= specialize(checked)
     lower(concrete)
 
 
-pure func owned_integers(source: String) -> Result[OwnershipProgram, Diagnostic]:
-    lowered ?= lowered_integers(source)
+pure func owned_integers_with(
+    source: String,
+    operations: TestOperations
+) -> Result[OwnershipProgram, Diagnostic]:
+    lowered ?= lowered_integers_with(source, operations)
     own(lowered)
 
 
 -- The diagnostics checking renders, or None when the program checks or its
 -- setup fails.
 pure func integer_rejection(source: String) -> Option[Diagnostics]:
-    match integer_program(source):
+    program_rejection(integer_program(source))
+
+
+pure func integer_rejection_with(source: String, operations: TestOperations) -> Option[Diagnostics]:
+    program_rejection(integer_program_with(source, operations))
+
+
+private pure func program_rejection(
+    program: Result[ParsedProgram, Diagnostic]
+) -> Option[Diagnostics]:
+    match program:
         Err(_):
             None
         Ok(parsed):

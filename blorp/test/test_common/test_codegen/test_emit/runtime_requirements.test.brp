@@ -29,9 +29,10 @@ import:
         termination_ending_runtime
     ../../../../src/common/codegen/runtime/thread: THREAD_STACK_RUNTIME, THREAD_START_RUNTIME
     ../../../../src/common/codegen/runtime/tls: TLS_LINK_HEADER
-    ../../../support/compilation: compile_modules
+    ../../../../src/common/syntax/syntax: Diagnostics
+    ../../../support/compilation: compile_modules, compile_modules_with
     ../../../support/fs_native_inputs: library_program
-    ../../../support/module_input: test_base
+    ../../../support/module_input: TestOperations, test_base
     ../../../support/text_search: find_text, has_text, occurrences
 
 
@@ -65,8 +66,8 @@ private pure func runtime_helpers() -> List[RuntimeHelper]:
 
 
 -- The helper families present in the C emitted for one program, in table order.
-private pure func helpers_in(source: String) -> Result[List[String], String]:
-    match compile_modules([{ source = source, targets = [] }], test_base()):
+private pure func helpers_in(compiled: Result[String, Diagnostics]) -> Result[List[String], String]:
+    match compiled:
         Err(_):
             Err("program did not compile")
         Ok(output):
@@ -80,7 +81,20 @@ private pure func helpers_in(source: String) -> Result[List[String], String]:
 
 
 private pure func selects_exactly(source: String, expected: List[String]) -> Bool:
-    match helpers_in(source):
+    match helpers_in(compile_modules([{ source = source, targets = [] }], test_base())):
+        Ok(present): present == expected
+        Err(_): False
+
+
+-- The same, where the root also names `operations`.
+private pure func selects_exactly_with(
+    source: String,
+    operations: TestOperations,
+    expected: List[String]
+) -> Bool:
+    match helpers_in(
+        compile_modules_with([{ source = source, targets = [] }], test_base(), operations)
+    ):
         Ok(present): present == expected
         Err(_): False
 
@@ -160,8 +174,8 @@ private ERROR_DECLARATION: String =
     |
 
 
-private pure func string_unit_source(declaration: String, call: String) -> String:
-    "${declaration}\nfunc main() -> Int:\n    saved = ${call}\n    0\n"
+private pure func string_unit_source(call: String) -> String:
+    "func main() -> Int:\n    saved = ${call}\n    0\n"
 
 
 private CLOCK_START_CALL: String = "blorp_memory_start();blorp_clock_start();"
@@ -656,41 +670,48 @@ pure test "judging a TLS server names its frameworks in the first line and selec
 -- Either slice brings the slicing helpers; byte_slice and codepoint_slice
 -- share one fragment.
 pure test "each slice selects the slicing helpers":
-    byte_slice = string_unit_source(
-        "pure func cut(text: String, start: Int, end: Int) -> Option[String]:\n    builtin(\"string.byte_slice\")",
-        "cut(\"text\", 0, 1)"
-    )
+    byte_slice: TestOperations = {
+        declarations = "pure func cut(text: String, start: Int, end: Int) -> Option[String]:\n    builtin(\"string.byte_slice\")\n",
+        selection = ["cut"]
+    }
 
-    codepoint_slice = string_unit_source(
-        "pure func cut(text: String, start: Int, end: Int) -> String:\n    builtin(\"string.codepoint_slice\")",
-        "cut(\"text\", 0, 1)"
-    )
+    codepoint_slice: TestOperations = {
+        declarations = "pure func cut(text: String, start: Int, end: Int) -> String:\n    builtin(\"string.codepoint_slice\")\n",
+        selection = ["cut"]
+    }
 
-    assert selects_exactly(byte_slice, ["string prelude", "string slicing"]).and(
-        selects_exactly(codepoint_slice, ["string prelude", "string slicing"])
+    source = string_unit_source("cut(\"text\", 0, 1)")
+    helpers = ["string prelude", "string slicing"]
+
+    assert selects_exactly_with(source, byte_slice, helpers).and(
+        selects_exactly_with(source, codepoint_slice, helpers)
     )
 
 
 -- The lengths and codepoint_at live in the String prelude, beside byte_at.
 pure test "lengths and codepoint_at need only the String prelude":
-    byte_length = string_unit_source(
-        "pure func size(text: String) -> Int:\n    builtin(\"string.byte_length\")",
-        "size(\"text\")"
-    )
+    byte_length: TestOperations = {
+        declarations = "pure func size(text: String) -> Int:\n    builtin(\"string.byte_length\")\n",
+        selection = ["size"]
+    }
 
-    codepoint_length = string_unit_source(
-        "pure func size(text: String) -> Int:\n    builtin(\"string.codepoint_length\")",
-        "size(\"text\")"
-    )
+    codepoint_length: TestOperations = {
+        declarations = "pure func size(text: String) -> Int:\n    builtin(\"string.codepoint_length\")\n",
+        selection = ["size"]
+    }
 
-    codepoint_at = string_unit_source(
-        "pure func at(text: String, index: Int) -> Option[Int]:\n    builtin(\"string.codepoint_at\")",
-        "at(\"text\", 0)"
-    )
+    codepoint_at: TestOperations = {
+        declarations = "pure func at(text: String, index: Int) -> Option[Int]:\n    builtin(\"string.codepoint_at\")\n",
+        selection = ["at"]
+    }
 
-    assert selects_exactly(byte_length, ["string prelude"])
-        .and(selects_exactly(codepoint_length, ["string prelude"]))
-        .and(selects_exactly(codepoint_at, ["string prelude"]))
+    sized = string_unit_source("size(\"text\")")
+    read = string_unit_source("at(\"text\", 0)")
+    helpers = ["string prelude"]
+
+    assert selects_exactly_with(sized, byte_length, helpers)
+        .and(selects_exactly_with(sized, codepoint_length, helpers))
+        .and(selects_exactly_with(read, codepoint_at, helpers))
 
 
 pure test "stderr selects only its fragment":
@@ -757,70 +778,103 @@ pure test "asking for the connection ceiling emits it with fibers, and a program
 
 
 pure test "addition selects only the addition helper":
-    source: String =
+    declarations: String =
         |pure func add(left: Int, right: Int) -> Int:
         |    builtin("int.add")
+        |
+
+    source: String =
         |func main() -> Int:
         |    add(1, 2)
         |
 
-    assert selects_exactly(source, ["integer addition"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["add"] }, [
+        "integer addition"
+    ])
 
 
 pure test "subtraction selects the integer arithmetic helpers":
-    source: String =
+    declarations: String =
         |pure func subtract(left: Int, right: Int) -> Int:
         |    builtin("int.subtract")
+        |
+
+    source: String =
         |func main() -> Int:
         |    subtract(3, 1)
         |
 
-    assert selects_exactly(source, ["integer arithmetic"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["subtract"] }, [
+        "integer arithmetic"
+    ])
 
 
 pure test "multiplication selects the integer arithmetic helpers":
-    source: String =
+    declarations: String =
         |pure func multiply(left: Int, right: Int) -> Int:
         |    builtin("int.multiply")
+        |
+
+    source: String =
         |func main() -> Int:
         |    multiply(3, 2)
         |
 
-    assert selects_exactly(source, ["integer arithmetic"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["multiply"] }, [
+        "integer arithmetic"
+    ])
 
 
 pure test "division selects the integer arithmetic helpers":
-    source: String =
+    declarations: String =
         |pure func divide(left: Int, right: Int) -> Int:
         |    builtin("int.divide")
+        |
+
+    source: String =
         |func main() -> Int:
         |    divide(6, 2)
         |
 
-    assert selects_exactly(source, ["integer arithmetic"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["divide"] }, [
+        "integer arithmetic"
+    ])
 
 
 pure test "remainder selects the integer arithmetic helpers":
-    source: String =
+    declarations: String =
         |pure func remainder(left: Int, right: Int) -> Int:
         |    builtin("int.remainder")
+        |
+
+    source: String =
         |func main() -> Int:
         |    remainder(7, 4)
         |
 
-    assert selects_exactly(source, ["integer arithmetic"])
+    assert selects_exactly_with(
+        source,
+        { declarations = declarations, selection = ["remainder"] },
+        ["integer arithmetic"]
+    )
 
 
 -- The shifts convert their unsigned bits back with blorp_int_signed, an arithmetic helper.
 pure test "a bitwise operation selects the bits and arithmetic helpers":
-    source: String =
+    declarations: String =
         |pure func bit_xor(left: Int, right: Int) -> Int:
         |    builtin("int.bit_xor")
+        |
+
+    source: String =
         |func main() -> Int:
         |    bit_xor(6, 3)
         |
 
-    assert selects_exactly(source, ["integer arithmetic", "integer bits"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["bit_xor"] }, [
+        "integer arithmetic",
+        "integer bits"
+    ])
 
 
 pure test "print selects the POSIX and String preludes and the output helper":
@@ -846,63 +900,94 @@ pure test "print requests the POSIX declarations before any header":
 
 
 pure test "integer parsing selects the String prelude and the parser":
-    source: String =
+    declarations: String =
         |pure func parse(text: String) -> Option[Int]:
         |    builtin("string.parse_int")
+        |
+
+    source: String =
         |func main() -> Int:
         |    saved = parse("1")
         |    0
         |
 
-    assert selects_exactly(source, ["string prelude", "integer parsing"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["parse"] }, [
+        "string prelude",
+        "integer parsing"
+    ])
 
 
 pure test "string equality selects the String prelude and the comparison":
-    source: String =
+    declarations: String =
         |pure func equal(left: String, right: String) -> Bool:
         |    builtin("string.equals")
+        |
+
+    source: String =
         |func main() -> Int:
         |    saved = equal("a", "b")
         |    0
         |
 
-    assert selects_exactly(source, ["string prelude", "string equality"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["equal"] }, [
+        "string prelude",
+        "string equality"
+    ])
 
 
 pure test "float arithmetic selects only the Float prelude":
-    source: String =
+    declarations: String =
         |pure func add(first: Float, second: Float) -> Float:
         |    builtin("float.add")
+        |
+
+    source: String =
         |func main() -> Int:
         |    saved = add(1.25, 2.0)
         |    0
         |
 
-    assert selects_exactly(source, ["float prelude"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["add"] }, [
+        "float prelude"
+    ])
 
 
 pure test "float formatting selects both preludes and the formatter":
-    source: String =
+    declarations: String =
         |pure func format(value: Float) -> String:
         |    builtin("float.to_string")
+        |
+
+    source: String =
         |func main() -> Int:
         |    saved = format(1.25)
         |    0
         |
 
-    assert selects_exactly(source, ["string prelude", "float prelude", "float formatting"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["format"] }, [
+        "string prelude",
+        "float prelude",
+        "float formatting"
+    ])
 
 
 pure test "float parsing selects both preludes and the parser":
-    source: String =
+    declarations: String =
         |pure func parse(text: String) -> Option[Float]:
         |    builtin("string.parse_float")
+        |
+
+    source: String =
         |func main() -> Int:
         |    saved = parse("1.25")
         |    0
         |
 
-    assert selects_exactly(source, ["string prelude", "float prelude", "float parsing"])
+    assert selects_exactly_with(source, { declarations = declarations, selection = ["parse"] }, [
+        "string prelude",
+        "float prelude",
+        "float parsing"
+    ])
 
 
 -- A phantom type argument keeps its record although no value of it is built, so

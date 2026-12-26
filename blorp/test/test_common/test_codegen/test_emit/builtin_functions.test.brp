@@ -1,6 +1,6 @@
 import:
     testing: TestFailure
-    ../../../../src/common/analysis/assemble: parsed_contents
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
     ../../../../src/common/analysis/check/check: CheckedProgram, check, checked_functions
     ../../../../src/common/analysis/check/model as model
     ../../../../src/common/analysis/ids: function_number, inventory_functions
@@ -33,16 +33,20 @@ import:
     ../../../support/input: elaborated_bodies, setup_diagnostic
     ../../../support/list_update_inputs: placeholder_label
     ../../../support/module_input:
+        LIBRARY_BASE_IMPORT,
         ModuleInput,
+        TestOperations,
         primitive_base,
         test_base,
         parse_modules,
-        parse_modules_with_base
+        parse_modules_with_base,
+        parse_modules_with_libraries,
+        parse_modules_with_operations
     ../../../support/ownership_inputs: InputIds, input_ids, span
-    ../../../support/string_integer_inputs: STRING_INTEGER_SOURCE
+    ../../../support/string_integer_inputs: STRING_INTEGER_MAIN, STRING_INTEGER_OPERATIONS
     ../../../support/text_search: has_text, occurrences
     ../test_verify/selection_inputs as selection_inputs
-    ./emission: emitted_sources, owned_sources
+    ./emission: emitted_library_sources, emitted_sources_with, owned_library_sources
     ./without_constants: emit_without_constants
 
 
@@ -60,13 +64,25 @@ private ADD: String =
     |
 
 
+-- `root` over `helper`, a library module that names the base after both.
+private pure func over_helper(root: String, helper: String) -> List[ModuleInput]:
+    [{ source = root, targets = [1] }, { source = LIBRARY_BASE_IMPORT + helper, targets = [2] }]
+
+
+private pure func parse_over_helper(
+    root: String,
+    helper: String
+) -> Result[ParsedProgram, Diagnostic]:
+    parse_modules_with_libraries(over_helper(root, helper), 1, test_base())
+
+
 private pure func checked_add(helper: String) -> Result[CheckedProgram, Diagnostic]:
-    parsed ?= parse_modules([{ source = ROOT, targets = [1] }, { source = helper, targets = [] }])
+    parsed ?= parse_over_helper(ROOT, helper)
     check(parsed).map_err(setup_diagnostic)
 
 
 pure test func module_builtin_add_is_accepted() -> Result[Void, TestFailure]:
-    parsed ?= parse_modules([{ source = ROOT, targets = [1] }, { source = ADD, targets = [] }])
+    parsed ?= parse_over_helper(ROOT, ADD)
     _ ?= check(parsed).map_err(setup_diagnostic)
     Ok(void)
 
@@ -356,16 +372,23 @@ pure test func emitter_includes_the_addition_helper_only_for_runtime_calls() -> 
 
 
 pure test func label_selects_operation_for_a_renamed_local_function() -> Result[Void, TestFailure]:
-    source: String =
+    declarations: String =
         |pure func combine(first: Int, second: Int) -> Int:
         |    builtin("int.add")
+        |
+
+    source: String =
         |func main() -> Int:
         |    combine(20, 22)
         |
 
-    parsed ?= parse_modules([{ source = source, targets = [] }])
+    parsed ?= parse_modules_with_operations([{ source = source, targets = [] }], test_base(), {
+        declarations = declarations,
+        selection = ["combine"]
+    })
+
     program ?= check(parsed).map_err(setup_diagnostic)
-    function ?= elaborated_bodies(checked_functions(program).functions).get(0)
+    function ?= elaborated_bodies(checked_functions(program).functions).get(1)
 
     match function.body:
         model.CheckedValueBody(model.ReturnExpression(value)):
@@ -397,7 +420,7 @@ pure test func imported_builtin_uses_normal_ufcs() -> Result[Void, TestFailure]:
         |    20.add(22)
         |
 
-    parsed ?= parse_modules([{ source = root, targets = [1] }, { source = ADD, targets = [] }])
+    parsed ?= parse_over_helper(root, ADD)
     _ ?= check(parsed).map_err(setup_diagnostic)
     Ok(void)
 
@@ -503,10 +526,7 @@ private pure func borrows_owned_argument(function: own.OwnedFunction) -> Bool:
 
 
 pure test func unary_module_builtin_borrows_the_caller_owned_argument() -> Result[Void, TestFailure]:
-    program ?= owned_sources([
-        { source = UNARY_ROOT, targets = [1] },
-        { source = UNARY_HELPER, targets = [] }
-    ])
+    program ?= owned_library_sources(over_helper(UNARY_ROOT, UNARY_HELPER))
 
     _ ?= verify(program)
 
@@ -518,10 +538,7 @@ pure test func unary_module_builtin_borrows_the_caller_owned_argument() -> Resul
 
 
 pure test func unary_module_builtin_emits_caller_cleanup() -> Result[Void, TestFailure]:
-    code ?= emitted_sources([
-        { source = UNARY_ROOT, targets = [1] },
-        { source = UNARY_HELPER, targets = [] }
-    ])
+    code ?= emitted_library_sources(over_helper(UNARY_ROOT, UNARY_HELPER))
 
     assert has_text(code, "blorp_string_byte_length(blorp_vl_1)")
     assert has_text(code, "blorp_string_release(blorp_vl_1);")
@@ -544,12 +561,9 @@ pure test func module_builtin_fresh_string_result_is_owned_and_dropped_by_its_ca
         |    builtin("string.byte_length")
         |
 
-    sources: List[ModuleInput] = [
-        { source = root, targets = [1] },
-        { source = helper, targets = [] }
-    ]
+    sources: List[ModuleInput] = over_helper(root, helper)
 
-    checked ?= parse_modules(sources).and_then(
+    checked ?= parse_modules_with_libraries(sources, 1, test_base()).and_then(
         pure func(parsed) -> Result[CheckedProgram, Diagnostic]: check(parsed).map_err(
             setup_diagnostic
         )
@@ -577,7 +591,7 @@ pure test func module_builtin_fresh_string_result_is_owned_and_dropped_by_its_ca
         _:
             assert False, "expected a returned value, not ${debug.to_string(function.body)}"
 
-    program ?= owned_sources(sources)
+    program ?= owned_library_sources(sources)
     _ ?= verify(program)
 
     match program.functions:
@@ -743,8 +757,12 @@ pure test func emitter_finds_runtime_addition_inside_a_match_arm() -> Result[Voi
 
 
 pure test func unused_builtin_declaration_omits_its_runtime_helper() -> Result[Void, TestFailure]:
-    source = ADD + "func main() -> Int:\n    42\n"
-    code ?= emitted_sources([{ source = source, targets = [] }])
+    source = "func main() -> Int:\n    42\n"
+
+    code ?= emitted_sources_with([{ source = source, targets = [] }], {
+        declarations = ADD,
+        selection = ["add"]
+    })
 
     assert has_text(code, "blorp_int_add") == False
     assert has_text(code, "blorp_f_1") == False
@@ -753,7 +771,10 @@ pure test func unused_builtin_declaration_omits_its_runtime_helper() -> Result[V
 
 
 pure test func encoder_emission_moves_one_fresh_root_into_some() -> Result[Void, TestFailure]:
-    output ?= emitted_sources([{ source = STRING_INTEGER_SOURCE, targets = [] }])
+    output ?= emitted_sources_with(
+        [{ source = STRING_INTEGER_MAIN, targets = [] }],
+        STRING_INTEGER_OPERATIONS
+    )
 
     assert has_text(
         output,
@@ -768,7 +789,7 @@ pure test func encoder_emission_moves_one_fresh_root_into_some() -> Result[Void,
     Ok(void)
 
 
-private STRING_UNITS_SOURCE: String =
+private STRING_UNITS_DECLARATIONS: String =
     |pure func byte_length(value: String) -> Int:
     |    builtin("string.byte_length")
     |pure func codepoint_length(value: String) -> Int:
@@ -779,6 +800,22 @@ private STRING_UNITS_SOURCE: String =
     |    builtin("string.codepoint_slice")
     |pure func codepoint_at(value: String, index: Int) -> Option[Int]:
     |    builtin("string.codepoint_at")
+    |
+
+
+private STRING_UNITS_OPERATIONS: TestOperations = {
+    declarations = STRING_UNITS_DECLARATIONS,
+    selection = [
+        "byte_length",
+        "codepoint_length",
+        "byte_slice",
+        "codepoint_slice",
+        "codepoint_at"
+    ]
+}
+
+
+private STRING_UNITS_SOURCE: String =
     |func main() -> Int:
     |    text = "héllo"
     |    bytes = byte_length(text)
@@ -794,7 +831,10 @@ private STRING_UNITS_SOURCE: String =
 -- code point slice as plain values, and the two optional results through
 -- their Some status.
 pure test func each_unit_operation_calls_its_own_runtime_function() -> Result[Void, TestFailure]:
-    output ?= emitted_sources([{ source = STRING_UNITS_SOURCE, targets = [] }])
+    output ?= emitted_sources_with(
+        [{ source = STRING_UNITS_SOURCE, targets = [] }],
+        STRING_UNITS_OPERATIONS
+    )
 
     assert occurrences(output, "=blorp_string_byte_length(blorp_vl_") == 1
     assert occurrences(output, "=blorp_string_codepoint_length(blorp_vl_") == 1

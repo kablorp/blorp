@@ -25,7 +25,7 @@ import:
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verified_contents, verify
-    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/source: SourceFile, label_text
     ../../../../src/common/syntax/syntax: PlainOperation(StringConcat)
     ../../../support/mock_fs: add_standard_library_at, empty_fs, load_program_with_sources_in_fs
     ../../../support/text_search: has_text
@@ -45,13 +45,15 @@ private record Compiled {
 }
 
 
-private test func compiled(source: String) -> Result[Compiled, String]:
+-- `source` as the root, beside the standard library and the modules of
+-- `library` added to it.
+private test func compiled(source: String, library: List[SourceFile]) -> Result[Compiled, String]:
     loaded ?= load_program_with_sources_in_fs(
         empty_fs().add_standard_library_at(LIBRARY_ROOT),
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
         NoPackages,
-        [{ path = ROOT, contents = source }],
+        [{ path = ROOT, contents = source }].concat(library),
         None
     ).map_err(pure func(_) -> String: "the program does not load")
 
@@ -81,7 +83,7 @@ private test func holds(
     source: String,
     check_compiled: pure (Compiled) -> Bool
 ) -> Result[Void, TestFailure]:
-    match compiled(source):
+    match compiled(source, []):
         Err(reason):
             testing.fail(reason)
         Ok(result):
@@ -189,24 +191,37 @@ test "String addition moves its last-use left operand":
     )
 
 
--- A program may implement a trait with a generic builtin: the operation's
+-- A standard library module that implements a trait with a generic builtin.
+private SIZED: String =
+    |import:
+    |    _base: Int, List
+    |
+    |trait Sized:
+    |    pure func size(value: Self) -> Int
+    |implements Sized for List[t]:
+    |    pure func size(value: Self) -> Int:
+    |        builtin("list.length")
+    |
+
+
+-- A library may implement a trait with a generic builtin: the operation's
 -- element is the implementation's parameter, which the selected body's
 -- arguments name, not the caller's.
 test "a generic builtin method is its operation under its own arguments":
     source: String =
-        |trait Sized:
-        |    pure func size(value: Self) -> Int
-        |implements Sized for List[t]:
-        |    pure func size(value: Self) -> Int:
-        |        builtin("list.length")
+        |import:
+        |    test_sized: Sized, size
+        |
         |SIZE: Int = [1, 2, 3].size()
         |func main() -> Int:
         |    SIZE + ["a"].size()
         |
 
-    assert holds(
-        source,
-        pure func(result) -> Bool: result.values
-            .holds_value(3)
-            .and(result.code.emits_no_wrapper("main.size"))
-    )
+    library: List[SourceFile] = [{ path = "${LIBRARY_ROOT}/test_sized.brp", contents = SIZED }]
+
+    match compiled(source, library):
+        Err(reason):
+            assert testing.fail(reason)
+        Ok(result):
+            assert result.values.holds_value(3)
+            assert result.code.emits_no_wrapper("test_sized.size")
