@@ -32,7 +32,8 @@ SCHEDULER_RUNTIME: String =
         |   7. blorp_task_locks[64] (static sharded, never nest two): task->wait, job, poller_wait, channel_waiter,
         |      generation, fiber.
         |   8. Leaf locks (never nest two): blorp_timers_lock, blorp_poller.lock, blorp_admission.lock,
-        |      blorp_tcp_places.lock, blorp_serving_locks[16], blorp_block_locks[64] (CHANNEL_RUNTIME),
+        |      blorp_tcp_places.lock, blorp_serving_locks[16], blorp_block_locks[64] (CHANNEL_RUNTIME, and SERVICE_RUNTIME's
+        |      services, which take one at a time),
         |      carrier->queue_lock, blorp_ready_lock, blorp_inbox.lock, blorp_blocking_pool.lock, blorp_fiber_cache_lock.
         |      The one exception: blorp_race_offer (CHANNEL_RUNTIME) holds blorp_tree_lock and its own task lock while it takes
         |      the shards of its commits' blocks in ascending order, each once, since two blocks can share a shard.
@@ -59,7 +60,9 @@ SCHEDULER_RUNTIME: String =
         |   waiter's own fragment keeps, as serve's acceptors queue at the connection ceiling (TCP_ACCEPT_RUNTIME): a cancel
         |   ends it, and the waiter leaves its queue as it resumes. A channel wait is a send or a receive parked in its
         |   channel's queue (CHANNEL_RUNTIME), which a cancel unlinks. A race wait is a race's opener parked until something
-        |   decides its race (blorp_race_park); the cancel walk decides it through the race's scope, not through the task. */
+        |   decides its race (blorp_race_park); the cancel walk decides it through the race's scope, not through the task. A call
+        |   wait is a call, or a hold waiting for a worker, on a service (SERVICE_RUNTIME), and a request wait a task parked in a
+        |   worker's receive, the worker's own or one receiving for it; a cancel ends both. */
         |enum blorp_task_wait {
         |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_INPUT_JOB,
         |    BLORP_TASK_WAIT_INPUT_FINISH,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER,
@@ -69,6 +72,9 @@ SCHEDULER_RUNTIME: String =
         |#endif
         |#ifdef BLORP_CHANNEL_RUNTIME
         |    ,BLORP_TASK_WAIT_CHANNEL,BLORP_TASK_WAIT_RACE
+        |#endif
+        |#ifdef BLORP_SERVICE_RUNTIME
+        |    ,BLORP_TASK_WAIT_CALL,BLORP_TASK_WAIT_REQUEST
         |#endif
         |};
         |/* A place on a scheduler's clock. It is in its scheduler's heap from its arming until the carrier fires it, or a cancel
@@ -109,6 +115,12 @@ SCHEDULER_RUNTIME: String =
         |#endif
         |#ifdef BLORP_CHANNEL_RUNTIME
         |    struct blorp_channel_waiter *channel_waiter; /* while `wait` is BLORP_TASK_WAIT_CHANNEL: its parked send or receive */
+        |#endif
+        |#ifdef BLORP_SERVICE_RUNTIME
+        |    struct blorp_call *service_call;     /* while `wait` is BLORP_TASK_WAIT_CALL: its call or hold */
+        |    struct blorp_worker *service_worker; /* while `wait` is BLORP_TASK_WAIT_REQUEST: the worker it receives for, which
+        |                                            need not be its own task, so the walk never casts a task to a worker */
+        |    struct blorp_task *acts_for;         /* a service's body: its opener, which only joins while it runs; else NULL */
         |#endif
         |#ifdef BLORP_FRAME_RUNTIME
         |    const struct blorp_frame *frames;
@@ -963,6 +975,14 @@ SCHEDULER_RUNTIME: String =
         |claim=blorp_channel_cancel_wait(task);
         |break;
         |case BLORP_TASK_WAIT_RACE:
+        |break;
+        |#endif
+        |#ifdef BLORP_SERVICE_RUNTIME
+        |case BLORP_TASK_WAIT_CALL:
+        |claim=blorp_service_cancel_call(task);
+        |break;
+        |case BLORP_TASK_WAIT_REQUEST:
+        |claim=blorp_service_cancel_receive(task);
         |break;
         |#endif
         |case BLORP_TASK_WAIT_POOL:

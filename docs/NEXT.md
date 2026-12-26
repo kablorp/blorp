@@ -131,8 +131,14 @@ done.
     block through the compiler (6i2). Landing 6 is complete, and this plan
     lists nothing after it. The next consumer is a Postgres client (Keith,
     2026-12-23: "we want to get to a point where we build a strong
-    postgres pkg/ in blorp"); the `Service` draft for its connection pool
-    awaits Keith's decisions.
+    postgres pkg/ in blorp"). A pool needs a handle many tasks may call:
+    [`SERVICES_PLAN.md`](SERVICES_PLAN.md), a `Service` of worker tasks that
+    each own their resources, which Keith approved on 2026-12-26. Its
+    landing 1, the service core in the C runtime with its probe, has
+    landed; no compiler path reaches it yet. Landing 2, the deadlock
+    detector's service records, is next. The Postgres package's first
+    steps, a `pgsql` template and one connection used by one task, do not
+    wait for services (Keith, 2026-12-26).
   - **Landing 5,** which generates every job from the table, is complete.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its

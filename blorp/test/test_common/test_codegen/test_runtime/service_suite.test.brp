@@ -1,0 +1,264 @@
+---
+Native runtime probe suite for the service core (`fixtures/service_test.c`):
+calls and their queue, holds and their release, the holder test over `acts_for`,
+a task receiving for another's worker, every row of the cancellation table with
+its interleaving forced by an injected stall, a worker's finish and the
+service's end. Each case runs on an ASan and UBSan probe with the strict leak
+check, and at -O2 as a program is built, at each carrier count in turn.
+ThreadSanitizer cases live in `service_tsan.test.brp`.
+---
+import:
+    process: Exit(Exited)
+    testing: TestFailure
+    ../../../driver/e2e: from_harness_error
+    ../../../driver/harness: CCompiler, capture_within, ending, isolated
+    ../../../driver/reports: report_allocations, without_peak_heap
+    ./probe_cache: cached_probe_pair
+    ./service_probe: SERVICE_PROBE
+    ./threaded_probes: build_probe, write_runtimes
+
+
+-- Bounds a hang, not a duration, so a loaded machine cannot fail it (FIBERS_PLAN.md,
+-- "Native-job failures under load").
+private CHILD_TIMEOUT_MS: Int = 300000
+
+
+-- As the channel suite's probes.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan's fake stacks, which every switch must save and restore.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+
+
+-- The carrier counts a case runs on: its allocation count must not vary with them.
+private CARRIER_COUNTS: List[String] = ["1", "4", "8"]
+-- A case whose stall holds one carrier until another thread acts needs a second.
+private MANY_CARRIERS: List[String] = ["4", "8"]
+
+
+private func build_probes(
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[(String, String), String]:
+    allow Clock, Console, FileWrite, Process:
+        _ ?= write_runtimes(directory, SERVICE_PROBE)
+        sanitized ?= build_probe(c_compiler, directory, SERVICE_PROBE, "", SANITIZED)
+        optimized ?= build_probe(c_compiler, directory, SERVICE_PROBE, "_optimized", OPTIMIZED)
+        Ok((sanitized, optimized))
+
+
+-- A run of `arguments` under the strict leak check that must exit 0 and print
+-- nothing on stdout, and what it wrote to stderr.
+private func ran(executable: String, arguments: List[String]) -> Result[String, String]:
+    command ?= isolated(executable, arguments)
+    label = arguments.join(" ")
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture_within(label, { command | environment = environment }, CHILD_TIMEOUT_MS)
+
+    if (captured.exit == Exited(0)).and(captured.stdout == ""):
+        Ok(captured.stderr)
+    else:
+        Err(
+            "${label}: expected exit 0 and no stdout; got ${captured.exit.ending()}, stdout [${captured.stdout}] and stderr [${captured.stderr}]"
+        )
+
+
+-- The sanitized probe's allocation count for `arguments`, from its one balanced
+-- leak check report.
+private func counted(executable: String, arguments: List[String]) -> Result[Int, String]:
+    stderr ?= ran(executable, arguments)
+    report_allocations(stderr)
+
+
+-- `mode` with `variant` passes on both probes at each of `carriers`: the
+-- sanitized one's strict leak check is balanced, with `same_allocations` the
+-- same count at every carrier count, and the optimized one, without memory
+-- diagnostics, prints nothing.
+private func check_on(
+    carriers: List[String],
+    mode: String,
+    variant: List[String],
+    same_allocations: Bool
+) -> Result[Void, TestFailure]:
+    probes ?= cached_probe_pair("service_runtime", build_probes)
+    (sanitized, optimized) = probes
+    var passed: Result[Void, String] = Ok(void)
+    var first: Option[Int] = None
+
+    allow Clock, Console, Process:
+        for count in carriers:
+            arguments = [mode, count].concat(variant)
+
+            if passed.is_ok():
+                match counted(sanitized, arguments):
+                    Ok(allocations):
+                        match first:
+                            Some(expected):
+                                if same_allocations.and(expected != allocations):
+                                    passed = Err(
+                                        "${arguments.join(" ")}: ${allocations} allocations, where an earlier carrier count had ${expected}"
+                                    )
+                            None:
+                                first = Some(allocations)
+                    Err(message):
+                        passed = Err(message)
+
+            if passed.is_ok():
+                match ran(optimized, arguments):
+                    Ok(stderr):
+                        if stderr != "":
+                            passed = Err(
+                                "${arguments.join(" ")}: the optimized probe wrote [${stderr}]"
+                            )
+                    Err(message):
+                        passed = Err(message)
+
+    from_harness_error(passed)
+
+
+private func check_passes(mode: String, variant: List[String]) -> Result[Void, TestFailure]:
+    check_on(CARRIER_COUNTS, mode, variant, True)
+
+
+test "a call is handed to an idle worker, and queued calls are taken first in, first out":
+    assert check_passes("calls", [])
+
+
+test "a worker's second answer to a call, and an answer before any receive, go nowhere":
+    assert check_passes("answer_once", [])
+
+
+test "a worker that receives again without answering gives its caller nothing":
+    assert check_passes("unanswered", [])
+
+
+test "a call that lands between a receive's two sections is found by the second":
+    assert check_on(MANY_CARRIERS, "two_sections", ["call"], True)
+
+
+test "the end that lands between a receive's two sections is found by the second":
+    assert check_on(MANY_CARRIERS, "two_sections", ["end"], True)
+
+
+test "a hold binds its worker, serves its calls in order, is reentrant and releases to the waiting worker":
+    assert check_passes("holds", [])
+
+
+test "a release reaches a busy worker before the pool call queued behind its hold":
+    assert check_passes("release_first", [])
+
+
+test "a hold queued behind a busy worker is bound by its next receive":
+    assert check_passes("hold_queued", [])
+
+
+test "a task the holder starts gets nothing from the held handle":
+    assert check_passes("d4", [])
+
+
+test "the body of a service the holder opens acts for it, one service deep":
+    assert check_passes("acts_for", ["1"])
+
+
+test "the body of a service the holder opens acts for it, two services deep":
+    assert check_passes("acts_for", ["2"])
+
+
+test "a task receiving for a worker is answered, and woken with nothing at the end":
+    assert check_passes("foreign_receive", ["answer"])
+
+
+test "a task receiving for a worker is found through its own field and cancelled":
+    assert check_passes("foreign_receive", ["cancel"])
+
+
+test "a call already cancelled yields and gives nothing":
+    assert check_passes("cancel", ["cancelled_call"])
+
+
+test "a cancel between a call's first check and its locks is seen under them":
+    assert check_passes("cancel", ["between_call"])
+
+
+test "a cancel between a hold's first check and its locks gives an empty handle":
+    assert check_passes("cancel", ["between_hold"])
+
+
+test "a cancel between a receive's sections is seen by its parking section":
+    assert check_passes("cancel", ["between_receive"])
+
+
+test "a cancel unlinks a call queued for a worker, which never sees it":
+    assert check_passes("cancel", ["queued_call"])
+
+
+test "a cancel detaches a taken call, and the worker's answer is dropped":
+    assert check_passes("cancel", ["taken_call"])
+
+
+test "an answer that won the claim stands against a later cancel":
+    assert check_passes("cancel", ["answered_call"])
+
+
+test "a cancel unlinks a hold queued for a worker, and no release follows":
+    assert check_passes("cancel", ["queued_hold"])
+
+
+test "a cancelled holder's calls give nothing and its release is sent":
+    assert check_passes("cancel", ["holder_in_body"])
+
+
+test "a cancel ends an idle worker's receive and takes it off the idle list":
+    assert check_passes("cancel", ["idle_worker"])
+
+
+test "a cancel ends a bound worker's receive, and its holder's calls give nothing":
+    assert check_passes("cancel", ["bound_worker"])
+
+
+test "a cancelled busy worker still answers the caller that waits":
+    assert check_passes("cancel", ["busy_worker"])
+
+
+test "a worker's finish gives its taken call nothing":
+    assert check_passes("finish", ["taken"])
+
+
+test "a bound worker's finish gives its held call nothing and drops the release":
+    assert check_passes("finish", ["bound"])
+
+
+test "the last worker's finish gives every queued call nothing and every queued hold an empty handle":
+    assert check_passes("finish", ["last"])
+
+
+test "the end wakes every idle worker, whose receive gives nothing":
+    assert check_passes("finish", ["end"])
+
+
+test "a service with no worker, or a negative count, gives every call nothing and every hold an empty handle":
+    assert check_passes("no_worker", [])
+
+
+test "64 tasks make 12,800 calls to 8 workers, all answered":
+    assert check_passes("storm", [])
+
+
+test "64 tasks' calls and holds raced by cancels leave nothing leaked":
+    assert check_on(CARRIER_COUNTS, "cancel_storm", [], False)
+
+
+test "32 holders' calls and releases race the pool's calls, and every release arrives":
+    assert check_passes("release_storm", [])

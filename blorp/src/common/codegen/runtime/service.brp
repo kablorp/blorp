@@ -1,0 +1,548 @@
+-- The service core (SERVICES_PLAN.md, "The C runtime"): a handle that many
+-- tasks call, answered by worker tasks, with a hold that keeps one worker for
+-- one task, the release that hand-off owes, and the cancel walk's two cases.
+-- A service is runtime C beside the channel core, as a channel is, so the
+-- cancel walk reads its waiters directly; it shares that core's lock shards,
+-- wait claims and wake, but keeps queues of its own, since a call needs a
+-- reply slot, a hold a binding and a worker a release, which a channel waiter
+-- has no room for. Like the channel core it comes in two parts:
+-- SERVICE_HEADER_RUNTIME right before SCHEDULER_RUNTIME, whose wait kinds and
+-- task fields it turns on, and SERVICE_RUNTIME after CHANNEL_RUNTIME. No
+-- compiler phase emits it yet; the runtime probe includes it.
+
+
+-- The feature flag and the cancel walk's two entries, before SCHEDULER_RUNTIME
+-- and after CHANNEL_HEADER_RUNTIME.
+SERVICE_HEADER_RUNTIME: String =
+    raw
+        |
+        |#ifndef BLORP_CHANNEL_RUNTIME
+        |#error "SERVICE_HEADER_RUNTIME follows CHANNEL_HEADER_RUNTIME: a service shares the channel core's lock shards and wake"
+        |#endif
+        |#define BLORP_SERVICE_RUNTIME 1
+        |struct blorp_task;
+        |struct blorp_call;
+        |struct blorp_worker;
+        |static enum blorp_wait_claim blorp_service_cancel_call(struct blorp_task *task);
+        |static enum blorp_wait_claim blorp_service_cancel_receive(struct blorp_task *task);
+        |
+
+
+-- The core, after CHANNEL_RUNTIME, whose lock shards and wake it uses.
+SERVICE_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |/* What a service needs of its two types, one per (request, answer) instance: their sizes, and emit's storage
+        |   operations, NULL where a type has no count. */
+        |struct blorp_service_type {
+        |    size_t request_size,answer_size;
+        |    void (*retain_request)(const void *value);
+        |    void (*release_request)(void *value);
+        |    void (*retain_answer)(const void *value);
+        |};
+        |/* A Service value: the pool's, in its service, or a hold's, in the holder's frame. Lent, so never counted. */
+        |enum blorp_handle_kind {BLORP_HANDLE_POOL,BLORP_HANDLE_HELD,BLORP_HANDLE_EMPTY};
+        |struct blorp_service_handle {
+        |    struct blorp_service *service;
+        |    enum blorp_handle_kind kind;
+        |    struct blorp_worker *bound;          /* HELD only: the worker its hold keeps */
+        |};
+        |/* A call, or a hold waiting for a worker, on its task's fiber stack. Linked, unlinked, taken and ended only under its
+        |   service's lock; its task stays parked, so its frame stays alive, until one of those ends its wait in ANSWERED or
+        |   UNANSWERED. A hold's answer is ANSWERED once a worker is bound to it. */
+        |enum blorp_call_state {BLORP_CALL_WAITING,BLORP_CALL_TAKEN,BLORP_CALL_ANSWERED,BLORP_CALL_UNANSWERED};
+        |/* What a queued record asks of a worker: a call hands it a request; a hold binds it to the holder. */
+        |enum blorp_call_kind {BLORP_CALL_REQUEST,BLORP_CALL_HOLD};
+        |struct blorp_call_queue {struct blorp_call *head,*tail;};
+        |/* A receive that is parked, in its worker: the task waiting, where its request goes and its wait. All three are set
+        |   and cleared together, under the service's lock, and `task` is NULL while no receive is parked. */
+        |struct blorp_parked_receive {
+        |    struct blorp_task *task;           /* the worker's own task, or one receiving for it, such as the body of a service
+        |                                         it opened, which receives on the Requests its opener captured */
+        |    void *slot;                        /* where a request or a release goes */
+        |    uint64_t generation;               /* the receive's wait */
+        |};
+        |struct blorp_call {
+        |    struct blorp_call *next,*previous;
+        |    struct blorp_call_queue *queue;      /* where it is linked while WAITING; NULL otherwise */
+        |    struct blorp_service *service;       /* the cancel walk takes its lock */
+        |    struct blorp_worker *worker;         /* while TAKEN: the worker whose `current` it is, which the walk clears */
+        |    struct blorp_task *task;
+        |    uint64_t generation;                 /* its task's wait */
+        |    const void *request;                 /* a call's, borrowed until a worker copies it; NULL for a hold */
+        |    void *answer;                        /* a call's slot, or the handle a hold fills */
+        |    enum blorp_call_kind kind;
+        |    enum blorp_call_state state;
+        |};
+        |/* One worker, in the storage blorp_service_open allocates. Its address is its Requests value. */
+        |struct blorp_worker {
+        |    struct blorp_task task;              /* its own task, which runs the worker's function */
+        |    struct blorp_service *service;
+        |    struct blorp_parked_receive parked; /* the receive waiting for a request, if any */
+        |    struct blorp_call *current;          /* the call it took and has not answered, or NULL */
+        |    struct blorp_task *holder;           /* the task its hold was bound to, until the release, or NULL */
+        |    struct blorp_call_queue held_calls;  /* calls on its hold's handle waiting for it */
+        |    unsigned char *release;              /* request_size bytes in the same allocation, for a release it is busy for */
+        |    int release_waiting;                 /* `release` holds a release, to be received before anything else */
+        |    struct blorp_worker *idle_next;      /* in its service's idle list, while unbound and receiving */
+        |    int finished;                        /* its function has returned */
+        |};
+        |/* In with_service's frame, which outlives the body's task and every worker. */
+        |struct blorp_service {
+        |    const struct blorp_service_type *type;
+        |    struct blorp_scope scope;            /* its body's task, B(S), and its workers */
+        |    struct blorp_task body;
+        |    struct blorp_service_handle pool;
+        |    struct blorp_worker *workers;        /* one allocation at open, with their release buffers; freed at close */
+        |    size_t worker_count,unfinished_workers;
+        |    struct blorp_worker *idle;           /* unbound workers receiving, through idle_next */
+        |    struct blorp_call_queue waiting;     /* calls and holds waiting for a free worker, first in, first out */
+        |    int ended;                           /* B(S)'s body has returned */
+        |    /* emit's: the work of B(S) and of each worker, which the runtime's trampolines follow with the end and the finish,
+        |       and the frame both read */
+        |    void (*run_body)(struct blorp_service_handle *pool,void *frame);
+        |    void (*run_worker)(struct blorp_worker *worker,void *frame);
+        |    void *frame;
+        |};
+        |/* What a receive found without parking. */
+        |enum blorp_receive_step {BLORP_RECEIVE_GOT,BLORP_RECEIVE_ENDED,BLORP_RECEIVE_WOULD_PARK};
+        |/* Every field of a service, its workers and its linked calls is guarded by one lock: a block-lock shard, keyed by the
+        |   service. An operation holds only that shard, and one that parks takes its task lock first, as a channel park does.
+        |   The deadlock detector's records, which a later change adds, will key it by the service's region when its scope has
+        |   one, so that a record changes in the section that changes the state. */
+        |static struct blorp_kernel_lock *blorp_service_lock_of(const struct blorp_service *service){
+        |return &blorp_block_locks[blorp_lock_shard(service)];
+        |}
+        |static void blorp_call_link(struct blorp_call_queue *queue,struct blorp_call *call){
+        |call->next=NULL;
+        |call->previous=queue->tail;
+        |call->queue=queue;
+        |if(queue->tail==NULL)queue->head=call;
+        |else queue->tail->next=call;
+        |queue->tail=call;
+        |}
+        |static void blorp_call_unlink(struct blorp_call *call){
+        |struct blorp_call_queue *const queue=call->queue;
+        |if(call->previous==NULL)queue->head=call->next;
+        |else call->previous->next=call->next;
+        |if(call->next==NULL)queue->tail=call->previous;
+        |else call->next->previous=call->previous;
+        |call->queue=NULL;
+        |}
+        |/* The head of `queue`, unlinked, or NULL. */
+        |static struct blorp_call *blorp_call_pop(struct blorp_call_queue *queue){
+        |struct blorp_call *const call=queue->head;
+        |if(call!=NULL)blorp_call_unlink(call);
+        |return call;
+        |}
+        |/* Under the shard: ends `call`'s wait in `state`, adding its task to `woken` when it is parked. Its frame may go at
+        |   once, so nothing reads the call after. */
+        |static void blorp_call_end(struct blorp_call *call,enum blorp_call_state state,struct blorp_task_queue *woken){
+        |struct blorp_task *const task=call->task;
+        |call->state=state;
+        |const enum blorp_wait_claim claim=blorp_wait_end(task->fiber,call->generation,0);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a call's wait was ended by another party");
+        |if(claim==BLORP_WAIT_QUEUE)blorp_task_queue_push(woken,task);
+        |}
+        |/* Under the shard: ends the wait of the task in `worker`'s receive with `outcome`, 1 with its slot filled or 0. The
+        |   region's record of the receiving task, which the deadlock detector will read, moves here. */
+        |static void blorp_worker_wake(struct blorp_worker *worker,int64_t outcome,struct blorp_task_queue *woken){
+        |const struct blorp_parked_receive parked=worker->parked;
+        |worker->parked=(struct blorp_parked_receive){NULL,NULL,0};
+        |const enum blorp_wait_claim claim=blorp_wait_end(parked.task->fiber,parked.generation,outcome);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a receive's wait was ended by another party");
+        |if(claim==BLORP_WAIT_QUEUE)blorp_task_queue_push(woken,parked.task);
+        |}
+        |/* Under the shard: the call `worker` took and has not answered, if any, gets nothing. */
+        |static void blorp_worker_drop_current(struct blorp_worker *worker,struct blorp_task_queue *woken){
+        |struct blorp_call *const unanswered=worker->current;
+        |if(unanswered==NULL)return;
+        |worker->current=NULL;
+        |blorp_call_end(unanswered,BLORP_CALL_UNANSWERED,woken);
+        |}
+        |/* Under the shard: `worker` takes `call`, copying and retaining its request into `slot`. */
+        |static void blorp_worker_take(struct blorp_worker *worker,struct blorp_call *call,void *slot){
+        |const struct blorp_service_type *const type=worker->service->type;
+        |memcpy(slot,call->request,type->request_size);
+        |if(type->retain_request!=NULL)type->retain_request(slot);
+        |worker->current=call;
+        |call->worker=worker;
+        |call->state=BLORP_CALL_TAKEN;
+        |}
+        |/* Under the shard: an unbound worker that is receiving, taken off the idle list, or NULL. */
+        |static struct blorp_worker *blorp_service_take_idle(struct blorp_service *service){
+        |struct blorp_worker *const worker=service->idle;
+        |if(worker!=NULL)service->idle=worker->idle_next;
+        |return worker;
+        |}
+        |/* Under the shard: whether `self` holds `worker`: it is the holder, or acts for it, at any depth, as the body of a
+        |   service it opened, which runs while its opener only joins. */
+        |static int blorp_service_holds(const struct blorp_task *self,const struct blorp_worker *worker){
+        |for(const struct blorp_task *task=self;task!=NULL;task=task->acts_for)if(task==worker->holder)return 1;
+        |return 0;
+        |}
+        |/* With `self`'s lock and the shard held: arms the wait of `call`, which is linked or, when `worker` is not NULL, handed
+        |   to that receiving worker; releases both locks, wakes the worker and parks until an answer, a receive, a finish or
+        |   the cancel walk ends the wait. 1 exactly when it was answered. */
+        |static int blorp_service_park(struct blorp_task *self,struct blorp_call *call,struct blorp_worker *worker){
+        |struct blorp_task_queue woken={NULL,NULL};
+        |call->generation=blorp_wait_arm(self->fiber);
+        |self->wait=BLORP_TASK_WAIT_CALL;
+        |self->service_call=call;
+        |if(worker!=NULL){
+        |blorp_worker_take(worker,call,worker->parked.slot);
+        |blorp_worker_wake(worker,1,&woken);
+        |}
+        |blorp_kernel_unlock(blorp_service_lock_of(call->service));
+        |blorp_task_unlock(self);
+        |blorp_channel_wake(woken);
+        |blorp_fiber_park(self->fiber);
+        |(void)blorp_wait_outcome(self->fiber,call->generation);
+        |if(call->queue!=NULL||call->state==BLORP_CALL_WAITING||call->state==BLORP_CALL_TAKEN)blorp_scheduler_broken("a call resumed before its wait ended");
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->service_call=NULL;
+        |blorp_task_unlock(self);
+        |return call->state==BLORP_CALL_ANSWERED;
+        |}
+        |/* call's C: 1 with the answer in *answer, which the caller then owns, or 0 when no answer came. The request is
+        |   borrowed until a worker copies it. A cancelled task, or an empty handle, yields once and gets nothing, as a
+        |   cancelled send does. A held handle serves its holder only: a call from any other task gives nothing at once, so a
+        |   helper that is passed the handle cannot wait on its worker. */
+        |int blorp_service_call(const struct blorp_service_handle *handle,const void *request,void *answer){
+        |struct blorp_task *const self=blorp_task_running_get();
+        |if(self==NULL)blorp_scheduler_broken("a service call ran off a fiber");
+        |if(handle->kind==BLORP_HANDLE_EMPTY||atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |struct blorp_service *const service=handle->service;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(service);
+        |struct blorp_call call={.service=service,.task=self,.request=request,.answer=answer,.kind=BLORP_CALL_REQUEST,.state=BLORP_CALL_WAITING};
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(lock);
+        |/* Again, under both locks: the walk marks a task before it takes the task's lock, so a mark that landed after the
+        |   first check found no wait to end, and a call that did not look again would park uncancelled. */
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |struct blorp_worker *worker=NULL;
+        |int refused;
+        |if(handle->kind==BLORP_HANDLE_HELD){
+        |worker=handle->bound;
+        |refused=worker->finished||!blorp_service_holds(self,worker);
+        |/* A bound worker that is receiving has no call and no release in hand: receive took those first. */
+        |if(!refused&&worker->parked.task==NULL){
+        |blorp_call_link(&worker->held_calls,&call);
+        |worker=NULL;
+        |}
+        |}else{
+        |refused=service->unfinished_workers==0;
+        |if(!refused&&(worker=blorp_service_take_idle(service))==NULL)blorp_call_link(&service->waiting,&call);
+        |}
+        |if(refused){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |return 0;
+        |}
+        |return blorp_service_park(self,&call,worker);
+        |}
+        |/* hold's C: the handle its body runs with. On the pool handle it binds an idle worker at once, or queues and parks
+        |   until a worker's receive binds it: HELD, or EMPTY when no worker is left or this task was cancelled first. On a held
+        |   handle it gives that handle again when this task holds its worker, reentrant, and EMPTY to any other task;
+        |   `holder` is read under the shard, as call reads it. On an empty handle it gives that. */
+        |struct blorp_service_handle blorp_service_hold(const struct blorp_service_handle *handle){
+        |struct blorp_task *const self=blorp_task_running_get();
+        |if(self==NULL)blorp_scheduler_broken("a service hold ran off a fiber");
+        |struct blorp_service *const service=handle->service;
+        |const struct blorp_service_handle empty={service,BLORP_HANDLE_EMPTY,NULL};
+        |if(handle->kind==BLORP_HANDLE_EMPTY)return empty;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(service);
+        |if(handle->kind==BLORP_HANDLE_HELD){
+        |blorp_kernel_lock(lock);
+        |const int holds=blorp_service_holds(self,handle->bound);
+        |blorp_kernel_unlock(lock);
+        |return holds?*handle:empty;
+        |}
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_yield(self);
+        |return empty;
+        |}
+        |struct blorp_service_handle held=empty;
+        |struct blorp_call hold={.service=service,.task=self,.answer=&held,.kind=BLORP_CALL_HOLD,.state=BLORP_CALL_WAITING};
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(lock);
+        |/* Again, under both locks, as call looks again. */
+        |const int cancelled=atomic_load_explicit(&self->cancelled,memory_order_acquire);
+        |const int refused=cancelled||service->unfinished_workers==0;
+        |struct blorp_worker *const worker=refused?NULL:blorp_service_take_idle(service);
+        |if(!refused&&worker==NULL){
+        |/* Queue: no worker is idle, so a worker's next receive binds this hold. */
+        |blorp_call_link(&service->waiting,&hold);
+        |(void)blorp_service_park(self,&hold,NULL);
+        |return held;
+        |}
+        |if(worker!=NULL){
+        |/* Bind: the idle worker is kept for this task, whose release it will wait for. */
+        |worker->holder=self;
+        |held=(struct blorp_service_handle){service,BLORP_HANDLE_HELD,worker};
+        |}
+        |/* Refuse leaves `held` empty: no worker is left, or this task was cancelled first. */
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |if(cancelled)blorp_task_yield(self);
+        |return held;
+        |}
+        |/* After every hold's body, however it ended, with the handle the hold was given and the one it gave: when that hold
+        |   bound the worker, a pool handle given and a held one got, the worker gets a copy of `release` before it serves
+        |   anyone else, so the worker can undo what the hold left
+        |   (a session's open transaction, say) before the next holder's calls reach it. A receiving worker takes it in its slot and wakes; a busy one keeps it in
+        |   `release`; a finished
+        |   one drops it. The holder does not wait. Any other hold's release does nothing. */
+        |void blorp_service_release(const struct blorp_service_handle *handle,const struct blorp_service_handle *held,const void *release){
+        |if(handle->kind!=BLORP_HANDLE_POOL||held->kind!=BLORP_HANDLE_HELD)return;
+        |struct blorp_worker *const worker=held->bound;
+        |const struct blorp_service_type *const type=worker->service->type;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(worker->service);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |blorp_kernel_lock(lock);
+        |/* The holder's calls are its own, one at a time, and a body acting for it has returned before its own body could. */
+        |if(worker->held_calls.head!=NULL)blorp_scheduler_broken("a hold released its worker with calls waiting on it");
+        |worker->holder=NULL;
+        |if(!worker->finished){
+        |void *const slot=worker->parked.task!=NULL?worker->parked.slot:worker->release;
+        |memcpy(slot,release,type->request_size);
+        |if(type->retain_request!=NULL)type->retain_request(slot);
+        |if(worker->parked.task!=NULL)blorp_worker_wake(worker,1,&woken);
+        |else worker->release_waiting=1;
+        |}
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |}
+        |/* Under the shard: the whole of receive that does not park, in its order. A call still in `current` is unanswered,
+        |   and its caller gets nothing. Then a waiting release comes first; a bound worker takes the head of its held calls;
+        |   an unbound one takes the head of the pool's queue, where a hold binds it and it looks again, or gives ENDED once
+        |   the service has ended. */
+        |static enum blorp_receive_step blorp_worker_try(struct blorp_worker *worker,void *slot,struct blorp_task_queue *woken){
+        |struct blorp_service *const service=worker->service;
+        |blorp_worker_drop_current(worker,woken);
+        |if(worker->release_waiting){
+        |memcpy(slot,worker->release,service->type->request_size);
+        |worker->release_waiting=0;
+        |return BLORP_RECEIVE_GOT;
+        |}
+        |for(;;){
+        |struct blorp_call *const call=blorp_call_pop(worker->holder!=NULL?&worker->held_calls:&service->waiting);
+        |if(call==NULL)return worker->holder==NULL&&service->ended?BLORP_RECEIVE_ENDED:BLORP_RECEIVE_WOULD_PARK;
+        |if(call->kind==BLORP_CALL_REQUEST){
+        |blorp_worker_take(worker,call,slot);
+        |return BLORP_RECEIVE_GOT;
+        |}
+        |worker->holder=call->task;
+        |*(struct blorp_service_handle *)call->answer=(struct blorp_service_handle){service,BLORP_HANDLE_HELD,worker};
+        |blorp_call_end(call,BLORP_CALL_ANSWERED,woken);
+        |}
+        |}
+        |/* With `self`'s lock and the shard held, as receive would park: records the receive, joins the idle list when
+        |   unbound, releases both locks, wakes what the tries claimed and parks until a request, a release, the end or a
+        |   cancel ends the wait. The region's record of an idle worker and the deadlock detector's evaluation of this park,
+        |   which a later change adds, go here. */
+        |static int blorp_worker_park(struct blorp_worker *worker,void *slot,struct blorp_task *self,struct blorp_task_queue *woken){
+        |struct blorp_service *const service=worker->service;
+        |worker->parked=(struct blorp_parked_receive){self,slot,blorp_wait_arm(self->fiber)};
+        |self->wait=BLORP_TASK_WAIT_REQUEST;
+        |self->service_worker=worker;
+        |if(worker->holder==NULL){
+        |worker->idle_next=service->idle;
+        |service->idle=worker;
+        |}
+        |const uint64_t generation=worker->parked.generation;
+        |blorp_kernel_unlock(blorp_service_lock_of(service));
+        |blorp_task_unlock(self);
+        |blorp_channel_wake(*woken);
+        |blorp_fiber_park(self->fiber);
+        |const int64_t outcome=blorp_wait_outcome(self->fiber,generation);
+        |blorp_task_lock(self);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |self->service_worker=NULL;
+        |blorp_task_unlock(self);
+        |return outcome!=0;
+        |}
+        |/* receive's C, on the worker's task or a task receiving for it: 1 with a request or a release in *slot, which the
+        |   receiver then owns, or 0 at the end or once its task is cancelled. One try under the shard alone; when that would
+        |   park, the task lock and the shard, a cancel check, and the whole of receive again, since a call, a release, a held
+        |   call or the end may have come between the two sections, and a worker that only linked would park idle with work
+        |   waiting. */
+        |int blorp_service_receive(struct blorp_worker *worker,void *slot){
+        |struct blorp_task *const self=blorp_task_running_get();
+        |if(self==NULL)blorp_scheduler_broken("a service receive ran off a fiber");
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(worker->service);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |blorp_kernel_lock(lock);
+        |enum blorp_receive_step step=blorp_worker_try(worker,slot,&woken);
+        |if(step==BLORP_RECEIVE_WOULD_PARK){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_lock(self);
+        |blorp_kernel_lock(lock);
+        |if(atomic_load_explicit(&self->cancelled,memory_order_acquire)){
+        |blorp_kernel_unlock(lock);
+        |blorp_task_unlock(self);
+        |blorp_channel_wake(woken);
+        |blorp_task_yield(self);
+        |return 0;
+        |}
+        |step=blorp_worker_try(worker,slot,&woken);
+        |if(step==BLORP_RECEIVE_WOULD_PARK)return blorp_worker_park(worker,slot,self,&woken);
+        |blorp_task_unlock(self);
+        |}
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |return step==BLORP_RECEIVE_GOT;
+        |}
+        |/* answer's C: copies and retains `reply` into the slot of the call the worker took and wakes its caller, or, when no
+        |   caller waits, since it was answered, cancelled or a release, drops it. The worker keeps its own reply. */
+        |void blorp_service_answer(struct blorp_worker *worker,const void *reply){
+        |const struct blorp_service_type *const type=worker->service->type;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(worker->service);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |blorp_kernel_lock(lock);
+        |struct blorp_call *const call=worker->current;
+        |if(call!=NULL){
+        |memcpy(call->answer,reply,type->answer_size);
+        |if(type->retain_answer!=NULL)type->retain_answer(call->answer);
+        |worker->current=NULL;
+        |blorp_call_end(call,BLORP_CALL_ANSWERED,&woken);
+        |}
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |}
+        |/* The cancel walk's case for a call or a hold, under `task`'s lock, which keeps the call's frame alive, then its
+        |   service's lock: unlinks a waiting one from its queue, or detaches a taken one from its worker, whose answer is then
+        |   dropped, and ends its wait unanswered. An answer, a receive or a finish that ended it first, in a section of its
+        |   own under the same lock, decided it, so it is written at most once. */
+        |static enum blorp_wait_claim blorp_service_cancel_call(struct blorp_task *task){
+        |struct blorp_call *const call=task->service_call;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(call->service);
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_kernel_lock(lock);
+        |if(call->state==BLORP_CALL_WAITING||call->state==BLORP_CALL_TAKEN){
+        |if(call->state==BLORP_CALL_WAITING)blorp_call_unlink(call);
+        |else call->worker->current=NULL;
+        |call->state=BLORP_CALL_UNANSWERED;
+        |claim=blorp_wait_end(task->fiber,call->generation,0);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a call's wait was ended by another party");
+        |}
+        |blorp_kernel_unlock(lock);
+        |return claim;
+        |}
+        |/* The cancel walk's case for a task in a worker's receive, under its lock: it finds the worker through the task's own
+        |   field, since the receiving task may be the body of a service the worker opened, and, unless a request, a
+        |   release or the end has woken it, takes the worker off the idle list and ends the wait with 0. */
+        |static enum blorp_wait_claim blorp_service_cancel_receive(struct blorp_task *task){
+        |struct blorp_worker *const worker=task->service_worker;
+        |struct blorp_service *const service=worker->service;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(service);
+        |enum blorp_wait_claim claim=BLORP_WAIT_LOST;
+        |blorp_kernel_lock(lock);
+        |if(worker->parked.task==task){
+        |for(struct blorp_worker **link=&service->idle;*link!=NULL;link=&(*link)->idle_next){
+        |if(*link!=worker)continue;
+        |*link=worker->idle_next;
+        |break;
+        |}
+        |const uint64_t generation=worker->parked.generation;
+        |worker->parked=(struct blorp_parked_receive){NULL,NULL,0};
+        |claim=blorp_wait_end(task->fiber,generation,0);
+        |if(claim==BLORP_WAIT_LOST)blorp_scheduler_broken("a receive's wait was ended by another party");
+        |}
+        |blorp_kernel_unlock(lock);
+        |return claim;
+        |}
+        |/* B(S)'s trampoline: it acts for its opener, which only joins while it runs, so the opener's holds serve it; written
+        |   on its own fiber, before any task it starts can read it. When its work returns, the end: every idle worker's
+        |   receive gives 0. No call or hold can be queued then, since every caller is under B(S), which has joined them. */
+        |static void blorp_service_body_enter(void *argument){
+        |struct blorp_service *const service=argument;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(service);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |service->body.acts_for=service->scope.parent;
+        |service->run_body(&service->pool,service->frame);
+        |blorp_kernel_lock(lock);
+        |service->ended=1;
+        |if(service->waiting.head!=NULL)blorp_scheduler_broken("a call or a hold was queued at its service's end");
+        |for(struct blorp_worker *worker;(worker=blorp_service_take_idle(service))!=NULL;)blorp_worker_wake(worker,0,&woken);
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |}
+        |/* A worker's trampoline: when its work returns, before the scheduler's own finish, its finish gives its taken call
+        |   and its held calls nothing and drops a waiting release, after the lock, so that no value's release runs under a
+        |   shard others share. The last finish gives every queued call nothing and every queued hold an empty handle, since no worker is
+        |   left to serve them. */
+        |static void blorp_worker_enter(void *argument){
+        |struct blorp_worker *const worker=argument;
+        |struct blorp_service *const service=worker->service;
+        |struct blorp_kernel_lock *const lock=blorp_service_lock_of(service);
+        |struct blorp_task_queue woken={NULL,NULL};
+        |service->run_worker(worker,service->frame);
+        |blorp_kernel_lock(lock);
+        |worker->finished=1;
+        |blorp_worker_drop_current(worker,&woken);
+        |for(struct blorp_call *call;(call=blorp_call_pop(&worker->held_calls))!=NULL;)blorp_call_end(call,BLORP_CALL_UNANSWERED,&woken);
+        |const int dropped=worker->release_waiting;
+        |worker->release_waiting=0;
+        |if(--service->unfinished_workers==0)
+        |for(struct blorp_call *call;(call=blorp_call_pop(&service->waiting))!=NULL;)blorp_call_end(call,BLORP_CALL_UNANSWERED,&woken);
+        |blorp_kernel_unlock(lock);
+        |blorp_channel_wake(woken);
+        |if(dropped&&service->type->release_request!=NULL)service->type->release_request(worker->release);
+        |}
+        |/* with_service's first step, on its opener: the workers and their release buffers, in one allocation, each buffer
+        |   aligned for any request. A negative count is 0. A count no memory can hold stops the program, as a channel's
+        |   capacity does. */
+        |void blorp_service_open(struct blorp_service *service,const struct blorp_service_type *type,int64_t workers){
+        |const size_t alignment=_Alignof(max_align_t);
+        |const size_t stride=(type->request_size+alignment-1)/alignment*alignment;
+        |const uint64_t count=workers>0?(uint64_t)workers:0;
+        |const size_t per_worker=sizeof(struct blorp_worker)+stride+alignment;
+        |unsigned char *storage=NULL;
+        |if(count!=0){
+        |storage=count>SIZE_MAX/per_worker?NULL:blorp_memory_allocate((size_t)count*per_worker);
+        |if(storage==NULL){
+        |fprintf(stderr,"error: cannot hold a service's %llu workers: %s\n",(unsigned long long)count,strerror(ENOMEM));
+        |abort();
+        |}
+        |}
+        |*service=(struct blorp_service){.type=type,.workers=(struct blorp_worker *)storage,.worker_count=(size_t)count,.unfinished_workers=(size_t)count};
+        |service->pool=(struct blorp_service_handle){service,BLORP_HANDLE_POOL,NULL};
+        |const size_t releases=((size_t)count*sizeof(struct blorp_worker)+alignment-1)/alignment*alignment;
+        |for(size_t index=0;index<count;index++)service->workers[index]=(struct blorp_worker){.service=service,.release=storage+releases+index*stride};
+        |}
+        |/* with_service's second step, on its opener: B(S)'s task, then each worker's, so that a worker that receives always
+        |   has a body to give it work. The opener then joins the scope with blorp_scope_wait. */
+        |void blorp_service_start(struct blorp_service *service,void (*run_body)(struct blorp_service_handle *pool,void *frame),void (*run_worker)(struct blorp_worker *worker,void *frame),void *frame){
+        |service->run_body=run_body;
+        |service->run_worker=run_worker;
+        |service->frame=frame;
+        |blorp_scope_open(&service->scope);
+        |blorp_scope_start(&service->scope,&service->body,blorp_service_body_enter,service);
+        |for(size_t index=0;index<service->worker_count;index++)blorp_scope_start(&service->scope,&service->workers[index].task,blorp_worker_enter,&service->workers[index]);
+        |}
+        |/* with_service's last step, after the join: frees the workers. */
+        |void blorp_service_close(struct blorp_service *service){
+        |if(!service->ended||service->unfinished_workers!=0)blorp_scheduler_broken("a service closed before its body and every worker finished");
+        |blorp_memory_release(service->workers);
+        |}
+        |
