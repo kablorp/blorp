@@ -4047,7 +4047,11 @@ provide functions, some with `builtin("label")` bodies that name a
 compiler-known operation. The
 [standard library README](../blorp/standard_library/README.md) owns every contract.
 
-Impure `builtin("label", Authority)` declarations are restricted to library
+Only the standard library declares `builtin(...)` bodies. A user module or test
+file that declares one, pure or impure, gets "builtin `label` can only be declared
+in the standard library", with the help to call the standard library function
+that provides it; foundation and first-party package modules may declare pure
+ones. Impure `builtin("label", Authority)` declarations are restricted to library
 modules (or their owning first-party package: `audio.*` builtins are private to
 first-party package `audio`), where `Authority` is the exact permission name
 (`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
@@ -4056,7 +4060,7 @@ resource handle), `fault` (for `process.fault`), or `scheduler` (for
 `concurrency.simulate`, which runs its body on a scheduler of its own,
 `concurrency.cancelled`, which reads the current task's cancellation, and
 `tcp.accept_each`, which runs its handler on each connection's fiber). User
-modules cannot declare impure builtins, and cannot import internal
+modules cannot import internal
 `_`-prefixed library modules (except `_base`). Selecting a custom
 `--library-root` explicitly trusts that library implementation.
 

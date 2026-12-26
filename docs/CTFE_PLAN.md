@@ -406,7 +406,12 @@ semantics are the same in the seed and in the current text.
 
 **Two patterns L3 brings to compiler source** (root `AGENTS.md` rule 3):
 
-- **`builtin(...)` bodies in compiler source.** `evaluate` declares eight
+- **`builtin(...)` bodies in compiler source.** *(LD9 removed this pattern on
+  2026-12-25: `check` refuses a `builtin(...)` body outside the standard
+  library, and `evaluate` calls `bytes`' `to_bytes`, `to_list`, `from_list`
+  and `to_text` and the Float and Float32 `floor_float`, `ceiling_float` and
+  `round_float` family, which the library now publishes. Below is what L3
+  landed.)* `evaluate` declares eight
   private `host_*` functions with builtin bodies, for the primitives no library
   function exposes (`string.byte_length` and the rest). Checking verifies each
   label against `PRIMITIVE_BUILTINS` and each signature against the contract,
@@ -1003,7 +1008,9 @@ that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,
 signature. Semantic tokens then stop rebuilding `program_names()` on every
 request (`tokens.brp:456`).
 
-**L4, measured 2026-11-29,** at -1 production and -2 test lines. It makes
+**L4, measured 2026-11-29,** *(LD9 deleted `BUILTIN_LABEL_HELP` and
+`BUILTIN_LABELS` on 2026-12-25: the parser's help for an unknown label now
+sends the reader to the standard library)* at -1 production and -2 test lines. It makes
 `PROGRAM_NAMES`, `EMPTY_ASSEMBLY` (the empty assembly), `TOKEN_LEGEND`,
 `BUILTIN_LABEL_HELP` (from `BUILTIN_LABELS`) and `STRING_APPEND_INT_RUNTIME`
 constants, and `STRING_CONCAT_RUNTIME` beside it, a builder of the same kind
@@ -1102,9 +1109,10 @@ It names only `^` and bit reinterpretation as refused, but `sin`, `sqrt` and
   `float_unary` follows `float_arithmetic`'s shape: one row for each function
   and format, and `not_hosted` for `Sine`, `Cosine`, `Tangent` and
   `NaturalLogarithm`. `square_root` and `truncate` are the library's public
-  functions. The library keeps the Float-valued roundings private
-  (`floor_float` and the others), so `evaluate` declares its own, as it does
-  `host_to_bytes`:
+  functions. At L5 the library kept the Float-valued roundings private
+  (`floor_float` and the others), so `evaluate` declared its own, as it did
+  `host_to_bytes` (LD9, 2026-12-25, published the six and deleted every
+  `host_*` function):
 
   ```blorp
   private pure func host_floor(value: Float) -> Float:

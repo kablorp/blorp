@@ -309,8 +309,10 @@ For a bare `LibraryImport` with segments `[first, ...rest]`:
     - Diagnostic for `BuiltinRestricted(AudioNative)`:
       `error: audio builtin "${label}" is private to first-party package \`audio\``
       `help: import \`audio\` or \`audio/input\` instead of declaring this builtin directly`
-  - Update `ImpureBuiltinInUserModule` (`render.brp:1405`) to mention
-    `"only in the standard library or its owning first-party package"`.
+  - (Superseded by LD9 landing 2, 2026-12-25: audio's builtins are refused
+    elsewhere through `BuiltinRestricted(AudioNative)` above, and
+    `BuiltinOutsideStandardLibrary` refuses every other builtin outside the
+    standard library, so its message needs no package clause.)
 - **Permission blocks in libraries & packages (`permissions.brp`, `render_permissions.brp:421`):**
   - Reject `allow`/`disallow` whenever `role.is_readonly_module()`.
   - Keep `${word}` intact and distinguish role:

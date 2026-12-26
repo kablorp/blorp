@@ -1,0 +1,125 @@
+---
+LD9: only the standard library declares a `builtin(...)` body. A user module
+and a test file are refused whether the operation is pure or impure, with the
+same message and help; the accepting side, a library module and a first-party
+package module declaring a pure builtin, is in `permissions.test.brp` and
+`packages.test.brp`.
+---
+import:
+    testing: TestFailure
+    ../../../../src/common/analysis/assemble: ParsedProgram
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        LoadFailure,
+        LoadedProgram,
+        PackagesSource(EmbeddedPackages)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/source: module_source, ROOT_MODULE_ID
+    ../../../../src/common/syntax/syntax: Diagnostic, singleton_diagnostic
+    ../../../support/mock_fs: empty_fs, load_test_program_in_fs, add_file
+    ../../../support/module_input: parse_modules
+    ../../../support/text_search: find_text
+
+
+private HELP: String = "call the standard library function that provides it"
+
+
+private PURE_BUILTIN: String =
+    |pure func my_length(text: String) -> Int:
+    |    builtin("string.codepoint_length")
+    |
+
+
+-- The one diagnostic check gives for a refused program.
+private pure test func refusal(parsed: ParsedProgram) -> Result[Diagnostic, TestFailure]:
+    failure ?= testing.expect_err(check(parsed).map(pure func(_) -> Void: void))
+    diagnostics = render_failure(failure)
+    assert diagnostics.remaining.is_empty()
+    assert testing.expect_none(diagnostics.first.note)
+    Ok(diagnostics.first)
+
+
+-- The refusal's message, help and span, for the builtin `label` written at `start`.
+private pure test func expect_refusal(
+    error: Diagnostic,
+    label: String,
+    start: Int
+) -> Result[Void, TestFailure]:
+    quoted = "\"${label}\""
+    assert error.message == "builtin ${quoted} can only be declared in the standard library"
+    assert error.help == HELP
+    assert error.span.source == module_source(ROOT_MODULE_ID)
+    assert error.span.start == start
+    assert error.span.end == start + quoted.byte_length()
+    Ok(void)
+
+
+pure test func a_user_module_cannot_declare_a_pure_builtin() -> Result[Void, TestFailure]:
+    source = PURE_BUILTIN + "func main() -> Int:\n    my_length(\"héllo\")\n"
+    start ?= find_text(source, "\"string.codepoint_length\"", 0)
+    parsed ?= parse_modules([{ source = source, targets = [] }])
+    error ?= refusal(parsed)
+    error.expect_refusal("string.codepoint_length", start)
+
+
+pure test "a user module cannot declare a pure builtin":
+    assert a_user_module_cannot_declare_a_pure_builtin()
+
+
+pure test func a_user_module_cannot_declare_an_impure_builtin() -> Result[Void, TestFailure]:
+    source: String =
+        |func read(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead)
+        |func main() -> Int:
+        |    0
+        |
+
+    start ?= find_text(source, "\"fs.read_text\"", 0)
+    parsed ?= parse_modules([{ source = source, targets = [] }])
+    error ?= refusal(parsed)
+    error.expect_refusal("fs.read_text", start)
+
+
+pure test "a user module cannot declare an impure builtin":
+    assert a_user_module_cannot_declare_an_impure_builtin()
+
+
+private pure func test_file_report(loaded: Result[LoadedProgram, LoadFailure]) -> String:
+    match loaded:
+        Err(failure):
+            failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+        Ok(program):
+            match check(program.program):
+                Ok(_): ""
+                Err(failure): program.sources.render_diagnostics(failure.render_failure())
+
+
+-- The label starts at column 13 of the second line, as in a user module.
+test "a test file cannot declare a builtin, pure or impure":
+    path = "app.test.brp"
+    pure_source = "${PURE_BUILTIN}\npure test \"length\":\n    assert my_length(\"abc\") == 3\n"
+    impure_source = "func read(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead)\n\npure test \"unused\":\n    assert True\n"
+
+    pure_report = test_file_report(
+        empty_fs()
+            .add_file(path, pure_source)
+            .load_test_program_in_fs(path, [], EmbeddedLibrary, EmbeddedPackages)
+    )
+
+    impure_report = test_file_report(
+        empty_fs()
+            .add_file(path, impure_source)
+            .load_test_program_in_fs(path, [], EmbeddedLibrary, EmbeddedPackages)
+    )
+
+    assert (
+        pure_report
+        == "app.test.brp:2:13: error: builtin \"string.codepoint_length\" can only be declared in the standard library\nhelp: ${HELP}"
+    )
+
+    assert (
+        impure_report
+        == "app.test.brp:2:13: error: builtin \"fs.read_text\" can only be declared in the standard library\nhelp: ${HELP}"
+    )

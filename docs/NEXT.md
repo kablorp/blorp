@@ -441,8 +441,7 @@ done.
       filtering, and `textDocument/hover`.
   - **Later (separate plans):** manifests/packages, finer-grained gateway
     permissions, and test-only `mock` (now planned in
-    [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md)), LD9 pure
-    user `builtin(...)` ban (`LIBRARY_DOMAINS_PLAN.md`, "LD9's check"), core device
+    [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md)), core device
     builtin libraries (C5, amending LD8/LD9 and `FFI_PLAN.md`), and scoped
     path/host resources.
 
@@ -499,11 +498,11 @@ done.
     Keith added two rules: no third-party code, as `pkg/` once linked, and
     no dimensions (sizes in types) in this effort.
   - **Next:**
-    - LD9's check, in two landings planned in "LD9's check (2026-12-25)":
-      landing 1 moves every test's primitives into a library module beside
-      the test program; landing 2 adds the check, and `evaluate`'s eight
-      builtin bodies move to library functions (its Float roundings wait on
-      Keith's decision D1);
+    - LD9's check, in two landings recorded in "LD9's check (2026-12-25)",
+      both done: landing 1 moved every test's primitives into a library module
+      beside the test program; landing 2 added `BuiltinOutsideStandardLibrary`,
+      moved `evaluate`'s eight builtin bodies to library functions (D1 (a)
+      published the six Float roundings) and dropped `BUILTIN_LABEL_HELP`;
     - the pure ports and foundations of the plan's step 2, each a small
       landing with its own brief: the web foundations, in
       `WEB_FOUNDATIONS_PLAN.md`, five landings

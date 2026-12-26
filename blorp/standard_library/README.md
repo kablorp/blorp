@@ -255,8 +255,9 @@ imports resolve from the active library root; relative imports resolve beside
 their importer.
 
 `float64.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
-`log` and the constants `PI` and `E`, and the saturating conversions to Int `floor`,
-`ceiling`, `round` and `truncate`; `int64.brp` has the nearest `to_float(Int)`; see
+`log` and the constants `PI` and `E`, the saturating conversions to Int `floor`,
+`ceiling`, `round` and `truncate`, and the roundings that keep a `Float`,
+`floor_float`, `ceiling_float` and `round_float`; `int64.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../../docs/README.md#numbers-and-operators).
 
 `_base.brp` declares the `Bitwise` trait, which `int64.brp` implements on an
@@ -646,7 +647,8 @@ everywhere:
   native single-precision `powf`). `is_nan`, `is_finite`, `copysign`, `abs`,
   `square_root`, `sin`, `cos`, `tan`, `atan2`, `log` and the `Int`-returning
   roundings `truncate`, `floor`, `ceiling` and `round` all run natively in
-  `Float32` without widening to `Float`.
+  `Float32` without widening to `Float`. `floor_float32`, `ceiling_float32`
+  and `round_float32` round to a whole `Float32` instead of an `Int`.
 - **Float bits (`float64.brp`, `float32.brp`):** `to_bits` reads IEEE bits as a
   signed `Int` (preserving NaN sign and payload on x86-64 and arm64); explicit
   imports `float64: float_from_bits` and `float32: float32_from_bits` reconstruct

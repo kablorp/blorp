@@ -14,11 +14,11 @@ stays within the eventual bootstrap subset: no concurrency, parallelism, tensors
 or dimension types, debug blocks, numeric widths other than Int64, UInt8, Int32,
 Float64 and Float32, doctests, channels or FFI. Tuples and static traits are supported by
 the current seed; their use in compiler implementation remains bounded by each
-reviewed task. A compiler module may declare a `builtin(...)` body to call a
-primitive no library function exposes, as `evaluate` does to delegate each
-operation: checking verifies its label and signature, so a renamed primitive
-fails loudly, but the seed must host the label, so a new primitive reaches
-compiler source only after a seed rotation (`docs/CTFE_PLAN.md`, "Changing a
+reviewed task. Compiler source reaches a primitive through a library
+function: only the standard library declares `builtin(...)` bodies, and
+`check` refuses one in any other module (LD9). The seed must host a
+primitive's label, so a library function on a new primitive reaches compiler
+source only after a seed rotation (`docs/CTFE_PLAN.md`, "Changing a
 primitive"). Compiler source writes arithmetic, ordering and equality with
 their operators; String `+` calls Addable. Other operations use concrete
 functions such as `concat`, and pattern matching. Boolean logic calls the

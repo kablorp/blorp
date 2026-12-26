@@ -569,9 +569,9 @@ recommendation on each:
 
 ## LD9's check (2026-12-25)
 
-**Status:** landing 1, the test migration, is landed (2026-12-25; record
-below). Landing 2 waits on Keith's decision D1. A local prototype on
-`c97a12e1b` measured what the check breaks.
+**Status:** both landings are landed (2026-12-25; records below): landing 1,
+the test migration, and landing 2, the check. D1 is decided. A local
+prototype on `c97a12e1b` measured what the check breaks.
 
 **Problem.** A user module may still declare a pure builtin body.
 `resolve_function` in `src/common/analysis/check/signatures.brp` refuses only
@@ -607,8 +607,10 @@ driver imports compiler source, so it stops building too.
 
 **The rule.** `check` accepts a `builtin(...)` body only in standard library,
 foundation and first-party package modules; dependency modules are refused
-already. One variant, `BuiltinInUserModule(operation)`, replaces
-`ImpureBuiltinInUserModule`:
+already. One variant, `BuiltinOutsideStandardLibrary(operation)`, replaces
+`ImpureBuiltinInUserModule`. A library module may declare any builtin; a
+foundation or first-party package module only a pure one; a user module or test
+file none:
 
 ```
 error: builtin "string.codepoint_length" can only be declared in the standard library
@@ -650,10 +652,11 @@ in a library module beside its root:
 - The contract diagnostic moves to one of the test library roots under
   `test/test_compile/*_inputs/library/`, which already exist.
 
-**D1, the compiler's Float roundings.** The library keeps its Float-valued
-roundings private and exposes only `floor`, `ceiling` and `round` to `Int`.
+**D1, the compiler's Float roundings. Decided (a) by Keith, 2026-12-25:
+"Publish them (a)".** The library kept its Float-valued
+roundings private and exposed only `floor`, `ceiling` and `round` to `Int`.
 
-- **(a)** Make the library's six Float-valued roundings public, and have
+- **(a), chosen:** Make the library's six Float-valued roundings public, and have
   `evaluate` call them:
 
   ```blorp
@@ -762,6 +765,94 @@ roundings private and exposes only `floor`, `ceiling` and `round` to `Int`.
   `float32.test.brp:50`, `data.test.brp:340` and `:426`), and `native_ops` by
   94. Under D1 (a) these come from the published roundings. Under (b) they are
   to be measured again.
+
+**Landing 2 record (2026-12-25).**
+- **Shape.** `BuiltinOutsideStandardLibrary(operation)` replaces
+  `ImpureBuiltinInUserModule`; `resolve_function`'s `None:` arm asks the
+  builtin's effect: an impure one needs a library module, a pure one anything
+  but user code or a test file (`is_readonly_module`). The audio package's
+  restricted builtins keep their own path. `evaluate` lost its eight `host_*`
+  bodies and calls `bytes`' `to_bytes`, `to_list`, `from_list` and `to_text`
+  and the six published roundings, which now have docstrings and are in the standard
+  library README's Float and Float32 contracts. The parser's help for an unknown
+  label is "only the standard library declares builtin operations; call the
+  standard library function that provides it", and a missing quoted label gets
+  the help the interpolation case already had; `BUILTIN_LABELS` and
+  `BUILTIN_LABEL_HELP` are gone.
+- **Tests.** `test_check/builtin_outside_library.test.brp` asserts the exact
+  message, help and span for a user module declaring a pure builtin (the
+  `my_length` program) and an impure one, and for a test file declaring either.
+  `permissions.test.brp` proves a library module may declare a pure builtin,
+  and `packages.test.brp` a first-party package module. The old impure-message
+  tests, three tests that copied the 200-label help and the grammar
+  conformance tests assert the new texts. `float32/native_ops` calls
+  `floor_float32`, `ceiling_float32` and `round_float32` directly again, so
+  its run-time allocations are back to 30, as before landing 1; the constant
+  oracle in `calls.test.brp` passes unchanged.
+- **Size.** Production (`blorp/src` and `blorp/standard_library`, docstrings
+  and README included): +90 / -88, net +2, against the ceiling of +40. Tests:
+  +212 / -72 under `blorp/test`.
+- **Self-compile cost** (this Mac, Apple M4, macOS 26.7.1, arm64; base
+  `84196f979`, candidate `27eb126ac`, this change before its rebase onto
+  `f8bef25d8`, which adds the `sql` module and no compiler source;
+  measured before review shortened the role check by two lines;
+  `blorp/scripts/self-compile-cost origin/main HEAD --fixed-input candidate`,
+  11 rounds, the candidate's source as the fixed input because the base's
+  `evaluate` is refused by the new check). Raw samples:
+  `build/ld9-landing2-cost2/`.
+
+  | | base | candidate | change |
+  |---|---|---|---|
+  | fixed input allocations | 20,440,425 | 20,440,425 | +0.0000% |
+  | fixed input peak heap, bytes | 307,877,541 | 307,877,541 | +0.0000% |
+  | fixed input instructions, median of 11 | 20,725,551,046 | 20,726,828,699 | +0.0062% |
+  | own source allocations | 20,450,864 | 20,440,425 | -0.0510% |
+  | own source instructions, median of 11 | 20,806,157,165 | 20,792,489,059 | -0.0657% |
+
+  The fixed-input C is identical (`bf4008b2a72e2d4b` on both sides). The
+  deleted help constant was a compile-time constant, so it moved neither fixed
+  input count; own source shrinks by the eight bodies and the label list.
+  Ceilings: allocations no increase, instructions at most +0.05%: met.
+- **E2e compile-allocation ceilings.** The five the prototype failed (by 6,
+  and `native_ops` by 94, on `c97a12e1b`) hold on this base, and none was
+  raised. The e2e driver's measured counts with this change, against main's
+  ceilings, and the room left:
+
+  | fixture | measured | ceiling | room |
+  |---|---|---|---|
+  | `console_inline` | 62,958 | 64,494 | 1,536 |
+  | `float32_values` | 79,486 | 81,414 | 1,928 |
+  | `record_update_owned_updates` | 62,087 | 63,570 | 1,483 |
+  | `tuple_scrutinees` | 115,736 | 137,437 | 21,701 |
+  | `float32_native_ops` | 78,846 | 81,649 | 2,803 |
+
+  The cause of the prototype's
+  increases is confirmed. Compiling the same fixtures with the same compiler
+  against three library roots, `main`'s `float64.brp` and `float32.brp`, only
+  the `private` removals, and this change's (with docstrings):
+
+  | fixture | main | `private` removed | with docstrings |
+  |---|---|---|---|
+  | `console/inline` | 62,773 | 62,778 | 62,784 |
+  | `float32/values` | 79,306 | 79,312 | 79,318 |
+  | `record/update/owned_updates` | 61,901 | 61,907 | 61,913 |
+  | `tuple/scrutinees` | 115,553 | 115,559 | 115,565 |
+
+  Removing `private` adds 5 or 6 allocations, and the six docstrings 6, so the
+  six public functions cost +11 or +12 in all, inside the ceilings' room. These
+  counts run 168 to 174 below the driver's for the same fixtures, which the
+  driver compiles through its own harness. That gap was not traced; only the
+  differences between this table's columns are used.
+- **Review:** approve with fixes, with 0 blockers, 0 major, 3 minor and
+  3 nits. Fixed: this record; the role predicate is `is_readonly_module`,
+  which names "not user code"; `blorp/AGENTS.md`'s wrap; and
+  `PACKAGES_AUDIO_PLAN.md`'s stale item. Left as they are: the unknown-label
+  help is the same for a library author, since the parser cannot tell the two
+  apart; and the check's help names the library function, with no route for a
+  primitive the library does not expose yet.
+- **Gates** (macOS, on the final commit): `make -C blorp`, `test-compiler`,
+  `format-check`, `test-target-components`, `test-e2e-platform` and
+  `test-e2e-language` all pass.
 
 ## Measurements
 
