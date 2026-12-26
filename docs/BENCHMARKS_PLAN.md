@@ -906,3 +906,101 @@ of the 64 steps.
   which has no in-place overwrite of a prefix: `digest.to_bytes() +
   buffer.slice(32, buffer.length())` builds a new value each round, while
   `bytes + bytes` is in place for the left side.
+
+### knucleotide
+
+Rules: the Computer Language Benchmarks Game's k-nucleotide, single threaded,
+ported afresh. Read a FASTA file, take the sequence after the `>THREE` header in
+upper case, count k-mers in the language's hash map, print the 1-mer and 2-mer
+frequencies, then the counts of five fixed k-mers. Every language counts with a
+hash map: Blorp's `Dict`, Go's map, OCaml's `Hashtbl`, Python's dict and, in C, a
+small open-addressing table written for the port (C has no standard one, and the
+Game's C uses third-party khash, which this repository does not use). The Game's
+programs also hash every k-mer for each length; so do these.
+
+Output contract (`EXPECTED_OUTPUTS` in `benchmarks/bench_run.py`):
+
+- For k = 1 then k = 2: one line `KEY PERCENT` per distinct k-mer, sorted by
+  count descending then key ascending, then a blank line. The percentage is
+  integer arithmetic, so no language's float formatting can differ:
+  `scaled = (count * 200000 + total) / (2 * total)` (count over total in
+  thousandths of a percent, half up; `total` is the number of k-mer positions),
+  printed as `scaled / 1000`, a point and `scaled % 1000` padded to three digits.
+- Then `COUNT<TAB>KMER` for GGT, GGTA, GGTATT, GGTATTTTAATT and
+  GGTATTTTAATTTATAGT, counting every position (overlapping).
+
+Input: `benchmarks/inputs/knucleotide.py`, written from the fasta program's
+rules: the three sequences of 2n, 3n and 5n letters in lines of 60, the 287-letter
+ALU repeat, the linear congruential generator (IM 139968, IA 3877, IC 29573, seed
+42) running on through TWO and THREE, and the IUB and Homo sapiens cumulative
+tables. The rules compare `cumulative >= last / IM` in doubles; the generator does
+the same comparison in integers (probabilities in units of 1e-13, so
+`cumulative * IM >= last * 10^13`), so every Python version writes the same
+bytes; it differs from the doubles version only where a cumulative double is within
+rounding error of `last / IM`. n is 1,500,000: 15,250,077 bytes, a 7,500,000-letter
+THREE sequence. SHA-256 of the generator: `3b68b5a79dd66edc1abec262793bb96a51eae31c0088d05a54d689b249de5d6a`.
+
+The generator's period is at most 139,968 (the LCG's modulus), so the sequence
+repeats and there are at most about 140,000 distinct k-mers for any k: the hash
+tables stay small and the work is almost all lookups of existing keys, as in the
+Game. The 1-mer and 2-mer tables hold 4 and 16 keys.
+
+Measurement:
+
+- Host: MacBook Air (Apple M4), shared and loaded: `uptime` showed load averages
+  `7.37 9.58 9.46` after the timed run (`13.99 11.93 10.13` a few minutes before,
+  at the end of an earlier run).
+- Revision: library of `995c6bec7` plus this change, compiler built from
+  `05f43e8ca`. Clang 21.0.0, Go 1.27.1, OCaml 4.14.2, Python 3.14.4.
+- Command: `BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh knucleotide`.
+
+| Language | Seconds | Instructions retired | Peak RSS |
+|----------|--------:|---------------------:|---------:|
+| blorp    | 2.957 | 44.70 G  | 75 MB |
+| C        | 0.536 | 5.53 G   | 34 MB |
+| Go       | 0.595 | 10.67 G  | 64 MB |
+| OCaml    | 3.886 | 60.42 G  | 47 MB |
+| Python   | 7.485 | 114.79 G | 62 MB |
+
+Per k-mer position (52.5 M positions: 7.5 M for each of the seven lengths 1, 2, 3,
+4, 6, 12, 18) Blorp retires about 850 instructions, C 105, Go 203, OCaml 1,150 and
+Python 2,190. Blorp is 4.2 times Go's instructions and 5.0 times Go's elapsed time
+(5.5 times C's) here; it is ahead of OCaml and Python. Elapsed time moves with load (one run, made while
+another of mine was running, took 6.5 s for Blorp and 0.94 s for C); instructions
+did not move (45.1 G against 44.7 G).
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check passed): 52,625,117
+allocations, 52,625,117 releases, 0 leaked: one per k-mer position.
+
+#### What the Blorp column shows
+
+I read the generated C (`blorp compile --release`) for `count_kmers`; I did not split
+the time by phase, so the cost attribution below is from the code, not a profile.
+
+- The loop is flat. Each position calls `blorp_string_byte_slice`, which allocates
+  a new String for the k-mer and returns it as an `Option`; the match retains it,
+  `Dict.update` runs, and the String is released at once. That is the one
+  allocation per position and the whole of the 52.6 M. C and Go hash the key in
+  place (C keeps a pointer into the sequence; Go's `sequence[a:b]` is a header, not
+  a copy), so they allocate nothing per position.
+- `Dict.update` itself is in place: the specializer inlined the counting lambda,
+  and `dict.stored` takes the existing-slot arm, which reuses the record cell and
+  updates the value list with `blorp_list_set_take_left` rather than copying, so
+  the table is not copied per update. The cost there is bookkeeping, not
+  copying: `dict.probe` hashes the key (`blorp_f_72`), then for each probe step
+  reads the slot list, reads the key list through `blorp_list_get` (a retain and
+  later release of the stored key String) and compares Strings; `update` then
+  reads the slot and the value list again and `stored` duplicates the
+  four list fields it rebuilds the record from. The same lookup in C is a
+  hash and one `memcmp`.
+- Peak RSS is not the story here (75 MB against C's 34 MB): the whole text, its
+  sequence copy and the small tables are all that is alive.
+- Library gaps worked around: none needed. `split_once`, `replace` and
+  `uppercase` extract the sequence in three calls. Ranking is two stable
+  `sort_by` calls, as in `word_count`, because tuples have no ordering, and the
+  three-decimal percentage is built from integers because Blorp has no fixed-decimal
+  formatting and no zero-padding helper.
+- Follow-up candidates for Keith: a borrowed or non-allocating substring key
+  (the `json` and `word_count` records name the same cost: `byte_slice` Strings that
+  live for one lookup), and the retain/release pairs in
+  `Dict`'s probe.

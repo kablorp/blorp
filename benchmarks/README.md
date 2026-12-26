@@ -51,7 +51,7 @@ compiler.
 
 The ports are `numeric_loop`, `fib`, `binary_trees`, `compiler_ast`,
 `list_ops`, `compiler_emit`, `word_count`, `nbody`, `mandelbrot`, `rbtree`, `rbtree_ck`,
-`json`, `base64`, `sha256` and `dict_ops` (over the `dict` module, iterating `D.values` because a
+`json`, `base64`, `sha256`, `knucleotide` and `dict_ops` (over the `dict` module, iterating `D.values` because a
 Dict has no `for` loop yet). They share inputs, iteration counts and result
 checksums with whichever of the C, Go, OCaml and Python counterparts exist. The two accumulator probes under Extra
 Benchmarks are Blorp-only: they compare no other language. The `vs C`, `vs Go`,
@@ -111,6 +111,7 @@ These run when the filter is omitted or set to `all`.
 | `json` | Read a generated 27 MB compact JSON document (230,000 coordinate entries), parse it into the language's generic JSON tree, sum x, y and z over the entries, render the tree back to compact JSON (byte for byte the input). Blorp's `json` module keeps each number's exact spelling, so its walk parses each float and its render writes the spelling back, where Go and Python convert floats once at parse and format them at render; Go decodes into `any` and its `Marshal` sorts keys, which the input already has sorted; Python's `json` speedups run in C. OCaml and C are left out: neither has JSON in its standard library, and a hand-written parser would compare a different thing | blorp, Go, Python |
 | `base64` | Encode a generated 1,000,001-byte buffer to RFC 4648 base64 text and decode it back, 100 times, checking each round-trip (provisional: current libraries). Blorp, Go and Python use their standard libraries (Python's `binascii` is C; Go's codec is portable Go); C and OCaml have none, so each writes the three-bytes-to-four-digits loop from the RFC | blorp, C, Go, OCaml, Python |
 | `sha256` | Hash a generated 1 MiB buffer 64 times, each round with the previous digest written over its first 32 bytes, and print the final digest (FIPS 180-4; provisional: current libraries). Blorp, Go (`crypto/sha256`, hardware SHA instructions on arm64) and Python (`hashlib`, OpenSSL) use their standard libraries; C and OCaml write the compression function from the standard | blorp, C, Go, OCaml, Python |
+| `knucleotide` | Read a generated 15 MB FASTA file, take the `>THREE` sequence, count every k-mer of lengths 1, 2, 3, 4, 6, 12 and 18 in a String-keyed hash map (a substring key per position), print the 1-mer and 2-mer frequencies as integer-computed percentages, then five fixed counts (Computer Language Benchmarks Game rules, single threaded). C counts in a hash table written for the port | blorp, C, Go, OCaml, Python |
 
 `nbody` prints its two energies as integers scaled by 10^9 and rounded to
 nearest, because Blorp has no fixed-decimal Float formatting. All ports use one
@@ -160,7 +161,7 @@ from the measured result.
 
 For `fib`, `numeric_loop`, `dict_ops`, `list_ops`, `compiler_ast`,
 `compiler_emit`, `word_count`, `nbody`, `rbtree`, `rbtree_ck`, `json`,
-`base64` and `sha256`, the
+`base64`, `knucleotide` and `sha256`, the
 sample runner checks exact stdout on every warmup and timed run before
 accepting its `BENCH` marker. Their expected outputs are recorded in
 `benchmarks/bench_run.py`. `binary_trees` also checks every result, allowing
