@@ -1364,8 +1364,9 @@ brief's §1 to §3; split from 5d, see "5d's split").
     another's.
 - **Tests:**
   - `time/sleep_yields`: a task started after one that sleeps reads the
-    clock before the sleeper wakes, whatever the timing (it compares clock
-    readings, since two print jobs' order is a race);
+    clock before the sleeper wakes (it compares clock readings, since two
+    print jobs' order is a race); that holds whatever the timing only at one
+    carrier, so the test runs at `BLORP_THREADS=1` (2026-12-25);
   - direct C on `blorp_simulate`: the virtual clock (exactly 5 s, equal
     deadlines in one batch), the nested clock, and one seed's order (50
     seeds, each run twice, at least two orders); the real clock's timers,
@@ -4819,7 +4820,13 @@ the language.
 - **`time/sleep_yields`** (`jobs.brp`): a task started after one that
   sleeps 50 ms reads the clock before the sleeper wakes, and the sleeper
   wakes at least 50 ms after it started. It compares clock readings, not
-  print order, since two print jobs' order is a race.
+  print order, since two print jobs' order is a race. Since carriers became
+  several, it runs at `BLORP_THREADS=1` (2026-12-25): with more, a sleep that
+  held its carrier passed (the waker ran on another carrier), and a waker's
+  thread stalled past 50 ms failed it (once in `linux-arm64-clang` at load
+  20; every run with a 60 ms stall injected into the generated C). At one
+  carrier the held sleep prints `False` and the stalled run `True`, 20 of 20
+  each. No e2e test now observes a sleep parking at more than one carrier.
 - **The exit probe** reads the process-wide live count, since the
   scheduler's own count is now plain and read only on its carrier.
 
