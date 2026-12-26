@@ -57,6 +57,86 @@ What the batch shows, Blorp against Go in time:
 
 Raw logs are in the worktree's ignored `build/sweep/`.
 
+### Second sweep, 2026-12-25
+
+Every benchmark in the harness on main at `05f43e8ca`, which includes tuple
+literal scrutinees (`60df18661`), measured on 2026-12-25 on the same MacBook
+Air (Apple M4) with the same command and flags as the first sweep, one name
+per run. Every run passed its output contract. The host was busier than for
+the first sweep: load averages ran from 16 down to 4 over the run, the highest
+during `word_count` and `nbody`, so seconds roughly doubled in every column
+there and are not comparable with the first sweep. Retired instructions are.
+
+Batch one, retired instructions (G):
+
+| Benchmark | Blorp first | Blorp now | Change | C | Go | OCaml | Python |
+|-----------|------------:|----------:|-------:|--:|---:|------:|-------:|
+| `word_count` | 11.34 | 11.68 | +3.0% | 1.17 | 4.48 | 9.26 | 11.18 |
+| `nbody` | 5.33 | 5.34 | +0.3% | 2.21 | 3.43 | 3.86 | 312.8 |
+| `rbtree` | 60.29 | 33.73 | -44.1% | 1.66 | 39.98 | 4.23 | 123.6 |
+| `rbtree_ck` | 60.59 | 34.12 | -43.7% | - | 45.29 | 7.24 | 128.1 |
+| `json` | 8.65 | 8.70 | +0.6% | - | 11.13 | - | 12.24 |
+
+The other columns moved less than 1%, except on `word_count`, where C, Go
+and Python moved +1.0% to +1.7%, and the collected runtimes' `rbtree` and
+`rbtree_ck` (Go +4.0% and -0.8%, OCaml -4.1% on `rbtree_ck`), whose
+collectors vary with load.
+
+The other seven benchmarks have no earlier sweep. Retired instructions (G):
+
+| Benchmark | Blorp | C | Go | OCaml | Python |
+|-----------|------:|--:|---:|------:|-------:|
+| `numeric_loop` | 0.941 | 0.940 | 0.951 | 2.283 | 102.7 |
+| `fib` | 2.890 | 3.157 | 5.523 | 4.699 | 186.0 |
+| `dict_ops` | 0.990 | - | 2.530 | 2.326 | 9.919 |
+| `list_ops` | 1.602 | - | 3.741 | 3.620 | 11.13 |
+| `binary_trees` | 3.056 | 2.952 | 2.716 | 0.395 | 15.85 |
+| `compiler_ast` | 0.041 | - | 0.091 | 0.039 | - |
+| `compiler_emit` | 0.021 | - | 0.041 | 0.066 | - |
+
+Seconds, best of five:
+
+| Benchmark | Blorp | C | Go | OCaml | Python |
+|-----------|------:|--:|---:|------:|-------:|
+| `word_count` | 1.537 | 0.471 | 0.718 | 1.444 | 1.804 |
+| `nbody` | 0.889 | 0.302 | 0.354 | 0.352 | 24.74 |
+| `rbtree` | 2.023 | 0.172 | 2.180 | 0.402 | 5.616 |
+| `rbtree_ck` | 1.447 | - | 1.589 | 0.492 | 6.455 |
+| `json` | 0.519 | - | 0.461 | - | 0.556 |
+| `numeric_loop` | 0.103 | 0.103 | 0.153 | 0.240 | 5.821 |
+| `fib` | 0.207 | 0.177 | 0.254 | 0.214 | 7.888 |
+| `dict_ops` | 0.047 | - | 0.127 | 0.129 | 0.356 |
+| `list_ops` | 0.068 | - | 0.181 | 0.207 | 0.442 |
+| `binary_trees` | 0.130 | 0.122 | 0.061 | 0.018 | 0.705 |
+| `compiler_ast` | 0.0018 | - | 0.0033 | 0.0009 | - |
+| `compiler_emit` | 0.0007 | - | 0.0014 | 0.0028 | - |
+
+Peak RSS is within 1 MB of the first sweep for batch one (`word_count` 575
+MB, `rbtree` 259 MB, `rbtree_ck` 632 MB, `json` 515 MB). As in the first
+sweep, the `list_ops` and `compiler_emit` cells are provisional: they compare
+the current libraries as well as code generation.
+
+What the second sweep shows:
+- Tuple literal scrutinees took 44% of `rbtree`'s and `rbtree_ck`'s
+  instructions: Blorp now retires fewer than Go on both (0.84x and 0.75x),
+  and ran slightly faster than Go at this load (0.93x and 0.91x), where the
+  first sweep's quieter run had it 2.1x slower. OCaml still retires 8x fewer
+  on `rbtree`;
+  node reuse, which still rarely fires, is the rest of that gap.
+- `word_count` retires 3.0% more instructions than at `64d7dbcab`. Its C,
+  Go and Python columns moved +1.0% to +1.7% between the sweeps with no code
+  change, so part of the rise may be host state; a paired run of both
+  compilers would separate the two. The cause is not yet found. Since this
+  sweep, `Dict.update` (`995c6bec7`) took `word_count` from 11.69 G to
+  10.70 G instructions.
+- Blorp retires the fewest instructions of any column on `fib`, `dict_ops`,
+  `list_ops` and `compiler_emit`, and matches C on `numeric_loop`.
+  On `binary_trees` it is within 12% of C and Go in instructions but 2.1x
+  Go in time, and 7.7x OCaml in instructions, whose collector allocates by
+  bumping a pointer.
+
+Raw logs are in the sweep worktree's ignored `build/sweep/`.
+
 ### Why rbtree and word_count are slow
 
 Keith asked on 2026-12-24 why `rbtree`'s node reuse does not fire and why

@@ -895,8 +895,11 @@ done.
     landed on 2026-12-24.
   - **Next:** the sweep and the `rbtree` and `word_count` diagnosis are done
     (`BENCHMARKS_PLAN.md`, "Batch one sweep" and "Why rbtree and word_count
-    are slow"), and tuple literal scrutinees are no longer built. Keith picks
-    which of the remaining options to build and whether batch two follows.
+    are slow"), and tuple literal scrutinees are no longer built: the second
+    sweep (2026-12-25) measured `rbtree` 44% down, below Go in instructions,
+    and `word_count` 3.0% up, partly host state, cause not yet found, before
+    `Dict.update` took it 8.5% down. Batch two is in progress; Keith picks
+    which of the remaining options to build.
 
 ## Smaller follow-ups
 
