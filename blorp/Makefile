@@ -1,4 +1,6 @@
 BLORP_CC ?= clang
+# Measurement branch: bash, for EPOCHREALTIME and PIPESTATUS.
+SHELL := /bin/bash
 .DEFAULT_GOAL := compiler
 # compiler and test-compiler both link the test compiler, and every test target
 # runs compiled programs. Serialize this small Makefile so that `make -j` can
@@ -231,12 +233,15 @@ logs="$(TEST_SHARD_LOGS)/$(1)"; rm -rf "$$logs"; mkdir -p "$$logs"; \
 	pids=""; trap 'kill $$pids 2> /dev/null || true' EXIT; trap 'exit 130' INT TERM; \
 	index=1; \
 	while [ $$index -lt $(TEST_SHARDS) ]; do \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "$$index/$(TEST_SHARDS)" "$$@" \
-			> "$$logs/$$index.log" 2>&1 & \
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "$$index/$(TEST_SHARDS)" "$$@" 2>&1 \
+			| while IFS= read -r line; do printf '%s s%s %s\n' "$$EPOCHREALTIME" "$$index" "$$line"; done \
+			> "$$logs/$$index.log" & \
 		pids="$$pids $$!"; index=$$((index + 1)); \
 	done; \
 	status=0; \
-	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "0/$(TEST_SHARDS)" "$$@" || status=1; \
+	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "0/$(TEST_SHARDS)" "$$@" 2>&1 \
+		| while IFS= read -r line; do printf '%s s0 %s\n' "$$EPOCHREALTIME" "$$line"; done; \
+	[ "$${PIPESTATUS[0]}" = 0 ] || status=1; \
 	index=1; \
 	for pid in $$pids; do \
 		wait "$$pid" || status=1; \
