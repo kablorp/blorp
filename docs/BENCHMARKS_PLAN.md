@@ -1004,3 +1004,98 @@ the time by phase, so the cost attribution below is from the code, not a profile
   (the `json` and `word_count` records name the same cost: `byte_slice` Strings that
   live for one lookup), and the retain/release pairs in
   `Dict`'s probe.
+
+### csv
+
+Input rules (every port is written afresh and uses only its language's
+standard library):
+
+- `benchmarks/inputs/csv.py`, SplitMix64 with seed 20261225 and integer
+  arithmetic for every random choice. SHA-256 of the generator:
+  `4f18304fd28b70bf904dd30b8bd3c67c6af38c355f0f84778bb2c5434e71bd99`.
+- 66,167,661 bytes of ASCII, a header and 900,000 records of
+  `id,quantity,amount,category,name,note`, LF line endings. Go's `encoding/csv`
+  turns a CRLF inside a quoted field into LF, so only LF reads back the same in
+  every column. The `note` field is always quoted; about one note in eight holds
+  a comma, one in eight a doubled quote and one in eight a line break, so the
+  quoting rules run. No other column is quoted, which is what lets a column
+  that no longer knows which fields were quoted measure "the quoted fields": the
+  contract counts the decoded notes.
+- The size is above the 20 to 40 MB the brief asked for. At 540,000 records
+  (40 MB) Go took 0.13 s; the 0.2 s floor for Go's column needed 900,000.
+- Work: read the file, parse every record (Blorp `csv.parse` with `Comma`; Go
+  `csv.Reader.Read`; Python `csv.reader`), skip the header, and print the record
+  count, the sum of `quantity`, the sum of `amount` in integer cents (the text
+  without its point, parsed as an integer), the records per `category` in sorted
+  order and the total byte length of the decoded notes (`EXPECTED_OUTPUTS`).
+  Go and Python stream the file; Blorp's `parse` returns every row as a
+  `List[List[String]]` at once.
+- C and OCaml are left out: neither has CSV in its standard library. Python's
+  `csv` is the C-accelerated `_csv`; the Python loop around it is interpreted.
+- Like json, this compares the current libraries, not code generation alone.
+- `benchmarks/python/csv.py` shares its name with the module it imports; the
+  harness runs it from another directory, and by hand it needs `python3 -P`.
+
+Measurement:
+
+- Host: MacBook Air (Apple M4), shared and loaded: `uptime` showed load averages
+  `5.42 6.41 8.16` before and `8.02 6.93 8.24` after the run.
+- Revision: `05f43e8ca` plus this change. Clang 21.0.0, Go 1.27.1, Python 3.14.4.
+- Command: `BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh csv`.
+
+| Language | Instructions retired | Seconds | Peak RSS |
+|----------|---------------------:|--------:|---------:|
+| blorp    | 9.47 G  | 0.758 | 680 MB |
+| Go       | 3.12 G  | 0.242 | 11.8 MB |
+| Python   | 16.88 G | 1.314 | 16.3 MB |
+
+Blorp retires 3.0 times Go's instructions and takes 3.1 times its elapsed time;
+it retires 44% fewer instructions than Python and is 1.7 times faster. Its peak
+RSS is the 66 MB text plus all 900,000 rows held at once (about 0.7 KB per
+record), where Go and Python hold one record at a time. A single-run pass under
+heavier load read 1.31 s (Blorp), 0.33 s (Go) and 1.49 s (Python), so elapsed
+times are provisional; the instruction counts are the steadier figures.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check passed): 9,226,456
+allocations, 9,226,456 releases, 0 leaked: 10.2 per record.
+
+#### What the Blorp column shows
+
+Sites, from `BLORP_ALLOCATION_SITES` and `blorp/scripts/allocation-sites` on a
+`-DBLORP_MEMORY_DIAGNOSTICS=1` build of the generated C:
+
+| Site | Allocations | Per record |
+|------|------------:|-----------:|
+| `csv.segment` (`byte_slice` of a field, or of a piece of a quoted field) | 5,626,426 | 6.25 |
+| `string.replace` (the benchmark's own `replace(".", "")` on the amount) | 1,800,000 | 2.0 |
+| `list.map` (`row.fields.map(field_value)`) | 900,001 | 1.0 |
+| `csv.scan_row` (the row's `List[Field]`) | 900,001 | 1.0 |
+
+- Per field the scanner takes one `byte_slice` String. The generated
+  `scan_unquoted` loop runs `byte_at` through a runtime call that fills an
+  `Option` (`blorp_string_byte_at_uint8`), then compares the byte with the
+  delimiter, line feed, carriage return and quote through three calls to the
+  compiled `bool.or` (`blorp_f_87`), each a branch on its first argument, so no
+  comparison short-circuits and the C compiler has to inline all of it to do
+  better. A quoted field starts from the `""` literal, takes one slice per run
+  between doubled quotes and one more at the closing quote, joining them with
+  `string_concat_take_left`; 0.25 extra slices per record come from the notes
+  with a doubled quote.
+- Every row is built twice: `scan_row` appends one `Field` record (decoded value
+  and start byte, kept for `DuplicateHeader`) per field into a `List[Field]`,
+  and `rows_from` then maps that list to a `List[String]` with `field_value`.
+  That is one list allocation per row for a representation `parse` throws away,
+  and the `Field` records themselves do not allocate. The row list is appended
+  to the outer list, which `list.append_take_left` grows in place.
+- `string.replace` accounts for 19.5% of the allocations: it is
+  `split`-then-join shaped, two slices per call. That is the benchmark's own
+  step, the way a careful user writes cents from `7144.62`; Go and Python do
+  the same replace and allocate a string for it as well.
+- No library gap needed a workaround: quoted fields with commas, doubled quotes
+  and line breaks parse as documented. The program reads the notes through
+  `List.get` on each row, which costs a bounds check and an `Option` per
+  column and is not a measured cost here.
+- Follow-up candidates for Keith: the 6.25 `byte_slice` Strings per record (a
+  borrowed slice, or a scanner that slices once per field), the
+  `List[Field]` that `parse` throws away, and a streaming reader, because
+  holding every row costs the 680 MB peak.
