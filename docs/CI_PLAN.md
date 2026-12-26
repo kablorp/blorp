@@ -775,7 +775,10 @@ worktree on the reviewed commit:
    be queued or running. A failed run stops every landing but its fix, whose
    commit body names the failed run, as C5's `--fixes` does; a cancelled run
    is rerun first (`gh run rerun`), and when there is no run, as before this
-   workflow's own landing, the push below starts the first one.
+   workflow's own landing, the push below starts the first one. A job
+   cancelled at its time bound, annotated "The job has exceeded the maximum
+   execution time", makes the run a failure, not a cancellation
+   ([`CI_SPEED_PLAN.md`](CI_SPEED_PLAN.md), landing 1).
 4. Push the commit to `origin`'s `main`, which Git refuses unless it is a
    fast-forward, and fast-forward `main` in the checkout that has it.
 

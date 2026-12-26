@@ -824,10 +824,12 @@ done.
     **Decision for Keith:** whether `scripts/land release` (mac-studio's
     releases, with the suites under B) is retired once mac-studio is back;
     CI_PLAN's L6b recommends retiring it.
-  - **Next:** Keith capped CI jobs at 8 minutes, with 5 as the goal; a
-    GitHub trial measured 11 to 15 minutes per before-landing lane and 15.9
-    for amd64's after-landing `make test`. First step: per-suite times in
-    the test driver, then cuts toward the cap.
+  - **Next:** [`CI_SPEED_PLAN.md`](CI_SPEED_PLAN.md) owns the speed of the
+    GitHub jobs against Keith's cap (8 minutes a job, 5 the goal). Every job
+    has a measured time bound (landing 1); amd64's `make test`, 15.1
+    minutes (median), is the one GitHub job over the cap. D1 to D5, the
+    ranked speedups, await Keith. The before-landing lanes, run on this Mac
+    for now, took 11 to 15 minutes each in CI_PLAN L6a's GitHub trial.
 
 - **Third-party dependencies, manifests, and finer-grained permissions:**
   [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
