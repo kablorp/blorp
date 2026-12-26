@@ -636,3 +636,80 @@ Time split, from scratch copies of the port that stop after each phase
 - Follow-up candidates for Keith: the 18 `byte_slice` Strings per entry (a
   borrowed slice or one allocation per token class) and the per-object `Dict`
   cost (20 allocations for two small objects).
+
+## Batch two
+
+### mandelbrot
+
+Rules: the Benchmarks Game's mandelbrot, single-threaded. An N by N bitmap of
+the set over [-1.5, 0.5] by [-1, 1]: Cr = 2x/N - 1.5 and Ci = 2y/N - 1.0, at
+most 50 iterations of z = z^2 + c from z = 0, a pixel that never has |z|^2 > 4.0
+is set, and 8 pixels pack into a byte, first pixel in the high bit, the last
+byte of a row padded with zero bits. The Benchmarks Game writes a PBM file; the
+ports print a contract instead: N, the number of set pixels, and a 32-bit
+FNV-1a checksum of the packed bytes in row order (kept in an Int with a mask,
+so no port needs unsigned arithmetic).
+
+Every port uses one operation order per iteration: `zi = ((2*zr)*zi) + ci`,
+`zr = (zr2 - zi2) + cr`, `zr2 = zr*zr`, `zi2 = zi*zi`, escape when
+`zr2 + zi2 > 4.0`. Only the first line and the squares-then-add could fuse. C
+pins `FP_CONTRACT OFF` (as Blorp's generated C does), and Go wraps each product
+in `float64()`. ocamlopt 4.14 fuses on arm64 and cannot be stopped. Its
+output matched the contract on this host, but that is observed, not
+guaranteed: another compiler or CPU could round a fused step differently and
+change the checksum. All five columns agree here.
+
+```text
+mandelbrot size: 3000
+mandelbrot set pixels: 3572354
+mandelbrot checksum: 733123843
+```
+
+Size: `benchmarks/args/mandelbrot.txt` is `3000`. C takes about 0.3-0.45 s, and
+Python about 14-21 s on this host, under the 30 s limit. (4,000 pixels would put
+Python near 25-37 s.)
+
+Measurement: Apple M-series host, macOS, Apple clang 21.0.0, Go 1.27.1, OCaml
+4.14.2, Python 3.14.4; source revision 995c6bec7 plus this change, compiler
+built from 05f43e8ca. Load averages (`uptime`) were 5 before the table run and
+13 after it (shared host), so lead with instructions.
+
+```text
+BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh mandelbrot
+```
+
+| Language | Instructions retired | Seconds (best of 5) | Peak RSS (bytes) |
+|----------|---------------------:|--------------------:|-----------------:|
+| blorp    | 2,842,463,651 | 0.4949 | 1,409,024 |
+| C        | 3,044,768,986 | 0.4351 | 1,359,872 |
+| Go       | 4,800,381,243 | 0.5615 | 4,259,840 |
+| OCaml    | 5,265,411,695 | 0.4912 | 4,489,216 |
+| Python   | 345,406,007,853 | 21.11 | 16,138,240 |
+
+Blorp retires 0.93x C's instructions and takes 1.14x C's time on this loaded
+host; Python is 49x C in time.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check): `allocs=6 releases=6
+leaked=0 bytes=0` for the whole run, all setup.
+
+What the Blorp column shows (read from `blorp compile`, not profiled):
+- The generated C opens with `#pragma STDC FP_CONTRACT OFF`, so the emitted
+  loop never fuses, which is why the contract agrees without any change to the
+  Blorp source.
+- The pixel loop is flat. `stays_bounded` is a goto loop whose Float
+  operations are `blorp_float_multiply`, `blorp_float_add` and
+  `blorp_float_subtract`, plain C operators once inlined, in the written order.
+  Its loop-carried values are six scalars in locals; nothing is boxed or
+  allocated.
+- The escape test and the loop condition each go through a call that returns
+  Blorp's `Bool` enum (`greater_than`, `less_than`) and then a branch on the
+  enum. They are one-line functions, so the C compiler inlines them under
+  `-O2 -flto`, and the cost compared with C's `if (a > b)` is some extra moves
+  in the unoptimized form only. `break` is a jump with a transfer of the loop's
+  carried values, and the result is an enum compared once per pixel.
+- Int bit operations (`bit_and`, `shift_left`) and the wrapping `int_multiply`
+  of the checksum are small inline helpers, as for the other benchmarks.
+- Unexplained: Blorp's column retires 7% fewer instructions than the C column,
+  which uses the same compiler flags. It was not investigated; the C column's
+  `long long` row and column counters and `popcount` are the visible
+  differences.

@@ -78,6 +78,12 @@ EXPECTED_OUTPUTS = {
         "nbody energy before: -169075164\n"
         "nbody energy after: -169083134\n"
     ),
+    # The suite's shared mandelbrot argument is 3000 pixels (benchmarks/args/).
+    "mandelbrot": (
+        "mandelbrot size: 3000\n"
+        "mandelbrot set pixels: 3572354\n"
+        "mandelbrot checksum: 733123843\n"
+    ),
 }
 BENCH_RE = re.compile(
     r"^BENCH\s+.*seconds=([0-9]+(?:\.[0-9]+)?)",
