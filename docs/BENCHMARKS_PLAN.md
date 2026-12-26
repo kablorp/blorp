@@ -2,9 +2,11 @@
 
 Keith asked on 2026-12-23 for more comparisons with other languages, now that
 more of the language is mature, and started batch one on 2026-12-24:
-`rbtree` and `rbtree_ck`, `nbody`, `word_count` and `json`. Each benchmark is
-ported from its published rules, not copied, and compares Blorp with C, Go,
-OCaml and Python as `benchmarks/README.md` describes.
+`rbtree` and `rbtree_ck`, `nbody`, `word_count` and `json`. He asked for batch
+two on 2026-12-25: `mandelbrot`, `base64`, `sha256`, `knucleotide`, `csv` and
+`bf`. Each benchmark is ported from its published rules, not copied, and
+compares Blorp with whichever of C, Go, OCaml and Python it has, as
+`benchmarks/README.md` describes.
 
 ## Batch one
 
@@ -639,6 +641,34 @@ Time split, from scratch copies of the port that stop after each phase
 
 ## Batch two
 
+Batch two was measured with the compiler built from `05f43e8ca`, at load
+averages between 5 and 21. Retired instructions (G), from the sections below:
+
+| Benchmark | Blorp | C | Go | OCaml | Python |
+|-----------|------:|--:|---:|------:|-------:|
+| `mandelbrot` | 2.84 | 3.04 | 4.80 | 5.27 | 345.4 |
+| `bf` | 7.50 | 3.99 | 4.83 | 11.53 | 215.7 |
+| `sha256` | 7.81 | 3.28 | 0.14 | 10.00 | 2.77 |
+| `csv` | 9.47 | - | 3.12 | - | 16.88 |
+| `base64` | 18.35 | 2.48 | 2.53 | 7.58 | 11.78 |
+| `knucleotide` | 44.70 | 5.53 | 10.67 | 60.42 | 114.79 |
+
+Go's and Python's `sha256` use the CPU's SHA instructions, and Python's
+`base64` and `csv` run in C; `base64` and `sha256` compare the current
+libraries.
+
+What batch two shows:
+- A scalar loop costs Blorp nothing: `mandelbrot` retires fewer instructions
+  than C, with six allocations in the whole run.
+- `bf` (1.9x C) and `sha256` (2.4x C) pay for checked reads: every List read
+  is bounds-checked and returns through an `Option`, and each of `sha256`'s
+  32-bit rotates takes five operations and a mask.
+- `base64` (7.4x C) is the library's per-byte work: each output digit is a
+  one-character String appended by concatenation.
+- `knucleotide` (4.2x Go) and `csv` (3.0x Go) allocate a String for every key
+  or field, where C and Go point into the input, and `csv`'s `parse` holds
+  every row at once (680 MB).
+
 ### mandelbrot
 
 Rules: the Benchmarks Game's mandelbrot, single-threaded. An N by N bitmap of
@@ -1099,3 +1129,117 @@ Sites, from `BLORP_ALLOCATION_SITES` and `blorp/scripts/allocation-sites` on a
   borrowed slice, or a scanner that slices once per field), the
   `List[Field]` that `parse` throws away, and a streaming reader, because
   holding every row costs the 680 MB peak.
+
+### bf
+
+Design: the common "compile to an operation list" interpreter for the
+eight-command tape language (`> < + - . , [ ]`; every other character is a
+comment). All five ports do the same work:
+
+1. Read the program text from the last argument.
+2. Parse it into a list of operations: runs of `+`/`-` fold into one `Add n`
+   and runs of `>`/`<` into one `Move n` (folded across ignored characters,
+   since those are not operations), `.` is `Out`, and each `[` and `]` becomes
+   a jump holding the index of its partner, patched when the `]` is reached.
+   `,` is not used by the program and is not an operation.
+3. Run the operations on a tape of 30,000 byte cells (all zero) with a
+   program counter and a tape pointer. Cell arithmetic wraps modulo 256. The
+   program only visits cells 0 to 4; outside the tape the columns differ (C is
+   undefined, Go panics, OCaml raises, Python wraps a negative index, Blorp
+   reads 0 and drops the write), which this program never reaches.
+4. Collect the output bytes; print their count and a 32-bit FNV-1a checksum
+   (offset 2166136261, prime 16777619, masked to 32 bits).
+
+The program is written for this benchmark; `benchmarks/inputs/bf.py` writes it
+(481 bytes of text, SHA-256 of the generator `befec8437edd`). It sets the
+outer counter (cell 0) to 200 with 56 minus signs, which wraps below zero, and
+runs 200 rounds. Each round counts an inner counter (cell 1) down from 250. A
+pass adds 3 to x (cell 2), then four times adds one of x and y (cell 3) into
+the other, alternating, by the destructive-copy idiom through a scratch cell
+(cell 4): `[->+>+<<]` then `>>[-<<+>>]`. Those loops run as many times as the
+source cell's value, about 128 on average, which is where almost all the work
+is. After each round it prints x and y as raw bytes (not printable, so only
+the length and checksum are printed). The program text also holds comment
+words that the parsers must skip. It parses to 80 operations and executes
+287,210,414 of them, found by counting in a scratch Python interpreter.
+
+Size: C takes about 0.4 s and Python about 12-19 s, under the 30 s ceiling even
+on the loaded host.
+
+```text
+bf output bytes: 400
+bf checksum: 242452660
+```
+
+Contract: every column prints exactly these two lines (`EXPECTED_OUTPUTS` in
+`bench_run.py`); the sample runner checks them on every run. `bf` is in
+`ALL_BENCHMARKS`.
+
+Measurement: Apple M-series host, macOS, Apple clang 21.0.0, Go 1.27.1, OCaml
+4.14.2, Python 3.14.4; source revision 995c6bec7 plus this change, Blorp
+compiled by the `05f43e8ca` compiler. Load averages (`uptime`) were `7.99 10.48
+9.73` before the table run and `7.41 9.62 9.48` after (shared host), so the time
+ratios are approximate; lead with the instruction counts.
+
+```text
+BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh bf
+```
+
+| Language | Seconds (best of 5) | Peak RSS (bytes) | Instructions retired |
+|----------|--------------------:|-----------------:|---------------------:|
+| blorp    | 0.4530 | 1,458,176 | 7,503,223,241 |
+| C        | 0.4105 | 1,458,176 | 3,986,226,664 |
+| Go       | 0.3186 | 4,358,144 | 4,833,653,920 |
+| OCaml    | 0.7945 | 2,457,600 | 11,531,124,017 |
+| Python   | 12.28 | 16,433,152 | 215,680,995,113 |
+
+Blorp retires 1.88x C's instructions (about 26 per executed operation against
+14) but takes 1.10x C's time. I did not investigate why time closes the gap;
+the host is loaded. Go is faster than C here, also uninvestigated. Python 3.14
+is 30x C.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check): `allocs=20 releases=20
+leaked=0 bytes=0` for the whole run, so the dispatch loop allocates nothing per
+step. The count does not grow with the program's length; I did not break the 20 down by site.
+
+#### What the Blorp column shows
+
+Read from the generated C (`blorp compile benchmarks/blorp/bf.brp
+--library-root blorp/standard_library`), function `bf.run`:
+
+- Dispatch loop: a flat `goto` loop, with `pc`, `pointer`, `tape` and `output`
+  carried in locals and the list pointers passed from iteration to iteration
+  with no reference-count traffic. The `while` condition is one compare.
+- Operation read: `operations.get(pc)` is `blorp_list_get_0_u5`, a call that
+  bounds-checks and copies the 16-byte `Operation` out through a pointer; the
+  result is then wrapped in an `Option[Operation]` struct (tag plus the
+  operation) that the `match` immediately takes apart. C does a plain indexed
+  load. `Operation` is a `fixed union`, so no reference counting happens for it.
+- The match: the tag tests are a chain of `if` tests (`Some`, then
+  `AddToCell`, `MovePointer`, `Output`, `JumpIfZero`, `JumpIfNonzero` in
+  turn), not a `switch`, so reaching `JumpIfNonzero`, the loop's closing
+  bracket and the most frequent operation here, takes five compares before the
+  arm. C's `switch` is a jump table or a short compare chain.
+- Tape reads: every `tape.get(pointer).get_or(0)` is `blorp_list_get_0_b`
+  (bounds check, out-parameter), a second `Option[UInt8]` struct, and a call to
+  `get_or` (`blorp_f_18`, small enough for clang to inline). The jumps read the
+  cell this way and then compare it with zero.
+- Tape writes: `AddToCell` reads the cell as above and writes it with
+  `blorp_list_set_take_left_0_b`. The tape list is uniquely owned, so the set
+  runs in place with one atomic refcount load and one bounds check, and does
+  not copy the 30,000-byte list. It does not allocate (confirmed by the 20
+  allocations in total). Cell wrap is a `uint8_t` add; the `Int` amount is
+  narrowed with a cast.
+- Pointer arithmetic and `pc + 1` are `blorp_int_add`, plain wrapping adds.
+- Output: `append_take_left` on a uniquely owned list, amortized growth.
+
+So the extra instructions are checks that C omits (two bounds checks and two
+Option wrappings per cell touched, one of each per operation read, a tag chain
+for the dispatch) rather than copying or reference counting.
+
+Finding for Keith: a `get` whose result goes straight into a `match` or `get_or`
+builds and unwraps an `Option` each time, and a checked `get` on a list the
+loop already bounds is a check C does not make. Removing either would close
+most of the gap; this change does not touch the compiler. I did not test
+whether a `match` on an `Int` opcode would compile to a C `switch`; the union
+is the idiomatic design here.

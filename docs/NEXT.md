@@ -892,14 +892,15 @@ done.
 - **Benchmarks:** [`BENCHMARKS_PLAN.md`](BENCHMARKS_PLAN.md).
   - **Status:** Keith started batch one on 2026-12-24. `word_count` and the
     harness's generated inputs, `nbody`, `rbtree` and `rbtree_ck`, and `json`
-    landed on 2026-12-24.
+    landed on 2026-12-24. Batch two, `mandelbrot`, `base64`, `sha256`,
+    `knucleotide`, `csv` and `bf`, landed on 2026-12-25.
   - **Next:** the sweep and the `rbtree` and `word_count` diagnosis are done
     (`BENCHMARKS_PLAN.md`, "Batch one sweep" and "Why rbtree and word_count
     are slow"), and tuple literal scrutinees are no longer built: the second
     sweep (2026-12-25) measured `rbtree` 44% down, below Go in instructions,
     and `word_count` 3.0% up, partly host state, cause not yet found, before
-    `Dict.update` took it 8.5% down. Batch two is in progress; Keith picks
-    which of the remaining options to build.
+    `Dict.update` took it 8.5% down. Keith picks which of the remaining
+    options to build, and whether batch three follows.
 
 ## Smaller follow-ups
 
