@@ -61,6 +61,11 @@ EXPECTED_OUTPUTS = {
         "base64 decoded checksum: -4181690450849202674\n"
         "base64 verified rounds: 100\n"
     ),
+    # The buffer is the base64 benchmark's LCG output; each round chains the previous digest.
+    "sha256": (
+        "sha256 bytes: 1048576 rounds: 64\n"
+        "sha256 digest: d346008de9ddcd7afd3c3d22eb1f29f9250ca67205579cdbc38566d8aeff75a7\n"
+    ),
     "compiler_ast": "compiler_ast checksum: 2390849568879\n",
     "compiler_emit": (
         "compiler_emit checksum: -4239430305840994758\n"

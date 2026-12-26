@@ -811,3 +811,98 @@ hashes, is 0.03 G):
 - No library gap needed a workaround. The one friction: `Bytes` has no way to
   build a value of a known length, so `generate` appends one `UInt8` at a time,
   which costs 0.03 G once.
+
+### sha256
+
+Rules (FIPS 180-4, SHA-256; every port is written afresh):
+
+- The buffer is the base64 benchmark's: B bytes from a 32-bit LCG,
+  `state = state * 1664525 + 1013904223 mod 2^32` from state 12345, each byte
+  being bits 16 to 23 of the state after it steps.
+- Work: hash the buffer; for each of the R - 1 later rounds, write the previous
+  digest over the buffer's first 32 bytes and hash the buffer again. No round
+  can be skipped, because each digest depends on the one before.
+- Contract (`EXPECTED_OUTPUTS`): B and R, then the final digest in lowercase
+  hex. `hashlib` over the same buffer and chain gave the digest that every
+  column prints, and the C, OCaml and Blorp ports also agreed with `hashlib` for
+  B of 55, 56, 57, 63, 64 and 1000 (one-block and two-block paddings).
+- Size: `benchmarks/args/sha256.txt` is `1048576 64`: 64 rounds over 1 MiB, or
+  1,048,576 blocks. Blorp takes about 0.9 s and C 0.4 s, above the 0.3 s floor;
+  Python takes 0.3 s.
+- The two constant tables (the 64 round constants and the 8 initial words) are
+  the fractional parts of cube and square roots of primes that FIPS 180-4
+  defines. The C and OCaml ports' tables were computed with integer roots, not
+  copied from an implementation, and the digests above confirm them.
+
+Columns (the benchmark is provisional: current libraries):
+
+| Column | Hash | Acceleration |
+|--------|------|--------------|
+| Blorp  | `sha256` module | none; Blorp code |
+| C      | hand-written from FIPS 180-4, scalar | none |
+| Go     | `crypto/sha256` | the ARMv8 SHA-256 instructions on this arm64 host (hardware) |
+| OCaml  | hand-written from FIPS 180-4, 63-bit ints masked to 32 bits | none |
+| Python | `hashlib.sha256` | OpenSSL's, which uses the CPU's SHA instructions where it finds them (native, probably hardware here) |
+
+The Go and Python columns therefore measure hardware instructions, not
+language speed; the fair compiled-code comparison is Blorp, C and OCaml. Go
+reaches 0.14 G instructions where C needs 3.28 G, and Python's 2.77 G is mostly
+its Python-level buffer generator, not the hash.
+
+Measurement:
+
+- Host: MacBook Air (Apple M4), shared and heavily loaded: `uptime` showed load
+  averages `13.94 9.68 9.11` before and `21.26 11.90 9.94` after the run, so the
+  elapsed times below are noisy (a single earlier run gave OCaml 1.24 s against
+  the 1.90 s best of five here); the instruction counts are the figures to
+  read.
+- Revision: `05f43e8ca` plus this change, compiler built from `05f43e8ca`.
+  Clang 21.0.0, Go 1.27.1, OCaml 4.14.2, Python 3.14.4.
+- Command: `BENCH_RUNS=5 BENCH_WARMUPS=1 BENCH_RESOURCE_STATS=1 bash benchmarks/bench.sh sha256`
+  (with `BENCH_ALLOC_STATS=1` added for the allocation line).
+
+| Language | Seconds | Peak RSS | Instructions retired |
+|----------|--------:|---------:|---------------------:|
+| blorp    | 0.879 | 6.9 MB  | 7.81 G  |
+| C        | 0.417 | 2.4 MB  | 3.28 G  |
+| Go       | 0.042 | 5.4 MB  | 0.14 G  |
+| OCaml    | 1.902 | 5.6 MB  | 10.00 G |
+| Python   | 0.376 | 20.0 MB | 2.77 G  |
+
+Blorp retires 2.4 times scalar C's instructions and 0.78 times OCaml's.
+
+Allocations (`BENCH_ALLOC_STATS=1`, strict leak check passed): 2,097,542
+allocations, 2,097,542 releases, 0 leaked: two per block (the 64-word message
+schedule and the 8-word state) over 1,048,576 blocks, and 390 for the rest.
+
+#### What the Blorp column shows
+
+About 7,450 instructions per block against C's 3,130, or 116 against 49 for each
+of the 64 steps.
+
+- The 64 steps are one loop in `sha256.compress` whose eight working variables
+  are loop-carried `int64_t` values, so they stay in registers; the loop
+  allocates nothing. Each step calls `big_sigma_one`, `choice`,
+  `big_sigma_zero` and `majority` as functions (which the C compiler can
+  inline under `-flto`), and reads its two words with `list.get_or`: the round
+  constant from a module-level `List[Int]` and the schedule word, each a
+  `blorp_list_get` call that fills an `Option` and branches.
+- Words are `Int`s whose upper 32 bits are zero, so a 32-bit rotate is
+  `(w >> n | w << (32 - n)) & 0xFFFFFFFF`: five operations where C's
+  `rotate_right` on a `uint32_t` is one `ror`, and each addition is followed by
+  `& 0xFFFFFFFF`. Each step has six rotates, each masked, and a mask after each of the sums, that C does not.
+- The schedule is built into a fresh `List[Int]` per block: `repeat(0, 64)`,
+  16 `word_at` reads that each loop over four `get_or` byte reads, then 48
+  `list_set_take_left` updates. That, and the eight-word state list written
+  back at the end of each block, are the two allocations per block; the state
+  is read by eight `get_or` calls up front and rebuilt by eight `bit_and`/`add`
+  lines. C keeps both in a stack array.
+- The blocks read the input in place (`word_at` on the `Bytes` list). Only
+  `chained` copies the buffer: `slice` makes a 1 MiB copy and `+` appends it to
+  the 32 digest bytes, so about two 1 MiB copies per round, 128 in all, against
+  the other columns' 32-byte overwrite. That is a few million instructions
+  against the 7.8 G.
+- No library gap needed a workaround. The one friction is the `Bytes` chaining,
+  which has no in-place overwrite of a prefix: `digest.to_bytes() +
+  buffer.slice(32, buffer.length())` builds a new value each round, while
+  `bytes + bytes` is in place for the left side.
