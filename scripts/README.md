@@ -106,13 +106,10 @@ for its GCC jobs, also comes from the environment. Recipes run one at a time, be
 both link the test compiler and the test targets run compiled programs.
 
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
-last changed. The pinned `blorp-seed-e8fad17d6300`'s two Linux digests come
-from `mac-studio`'s seed release (`scripts/land release`, published in
-`~/blorp-releases/blorp-seed-<commit12>/`, linked in `ci-image` per
-[`CI_PLAN.md`](../docs/CI_PLAN.md), C4) and its macOS digest was qualified
-natively with `scripts/blorp-seed-qualify`; all three emit identical
-compiler C. Later releases come from `after-landing.yml`, with all three
-seeds (L6b). The seed store, `~/blorp-seeds` on this project's
+last changed. The pinned `blorp-seed-d631432e7e86` is a release that
+`after-landing.yml` published on GitHub ([`CI_PLAN.md`](../docs/CI_PLAN.md),
+L6b): its `SHA256SUMS` holds all three digests, and every target emitted
+identical compiler C. The seed store, `~/blorp-seeds` on this project's
 machines, holds all three seeds and their provenance in the resolver's cache
 layout, `<repo>/<tag>/<target>/<digest>/blorp`; point
 `BLORP_COMPILER_BOOTSTRAP_CACHE_DIR` at it. The resolver validates the full
