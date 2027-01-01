@@ -135,7 +135,7 @@ directories that follow, and the total.
 `blorp dep SUBCOMMAND [...]` checks, hashes, packs, installs and vendors
 third-party packages and dependencies ([Packages and dependencies](#packages-and-dependencies)):
 - `blorp dep check [PACKAGE]` validates `[packages.<name>]` from `blorp.toml`
-  (checking every `.brp` file under `src/`, file-type and 1 MiB bounds, and
+  (checking every `.brp` file under `src/`, file-type and 10 MiB bounds, and
   `DependencyModule` rules) and prints its `sha256:...` digest and pasteable
   `restrict_to = [...]` ceiling.
 - `blorp dep hash [PACKAGE | PATH]` prints the canonical `sha256:...` digest
@@ -3275,7 +3275,7 @@ standard library modules may import the foundation module as `_base`.
 A Blorp package is a flat, pure-source directory containing only UTF-8 `.brp`
 and `.md` files (`.brp` and `.md` under `src/`, optional root `*.md` files such
 as `README.md` and `LICENSE.md`), with no manifest inside the package and a hard
-1 MiB (`1,048,576` bytes) cap on its canonical `BLORPKG 1` archive stream (at
+10 MiB (`10,485,760` bytes) cap on its canonical `BLORPKG 1` archive stream (at
 most 256 files and path depth 8). Sibling `*.test.brp` files are excluded when
 hashing, packing, and caching, and forbidden inside `.blorpkg` archives and the
 package cache. Because consumers can bind any dependency under a local alias,

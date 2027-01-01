@@ -1,6 +1,6 @@
 ---
 Unit tests for `BLORPKG 1` canonical archive encoding/decoding, strict
-`.brp`/`.md` content policy, 1 MiB / 256-file / depth-8 limits, ASCII
+`.brp`/`.md` content policy, 10 MiB / 256-file / depth-8 limits, ASCII
 case-folding & prefix collision checks, filename/SemVer parsing, and bounded
 filesystem collection.
 ---
@@ -98,10 +98,18 @@ private func with_temp_dir(body: (Path) -> Bool) -> Bool:
 
 
 private pure func repeat_char(ch: String, count: Int) -> String:
+    var chunk = ch
+    var remaining = count
     var parts: List[String] = []
 
-    for _ in 0..count:
-        parts = parts.append(ch)
+    while remaining > 0:
+        if remaining % 2 == 1:
+            parts = parts.append(chunk)
+
+        remaining = remaining / 2
+
+        if remaining > 0:
+            chunk = chunk + chunk
 
     parts.join("")
 
@@ -246,7 +254,7 @@ pure test "encode and decode round-trip canonically, sort deterministically, and
             assert False, "expected both encodes to succeed"
 
 
-pure test "encode rejects empty src, collisions, case-folding clashes, NUL, and 1 MiB / 256-file caps":
+pure test "encode rejects empty src, collisions, case-folding clashes, NUL, and 10 MiB / 256-file caps":
     -- No .brp under src/
     assert expect_err_contains(
         encode_package_archive([{ relpath = "README.md", text = "hi" }]),
@@ -312,8 +320,8 @@ pure test "encode rejects empty src, collisions, case-folding clashes, NUL, and 
 
     assert expect_err_contains(encode_package_archive(too_many), "256")
 
-    -- Exact 1 MiB boundary: header "BLORPKG 1\n1\nsrc/a.brp\n1048545\n" (30 bytes) + 1048545 + "\n" (1) = 1,048,576
-    exact_overhead = "BLORPKG 1\n1\nsrc/a.brp\n1048545\n\n".byte_length()
+    -- Exact 10 MiB boundary: header "BLORPKG 1\n1\nsrc/a.brp\n10485728\n" (31 bytes) + 10485728 + "\n" (1) = 10,485,760
+    exact_overhead = "BLORPKG 1\n1\nsrc/a.brp\n10485728\n\n".byte_length()
     exact_payload = repeat_char("a", MAX_PACKAGE_ARCHIVE_BYTES - exact_overhead)
 
     match encode_package_archive([{ relpath = "src/a.brp", text = exact_payload }]):
@@ -321,12 +329,12 @@ pure test "encode rejects empty src, collisions, case-folding clashes, NUL, and 
             assert arch.encoded.length() == MAX_PACKAGE_ARCHIVE_BYTES
             assert decode_package_archive(arch.encoded).is_ok()
         Err(msg):
-            assert False, "exact 1 MiB archive should succeed, got: ${msg}"
+            assert False, "exact 10 MiB archive should succeed, got: ${msg}"
 
-    -- 1,048,577 bytes rejected
+    -- 10,485,761 bytes rejected
     assert expect_err_contains(
         encode_package_archive([{ relpath = "src/a.brp", text = exact_payload + "a" }]),
-        "1048576"
+        "10485760"
     )
 
 
@@ -381,6 +389,12 @@ pure test "decode rejects malformed headers, unsorted paths, Int64 wraparound, l
     bad_utf8 = "BLORPKG 1\n1\nsrc/a.brp\n2\n".to_bytes() + from_list([255, 254, 10])
     assert expect_err_contains(decode_package_archive(bad_utf8), "UTF-8")
 
+    -- NUL byte inside decoded payload
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n3\na\u{0000}b\n".to_bytes()),
+        "NUL"
+    )
+
     -- Truncated payload & missing trailing entry newline delimiter
     assert expect_err_contains(
         decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n5\nhi".to_bytes()),
@@ -398,18 +412,28 @@ pure test "decode rejects malformed headers, unsorted paths, Int64 wraparound, l
         "test file"
     )
 
-    -- > 256 file count and > 1 MiB archive rejected by decode
+    -- > 256 file count, 8/9-digit oversized entry lengths, and > 10 MiB archive rejected by decode
     assert expect_err_contains(
         decode_package_archive("BLORPKG 1\n257\nsrc/a.brp\n0\n\n".to_bytes()),
         "file count"
     )
 
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n10485761\na\n".to_bytes()),
+        "out of range"
+    )
+
+    assert expect_err_contains(
+        decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n100000000\na\n".to_bytes()),
+        "too large"
+    )
+
     oversized_raw = (
-        "BLORPKG 1\n1\nsrc/a.brp\n1048577\n".to_bytes()
+        "BLORPKG 1\n1\nsrc/a.brp\n10485761\n".to_bytes()
         + repeat_char("a", MAX_PACKAGE_ARCHIVE_BYTES).to_bytes()
     )
 
-    assert expect_err_contains(decode_package_archive(oversized_raw), "1048576")
+    assert expect_err_contains(decode_package_archive(oversized_raw), "10485760")
     -- Zero-byte file is valid with canonical "0"
     assert decode_package_archive("BLORPKG 1\n1\nsrc/a.brp\n0\n\n".to_bytes()).is_ok()
 

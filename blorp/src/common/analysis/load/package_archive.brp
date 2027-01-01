@@ -1,6 +1,6 @@
 ---
 Canonical `BLORPKG 1` package archive codec, strict `.brp`/`.md` content policy,
-1 MiB / 256-file / depth-8 limits, SemVer and archive filename parsing, and
+10 MiB / 256-file / depth-8 limits, SemVer and archive filename parsing, and
 bounded filesystem collection for third-party dependencies.
 ---
 import:
@@ -17,9 +17,9 @@ import:
 
 
 ---
-Maximum byte length of an encoded `BLORPKG 1` package archive (1 MiB).
+Maximum byte length of an encoded `BLORPKG 1` package archive (10 MiB).
 ---
-MAX_PACKAGE_ARCHIVE_BYTES: Int = 1_048_576
+MAX_PACKAGE_ARCHIVE_BYTES: Int = 10_485_760
 
 
 ---
@@ -63,7 +63,7 @@ private LOWER_Z_BYTE: UInt8 = 122
 
 -- Bounded decimal limits preventing Int64 wraparound during parsing.
 private MAX_FILE_COUNT_DIGITS: Int = 3
-private MAX_BYTE_LENGTH_DIGITS: Int = 7
+private MAX_BYTE_LENGTH_DIGITS: Int = 8
 private MAX_SEMVER_PART_DIGITS: Int = 9
 private MAX_SEMVER_PART: Int = 999_999_999
 private MIN_ARCHIVE_HEADER_BYTES: Int = 12
@@ -454,7 +454,7 @@ private pure func check_file_dir_clashes(
         None: Ok(void)
 
 
-private pure func validate_package_file_set(files: List[PackageFile]) -> Result[Void, String]:
+private pure func validate_package_file_paths(files: List[PackageFile]) -> Result[Void, String]:
     _: Void ?= if files.is_empty():
         Err("package archive must contain at least one .brp source file under `src/`")
     else if files.length() > MAX_PACKAGE_FILES:
@@ -475,15 +475,6 @@ private pure func validate_package_file_set(files: List[PackageFile]) -> Result[
                 failure = Some(err)
                 break
             Ok(_):
-                if (
-                    file.text
-                        .to_bytes()
-                        .index_of_byte(NUL_BYTE, 0)
-                        .is_some()
-                ):
-                    failure = Some("package file `${file.relpath}` contains a NUL byte")
-                    break
-
                 if is_src_brp(file.relpath):
                     has_brp = True
 
@@ -521,12 +512,30 @@ private pure func validate_package_file_set(files: List[PackageFile]) -> Result[
     check_file_dir_clashes(files, seen_dirs)
 
 
+private pure func check_package_files_no_nul(files: List[PackageFile]) -> Result[Void, String]:
+    var failure: Option[String] = None
+
+    for file in files:
+        if (
+            file.text
+                .to_bytes()
+                .index_of_byte(NUL_BYTE, 0)
+                .is_some()
+        ):
+            failure = Some("package file `${file.relpath}` contains a NUL byte")
+            break
+
+    match failure:
+        Some(err): Err(err)
+        None: Ok(void)
+
+
 ---
 Validates, sorts, and serializes `files` into a canonical `BLORPKG 1` archive,
-enforcing the 1 MiB byte cap and computing its SHA-256 digest.
+enforcing the 10 MiB byte cap and computing its SHA-256 digest.
 ---
 pure func encode_package_archive(files: List[PackageFile]) -> Result[PackageArchive, String]:
-    _ ?= validate_package_file_set(files)
+    _ ?= validate_package_file_paths(files)
 
     sorted = files.sort_by(pure func(file: PackageFile) -> String:
         file.relpath
@@ -537,30 +546,28 @@ pure func encode_package_archive(files: List[PackageFile]) -> Result[PackageArch
     for file in sorted:
         total_bytes = total_bytes + entry_encoded_bytes(file.relpath, file.text.byte_length())
 
-    if total_bytes > MAX_PACKAGE_ARCHIVE_BYTES:
+    _: Void ?= if total_bytes > MAX_PACKAGE_ARCHIVE_BYTES:
         Err(
-            "package archive size (${total_bytes} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+            "package archive size (${total_bytes} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (10 MiB)"
         )
     else:
-        var out: Bytes = "${ARCHIVE_MAGIC_PREFIX}${sorted.length()}\n".to_bytes()
+        Ok(void)
 
-        for file in sorted:
-            len = file.text.byte_length()
+    _ ?= check_package_files_no_nul(sorted)
+    var out: Bytes = "${ARCHIVE_MAGIC_PREFIX}${sorted.length()}\n".to_bytes()
 
-            out = (
-                out
-                + "${file.relpath}\n${len}\n".to_bytes()
-                + file.text.to_bytes()
-                + "\n".to_bytes()
-            )
+    for file in sorted:
+        len = file.text.byte_length()
 
-        Ok({
-            files = sorted,
-            encoded = out,
-            sha256_hex = out
-                .sha256()
-                .to_hex()
-        })
+        out = out + "${file.relpath}\n${len}\n".to_bytes() + file.text.to_bytes() + "\n".to_bytes()
+
+    Ok({
+        files = sorted,
+        encoded = out,
+        sha256_hex = out
+            .sha256()
+            .to_hex()
+    })
 
 
 private pure func read_line_text(
@@ -630,13 +637,13 @@ private pure func decode_archive_entry(
 
 ---
 Parses and strictly validates a canonical `BLORPKG 1` byte stream, checking the
-1 MiB cap, sort order, canonical integers, UTF-8 / no-NUL payloads, and path
+10 MiB cap, sort order, canonical integers, UTF-8 / no-NUL payloads, and path
 collision rules.
 ---
 pure func decode_package_archive(raw: Bytes) -> Result[PackageArchive, String]:
     _: Void ?= if raw.length() > MAX_PACKAGE_ARCHIVE_BYTES:
         Err(
-            "package archive size (${raw.length()} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+            "package archive size (${raw.length()} bytes) exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (10 MiB)"
         )
     else if (
         raw
@@ -682,7 +689,16 @@ pure func decode_package_archive(raw: Bytes) -> Result[PackageArchive, String]:
     else:
         Ok(void)
 
-    _ ?= validate_package_file_set(files)
+    _ ?= validate_package_file_paths(files)
+
+    _: Void ?= if (
+        raw
+            .index_of_byte(NUL_BYTE, 0)
+            .is_some()
+    ):
+        check_package_files_no_nul(files)
+    else:
+        Ok(void)
 
     Ok({
         files = files,
@@ -766,7 +782,7 @@ private func read_bounded_from_reader(
                 if out.length() + chunk.length() > max_bytes:
                     failure = Some(
                         PackagePolicyError(
-                            "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+                            "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (10 MiB)"
                         )
                     )
 
@@ -802,7 +818,7 @@ func read_bounded_file(path: Path, max_bytes: Int) -> Result[Bytes, PackageColle
     if max_bytes < 0:
         Err(
             PackagePolicyError(
-                "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+                "file `${path}` exceeds the package size limit of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (10 MiB)"
             )
         )
     else:
@@ -856,7 +872,7 @@ private func read_package_entry(
     if next_running > MAX_PACKAGE_ARCHIVE_BYTES:
         Err(
             PackagePolicyError(
-                "package archive size exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (1 MiB)"
+                "package archive size exceeds the maximum of ${MAX_PACKAGE_ARCHIVE_BYTES} bytes (10 MiB)"
             )
         )
     else:
