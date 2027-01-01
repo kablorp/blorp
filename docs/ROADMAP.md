@@ -8,6 +8,8 @@ lasting architectural choices in [`DECISIONS.md`](DECISIONS.md).
 - **HTTP streamed responses (`network/http_server`):** Finish streamed response
   body parts on top of `serve_http_streamed` and verify the load-overhead
   budget.
+- **WebSocket connections (`network/websocket`):** Add the connection loop on
+  top of the handshake and frame codec.
 - **Audio input (`audio`):** Add microphone capture (`AudioInput` primitives,
   CoreAudio/ALSA capture backend, and `audio/input` API).
 - **Binary floats (`binary`):** Add IEEE 754 `Float` / `Float32` readers and

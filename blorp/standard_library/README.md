@@ -37,6 +37,7 @@ state required OS permissions.
 | `network/tls` | nonce-safe TLS 1.3 client sessions over TCP | mixed | `Network`, `Clock`, `Random` |
 | `network/http` | RFC 9112 HTTP/1.1 request/response codecs | pure | none |
 | `network/cookie`, `network/cors`, `network/forwarded` | RFC 6265 cookies/signed cookies, Fetch CORS, trusted `x-forwarded-for` | pure | none |
+| `network/websocket` | RFC 6455 upgrade answer with required allowed origins (`upgrade_response`) and frame codec (`read_frame`, `to_frame_bytes`); no connection loop | pure | none |
 | `network/http_server` | HTTP/1.1 servers (`serve_http`, `serve_http_at`, `serve_http_streamed`) | impure | `Clock`, `Network` (`*_at`) |
 | `network/http_test` | zero-permission in-memory HTTP server testing | mixed | none directly |
 | `network/http_client` | HTTP/1.1 and HTTPS client with redirects and deadlines | mixed | `Network`, `Certificates`, `Clock`, `Random` |

@@ -4738,6 +4738,9 @@ The `network/cors` module lets pages of other
 origins read a server's answers: a `CorsPolicy` says who may call, `preflight_response`
 answers a browser's preflight, and `cors_fields` gives the fields for every other response.
 Any origin with credentials cannot be written.
+The `network/websocket` module is the
+protocol half of a WebSocket server (RFC 6455): it answers an upgrade request from an
+allowed origin, and reads and writes frames.
 The `network/http_client` module fetches
 over HTTP/1.1: `get`, `send` and `send_following` return the whole response, follow
 redirects without carrying secrets to another origin, and keep one deadline from

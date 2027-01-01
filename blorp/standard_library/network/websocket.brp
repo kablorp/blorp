@@ -1,0 +1,581 @@
+---
+The protocol half of a WebSocket server (RFC 6455): `upgrade_response` answers the
+opening handshake, `read_frame` reads a client's frames from received bytes and
+`to_frame_bytes` writes the server's.
+
+Not here: the connection loop, the client's half, extensions and subprotocols, joining
+the frames of a fragmented message and checking that a text message is UTF-8.
+
+Import it as `network/websocket: upgrade_response, AllowedOrigins(Origins), read_frame,
+to_frame_bytes, Frame`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable,
+        Addable
+    base64: to_base64, from_base64
+    binary: Bytes methods
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    list: List methods
+    network/http:
+        Framing(NoBody, Length, Chunked),
+        GET,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        RequestHead,
+        Version(Http10, Http11),
+        get_field_values
+    order: max
+    sha1: sha1, to_bytes
+    string: String methods
+    uint8: UInt8 methods
+
+
+-- RFC 6455, section 1.3: what a key is joined to before it is hashed.
+private ACCEPT_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+-- Section 4.1: a key is this many random bytes.
+private KEY_BYTES: Int = 16
+private SUPPORTED_VERSION: String = "13"
+
+
+-- The answer up to its one field that differs between requests.
+private SWITCHING_HEAD: String = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n"
+
+
+-- Section 5.2: the bits of a frame's first two bytes.
+private FINAL_BIT: UInt8 = 0x80
+private RESERVED_BITS: UInt8 = 0x70
+private OPCODE_BITS: UInt8 = 0x0f
+private MASK_BIT: UInt8 = 0x80
+private LENGTH_BITS: UInt8 = 0x7f
+
+private CONTINUATION_OPCODE: UInt8 = 0
+private TEXT_OPCODE: UInt8 = 1
+private BINARY_OPCODE: UInt8 = 2
+private CLOSE_OPCODE: UInt8 = 8
+private PING_OPCODE: UInt8 = 9
+private PONG_OPCODE: UInt8 = 10
+
+-- A 7-bit length of 126 or 127 says that 16 or 64 bits of length follow.
+private LENGTH_IN_16_BITS: Int = 126
+private LENGTH_IN_64_BITS: Int = 127
+private SMALLEST_64_BIT_LENGTH: Int = 65_536
+private MASK_BYTES: Int = 4
+-- Section 5.5.
+private MAXIMUM_CONTROL_BYTES: Int = 125
+private CLOSE_CODE_BYTES: Int = 2
+
+
+-- The `sec-websocket-accept` value for a client's `sec-websocket-key` (RFC 6455, section
+-- 4.2.2): the base64 of the SHA-1 of the key and a fixed GUID.
+private pure func websocket_accept(key: String) -> String:
+    (key + ACCEPT_GUID)
+        .to_bytes()
+        .sha1()
+        .to_bytes()
+        .to_base64()
+
+
+-- Whether a field that holds a comma-separated list names `token`, in any case.
+private pure func names_token(head: RequestHead, name: String, token: String) -> Bool:
+    head
+        .get_field_values(name)
+        .join(",")
+        .split(",")
+        .any_match(pure func(item: String) -> Bool:
+            (
+                item
+                    .trim()
+                    .to_ascii_lowercase()
+                == token
+            )
+        )
+
+
+---
+Whose pages may open a socket. A browser lets any site open one to yours and sends the
+user's cookies with it, and no CORS check applies, so `upgrade_response` asks every time.
+`Origin` protects browser users only: another program can send any value.
+---
+union AllowedOrigins:
+    -- Every web page, and a client with no `origin`: not for a server that trusts
+    -- cookies. Two `origin` fields are still refused.
+    AnyOrigin
+    -- A request whose `origin` is one of these, such as `https://app.example`, compared
+    -- exactly, as browsers write it: lowercase scheme and host, a port only when it is
+    -- not the scheme's default, and no final `/`. An empty origin, `null` and `*` never
+    -- match. A request with no `origin`, as a native client may send, is refused.
+    Origins(List[String])
+
+
+---
+Why `upgrade_response` refused a request. When several reasons apply, the one reported
+is the first in this order.
+
+Answering a refusal is the caller's: 400 with a `sec-websocket-version: 13` field for
+`UnsupportedVersion`, 403 for `OriginNotAllowed` and 400 for the others.
+---
+fixed union UpgradeRefusal:
+    -- Not a `GET` over HTTP/1.1 with no content whose `upgrade` names `websocket` and
+    -- whose `connection` lists `upgrade`.
+    NotAnUpgrade
+    -- `sec-websocket-version` is not one field of 13.
+    UnsupportedVersion
+    -- `sec-websocket-key` is not one field of 16 bytes in base64.
+    InvalidKey
+    -- The origin is not one that `AllowedOrigins` allows, or there are two `origin` fields.
+    OriginNotAllowed
+
+
+implements Stringable for UpgradeRefusal:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotAnUpgrade:
+                "not a WebSocket upgrade: send a GET over HTTP/1.1 with no content, upgrade: websocket and connection: Upgrade"
+            UnsupportedVersion:
+                "unsupported WebSocket version: send one sec-websocket-version field, of ${SUPPORTED_VERSION}"
+            InvalidKey:
+                "invalid WebSocket key: send one sec-websocket-key field, of ${KEY_BYTES} bytes in base64"
+            OriginNotAllowed:
+                "origin not allowed: send one origin field, naming an origin this server allows"
+
+
+-- Origins that no list allows. An empty field names no origin; every sandboxed or local
+-- page sends `null`, so it does not say which page is asking; and no browser sends `*`,
+-- which `AnyOrigin` says instead.
+private NEVER_ALLOWED: List[String] = ["", "null", "*"]
+
+
+-- Whether the request's `origin` fields are ones `allowed` takes. Two are never taken.
+private pure func is_allowed(origins: List[String], allowed: AllowedOrigins) -> Bool:
+    match allowed:
+        AnyOrigin:
+            origins.length() <= 1
+        Origins(listed):
+            match origins:
+                [origin]:
+                    NEVER_ALLOWED
+                        .contains(origin)
+                        .not()
+                        .and(listed.contains(origin))
+                _:
+                    False
+
+
+---
+The `101 Switching Protocols` to send for a valid upgrade request from an allowed origin
+(RFC 6455, section 4.2), after which the connection carries frames, or why the request
+is refused.
+
+The answer is whole: send its bytes as they are. No field, such as `set-cookie`, can be
+added, and no subprotocol is selected even when the request asks for one.
+---
+pure func upgrade_response(
+    head: RequestHead,
+    allowed: AllowedOrigins
+) -> Result[Bytes, UpgradeRefusal]:
+    has_content = match head.framing:
+        NoBody: False
+        Length(size): size != 0
+        Chunked: True
+
+    is_upgrade = (head.method == GET)
+        .and(head.version == Http11)
+        .and(has_content.not())
+        .and(names_token(head, "upgrade", "websocket"))
+        .and(names_token(head, "connection", "upgrade"))
+
+    -- A field sent twice joins into a list, which neither the version nor base64 takes.
+    version = head
+        .get_field_values("sec-websocket-version")
+        .join(",")
+
+    key = head
+        .get_field_values("sec-websocket-key")
+        .join(",")
+
+    key_length = match from_base64(key):
+        Ok(decoded): decoded.length()
+        Err(_): 0
+
+    if is_upgrade.not():
+        Err(NotAnUpgrade)
+    else if version != SUPPORTED_VERSION:
+        Err(UnsupportedVersion)
+    else if key_length != KEY_BYTES:
+        Err(InvalidKey)
+    else if (
+        head
+            .get_field_values("origin")
+            .is_allowed(allowed)
+            .not()
+    ):
+        Err(OriginNotAllowed)
+    else:
+        Ok("${SWITCHING_HEAD}sec-websocket-accept: ${websocket_accept(key)}\r\n\r\n".to_bytes())
+
+
+---
+What a data frame carries: the start of a text or binary message, or more of the one
+that the last data frame left unfinished.
+---
+fixed union DataKind:
+    Continuation
+    Text
+    Binary
+
+
+---
+A frame of a message. `final` marks the message's last frame.
+---
+record DataFrame {
+    kind: DataKind,
+    final: Bool,
+    payload: Bytes
+}
+
+
+---
+What a ping or pong carries, at most 125 bytes; `to_control_payload` makes one.
+---
+private_create record ControlPayload {
+    content: Bytes
+}
+
+
+---
+Why a connection is closing: a code that may be sent (RFC 6455, section 7.4) and a
+reason of at most 123 bytes of UTF-8. `close_frame` makes one.
+---
+private_create record CloseStatus {
+    code: Int,
+    reason: String
+}
+
+
+---
+One frame. The control frames `Ping`, `Pong` and `Close` are never fragmented and are
+at most 125 bytes, so answering a ping is `Pong(payload)`, which cannot fail.
+---
+union Frame:
+    Data(DataFrame)
+    Ping(ControlPayload)
+    Pong(ControlPayload)
+    -- None: a close frame with no code and no reason.
+    Close(Option[CloseStatus])
+
+
+---
+Why `read_frame` refused a client's bytes. The connection cannot be read past one, so
+close it. To say why first, send a close with RFC 6455's code: 1009 for `TooLong` and
+1002 for the others.
+---
+fixed union FrameError:
+    ReservedBits
+    UnknownOpcode
+    Unmasked
+    ControlTooLong
+    ControlFragmented
+    -- Not in its shortest form, or 64 bits with the top one set.
+    InvalidLength
+    TooLong
+    -- A close frame of one byte, with a code that is never sent, or with a reason that
+    -- is not UTF-8.
+    InvalidClose
+
+
+implements Stringable for FrameError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            ReservedBits:
+                "a reserved bit is set: no extension was agreed, so the client must clear all three"
+            UnknownOpcode:
+                "unknown opcode: a frame is a continuation, text, binary, close, ping or pong"
+            Unmasked:
+                "the frame is not masked: a client must mask every frame it sends"
+            ControlTooLong:
+                "a close, ping or pong carries at most ${MAXIMUM_CONTROL_BYTES} bytes"
+            ControlFragmented:
+                "a close, ping or pong is fragmented: send it whole, with its final bit set"
+            InvalidLength:
+                "invalid length: write it in the fewest bytes, with the top bit of 64 clear"
+            TooLong:
+                "the payload is longer than this server takes: send less in one frame"
+            InvalidClose:
+                "invalid close frame: send nothing, or a code that may be sent and a UTF-8 reason"
+
+
+---
+`payload` as a ping's or pong's; None when it is longer than 125 bytes.
+---
+pure func to_control_payload(payload: Bytes) -> Option[ControlPayload]:
+    if payload.length() <= MAXIMUM_CONTROL_BYTES:
+        Some({ content = payload })
+    else:
+        None
+
+
+---
+A close frame with a status code, such as 1000 for a normal end, and a reason. None for
+a code that may not be sent (allowed: 1000 to 1003, 1007 to 1014, 3000 to 4999) or a
+reason over 123 bytes. For a close with neither, write `Close(None)`.
+
+A server does not send 1010, which says a client wanted an extension (RFC 6455, section
+7.4.1); it is allowed here because a client's close may carry it.
+---
+pure func close_frame(code: Int, reason: String) -> Option[Frame]:
+    -- Section 7.4.1 and IANA's registry define the first two ranges for the wire, and
+    -- section 7.4.2 leaves the third to libraries and applications.
+    sendable = ((code >= 1000).and(code <= 1003))
+        .or((code >= 1007).and(code <= 1014))
+        .or((code >= 3000).and(code <= 4999))
+
+    if sendable.and(reason.byte_length() <= MAXIMUM_CONTROL_BYTES - CLOSE_CODE_BYTES):
+        Some(Close(Some({ code = code, reason = reason })))
+    else:
+        None
+
+
+-- What a frame's first two bytes and length say about it.
+private fixed union Kind:
+    Message(DataKind)
+    PingKind
+    PongKind
+    CloseKind
+
+
+private record Header {
+    kind: Kind,
+    final: Bool,
+    length: Int
+}
+
+
+private pure func kind_of(opcode: UInt8) -> Option[Kind]:
+    if opcode == CONTINUATION_OPCODE:
+        Some(Message(Continuation))
+    else if opcode == TEXT_OPCODE:
+        Some(Message(Text))
+    else if opcode == BINARY_OPCODE:
+        Some(Message(Binary))
+    else if opcode == CLOSE_OPCODE:
+        Some(CloseKind)
+    else if opcode == PING_OPCODE:
+        Some(PingKind)
+    else if opcode == PONG_OPCODE:
+        Some(PongKind)
+    else:
+        None
+
+
+private pure func is_control(kind: Kind) -> Bool:
+    match kind:
+        Message(_): False
+        PingKind: True
+        PongKind: True
+        CloseKind: True
+
+
+-- The header of the frame at `start`, with the offset of its masking key. Each fault is
+-- given as soon as the bytes that show it are in, a length once all of its bytes are.
+private pure func header_at(
+    received: Bytes,
+    start: Int,
+    max_payload: Int
+) -> ReadOutcome[Header, FrameError]:
+    match received.get(start):
+        None:
+            Incomplete
+        Some(first):
+            if first.bit_and(RESERVED_BITS) != 0:
+                Rejected(ReservedBits)
+            else:
+                final = first.bit_and(FINAL_BIT) != 0
+
+                match kind_of(first.bit_and(OPCODE_BITS)):
+                    None:
+                        Rejected(UnknownOpcode)
+                    Some(kind):
+                        if is_control(kind).and(final.not()):
+                            Rejected(ControlFragmented)
+                        else:
+                            received.with_length(start + 1, kind, final, max_payload)
+
+
+private pure func with_length(
+    received: Bytes,
+    at: Int,
+    kind: Kind,
+    final: Bool,
+    max_payload: Int
+) -> ReadOutcome[Header, FrameError]:
+    match received.get(at):
+        None:
+            Incomplete
+        Some(second):
+            short = second
+                .bit_and(LENGTH_BITS)
+                .to_int()
+
+            if second.bit_and(MASK_BIT) == 0:
+                Rejected(Unmasked)
+            else if is_control(kind).and(short > MAXIMUM_CONTROL_BYTES):
+                Rejected(ControlTooLong)
+            else:
+                -- The length, the bytes it took after `at` and the least it may be. A
+                -- 64-bit length with its top bit set reads as negative, so is below it.
+                (length, width, least) = if short == LENGTH_IN_16_BITS:
+                    (received.uint16_be_at(at + 1), 2, LENGTH_IN_16_BITS)
+                else if short == LENGTH_IN_64_BITS:
+                    (received.int64_be_at(at + 1), 8, SMALLEST_64_BIT_LENGTH)
+                else:
+                    (Some(short), 0, 0)
+
+                match length:
+                    None:
+                        Incomplete
+                    Some(size):
+                        if size < least:
+                            Rejected(InvalidLength)
+                        else if size > max_payload:
+                            Rejected(TooLong)
+                        else:
+                            Complete({ kind = kind, final = final, length = size }, at + 1 + width)
+
+
+-- The payload after the key at `key_start`, up to `end`, XORed with the key (section
+-- 5.3). It is one copy, then changed in place.
+private pure func unmasked(received: Bytes, key_start: Int, end: Int) -> Bytes:
+    values = received.to_list()
+    key = values.slice(key_start, key_start + MASK_BYTES)
+    var payload = values.slice(key_start + MASK_BYTES, end)
+
+    for index in 0..payload.length():
+        byte = payload.get_or(index, 0)
+        payload = payload.set(index, byte.bit_xor(key.get_or(index % MASK_BYTES, 0)))
+
+    payload.from_list()
+
+
+private pure func received_close(payload: Bytes) -> Option[Frame]:
+    if payload.is_empty():
+        Some(Close(None))
+    else:
+        status_code = payload.uint16_be_at(0)
+
+        reason = payload
+            .slice(CLOSE_CODE_BYTES, payload.length())
+            .to_text()
+
+        match (status_code, reason):
+            (Some(code), Some(text)): close_frame(code, text)
+            -- A payload of one byte, or a reason that is not UTF-8.
+            _: None
+
+
+---
+Reads the client's frame at `start` of `received`: `Complete` gives it unmasked, with
+the bytes it used, so the next frame starts that far past `start`, and `Incomplete` asks
+to be called again with more bytes. A payload longer than `max_payload`, which bounds
+control frames too, is refused before it arrives; a limit below 0 acts as 0.
+
+The frame stands alone: which data frames may follow which is the caller's to check.
+---
+pure func read_frame(
+    received: Bytes,
+    start: Int,
+    max_payload: Int
+) -> ReadOutcome[Frame, FrameError]:
+    first = start.max(0)
+
+    match header_at(received, first, max_payload.max(0)):
+        Incomplete:
+            Incomplete
+        Rejected(error):
+            Rejected(error)
+        Complete(header, key_start):
+            payload_start = key_start + MASK_BYTES
+
+            -- A subtraction, since `payload_start + header.length` could wrap.
+            if header.length > received.length() - payload_start:
+                Incomplete
+            else:
+                end = payload_start + header.length
+                used = end - first
+                payload = unmasked(received, key_start, end)
+
+                match header.kind:
+                    Message(kind):
+                        Complete(
+                            Data({ kind = kind, final = header.final, payload = payload }),
+                            used
+                        )
+                    PingKind:
+                        Complete(Ping({ content = payload }), used)
+                    PongKind:
+                        Complete(Pong({ content = payload }), used)
+                    CloseKind:
+                        match received_close(payload):
+                            Some(frame): Complete(frame, used)
+                            None: Rejected(InvalidClose)
+
+
+-- A server's frame: unmasked, with the length in its shortest form.
+private pure func written(opcode: UInt8, final: Bool, payload: Bytes) -> Bytes:
+    first = if final:
+        opcode + FINAL_BIT
+    else:
+        opcode
+
+    length = payload.length()
+
+    head = if length < LENGTH_IN_16_BITS:
+        [first, length.wrapped_to_uint8()].from_list()
+    else if length < SMALLEST_64_BIT_LENGTH:
+        [first, LENGTH_IN_16_BITS.wrapped_to_uint8()]
+            .from_list()
+            .append_uint16_be(length)
+    else:
+        [first, LENGTH_IN_64_BITS.wrapped_to_uint8()]
+            .from_list()
+            .append_int64_be(length)
+
+    head + payload
+
+
+---
+The bytes a server sends for `frame`.
+---
+pure func to_frame_bytes(frame: Frame) -> Bytes:
+    match frame:
+        Data(data):
+            opcode = match data.kind:
+                Continuation: CONTINUATION_OPCODE
+                Text: TEXT_OPCODE
+                Binary: BINARY_OPCODE
+
+            written(opcode, data.final, data.payload)
+        Ping(payload):
+            written(PING_OPCODE, True, payload.content)
+        Pong(payload):
+            written(PONG_OPCODE, True, payload.content)
+        Close(status):
+            content = match status:
+                None:
+                    "".to_bytes()
+                Some(close):
+                    (
+                        ""
+                            .to_bytes()
+                            .append_uint16_be(close.code)
+                        + close.reason.to_bytes()
+                    )
+
+            written(CLOSE_OPCODE, True, content)

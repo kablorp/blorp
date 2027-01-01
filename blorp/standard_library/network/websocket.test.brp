@@ -1,0 +1,752 @@
+---
+WebSocket (RFC 6455), a server's half: the answer to an upgrade request
+with each reason to give none, reading a client's frames with each refusal and every
+short prefix, and writing a server's frames at each length form.
+
+The handshake and frame bytes are the RFC's own (sections 1.3 and 5.7). A client's frames
+are masked here, by `as_client`, never by the module.
+---
+import:
+    base64: to_base64
+    bytes: Bytes, from_list, String methods
+    hex: Bytes methods
+    int64: Int methods
+    list: List methods
+    network/http: DEFAULT_LIMITS, ReadOutcome(Complete, Incomplete, Rejected), read_request_head
+    network/websocket:
+        AllowedOrigins(AnyOrigin, Origins),
+        CloseStatus,
+        ControlPayload,
+        DataFrame,
+        DataKind(Continuation, Text, Binary),
+        Frame(Data, Ping, Pong, Close),
+        FrameError(
+            ReservedBits,
+            UnknownOpcode,
+            Unmasked,
+            ControlTooLong,
+            ControlFragmented,
+            InvalidLength,
+            TooLong,
+            InvalidClose
+        ),
+        UpgradeRefusal(NotAnUpgrade, UnsupportedVersion, InvalidKey, OriginNotAllowed),
+        close_frame,
+        read_frame,
+        to_control_payload,
+        to_frame_bytes,
+        upgrade_response
+    uint8: UInt8 methods
+
+
+private SAMPLE_KEY: String = "dGhlIHNhbXBsZSBub25jZQ=="
+private LARGE_LIMIT: Int = 1_000_000
+
+-- RFC 6455 section 5.7's masking key.
+private MASK_KEY: List[UInt8] = [0x37, 0xfa, 0x21, 0x3d]
+
+
+-- A frame written as text, so that a whole frame is compared at once.
+private pure func shown(frame: Frame) -> String:
+    match frame:
+        Data(data):
+            kind = match data.kind:
+                Continuation: "continuation"
+                Text: "text"
+                Binary: "binary"
+
+            last = if data.final:
+                "final"
+            else:
+                "more"
+
+            "${kind} ${last} ${data.payload.to_hex()}"
+        Ping(payload):
+            "ping ${payload.content.to_hex()}"
+        Pong(payload):
+            "pong ${payload.content.to_hex()}"
+        Close(None):
+            "close"
+        Close(Some(status)):
+            "close ${status.code} ${status.reason}"
+
+
+-- What the reader makes of `received` from `start`: the frame and the bytes it used,
+-- `incomplete` or `rejected`.
+private pure func read_at(received: Bytes, start: Int, max_payload: Int) -> String:
+    match received.read_frame(start, max_payload):
+        Complete(frame, used): "${shown(frame)} @${used}"
+        Incomplete: "incomplete"
+        Rejected(_): "rejected"
+
+
+private pure func read_all(values: List[UInt8]) -> String:
+    values
+        .from_list()
+        .read_at(0, LARGE_LIMIT)
+
+
+private pure func error_of(values: List[UInt8], max_payload: Int) -> Option[FrameError]:
+    match (
+        values
+            .from_list()
+            .read_frame(0, max_payload)
+    ):
+        Rejected(error): Some(error)
+        Complete(_, _): None
+        Incomplete: None
+
+
+private pure func mask_payload(values: List[UInt8], start: Int) -> List[UInt8]:
+    var masked = values
+        .take(start)
+        .concat(MASK_KEY)
+
+    for index in start..values.length():
+        byte = values.get_or(index, 0)
+        masked = masked.append(byte.bit_xor(MASK_KEY.get_or((index - start) % 4, 0)))
+
+    masked
+
+
+-- A server's frame as a client would send it: the mask bit set, the key after the
+-- length, and the payload XORed with it.
+private pure func as_client(frame: Bytes) -> Bytes:
+    values = frame.to_list()
+
+    second = values
+        .get_or(1, 0)
+        .to_int()
+
+    header = if second < 126:
+        2
+    else if second == 126:
+        4
+    else:
+        10
+
+    values
+        .set(1, values.get_or(1, 0) + 128)
+        .mask_payload(header)
+        .from_list()
+
+
+-- A client frame with this first byte and payload, for a payload under 126 bytes.
+private pure func client_frame(first: UInt8, payload: List[UInt8]) -> List[UInt8]:
+    header: List[UInt8] = [
+        first,
+        payload
+            .length()
+            .wrapped_to_uint8()
+    ]
+
+    header
+        .concat(payload)
+        .from_list()
+        .as_client()
+        .to_list()
+
+
+private pure func text_bytes(text: String) -> List[UInt8]:
+    text
+        .to_bytes()
+        .to_list()
+
+
+private pure func repeated(text: String, count: Int) -> String:
+    var joined = ""
+
+    for index in 0..count:
+        joined = joined + text
+
+    joined
+
+
+private pure func filled(length: Int) -> Bytes:
+    var values: List[UInt8] = []
+
+    for index in 0..length:
+        values = values.append((index % 251).wrapped_to_uint8())
+
+    values.from_list()
+
+
+private pure func binary(payload: Bytes) -> Frame:
+    Data({ kind = Binary, final = True, payload = payload })
+
+
+private pure func text_frame(kind: DataKind, final: Bool, text: String) -> Bytes:
+    Data({ kind = kind, final = final, payload = text.to_bytes() }).to_frame_bytes()
+
+
+-- The 101 answer to a request with these lines, or why there is none; a head the reader
+-- itself refuses gives a text no answer equals.
+private pure func answered_to(
+    request_line: String,
+    lines: String,
+    allowed: AllowedOrigins
+) -> Result[String, UpgradeRefusal]:
+    received = "${request_line}\r\nHost: h\r\n${lines}\r\n".to_bytes()
+
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _):
+            match head.upgrade_response(allowed):
+                Ok(response):
+                    Ok(
+                        response
+                            .to_text()
+                            .get_or("not text")
+                    )
+                Err(refusal):
+                    Err(refusal)
+        Incomplete:
+            Ok("incomplete head")
+        Rejected(_):
+            Ok("rejected head")
+
+
+private pure func answered(request_line: String, lines: String) -> Result[String, UpgradeRefusal]:
+    answered_to(request_line, lines, AnyOrigin)
+
+
+private pure func upgrade_lines(
+    upgrade: String,
+    connection: String,
+    version: String,
+    key: String
+) -> String:
+    (
+        "Upgrade: ${upgrade}\r\nConnection: ${connection}\r\n"
+        + "Sec-WebSocket-Version: ${version}\r\nSec-WebSocket-Key: ${key}\r\n"
+    )
+
+
+private SWITCHING: String = (
+    "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n"
+    + "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+)
+
+
+private VALID_LINES: String = upgrade_lines("websocket", "Upgrade", "13", SAMPLE_KEY)
+
+
+pure test "a valid upgrade request is answered with 101":
+    assert answered("GET /chat HTTP/1.1", VALID_LINES) == Ok(SWITCHING)
+
+
+pure test "field names and the protocol tokens ignore case and sit in lists":
+    lines = upgrade_lines("WebSocket", "keep-alive, UPGRADE", "13", SAMPLE_KEY)
+
+    assert answered("GET / HTTP/1.1", lines) == Ok(SWITCHING)
+
+    split = (
+        "UPGRADE: h2c ,\twebSocket\r\nCONNECTION: keep-alive\r\nconnection: upgrade\r\n"
+        + "SEC-WEBSOCKET-VERSION: 13\r\nsec-websocket-key: ${SAMPLE_KEY}\r\n"
+    )
+
+    assert answered("GET / HTTP/1.1", split) == Ok(SWITCHING)
+
+
+pure test "a request that is not a GET over HTTP/1.1 is not an upgrade":
+    assert answered("POST / HTTP/1.1", VALID_LINES) == Err(NotAnUpgrade)
+    assert answered("GET / HTTP/1.0", VALID_LINES) == Err(NotAnUpgrade)
+
+
+pure test "a request with content is not an upgrade":
+    assert answered("GET / HTTP/1.1", VALID_LINES + "Content-Length: 2\r\n") == Err(NotAnUpgrade)
+
+    assert (
+        answered("GET / HTTP/1.1", VALID_LINES + "Transfer-Encoding: chunked\r\n")
+        == Err(NotAnUpgrade)
+    )
+
+    assert answered("GET / HTTP/1.1", VALID_LINES + "Content-Length: 0\r\n") == Ok(SWITCHING)
+
+
+pure test "the upgrade and connection fields are required":
+    websocket = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${SAMPLE_KEY}\r\n"
+
+    assert answered("GET / HTTP/1.1", websocket + "Connection: Upgrade\r\n") == Err(NotAnUpgrade)
+    assert answered("GET / HTTP/1.1", websocket + "Upgrade: websocket\r\n") == Err(NotAnUpgrade)
+
+    for upgrade in ["h2c", "websockets"]:
+        lines = upgrade_lines(upgrade, "Upgrade", "13", SAMPLE_KEY)
+
+        assert answered("GET / HTTP/1.1", lines) == Err(NotAnUpgrade)
+
+
+pure test "connection names upgrade as a whole token":
+    for connection in [
+        "close",
+        "upgrade-insecure-requests",
+        "keep-alive, noupgrade",
+        "Upgrade websocket"
+    ]:
+        lines = upgrade_lines("websocket", connection, "13", SAMPLE_KEY)
+
+        assert answered("GET / HTTP/1.1", lines) == Err(NotAnUpgrade)
+
+
+pure test "only version 13, sent once, is upgraded":
+    for version in ["8", "13, 8", ""]:
+        lines = upgrade_lines("websocket", "Upgrade", version, SAMPLE_KEY)
+
+        assert answered("GET / HTTP/1.1", lines) == Err(UnsupportedVersion)
+
+    twice = VALID_LINES + "Sec-WebSocket-Version: 13\r\n"
+    missing = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${SAMPLE_KEY}\r\n"
+
+    assert answered("GET / HTTP/1.1", twice) == Err(UnsupportedVersion)
+    assert answered("GET / HTTP/1.1", missing) == Err(UnsupportedVersion)
+
+
+pure test "the key is base64 of 16 bytes, sent once":
+    short = to_base64("123456789012345".to_bytes())
+    long = to_base64("12345678901234567".to_bytes())
+
+    for key in [short, long, "not base64!", "dGhlIHNhbXBsZSBub25jZQ", ""]:
+        lines = upgrade_lines("websocket", "Upgrade", "13", key)
+
+        assert answered("GET / HTTP/1.1", lines) == Err(InvalidKey)
+
+    twice = VALID_LINES + "Sec-WebSocket-Key: ${SAMPLE_KEY}\r\n"
+    missing = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+
+    assert answered("GET / HTTP/1.1", twice) == Err(InvalidKey)
+    assert answered("GET / HTTP/1.1", missing) == Err(InvalidKey)
+
+
+pure test "each listed origin is upgraded":
+    listed = ["https://first.example", "https://app.example", "https://last.example"]
+
+    for origin in listed:
+        lines = VALID_LINES + "Origin: ${origin}\r\n"
+
+        assert answered_to("GET / HTTP/1.1", lines, Origins(listed)) == Ok(SWITCHING)
+
+
+pure test "an origin is listed only as it is written":
+    allowed: AllowedOrigins = Origins(["https://app.example"])
+
+    for origin in [
+        "https://evil.example",
+        "http://app.example",
+        "https://App.example",
+        "HTTPS://app.example",
+        "https://app.example/",
+        "https://app.example:443",
+        "https://app.example.evil.example",
+        "https://app.example, https://app.example"
+    ]:
+        lines = VALID_LINES + "Origin: ${origin}\r\n"
+
+        assert answered_to("GET / HTTP/1.1", lines, allowed) == Err(OriginNotAllowed)
+
+
+pure test "a list never allows null, a star or an empty origin":
+    for (entry, sent) in [("null", "null"), ("*", "*"), ("", ""), ("", "  ")]:
+        lines = VALID_LINES + "Origin: ${sent}\r\n"
+
+        assert answered_to("GET / HTTP/1.1", lines, Origins([entry])) == Err(OriginNotAllowed)
+        assert answered_to("GET / HTTP/1.1", lines, AnyOrigin) == Ok(SWITCHING)
+
+
+pure test "a listed star is not a wildcard":
+    lines = VALID_LINES + "Origin: https://app.example\r\n"
+
+    assert answered_to("GET / HTTP/1.1", lines, Origins(["*"])) == Err(OriginNotAllowed)
+
+
+pure test "a request with no origin is upgraded only for any origin":
+    assert (
+        answered_to("GET / HTTP/1.1", VALID_LINES, Origins(["https://app.example"]))
+        == Err(OriginNotAllowed)
+    )
+
+    assert answered_to("GET / HTTP/1.1", VALID_LINES, Origins([""])) == Err(OriginNotAllowed)
+    assert answered_to("GET / HTTP/1.1", VALID_LINES, AnyOrigin) == Ok(SWITCHING)
+
+
+pure test "two origin fields are refused":
+    twice = VALID_LINES + "Origin: https://app.example\r\nOrigin: https://app.example\r\n"
+
+    assert (
+        answered_to("GET / HTTP/1.1", twice, Origins(["https://app.example"]))
+        == Err(OriginNotAllowed)
+    )
+
+    assert answered_to("GET / HTTP/1.1", twice, AnyOrigin) == Err(OriginNotAllowed)
+
+
+pure test "the first fault in the order of the variants is the one reported":
+    allowed: AllowedOrigins = Origins([])
+    version = upgrade_lines("websocket", "Upgrade", "8", "")
+    key = upgrade_lines("websocket", "Upgrade", "13", "")
+
+    assert answered_to("POST / HTTP/1.1", version, allowed) == Err(NotAnUpgrade)
+    assert answered_to("GET / HTTP/1.1", version, allowed) == Err(UnsupportedVersion)
+    assert answered_to("GET / HTTP/1.1", key, allowed) == Err(InvalidKey)
+
+
+pure test "each upgrade refusal says what to change":
+    assert (
+        "${UpgradeRefusal.NotAnUpgrade}"
+        == "not a WebSocket upgrade: send a GET over HTTP/1.1 with no content, upgrade: websocket and connection: Upgrade"
+    )
+
+    assert (
+        "${UpgradeRefusal.UnsupportedVersion}"
+        == "unsupported WebSocket version: send one sec-websocket-version field, of 13"
+    )
+
+    assert (
+        "${UpgradeRefusal.InvalidKey}"
+        == "invalid WebSocket key: send one sec-websocket-key field, of 16 bytes in base64"
+    )
+
+    assert (
+        "${UpgradeRefusal.OriginNotAllowed}"
+        == "origin not allowed: send one origin field, naming an origin this server allows"
+    )
+
+
+pure test "RFC 6455's masked Hello is read":
+    frame: List[UInt8] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+
+    assert read_all(frame) == "text final 48656c6c6f @11"
+
+
+pure test "RFC 6455's masked pong is read":
+    frame: List[UInt8] = [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+
+    assert read_all(frame) == "pong 48656c6c6f @11"
+
+
+pure test "RFC 6455's server frames are written":
+    hello: List[UInt8] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    first: List[UInt8] = [0x01, 0x03, 0x48, 0x65, 0x6c]
+    rest: List[UInt8] = [0x80, 0x02, 0x6c, 0x6f]
+    ping: List[UInt8] = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+
+    assert text_frame(Text, True, "Hello") == hello.from_list()
+    assert text_frame(Text, False, "Hel") == first.from_list()
+    assert text_frame(Continuation, True, "lo") == rest.from_list()
+
+    match to_control_payload("Hello".to_bytes()):
+        Some(payload): assert Ping(payload).to_frame_bytes() == ping.from_list()
+        None: assert False
+
+
+pure test "a fragmented message is read frame by frame":
+    first = as_client(text_frame(Text, False, "Hel"))
+    received = first + as_client(text_frame(Continuation, True, "lo"))
+
+    assert received.read_at(0, LARGE_LIMIT) == "text more 48656c @9"
+    assert received.read_at(first.length(), LARGE_LIMIT) == "continuation final 6c6f @8"
+
+
+pure test "a 256-byte frame has a 16-bit length":
+    payload = filled(256)
+    written = binary(payload).to_frame_bytes()
+
+    assert (
+        written
+            .slice(0, 4)
+            .to_hex()
+        == "827e0100"
+    )
+
+    assert written.length() == 260
+    assert as_client(written).read_at(0, LARGE_LIMIT) == "binary final ${payload.to_hex()} @264"
+
+
+pure test "a 65,536-byte frame has a 64-bit length":
+    payload = filled(65_536)
+    written = binary(payload).to_frame_bytes()
+
+    assert (
+        written
+            .slice(0, 10)
+            .to_hex()
+        == "827f0000000000010000"
+    )
+
+    assert written.length() == 65_546
+
+    match as_client(written).read_frame(0, LARGE_LIMIT):
+        Complete(Data(data), next):
+            assert data.payload == payload
+            assert next == 65_550
+        _:
+            assert False
+
+
+pure test "written frames are read back at each length form":
+    for length in [0, 125, 126, 65_535, 65_536]:
+        payload = filled(length)
+        written = binary(payload).to_frame_bytes()
+
+        header = if length < 126:
+            2
+        else if length < 65_536:
+            4
+        else:
+            10
+
+        assert written.length() == header + length
+
+        match as_client(written).read_frame(0, LARGE_LIMIT):
+            Complete(Data(data), next):
+                assert data.payload == payload
+                assert next == header + 4 + length
+            _:
+                assert False
+
+
+pure test "every prefix of a frame is incomplete":
+    frames = [
+        as_client(text_frame(Text, True, "Hello")),
+        as_client(binary(filled(126)).to_frame_bytes()),
+        as_client(binary(filled(65_536)).to_frame_bytes())
+    ]
+
+    for frame in frames:
+        length = frame.length()
+
+        -- Every cut through the header and the first payload bytes, and the last cut.
+        for cut in 0..20:
+            if cut < length:
+                assert (
+                    frame
+                        .slice(0, cut)
+                        .read_at(0, LARGE_LIMIT)
+                    == "incomplete"
+                )
+
+        assert (
+            frame
+                .slice(0, length - 1)
+                .read_at(0, LARGE_LIMIT)
+            == "incomplete"
+        )
+
+
+pure test "two frames back to back are read by the bytes the first used":
+    first = as_client(text_frame(Text, True, "one"))
+    received = first + as_client(text_frame(Text, True, "two"))
+
+    assert received.read_at(0, LARGE_LIMIT) == "text final 6f6e65 @9"
+    assert received.read_at(9, LARGE_LIMIT) == "text final 74776f @9"
+    assert received.read_at(18, LARGE_LIMIT) == "incomplete"
+    assert received.read_at(100, LARGE_LIMIT) == "incomplete"
+    assert received.read_at(-5, LARGE_LIMIT) == "text final 6f6e65 @9"
+
+
+pure test "a reserved bit is refused from the first byte":
+    for first in [0xc1, 0xa1, 0x91]:
+        assert error_of([first.wrapped_to_uint8()], LARGE_LIMIT) == Some(ReservedBits)
+
+
+pure test "opcodes 3 to 7 and 11 to 15 are unknown":
+    for opcode in [3, 4, 5, 6, 7, 11, 12, 13, 14, 15]:
+        first = (128 + opcode).wrapped_to_uint8()
+
+        assert error_of([first], LARGE_LIMIT) == Some(UnknownOpcode)
+
+
+pure test "a frame that is not masked is refused":
+    assert error_of([0x81, 0x05], LARGE_LIMIT) == Some(Unmasked)
+    assert error_of([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f], LARGE_LIMIT) == Some(Unmasked)
+
+
+pure test "a control frame is whole and at most 125 bytes":
+    for opcode in [8, 9, 10]:
+        assert error_of([opcode.wrapped_to_uint8()], LARGE_LIMIT) == Some(ControlFragmented)
+
+    assert error_of([0x89, 0xfe], LARGE_LIMIT) == Some(ControlTooLong)
+    assert error_of([0x88, 0xff], LARGE_LIMIT) == Some(ControlTooLong)
+    assert error_of([0x89, 0xfd], LARGE_LIMIT) == None
+
+    longest = as_client(
+        [0x89, 125]
+            .concat(filled(125).to_list())
+            .from_list()
+    )
+
+    assert longest.read_at(0, LARGE_LIMIT) != "rejected"
+    assert longest.read_at(0, LARGE_LIMIT) != "incomplete"
+
+
+pure test "a length is written in its shortest form":
+    assert error_of([0x82, 0xfe, 0x00, 0x7d], LARGE_LIMIT) == Some(InvalidLength)
+    assert error_of([0x82, 0xfe, 0x00, 0x7e], LARGE_LIMIT) == None
+    assert error_of([0x82, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff], LARGE_LIMIT) == Some(InvalidLength)
+    assert error_of([0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0], LARGE_LIMIT) == None
+
+
+pure test "a 64-bit length has its top bit clear":
+    assert error_of([0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 1], LARGE_LIMIT) == Some(InvalidLength)
+
+
+pure test "a payload past the limit is refused before it arrives":
+    assert error_of([0x82, 0x85], 4) == Some(TooLong)
+    assert error_of([0x82, 0x84], 4) == None
+    assert error_of([0x82, 0xfe, 0x01, 0x00], 255) == Some(TooLong)
+    assert error_of([0x82, 0xfe, 0x01, 0x00], 256) == None
+
+    assert (
+        error_of([0x82, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1024)
+        == Some(TooLong)
+    )
+
+    assert error_of([0x82, 0x81], -1) == Some(TooLong)
+
+    assert (
+        client_frame(0x82, [])
+            .from_list()
+            .read_at(0, -1)
+        == "binary final  @6"
+    )
+
+
+pure test "a huge length under a huge limit is incomplete":
+    frame: List[UInt8] = [0x82, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4, 5]
+
+    assert (
+        frame
+            .from_list()
+            .read_at(0, 9_223_372_036_854_775_807)
+        == "incomplete"
+    )
+
+
+pure test "the payload limit covers control frames":
+    for first in [0x88, 0x89, 0x8a]:
+        assert error_of([first.wrapped_to_uint8(), 0x85], 4) == Some(TooLong)
+        assert error_of([first.wrapped_to_uint8(), 0x84], 4) == None
+
+
+pure test "each refusal says what is wrong":
+    assert (
+        "${FrameError.ReservedBits}"
+        == "a reserved bit is set: no extension was agreed, so the client must clear all three"
+    )
+
+    assert (
+        "${FrameError.UnknownOpcode}"
+        == "unknown opcode: a frame is a continuation, text, binary, close, ping or pong"
+    )
+
+    assert (
+        "${FrameError.Unmasked}"
+        == "the frame is not masked: a client must mask every frame it sends"
+    )
+
+    assert "${FrameError.ControlTooLong}" == "a close, ping or pong carries at most 125 bytes"
+
+    assert (
+        "${FrameError.ControlFragmented}"
+        == "a close, ping or pong is fragmented: send it whole, with its final bit set"
+    )
+
+    assert (
+        "${FrameError.InvalidLength}"
+        == "invalid length: write it in the fewest bytes, with the top bit of 64 clear"
+    )
+
+    assert (
+        "${FrameError.TooLong}"
+        == "the payload is longer than this server takes: send less in one frame"
+    )
+
+    assert (
+        "${FrameError.InvalidClose}"
+        == "invalid close frame: send nothing, or a code that may be sent and a UTF-8 reason"
+    )
+
+
+pure test "frames after an HTTP head are read by advancing past the bytes each used":
+    request = "GET / HTTP/1.1\r\nHost: h\r\n${VALID_LINES}\r\n".to_bytes()
+
+    received = (
+        request
+        + as_client(text_frame(Text, True, "one"))
+        + as_client(text_frame(Text, True, "two"))
+        + as_client(text_frame(Text, True, "three"))
+    )
+
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(_, head_used):
+            var start = head_used
+            var texts: List[String] = []
+
+            for index in 0..3:
+                match received.read_frame(start, LARGE_LIMIT):
+                    Complete(frame, used):
+                        texts = texts.append(shown(frame))
+                        start = start + used
+                    _:
+                        break
+
+            assert texts == ["text final 6f6e65", "text final 74776f", "text final 7468726565"]
+            assert start == received.length()
+        _:
+            assert False
+
+
+pure test "a close frame carries a status or nothing":
+    assert read_all(client_frame(0x88, [])) == "close @6"
+    assert read_all(client_frame(0x88, [0x03, 0xe8])) == "close 1000  @8"
+
+    assert (
+        read_all(client_frame(0x88, [0x03, 0xe9].concat(text_bytes("bye"))))
+        == "close 1001 bye @11"
+    )
+
+
+pure test "a malformed close frame is refused":
+    -- One byte, a code that is never sent, and a reason that is not UTF-8.
+    assert error_of(client_frame(0x88, [0x03]), LARGE_LIMIT) == Some(InvalidClose)
+    assert error_of(client_frame(0x88, [0x03, 0xed]), LARGE_LIMIT) == Some(InvalidClose)
+    assert error_of(client_frame(0x88, [0x03, 0xe8, 0xff]), LARGE_LIMIT) == Some(InvalidClose)
+
+
+pure test "close_frame writes a code and a reason":
+    expected: List[UInt8] = [0x88, 0x05, 0x03, 0xe8, 0x62, 0x79, 0x65]
+
+    match close_frame(1000, "bye"):
+        Some(frame): assert frame.to_frame_bytes() == expected.from_list()
+        None: assert False
+
+
+pure test "close_frame refuses a code that is never sent and a long reason":
+    for code in [1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1014, 3000, 4999]:
+        assert close_frame(code, "").is_some()
+
+    for code in [-1, 0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 66_536]:
+        assert close_frame(code, "").is_none()
+
+    -- 123 bytes of reason and the code fill a control frame.
+    assert close_frame(1000, repeated("a", 123)).is_some()
+    assert close_frame(1000, repeated("a", 124)).is_none()
+    -- The limit counts bytes, not characters.
+    assert close_frame(1000, repeated("é", 62)).is_none()
+
+
+pure test "a control payload is at most 125 bytes":
+    assert to_control_payload(filled(125)).is_some()
+    assert to_control_payload(filled(126)).is_none()
+
+
+pure test "a written control frame is read back":
+    match to_control_payload(filled(125)):
+        Some(payload):
+            ping = as_client(Ping(payload).to_frame_bytes())
+            pong = as_client(Pong(payload).to_frame_bytes())
+
+            assert ping.read_at(0, LARGE_LIMIT) == "ping ${filled(125).to_hex()} @131"
+            assert pong.read_at(0, LARGE_LIMIT) == "pong ${filled(125).to_hex()} @131"
+        None:
+            assert False
+
+    assert as_client(Close(None).to_frame_bytes()).read_at(0, LARGE_LIMIT) == "close @6"
