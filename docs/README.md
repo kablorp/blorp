@@ -4688,6 +4688,9 @@ error offsets count code points.
 The explicit `base64` and `hex` modules
 write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
 union for each refusal.
+The explicit `gzip` module reads gzip
+data (RFC 1952) into `Bytes`, checking each checksum, and stops before the content
+passes the length the caller allows. It does not compress.
 The explicit `uuid` module makes RFC 9562
 version 4 and version 7 identifiers, reads and writes the canonical text and the sixteen
 bytes, and orders them as bytes, so version 7 sorts by time, and `after` keeps a run of

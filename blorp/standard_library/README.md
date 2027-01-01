@@ -23,6 +23,7 @@ state required OS permissions.
 | `json`, `toml`, `csv` | RFC 8259 JSON, TOML v1.0.0, RFC 4180 CSV | pure | none |
 | `dotenv` | `.env` parsing (`parse`, `load`) without mutating process env | mixed (`load`) | `FileRead` (`load`) |
 | `base64`, `hex`, `sha1`, `sha256`, `sha512` | RFC 4648 encodings, FIPS 180-4 digests, HMAC | pure | none |
+| `gzip` | RFC 1952 gzip data read into `Bytes` with a required limit on its length (`from_gzip`); no compression | pure | none |
 | `password` | PBKDF2-HMAC-SHA-256 password hashing and verification | mixed (`hash_password`) | `Random` |
 | `jwt` | HS256 JSON Web Tokens with required expiry | pure | none |
 | `uuid` | RFC 9562 UUIDs (`uuid4`, `uuid7`, `to_uuid`) | mixed (`uuid4`, `uuid7`) | `Random`; `Clock` (`uuid7`) |

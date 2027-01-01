@@ -1,0 +1,290 @@
+---
+Reads gzip data (RFC 1952): `from_gzip` gives the content of a `.gz` file, or
+of an HTTP body with `content-encoding: gzip`.
+
+Import it as `gzip: GzipError, from_gzip`. It reads only: there is no
+compressor, and no zlib (RFC 1950) wrapper.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    _inflate: InflateError(InvalidStream, PastLimit), inflate
+    binary: Bytes methods
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    result: Result methods
+    uint8: UInt8 methods
+
+
+---
+Why `from_gzip` refused its data.
+---
+fixed union GzipError:
+    -- The data does not start with gzip's magic bytes, or its compression
+    -- method is not deflate.
+    NotGzip
+    -- A header, block, code or back-reference that the formats forbid, data
+    -- that ends early, or bytes after a member that do not start another.
+    Malformed
+    -- The CRC-32 or the length in a member's trailer does not match its content,
+    -- or the CRC in its header, when it has one, does not match the header.
+    BadChecksum
+    -- The content would be longer than the caller allows.
+    TooLong
+
+
+implements Stringable for GzipError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotGzip:
+                "not gzip data: it does not start with the bytes 1f 8b and the deflate method"
+            Malformed:
+                "damaged or cut-short gzip data"
+            BadChecksum:
+                "the content does not match the checksum and length that follow it: the data is damaged"
+            TooLong:
+                "the content is longer than max_length allows"
+
+
+-- RFC 1952, section 2.3: each member starts with ID1, ID2, CM, FLG, four bytes
+-- of time, XFL and OS.
+private MAGIC: Bytes = from_list([0x1F, 0x8B])
+private METHOD_OFFSET: Int = 2
+private DEFLATE_METHOD: UInt8 = 8
+private FLAGS_OFFSET: Int = 3
+private FIXED_HEADER_BYTES: Int = 10
+
+
+-- Section 2.3.1's FLG bits. FTEXT, bit 0, adds no field.
+private FHCRC: Int = 0x02
+private FEXTRA: Int = 0x04
+private FNAME: Int = 0x08
+private FCOMMENT: Int = 0x10
+private RESERVED_FLAGS: Int = 0xE0
+
+
+private UINT16_BYTES: Int = 2
+private UINT16_MASK: Int = 0xFFFF
+
+
+-- The trailer: CRC32, then ISIZE, the content's length modulo 2^32.
+private CRC_BYTES: Int = 4
+private TRAILER_BYTES: Int = 8
+private UINT32_MASK: Int = 0xFFFF_FFFF
+
+
+-- Section 8's CRC-32: the reversed polynomial, and what the register starts as
+-- and is finally XORed with.
+private CRC_POLYNOMIAL: Int = 0xEDB8_8320
+private CRC_INVERSION: Int = 0xFFFF_FFFF
+
+
+-- The CRC of each byte value alone, computed once, while compiling.
+private CRC_TABLE: List[Int] = crc_table()
+
+
+private pure func crc_table() -> List[Int]:
+    var table: List[Int] = []
+
+    for byte in 0..256:
+        var register = byte
+
+        for _ in 0..8:
+            register = if register.bit_and(1) == 1:
+                register
+                    .shift_right(1)
+                    .bit_xor(CRC_POLYNOMIAL)
+            else:
+                register.shift_right(1)
+
+        table = table.append(register)
+
+    table
+
+
+private pure func crc32(data: Bytes) -> Int:
+    var register = CRC_INVERSION
+
+    for byte in data.to_list():
+        index = register
+            .bit_xor(byte.to_int())
+            .bit_and(0xFF)
+
+        -- The index is a byte, so the fallback is never read.
+        register = CRC_TABLE
+            .get_or(index, 0)
+            .bit_xor(register.shift_right(8))
+
+    register.bit_xor(CRC_INVERSION)
+
+
+-- Whether a member starts at `at`, as far as the data goes: data cut short
+-- before the method is still a member, and fails later as Malformed.
+private pure func starts_member(data: Bytes, at: Int) -> Bool:
+    data
+        .occurs_at(MAGIC, at)
+        .and(data.get_or(at + METHOD_OFFSET, DEFLATE_METHOD) == DEFLATE_METHOD)
+
+
+-- FEXTRA is a two-byte length, then that many bytes.
+private pure func past_extra(data: Bytes, at: Int, present: Bool) -> Option[Int]:
+    if present:
+        data
+            .uint16_le_at(at)
+            .map(pure func(length: Int) -> Int:
+                at + UINT16_BYTES + length
+            )
+    else:
+        Some(at)
+
+
+-- FNAME and FCOMMENT each end at a zero byte.
+private pure func past_text(data: Bytes, at: Int, present: Bool) -> Option[Int]:
+    if present:
+        data
+            .index_of_byte(0, at)
+            .map(pure func(end: Int) -> Int:
+                end + 1
+            )
+    else:
+        Some(at)
+
+
+-- The offset after the optional fields of the member at `start`, which come in
+-- the order section 2.3 gives them. A header CRC, if any, starts there.
+private pure func past_fields(data: Bytes, start: Int) -> Option[Int]:
+    flag_byte ?= data.get(start + FLAGS_OFFSET)
+    flags = flag_byte.to_int()
+
+    after_extra ?= data.past_extra(start + FIXED_HEADER_BYTES, flags.bit_and(FEXTRA) != 0)
+    after_name ?= data.past_text(after_extra, flags.bit_and(FNAME) != 0)
+    after_comment ?= data.past_text(after_name, flags.bit_and(FCOMMENT) != 0)
+
+    if flags.bit_and(RESERVED_FLAGS) == 0:
+        Some(after_comment)
+    else:
+        None
+
+
+-- The offset of the deflate data, given where the optional fields end. With
+-- FHCRC, two bytes come first: the low half of the CRC-32 of the member's header
+-- up to them (section 2.3.1).
+private pure func past_header_crc(data: Bytes, start: Int, at: Int) -> Result[Int, GzipError]:
+    -- `past_fields` has read the flags, so the fallback is never used.
+    flags = data
+        .get_or(start + FLAGS_OFFSET, 0)
+        .to_int()
+
+    if flags.bit_and(FHCRC) == 0:
+        Ok(at)
+    else:
+        match data.uint16_le_at(at):
+            Some(stored):
+                computed = data
+                    .slice(start, at)
+                    .crc32()
+                    .bit_and(UINT16_MASK)
+
+                if stored == computed:
+                    Ok(at + UINT16_BYTES)
+                else:
+                    Err(GzipError.BadChecksum)
+            None:
+                Err(GzipError.Malformed)
+
+
+private pure func to_gzip_error(error: InflateError) -> GzipError:
+    match error:
+        InvalidStream: Malformed
+        PastLimit: TooLong
+
+
+-- The content of the member at `start`, checked against its trailer, and the
+-- offset of the byte after the member.
+private pure func read_member(
+    data: Bytes,
+    start: Int,
+    max_length: Int
+) -> Result[(Bytes, Int), GzipError]:
+    fields_end ?= data
+        .past_fields(start)
+        .to_result(GzipError.Malformed)
+
+    body ?= data.past_header_crc(start, fields_end)
+
+    decoded ?= data
+        .inflate(body, max_length)
+        .map_err(to_gzip_error)
+
+    (content, end) = decoded
+
+    crc ?= data
+        .uint32_le_at(end)
+        .to_result(GzipError.Malformed)
+
+    size ?= data
+        .uint32_le_at(end + CRC_BYTES)
+        .to_result(GzipError.Malformed)
+
+    if (
+        size
+        == content
+            .length()
+            .bit_and(UINT32_MASK)
+    ).and(crc == content.crc32()):
+        Ok((content, end + TRAILER_BYTES))
+    else:
+        Err(BadChecksum)
+
+
+---
+Returns the content of the gzip data in `data`.
+
+`max_length` is the most bytes the content may have, and is the defence against
+a decompression bomb, a small input that expands enormously: decoding stops
+with `TooLong` before it produces more. Peak memory can pass three
+times `max_length`, beside `data` itself. Data that produces no content is not
+bounded by it: time then grows with the length of `data`, so bound what is read
+as well.
+
+Several members one after another, as `cat a.gz b.gz` makes, give one content,
+and `max_length` bounds them together. Anything else after a member is
+`Malformed`, zero padding included. Each member's CRC-32 and length are
+checked, and its header's CRC when it has one.
+---
+pure func from_gzip(data: Bytes, max_length: Int) -> Result[Bytes, GzipError]:
+    var content = from_list([])
+    var at = 0
+
+    var failure: Option[GzipError] = if data.starts_member(0):
+        None
+    else:
+        Some(NotGzip)
+
+    while (
+        failure
+            .is_none()
+            .and(at < data.length())
+    ):
+        if data.starts_member(at):
+            match data.read_member(at, max_length - content.length()):
+                Ok((member, end)):
+                    content = content + member
+                    at = end
+                Err(error):
+                    failure = Some(error)
+        else:
+            failure = Some(Malformed)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(content)

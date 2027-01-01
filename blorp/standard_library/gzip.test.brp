@@ -1,0 +1,468 @@
+---
+gzip reading: every block type, the header's flags, several members, the
+length limit and each refusal. The vectors were made with Python's `zlib`, or
+assembled bit by bit from RFC 1951 and checked against it.
+---
+import:
+    bytes: Bytes, from_list, String methods
+    gzip: GzipError(NotGzip, Malformed, BadChecksum, TooLong), from_gzip
+    hex: from_hex
+
+
+-- A header with no flags: magic, deflate, no flags, no time, unknown system.
+private HEADER: String = "1f8b08000000000000ff"
+
+
+private HELLO_STORED: String = "1f8b08000000000000ff010500faff68656c6c6f86a6103605000000"
+
+
+private HELLO_DEFLATE: String = "010500faff68656c6c6f"
+
+
+private HELLO_TRAILER: String = "86a6103605000000"
+
+
+-- A typo gives empty data, which no expectation below but NotGzip would match.
+private pure func hex_bytes(text: String) -> Bytes:
+    match text.from_hex():
+        Ok(data): data
+        Err(_): "".to_bytes()
+
+
+private pure func read(hex: String) -> Result[Bytes, GzipError]:
+    hex
+        .hex_bytes()
+        .from_gzip(1_000_000)
+
+
+-- A deflate stream the decoder must refuse, as one member. The trailer is
+-- zeros, so accepting the stream gives BadChecksum or Ok, never Malformed.
+private pure func read_deflate(deflate: String) -> Result[Bytes, GzipError]:
+    read(HEADER + deflate + "0000000000000000")
+
+
+private pure func yields(hex: String, text: String) -> Bool:
+    read(hex) == Ok(text.to_bytes())
+
+
+-- One member whose first block stores 32,768 bytes, the furthest a copy can
+-- reach back, followed by `rest`: later blocks and the trailer, in hex.
+private pure func after_window(window: Bytes, rest: String) -> Bytes:
+    hex_bytes(HEADER + "000080ff7f")
+        .add(window)
+        .add(hex_bytes(rest))
+
+
+private pure func window_bytes() -> Bytes:
+    var values: List[UInt8] = []
+
+    for index in 0..32_768:
+        values = values.append(
+            (index % 251)
+                .to_uint8()
+                .get_or(0)
+        )
+
+    from_list(values)
+
+
+private pure func repeated(byte: UInt8, count: Int) -> Bytes:
+    var values: List[UInt8] = []
+
+    for _ in 0..count:
+        values = values.append(byte)
+
+    from_list(values)
+
+
+pure test "empty content":
+    assert yields("1f8b08000000000000ff03000000000000000000", "")
+
+
+pure test "a stored block":
+    assert yields(HELLO_STORED, "hello")
+
+
+pure test "a fixed Huffman block":
+    assert yields(
+        "1f8b08000000000000ffcb48cdc9c9d751c840a2009fa1ca0913000000",
+        "hello, hello, hello"
+    )
+
+
+pure test "a dynamic Huffman block":
+    var text = ""
+
+    for number in 0..12:
+        text = text + "${number} squared is ${number * number}; "
+
+    assert yields(
+        "1f8b08000000000000ff558ecb0d80300c4357f10849faa155a641820347a8d89f70738eefc9b22d58f7bb3fe7816b411ccaac0e63ae8ec23c1d35e5bba3b1b0e6e82c4a24b654191d83458f91c962c40b953423ffd1fcd422f501d766d37fcc000000",
+        text
+    )
+
+
+pure test "a back-reference that overlaps its own output":
+    assert (
+        read("1f8b08000000000000ff4b4c1c05a360140c77000003da389ae8030000")
+        == Ok(repeated(97, 1000))
+    )
+
+
+pure test "several blocks in one member":
+    assert yields(
+        "1f8b08000000000000ffcacf4b5500000000ffff2a29cf5700000000ffff2bc9284a4d0500d7d325780d000000",
+        "one two three"
+    )
+
+
+pure test "the longest length at the greatest distance":
+    window = window_bytes()
+    data = window.after_window("1bbdff1f00" + "57b0fb2602810000")
+    expected = window.add(window.slice(0, 258))
+
+    assert data.from_gzip(100_000) == Ok(expected)
+
+
+-- After the window, a fixed block copies with every length symbol (at its least
+-- and greatest extra bits) and every distance symbol, and a dynamic block has
+-- codes of every length from 1 to 15 bits. A wrong entry in one of RFC 1951's
+-- tables, or a code cut short of 15 bits, changes the content or refuses it.
+-- zlib made the CRC and length in the trailer from the content it decodes, so
+-- Ok means the content is the same.
+pure test "every length and distance table entry, and codes up to 15 bits":
+    data = window_bytes().after_window(
+        "1abdff1f7801c0e8f9ffc0030046c0fe7fd0068061b0fe1fbc006008ccff43260006c1f83f74006000faffb00e001ddafff006000dea7f44054085f21fb900a020ffa3660032d23f7a022021fe31238088f0c71e0004fc8fdb0378dc8fdf0138ec276c0116f3893700433fe91ad0d493af00459e72092471ea0b20f8b4e7c0d9f467c0e881a7a0e4e0272078e863301afe0804473e04825100680f4fb224c9b22ccb72acfbdcf7018945cd63fecd9c48eeadddfb7e7ffffefbdffffdbfffefffffff0776cc9ea685900000"
+    )
+
+    match data.from_gzip(100_000):
+        Ok(content): assert content.length() == 36_997
+        Err(error): assert error.to_string() == ""
+
+
+pure test "a run of code lengths crosses from literals into distances":
+    assert yields("1f8b08000000000000ff0dc3070900000080b0aceb5f429f0945e598ad04000000", "aaaa")
+
+
+pure test "the incomplete codes that are accepted":
+    -- One distance code of one bit (RFC 1951, section 3.2.7).
+    assert yields("1f8b08000000000000ff0dc0010900000080a0adfe3f515a45e598ad04000000", "aaaa")
+    -- No distance codes: the block is all literals.
+    assert yields("1f8b08000000000000ff05c0010900000080a0adfe3f2104d7198a0702000000", "aa")
+    -- One literal/length code, the end of the block.
+    assert yields("1f8b08000000000000ff05c0010900000080a0ffaf050000000000000000", "")
+
+
+pure test "several members are one result":
+    empty = "1f8b08000000000000ff03000000000000000000"
+
+    assert yields(HELLO_STORED + HELLO_STORED, "hellohello")
+    assert yields(HELLO_STORED + empty + HELLO_STORED + empty, "hellohello")
+
+
+pure test "max_length may be met but not passed":
+    hello = hex_bytes(HELLO_STORED)
+    two = hex_bytes(HELLO_STORED + HELLO_STORED)
+    -- 19 bytes of literals and one copy, and 100,000 zeros in 132 bytes.
+    fixed_block = hex_bytes("1f8b08000000000000ffcb48cdc9c9d751c840a2009fa1ca0913000000")
+
+    assert hello.from_gzip(5) == Ok("hello".to_bytes())
+    assert hello.from_gzip(4) == Err(TooLong)
+    assert two.from_gzip(10) == Ok("hellohello".to_bytes())
+    assert two.from_gzip(9) == Err(TooLong)
+    assert fixed_block.from_gzip(19) == Ok("hello, hello, hello".to_bytes())
+    assert fixed_block.from_gzip(18) == Err(TooLong)
+    assert fixed_block.from_gzip(3) == Err(TooLong)
+    -- The last byte here is a literal of a Huffman block.
+    literals = hex_bytes("1f8b08000000000000ffcb48cdc9c9070086a6103605000000")
+
+    assert literals.from_gzip(5) == Ok("hello".to_bytes())
+    assert literals.from_gzip(4) == Err(TooLong)
+
+
+pure test "max_length of zero and below":
+    empty = hex_bytes("1f8b08000000000000ff03000000000000000000")
+
+    assert empty.from_gzip(0) == Ok("".to_bytes())
+    assert empty.from_gzip(-1) == Err(TooLong)
+    assert hex_bytes(HELLO_STORED).from_gzip(0) == Err(TooLong)
+
+
+pure test "a bomb is met exactly or refused":
+    bomb = hex_bytes(
+        "1f8b08000000000000ffedc13101000000c2a0f54f6d0d0fa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008057037d9511d4a0860100"
+    )
+
+    assert bomb.from_gzip(100_000) == Ok(repeated(0, 100_000))
+    assert bomb.from_gzip(99_999) == Err(TooLong)
+
+
+-- After the prefix every two zero bits copy 258 bytes, so this data would make
+-- a megabyte and then end mid-block. TooLong, not Malformed, shows that the
+-- decoder stopped at the limit instead of decoding the rest first.
+pure test "a bomb is refused before it is decoded":
+    data = hex_bytes(HEADER + "edc0010900000080a0feafee8806").add(repeated(0, 1000))
+
+    assert data.from_gzip(1000) == Err(TooLong)
+    assert data.from_gzip(2_000_000) == Err(Malformed)
+
+
+pure test "each optional header field is skipped":
+    -- FTEXT, then FEXTRA of 3 bytes, FNAME "a.txt", FCOMMENT "hi", FHCRC.
+    text = "1f8b08010000000000ff"
+    extra = "1f8b08040000000000ff030041020b"
+    empty_extra = "1f8b08040000000000ff0000"
+    name = "1f8b08080000000000ff612e74787400"
+    comment = "1f8b08100000000000ff686900"
+    header_crc = "1f8b08020000000000ff90c9"
+    every = "1f8b081f0000000000ff030041020b612e74787400686900fbaa"
+
+    assert yields(text + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(extra + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(empty_extra + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(name + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(comment + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(header_crc + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+    assert yields(every + HELLO_DEFLATE + HELLO_TRAILER, "hello")
+
+
+pure test "header faults":
+    rest = HELLO_DEFLATE + HELLO_TRAILER
+
+    -- Each of the three reserved flag bits.
+    assert read("1f8b08200000000000ff" + rest) == Err(Malformed)
+    assert read("1f8b08400000000000ff" + rest) == Err(Malformed)
+    assert read("1f8b08800000000000ff" + rest) == Err(Malformed)
+    -- An extra field longer than the data, and a name and comment with no end.
+    assert read("1f8b08040000000000ffffff4102") == Err(Malformed)
+    assert read("1f8b08080000000000ff6162") == Err(Malformed)
+    assert read("1f8b08100000000000ff6162") == Err(Malformed)
+
+
+-- The two bytes after the other fields are the low half of the CRC-32 of the
+-- header up to them.
+pure test "a header checksum is verified":
+    rest = HELLO_DEFLATE + HELLO_TRAILER
+
+    assert read("1f8b08020000000000ff91c9" + rest) == Err(BadChecksum)
+    assert read("1f8b08020000000000ff90c8" + rest) == Err(BadChecksum)
+    -- A byte of the time changed after the checksum was made.
+    assert read("1f8b08020100000000ff90c9" + rest) == Err(BadChecksum)
+    -- The same in a later member.
+    assert read(HELLO_STORED + "1f8b08020000000000ff91c9" + rest) == Err(BadChecksum)
+    -- Cut short inside the checksum.
+    assert read("1f8b08020000000000ff90") == Err(Malformed)
+
+
+pure test "what is not gzip":
+    assert read("") == Err(NotGzip)
+    assert read("1f") == Err(NotGzip)
+    assert read("68656c6c6f") == Err(NotGzip)
+    -- A zlib stream, and a wrong second magic byte.
+    assert read("789ccb48cdc9c90700062c0215") == Err(NotGzip)
+    assert read("1f8c08000000000000ff03000000000000000000") == Err(NotGzip)
+    -- A method other than deflate.
+    assert read("1f8b07000000000000ff03000000000000000000") == Err(NotGzip)
+
+
+pure test "the trailer's CRC and length are both checked":
+    start = HEADER + HELLO_DEFLATE
+
+    assert read(start + "87a6103605000000") == Err(BadChecksum)
+    assert read(start + "86a6103705000000") == Err(BadChecksum)
+    assert read(start + "86a6103604000000") == Err(BadChecksum)
+    assert read(start + "86a6103605000001") == Err(BadChecksum)
+    assert read(HELLO_STORED + start + "87a6103605000000") == Err(BadChecksum)
+
+
+pure test "bytes after the last member are refused":
+    assert read(HELLO_STORED + "00") == Err(Malformed)
+    assert read(HELLO_STORED + "0000000000000000") == Err(Malformed)
+    assert read(HELLO_STORED + "1f") == Err(Malformed)
+    assert read(HELLO_STORED + "1f8b07000000000000ff03000000000000000000") == Err(Malformed)
+
+
+-- One member with every header field, then a stored block, an empty stored
+-- block and two Huffman blocks. Every shorter prefix is an error.
+pure test "every truncation is refused":
+    data = hex_bytes(
+        "1f8b081e0000000000ff030041020b612e747874006869006529cacf4b5500000000ffff2a29cf5700000000ffff2bc9284a4d0500d7d325780d000000"
+    )
+
+    assert data.from_gzip(100) == Ok("one two three".to_bytes())
+
+    for length in 0..data.length():
+        expected: GzipError = if length < 2:
+            NotGzip
+        else:
+            Malformed
+
+        assert (
+            data
+                .slice(0, length)
+                .from_gzip(100)
+            == Err(expected)
+        )
+
+
+pure test "block faults":
+    -- Block type 3, and a stored length that disagrees with its complement.
+    assert read_deflate("07") == Err(Malformed)
+    assert read_deflate("010500050068656c6c6f") == Err(Malformed)
+    -- The fixed code's unused literal/length symbol 286 and distance symbol 30.
+    assert read_deflate("1b0300") == Err(Malformed)
+    assert read_deflate("4b043e00") == Err(Malformed)
+    -- A copy with no output before it, and from one byte before the start.
+    assert read_deflate("030200") == Err(Malformed)
+    assert read_deflate("4b044200") == Err(Malformed)
+
+
+-- A later member cannot copy from an earlier one.
+pure test "a back-reference stops at its own member's start":
+    assert read(HELLO_STORED + HEADER + "030200" + "0000000000000000") == Err(Malformed)
+
+
+pure test "dynamic code faults":
+    -- The code length code: over-subscribed, then incomplete.
+    assert (
+        read_deflate(
+            "05e0810400000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        )
+        == Err(Malformed)
+    )
+
+    assert (
+        read_deflate(
+            "05e0010900000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        )
+        == Err(Malformed)
+    )
+
+    -- A repeat with no previous length, and a run past the last length.
+    assert (
+        read_deflate(
+            "0500022400000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        )
+        == Err(Malformed)
+    )
+
+    assert (
+        read_deflate(
+            "050080e4ff1f00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        )
+        == Err(Malformed)
+    )
+
+    -- 287 literal/length codes.
+    assert read_deflate("f5c0010900000080a0adfe3fe194") == Err(Malformed)
+    -- The literal/length code: over-subscribed, incomplete, one code of two
+    -- bits, and no end of block.
+    assert read_deflate("05c0010900000080a0adfa7f8400") == Err(Malformed)
+    assert read_deflate("05c0010900000080a0adfd3f1108") == Err(Malformed)
+    assert read_deflate("05c0010900000080a0ffaf03") == Err(Malformed)
+    assert read_deflate("05c0010900000080a0adfa7f05") == Err(Malformed)
+    -- The distance code: over-subscribed, one code of two bits, and two codes
+    -- that leave room.
+    assert read_deflate("05c2010900000080a0adfe3fa11a") == Err(Malformed)
+    assert read_deflate("05c0010900000080a0adfe3f6101") == Err(Malformed)
+    assert read_deflate("05c1010900000080a0adfe3f6105") == Err(Malformed)
+    -- A length where there are no distance codes, and the unused bit of a
+    -- single distance code.
+    assert read_deflate("0dc0010900000080a0adfe3f511800") == Err(Malformed)
+    assert read_deflate("0dc0010900000080a0adfe3f513a0000") == Err(Malformed)
+
+
+-- HDIST may spell 32 distance codes, of which 30 have a meaning. zlib refuses
+-- more than 30, and so does this decoder, whether or not the extra ones are used.
+pure test "a dynamic block declares at most 30 distance codes":
+    assert yields("1f8b08000000000000ff05dd010900000080a0adfe3fe1130143beb7e801000000", "a")
+
+    assert (
+        read("1f8b08000000000000ff05de010900000080a0adfe3fe1140143beb7e801000000")
+        == Err(Malformed)
+    )
+
+    assert (
+        read("1f8b08000000000000ff05df010900000080a0adfe3fe1150143beb7e801000000")
+        == Err(Malformed)
+    )
+
+
+-- Each of these would give "a" if nothing noticed that a code has more codes
+-- than its lengths have room for: the extra one is never read.
+pure test "an over-subscribed code is refused even when its extra code is not used":
+    assert (
+        read("1f8b08000000000000ff15c0010900000080a0adfe3f512143beb7e801000000")
+        == Err(Malformed)
+    )
+
+    assert (
+        read("1f8b08000000000000ff05c2010900000080a0adfe3fa12a43beb7e801000000")
+        == Err(Malformed)
+    )
+
+    assert (
+        read("1f8b08000000000000ff05c0070900000080a0adfe3f210243beb7e801000000")
+        == Err(Malformed)
+    )
+
+
+-- A block with no end-of-block code never ends. It is refused from its header,
+-- before its 40 literals can reach the limit.
+pure test "a block that cannot end is refused before it is decoded":
+    data = hex_bytes("1f8b08000000000000ff05c0010900000080a0adfa7f0500000000000000000000000000")
+
+    assert data.from_gzip(3) == Err(Malformed)
+
+
+-- One distance code length is declared and the last repeat writes two, past the
+-- end of the lengths.
+pure test "a code-length repeat stops at the declared count":
+    assert read("1f8b080000000000000005c121090000000020ffaf36088def02d201000000") == Err(Malformed)
+
+
+pure test "a later member's header checksum covers its own header alone":
+    assert yields(
+        HELLO_STORED + "1f8b08020000000000ff90c9" + HELLO_DEFLATE + HELLO_TRAILER,
+        "hellohello"
+    )
+
+
+-- Guards linear decoding. Each block must append to the output in place, which
+-- needs the block to hold the only reference to it. With a second reference,
+-- every block that adds a byte first copies all the output so far: here 200,000
+-- blocks would copy over 4 MB each, some 800 GB, and the run exceeds the test
+-- runner's time limit. Empty blocks would not show this, as they append nothing.
+-- The data is about 4 MB of zeros, then 200,000 stored blocks of one "a".
+pure test "many blocks do not copy the output for each one":
+    one_byte_block = hex_bytes("000100feff61").to_list()
+    var blocks: List[UInt8] = []
+
+    for _ in 0..200_000:
+        blocks = blocks.concat(one_byte_block)
+
+    data = hex_bytes(HEADER + "ecc0010900000080a0feafee8806")
+        .add(repeated(0, 4000))
+        .add(hex_bytes("00030000ffff"))
+        .add(from_list(blocks))
+        .add(hex_bytes("0300" + "43f0c3094d104200"))
+
+    match data.from_gzip(5_000_000):
+        Ok(content): assert content.length() == 4_329_549
+        Err(error): assert error.to_string() == ""
+
+
+pure test "each error says what was wrong":
+    assert (
+        GzipError.NotGzip.to_string()
+        == "not gzip data: it does not start with the bytes 1f 8b and the deflate method"
+    )
+
+    assert GzipError.Malformed.to_string() == "damaged or cut-short gzip data"
+
+    assert (
+        GzipError.BadChecksum.to_string()
+        == "the content does not match the checksum and length that follow it: the data is damaged"
+    )
+
+    assert GzipError.TooLong.to_string() == "the content is longer than max_length allows"

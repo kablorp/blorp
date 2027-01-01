@@ -1,0 +1,678 @@
+-- DEFLATE decompression (RFC 1951), for `gzip`. Internal, and not API.
+--
+-- A position in the compressed data is a bit offset: bit `at` is bit `at % 8`
+-- of byte `at / 8`, the least significant first (section 3.1.1). Every reader
+-- gives None past the end of the data, so a cut-short stream ends in an error
+-- at its first missing bit.
+import:
+    _base: Int, UInt8, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    binary: Bytes methods
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+-- Why a stream was refused: it breaks RFC 1951 or ends early, or its output
+-- would be longer than the caller allows.
+fixed union InflateError:
+    InvalidStream
+    PastLimit
+
+
+-- A number read from the stream, and the position after it.
+private fixed record Read {
+    value: Int,
+    next: Int
+}
+
+
+-- A canonical Huffman code (section 3.2.2), which its code lengths determine.
+private record Code {
+    -- How many symbols have each code length, indexed by the length.
+    counts: List[Int],
+    -- The symbols that have a code, by length and then by value: the order of
+    -- their codes.
+    symbols: List[Int]
+}
+
+
+private record Codes {
+    literals: Code,
+    distances: Code
+}
+
+
+private record BlockHeader {
+    codes: Codes,
+    next: Int
+}
+
+
+-- The output with a block added to it, and the position after the block or why
+-- the block was refused. A refused block gives the output back too: the caller
+-- then never reads the list it passed in, so the block holds the only reference
+-- and appends in place. Otherwise each block would copy all the output so far.
+private record Block {
+    output: List[UInt8],
+    end: Result[Int, InflateError]
+}
+
+
+-- Copy `length` bytes starting `distance` bytes back in the output.
+private fixed record BackReference {
+    length: Int,
+    distance: Int,
+    next: Int
+}
+
+
+-- `count` more code lengths, each `length`.
+private fixed record Run {
+    length: Int,
+    count: Int,
+    next: Int
+}
+
+
+private BITS_PER_BYTE: Int = 8
+
+
+-- Section 3.2.3: a block starts with BFINAL, one bit, then BTYPE, two.
+private BLOCK_HEADER_BITS: Int = 3
+private STORED: Int = 0
+private FIXED_HUFFMAN: Int = 1
+private DYNAMIC_HUFFMAN: Int = 2
+
+
+-- Section 3.2.4: LEN and its one's complement NLEN, two bytes each.
+private STORED_HEADER_BYTES: Int = 4
+private UINT16_MASK: Int = 0xFFFF
+
+
+-- Section 3.2.5: literals are below 256, which ends the block; lengths follow.
+private END_OF_BLOCK: Int = 256
+private FIRST_LENGTH_SYMBOL: Int = 257
+
+
+-- Section 3.2.5's table for the length symbols 257 to 285.
+private LENGTH_BASES: List[Int] = [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    15,
+    17,
+    19,
+    23,
+    27,
+    31,
+    35,
+    43,
+    51,
+    59,
+    67,
+    83,
+    99,
+    115,
+    131,
+    163,
+    195,
+    227,
+    258
+]
+
+
+private LENGTH_EXTRA_BITS: List[Int] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0
+]
+
+
+-- Section 3.2.5's table for the distance symbols 0 to 29.
+private DISTANCE_BASES: List[Int] = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    9,
+    13,
+    17,
+    25,
+    33,
+    49,
+    65,
+    97,
+    129,
+    193,
+    257,
+    385,
+    513,
+    769,
+    1025,
+    1537,
+    2049,
+    3073,
+    4097,
+    6145,
+    8193,
+    12289,
+    16385,
+    24577
+]
+
+
+private DISTANCE_EXTRA_BITS: List[Int] = [
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    5,
+    6,
+    6,
+    7,
+    7,
+    8,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13
+]
+
+
+-- Section 3.2.7: HLIT, HDIST and HCLEN, each a count less its least value.
+private LITERAL_COUNT_BITS: Int = 5
+private MIN_LITERAL_COUNT: Int = 257
+private MAX_LITERAL_COUNT: Int = 286
+private DISTANCE_COUNT_BITS: Int = 5
+private MIN_DISTANCE_COUNT: Int = 1
+-- HDIST can spell 32, but only symbols 0 to 29 have a meaning; zlib refuses more.
+private MAX_DISTANCE_COUNT: Int = 30
+private LENGTH_COUNT_BITS: Int = 4
+private MIN_LENGTH_COUNT: Int = 4
+
+
+-- Section 3.2.7: the code that spells the code lengths. Its own lengths are
+-- three bits each, in this order of its symbols. Symbol 16 repeats the previous
+-- length, 17 and 18 repeat zero.
+private LENGTH_CODE_ORDER: List[Int] = [
+    16,
+    17,
+    18,
+    0,
+    8,
+    7,
+    9,
+    6,
+    10,
+    5,
+    11,
+    4,
+    12,
+    3,
+    13,
+    2,
+    14,
+    1,
+    15
+]
+
+
+private LENGTH_CODE_BITS: Int = 3
+private REPEAT_PREVIOUS: Int = 16
+private REPEAT_ZERO_SHORT: Int = 17
+private REPEAT_ZERO_LONG: Int = 18
+
+
+-- Section 3.2.7: how many times each repeat writes its length is a base plus the
+-- value of the extra bits that follow the symbol.
+private REPEAT_PREVIOUS_BASE: Int = 3
+private REPEAT_PREVIOUS_BITS: Int = 2
+private ZERO_SHORT_BASE: Int = 3
+private ZERO_SHORT_BITS: Int = 3
+private ZERO_LONG_BASE: Int = 11
+private ZERO_LONG_BITS: Int = 7
+
+
+-- Section 3.2.2: a code is at most 15 bits.
+private MAX_CODE_BITS: Int = 15
+
+
+-- Section 3.2.6's code lengths. Literal symbols 286 and 287 and distance
+-- symbols 30 and 31 take part in the codes and have no entry in the tables.
+private FIXED_CODES: Codes = {
+    literals = canonical_code(
+        repeat(8, 144)
+            .concat(repeat(9, 112))
+            .concat(repeat(7, 24))
+            .concat(repeat(8, 8))
+    ),
+    distances = canonical_code(repeat(5, 32))
+}
+
+
+private pure func read_bits(data: Bytes, at: Int, count: Int) -> Option[Read]:
+    if at + count > data.length() * BITS_PER_BYTE:
+        None
+    else:
+        var value = 0
+
+        for index in 0..count:
+            bit = data
+                .get_or((at + index) / BITS_PER_BYTE, 0)
+                .to_int()
+                .shift_right((at + index) % BITS_PER_BYTE)
+                .bit_and(1)
+
+            value = value.bit_or(bit.shift_left(index))
+
+        Some({ value = value, next = at + count })
+
+
+-- Reads one Huffman code, whose bits come most significant first (section
+-- 3.1.1). The codes of one length are consecutive numbers, and the first of the
+-- next length is the number after them with a 0 appended (section 3.2.2).
+private pure func read_symbol(data: Bytes, at: Int, code: Code) -> Option[Read]:
+    var bits = 0
+    var first = 0
+    var shorter = 0
+    var found: Option[Read] = None
+
+    for length in 1..MAX_CODE_BITS + 1:
+        position = at + length - 1
+
+        match data.get(position / BITS_PER_BYTE):
+            Some(byte):
+                bits = bits.bit_or(
+                    byte
+                        .to_int()
+                        .shift_right(position % BITS_PER_BYTE)
+                        .bit_and(1)
+                )
+            None:
+                break
+
+        count = code.counts.get_or(length, 0)
+
+        if bits - first < count:
+            symbol = code.symbols.get_or(shorter + bits - first, 0)
+            found = Some({ value = symbol, next = position + 1 })
+            break
+
+        shorter = shorter + count
+        first = (first + count) * 2
+        bits = bits * 2
+
+    found
+
+
+private pure func canonical_code(lengths: List[Int]) -> Code:
+    var counts = repeat(0, MAX_CODE_BITS + 1)
+
+    for length in lengths:
+        counts = counts.set(length, counts.get_or(length, 0) + 1)
+
+    -- Where the symbols of each length start among those that have a code.
+    var places = repeat(0, MAX_CODE_BITS + 1)
+
+    for length in 1..MAX_CODE_BITS:
+        places = places.set(length + 1, places.get_or(length, 0) + counts.get_or(length, 0))
+
+    var symbols = repeat(0, lengths.length() - counts.get_or(0, 0))
+
+    for symbol in 0..lengths.length():
+        length = lengths.get_or(symbol, 0)
+
+        if length > 0:
+            place = places.get_or(length, 0)
+            symbols = symbols.set(place, symbol)
+            places = places.set(length, place + 1)
+
+    { counts = counts, symbols = symbols }
+
+
+-- The code for lengths that came from the data. It is refused when there are
+-- more codes than their lengths have room for, or fewer, so that some bits
+-- spell nothing. Two sets with room to spare are accepted: no codes at all, and
+-- a single code of one bit, which section 3.2.7 requires for a lone distance.
+-- zlib accepts these for the literal and distance codes. It refuses them for the
+-- code that spells the lengths, where accepting them changes nothing: no block
+-- with such a code passes the later checks.
+private pure func to_code(lengths: List[Int]) -> Option[Code]:
+    code = canonical_code(lengths)
+    -- How many codes of the longest length are still free. Too many codes of any
+    -- length leave it negative to the end, since doubling keeps the sign.
+    var room = 1
+
+    for length in 1..MAX_CODE_BITS + 1:
+        room = room * 2 - code.counts.get_or(length, 0)
+
+    used = code.symbols.length()
+
+    if (
+        (room == 0)
+            .or(used == 0)
+            .or((used == 1).and(code.counts.get_or(1, 0) == 1))
+    ):
+        Some(code)
+    else:
+        None
+
+
+private pure func run_of(data: Bytes, at: Int, length: Int, base: Int, bits: Int) -> Option[Run]:
+    extra ?= data.read_bits(at, bits)
+    Some({ length = length, count = base + extra.value, next = extra.next })
+
+
+private pure func read_run(data: Bytes, at: Int, code: Code, previous: Option[Int]) -> Option[Run]:
+    symbol ?= data.read_symbol(at, code)
+
+    if symbol.value == REPEAT_PREVIOUS:
+        match previous:
+            Some(length):
+                data.run_of(symbol.next, length, REPEAT_PREVIOUS_BASE, REPEAT_PREVIOUS_BITS)
+            None:
+                None
+    else if symbol.value == REPEAT_ZERO_SHORT:
+        data.run_of(symbol.next, 0, ZERO_SHORT_BASE, ZERO_SHORT_BITS)
+    else if symbol.value == REPEAT_ZERO_LONG:
+        data.run_of(symbol.next, 0, ZERO_LONG_BASE, ZERO_LONG_BITS)
+    else:
+        Some({ length = symbol.value, count = 1, next = symbol.next })
+
+
+private pure func read_length_code(data: Bytes, at: Int, count: Int) -> Option[(Code, Int)]:
+    var lengths = repeat(0, LENGTH_CODE_ORDER.length())
+    var next = at
+    var intact = True
+
+    for symbol in LENGTH_CODE_ORDER.take(count):
+        match data.read_bits(next, LENGTH_CODE_BITS):
+            Some(length):
+                lengths = lengths.set(symbol, length.value)
+                next = length.next
+            None:
+                intact = False
+                break
+
+    code ?= if intact:
+        to_code(lengths)
+    else:
+        None
+
+    Some((code, next))
+
+
+-- The literal and distance code lengths are one sequence, so a run may cross
+-- from the first into the second (section 3.2.7), but not past the end.
+private pure func read_lengths(
+    data: Bytes,
+    at: Int,
+    code: Code,
+    count: Int
+) -> Option[(List[Int], Int)]:
+    var lengths: List[Int] = []
+    var next = at
+    var intact = True
+
+    while intact.and(lengths.length() < count):
+        match data.read_run(next, code, lengths.last()):
+            Some(run):
+                intact = run.count <= count - lengths.length()
+                next = run.next
+
+                for _ in 0..run.count:
+                    lengths = lengths.append(run.length)
+            None:
+                intact = False
+
+    if intact:
+        Some((lengths, next))
+    else:
+        None
+
+
+-- A dynamic block's codes (section 3.2.7).
+private pure func read_codes(data: Bytes, at: Int) -> Option[BlockHeader]:
+    literals ?= data.read_bits(at, LITERAL_COUNT_BITS)
+    distances ?= data.read_bits(literals.next, DISTANCE_COUNT_BITS)
+    length_codes ?= data.read_bits(distances.next, LENGTH_COUNT_BITS)
+    literal_count = MIN_LITERAL_COUNT + literals.value
+    distance_count = MIN_DISTANCE_COUNT + distances.value
+
+    length_code ?= data.read_length_code(length_codes.next, MIN_LENGTH_COUNT + length_codes.value)
+
+    (spelling, spelled_at) = length_code
+
+    read ?= data.read_lengths(spelled_at, spelling, literal_count + distance_count)
+
+    (lengths, next) = read
+    literal_code ?= to_code(lengths.take(literal_count))
+    distance_code ?= to_code(lengths.drop(literal_count))
+
+    if (
+        (literal_count <= MAX_LITERAL_COUNT)
+            .and(distance_count <= MAX_DISTANCE_COUNT)
+            .and(lengths.get_or(END_OF_BLOCK, 0) > 0)
+    ):
+        Some({ codes = { literals = literal_code, distances = distance_code }, next = next })
+    else:
+        None
+
+
+-- What follows a length symbol (section 3.2.5). A symbol with no table entry
+-- gives None.
+private pure func read_back_reference(
+    data: Bytes,
+    at: Int,
+    symbol: Int,
+    distances: Code
+) -> Option[BackReference]:
+    length_base ?= LENGTH_BASES.get(symbol - FIRST_LENGTH_SYMBOL)
+    length_bits ?= LENGTH_EXTRA_BITS.get(symbol - FIRST_LENGTH_SYMBOL)
+    length ?= data.read_bits(at, length_bits)
+    distance_symbol ?= data.read_symbol(length.next, distances)
+    distance_base ?= DISTANCE_BASES.get(distance_symbol.value)
+    distance_bits ?= DISTANCE_EXTRA_BITS.get(distance_symbol.value)
+    distance ?= data.read_bits(distance_symbol.next, distance_bits)
+
+    Some({
+        length = length_base + length.value,
+        distance = distance_base + distance.value,
+        next = distance.next
+    })
+
+
+private pure func compressed_block(
+    data: Bytes,
+    at: Int,
+    codes: Codes,
+    output: List[UInt8],
+    max_length: Int
+) -> Block:
+    var written = output
+    var next = at
+    var failure: Option[InflateError] = None
+
+    while True:
+        match data.read_symbol(next, codes.literals):
+            Some(symbol):
+                next = symbol.next
+
+                if symbol.value < END_OF_BLOCK:
+                    if written.length() >= max_length:
+                        failure = Some(PastLimit)
+                        break
+
+                    written = written.append(symbol.value.wrapped_to_uint8())
+                else if symbol.value == END_OF_BLOCK:
+                    break
+                else:
+                    match data.read_back_reference(next, symbol.value, codes.distances):
+                        Some(copy):
+                            start = written.length() - copy.distance
+
+                            if start < 0:
+                                failure = Some(InvalidStream)
+                                break
+
+                            if copy.length > max_length - written.length():
+                                failure = Some(PastLimit)
+                                break
+
+                            -- A byte at a time: a copy may read what it wrote.
+                            for index in 0..copy.length:
+                                written = written.append(written.get_or(start + index, 0))
+
+                            next = copy.next
+                        None:
+                            failure = Some(InvalidStream)
+                            break
+            None:
+                failure = Some(InvalidStream)
+                break
+
+    end: Result[Int, InflateError] = match failure:
+        Some(error): Err(error)
+        None: Ok(next)
+
+    { output = written, end = end }
+
+
+-- Section 3.2.4: the rest of the header's byte is skipped.
+private pure func stored_block(data: Bytes, at: Int, output: List[UInt8], max_length: Int) -> Block:
+    header = (at + BITS_PER_BYTE - 1) / BITS_PER_BYTE
+    start = header + STORED_HEADER_BYTES
+
+    -- A missing field reads as 0, and `start` is then past the end.
+    length = data
+        .uint16_le_at(header)
+        .get_or(0)
+
+    complement = data
+        .uint16_le_at(header + 2)
+        .get_or(0)
+
+    if (length.bit_xor(complement) != UINT16_MASK).or(length > data.length() - start):
+        { output = output, end = Err(InvalidStream) }
+    else if length > max_length - output.length():
+        { output = output, end = Err(PastLimit) }
+    else:
+        var written = output
+
+        for index in start..start + length:
+            written = written.append(data.get_or(index, 0))
+
+        { output = written, end = Ok((start + length) * BITS_PER_BYTE) }
+
+
+private pure func decode_block(
+    data: Bytes,
+    at: Int,
+    kind: Int,
+    output: List[UInt8],
+    max_length: Int
+) -> Block:
+    if kind == STORED:
+        data.stored_block(at, output, max_length)
+    else if kind == FIXED_HUFFMAN:
+        data.compressed_block(at, FIXED_CODES, output, max_length)
+    else if kind == DYNAMIC_HUFFMAN:
+        match data.read_codes(at):
+            Some(header): data.compressed_block(header.next, header.codes, output, max_length)
+            None: { output = output, end = Err(InvalidStream) }
+    else:
+        { output = output, end = Err(InvalidStream) }
+
+
+-- Decodes the deflate stream that starts at byte `start`, giving its content
+-- and the offset of the byte after it. It stops before the content would pass
+-- `max_length`.
+pure func inflate(data: Bytes, start: Int, max_length: Int) -> Result[(Bytes, Int), InflateError]:
+    var output: List[UInt8] = []
+    var next = start * BITS_PER_BYTE
+    var last = False
+
+    var failure: Option[InflateError] = if max_length < 0:
+        Some(PastLimit)
+    else:
+        None
+
+    while (
+        failure
+            .is_none()
+            .and(last.not())
+    ):
+        match data.read_bits(next, BLOCK_HEADER_BITS):
+            Some(header):
+                last = header.value.bit_and(1) == 1
+
+                block = data.decode_block(
+                    header.next,
+                    header.value.shift_right(1),
+                    output,
+                    max_length
+                )
+
+                output = block.output
+
+                match block.end:
+                    Ok(after): next = after
+                    Err(error): failure = Some(error)
+            None:
+                failure = Some(InvalidStream)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok((output.from_list(), (next + BITS_PER_BYTE - 1) / BITS_PER_BYTE))
