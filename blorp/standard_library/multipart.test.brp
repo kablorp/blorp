@@ -1,0 +1,567 @@
+---
+multipart/form-data: a browser's upload, RFC 2046's delimiters, preamble and epilogue,
+part headers, names and file names, and every error with the part it names.
+
+Bodies are written out as RFC 7578 and the WHATWG form encoding give them, never made by
+this module.
+---
+import:
+    bytes: Bytes, from_list, String methods
+    list: List methods, repeat
+    media_type: to_media_type
+    multipart:
+        FormPart,
+        MultipartError(
+            NotFormData,
+            MissingBoundary,
+            NoClosingDelimiter,
+            MalformedDelimiter,
+            ContentOutsideParts,
+            HeadersTooLong,
+            EncodedContent,
+            MalformedHeader,
+            MissingName,
+            UnreadableContentType,
+            UnusableFileName
+        ),
+        OutsidePlace(BeforeFirstPart, AfterLastPart),
+        to_form_parts
+    testing: TestFailure
+
+
+private FORM: String = "multipart/form-data; boundary=XyZ"
+
+
+-- A part on one line: its name, then the file name and media type it gave, then its content.
+private pure func shape(part: FormPart) -> String:
+    file_name = match part.file_name:
+        Some(given): " file=<${given}>"
+        None: ""
+
+    media = match part.media_type:
+        Some(given): " type=<${given}>"
+        None: ""
+
+    content = part.content
+        .to_text()
+        .get_or("(not UTF-8)")
+
+    "name=<${part.name}>${file_name}${media} content=<${content}>"
+
+
+private pure func parts_of(
+    content_type: String,
+    body: Bytes
+) -> Result[List[FormPart], Option[MultipartError]]:
+    match content_type.to_media_type():
+        Err(_):
+            Err(None)
+        Ok(media):
+            match media.to_form_parts(body):
+                Ok(parts): Ok(parts)
+                Err(error): Err(Some(error))
+
+
+private pure func shapes(content_type: String, body: String) -> List[String]:
+    match parts_of(content_type, body.to_bytes()):
+        Ok(parts): parts.map(shape)
+        Err(Some(error)): ["error ${error}"]
+        Err(None): ["unreadable content type"]
+
+
+private pure func fault_of(content_type: String, body: String) -> Option[MultipartError]:
+    match parts_of(content_type, body.to_bytes()):
+        Ok(_): None
+        Err(error): error
+
+
+-- The fault of a body whose second part has these header lines, after a sound first one.
+private pure func headers_fault(lines: String) -> Option[MultipartError]:
+    fault_of(
+        FORM,
+        "--XyZ\r\nContent-Disposition: form-data; name=ok\r\n\r\nv\r\n--XyZ\r\n${lines}\r\n\r\nv\r\n--XyZ--\r\n"
+    )
+
+
+-- The one part of a body whose part has this `content-disposition`.
+private pure func disposed(disposition: String) -> List[String]:
+    shapes(FORM, "--XyZ\r\nContent-Disposition: ${disposition}\r\n\r\nv\r\n--XyZ--\r\n")
+
+
+private pure func contents_of(content: String) -> List[String]:
+    shapes(FORM, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n${content}\r\n--XyZ--\r\n")
+
+
+pure test "a browser's text field and file":
+    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+    body = "--${boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHoliday\r\n--${boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"beach.txt\"\r\nContent-Type: text/plain\r\n\r\nsand\nsea\r\n--${boundary}--\r\n"
+
+    assert (
+        shapes("multipart/form-data; boundary=${boundary}", body)
+        == [
+            "name=<title> content=<Holiday>",
+            "name=<photo> file=<beach.txt> type=<text/plain> content=<sand\nsea>"
+        ]
+    )
+
+
+pure test "bytes that are no text are kept":
+    octets: List[UInt8] = [0, 255, 13, 10, 128]
+    content = octets.from_list()
+
+    head = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n".to_bytes()
+    body = head + content + "\r\n--XyZ--".to_bytes()
+
+    assert match parts_of(FORM, body):
+        Ok(parts):
+            (
+                parts.map(pure func(part: FormPart) -> Bytes:
+                    part.content
+                )
+                == [content]
+            )
+        Err(_):
+            False
+
+
+pure test "two files under one name are both kept, in order":
+    body = "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"1\"\r\n\r\none\r\n--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"2\"\r\n\r\ntwo\r\n--XyZ--\r\n"
+
+    assert (
+        shapes(FORM, body)
+        == ["name=<f> file=<1> content=<one>", "name=<f> file=<2> content=<two>"]
+    )
+
+
+pure test "an empty file, as a browser sends a file input with no file":
+    body = "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--XyZ--\r\n"
+
+    assert shapes(FORM, body) == ["name=<f> file=<> type=<application/octet-stream> content=<>"]
+
+
+pure test "content keeps line ends, dashes and near-boundaries":
+    assert contents_of("a\r\n") == ["name=<a> content=<a\r\n>"]
+    assert contents_of("\r\n\r\n") == ["name=<a> content=<\r\n\r\n>"]
+    assert contents_of("--\r\n--\r\n-") == ["name=<a> content=<--\r\n--\r\n->"]
+    assert contents_of("\r\n--Xy\r\n--xyz") == ["name=<a> content=<\r\n--Xy\r\n--xyz>"]
+    assert contents_of("x--XyZ--") == ["name=<a> content=<x--XyZ-->"]
+    assert contents_of("\n--XyZ\r--XyZ") == ["name=<a> content=<\n--XyZ\r--XyZ>"]
+
+
+pure test "a body starts with its first delimiter":
+    part = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XyZ--"
+
+    assert fault_of(FORM, "preamble\r\n${part}") == Some(ContentOutsideParts(BeforeFirstPart))
+    assert fault_of(FORM, "\r\n${part}") == Some(ContentOutsideParts(BeforeFirstPart))
+
+    -- A bare LF makes no delimiter, though some parsers read one.
+    assert (
+        fault_of(FORM, "--XyZ\nContent-Disposition: form-data; name=b\n\nw\n${part}")
+        == Some(MalformedDelimiter)
+    )
+
+    assert fault_of(FORM, "x\n${part}\r\n${part}") == Some(ContentOutsideParts(BeforeFirstPart))
+
+
+pure test "nothing follows the closing delimiter's line":
+    part = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XyZ--"
+
+    for tail in ["", "\r\n", " \t", " \t\r\n"]:
+        assert shapes(FORM, "${part}${tail}") == ["name=<a> content=<v>"]
+
+    for tail in ["\r\nepilogue", "\r\n\r\n", "\r\n ", "\r\n${part}"]:
+        assert fault_of(FORM, "${part}${tail}") == Some(ContentOutsideParts(AfterLastPart))
+
+    -- Something else on the closing line is no closing delimiter, so no part is dropped.
+    for tail in ["q", "junk\r\n", " q", "\n", "\r", "--"]:
+        assert fault_of(FORM, "${part}${tail}") == Some(MalformedDelimiter)
+
+    assert (
+        fault_of(FORM, "${part}q\r\nContent-Disposition: form-data; name=b")
+        == Some(MalformedDelimiter)
+    )
+
+
+pure test "blanks may follow a boundary":
+    body = "--XyZ \t\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XyZ-- "
+
+    assert shapes(FORM, body) == ["name=<a> content=<v>"]
+
+
+pure test "a form with nothing to send has no parts":
+    assert shapes(FORM, "--XyZ--\r\n") == []
+
+
+pure test "a boundary in quotes, with a space and every symbol":
+    content_type = "Multipart/Form-Data; Boundary=\"a '()+_,-./:=?b\""
+    body = "--a '()+_,-./:=?b\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--a '()+_,-./:=?b--"
+
+    assert shapes(content_type, body) == ["name=<a> content=<v>"]
+
+
+pure test "a boundary of seventy characters":
+    boundary = repeat("b", 70).join("")
+    body = "--${boundary}\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--${boundary}--"
+
+    assert shapes("multipart/form-data; boundary=${boundary}", body) == ["name=<a> content=<v>"]
+
+
+pure test "header names and the disposition ignore case, and other headers are ignored":
+    body = "--XyZ\r\nX-Other: 1\r\ncONTENT-dISPOSITION:\t Form-Data ;  NAME=\"a\" ; FileName=b.txt ; size=3\r\ncontent-TYPE: Image/PNG \r\n\r\nv\r\n--XyZ--"
+
+    assert shapes(FORM, body) == ["name=<a> file=<b.txt> type=<image/png> content=<v>"]
+
+
+pure test "quoted names":
+    assert disposed("form-data; name=\"a; b=c\"") == ["name=<a; b=c> content=<v>"]
+
+    assert (
+        disposed("form-data; name=\"say \\\"hi\\\" \\\\ bye\"")
+        == ["name=<say \"hi\" \\ bye> content=<v>"]
+    )
+
+    -- A backslash before anything else is itself, as browsers send it.
+    assert disposed("form-data; name=\"C:\\temp\\n\"") == ["name=<C:\\temp\\n> content=<v>"]
+
+    -- What a browser writes for a quote and a line end stays as it was sent.
+    assert disposed("form-data; name=\"%22x%22%0D%0A\"") == ["name=<%22x%22%0D%0A> content=<v>"]
+
+    assert (
+        disposed("form-data; name=\"é\"; filename=\"日本.txt\"")
+        == ["name=<é> file=<日本.txt> content=<v>"]
+    )
+
+    assert disposed("form-data; name=\"\";") == ["name=<> content=<v>"]
+
+
+pure test "a file name keeps its last component, cut at / and \\":
+    -- A Windows path from an old browser, then a Unix one and a mix of the two.
+    assert (
+        disposed("form-data; name=a; filename=\"C:\\temp\\a.txt\"")
+        == ["name=<a> file=<a.txt> content=<v>"]
+    )
+
+    assert (
+        disposed("form-data; name=a; filename=\"/srv/u/a.txt\"")
+        == ["name=<a> file=<a.txt> content=<v>"]
+    )
+
+    assert (
+        disposed("form-data; name=a; filename=\"../x\\y/a.txt\"")
+        == ["name=<a> file=<a.txt> content=<v>"]
+    )
+
+    assert disposed("form-data; name=a; filename=a.txt") == ["name=<a> file=<a.txt> content=<v>"]
+
+    assert (
+        disposed("form-data; name=a; filename=\"a.php. \"")
+        == ["name=<a> file=<a.php. > content=<v>"]
+    )
+
+    assert disposed("form-data; name=a; filename=\".env\"") == ["name=<a> file=<.env> content=<v>"]
+    assert disposed("form-data; name=a; filename=\"\"") == ["name=<a> file=<> content=<v>"]
+
+
+pure test "only the file name is cut":
+    assert disposed("form-data; name=\"../a/b\\c\"") == ["name=<../a/b\\c> content=<v>"]
+    assert disposed("form-data; name=\"..\"") == ["name=<..> content=<v>"]
+
+
+pure test "a file name that names no file is refused":
+    -- `\\` in a quoted value is one backslash.
+    for sent in [
+        "dir/",
+        "dir\\\\",
+        "/",
+        ".",
+        "..",
+        "a\\..",
+        "a/.",
+        "../",
+        "...",
+        ".. ",
+        "   ",
+        " .",
+        "a/. ."
+    ]:
+        assert (
+            headers_fault("Content-Disposition: form-data; name=a; filename=\"${sent}\"")
+            == Some(UnusableFileName(2))
+        )
+
+
+pure test "a parameter with * is refused":
+    -- RFC 7578, section 4.2: `filename*` MUST NOT be used.
+    for parameter in [
+        "filename*=UTF-8''b",
+        "filename*=UTF-8''b; filename=c",
+        "filename=c; FILENAME*=UTF-8''b",
+        "filename*0=b",
+        "name*=b",
+        "other*=b"
+    ]:
+        assert (
+            headers_fault("Content-Disposition: form-data; name=a; ${parameter}")
+            == Some(MalformedHeader(2))
+        )
+
+    assert headers_fault("Content-Disposition: attachment; filename*=b") == Some(MissingName(2))
+
+
+pure test "a content-transfer-encoding that leaves content encoded is refused":
+    disposition = "Content-Disposition: form-data; name=a"
+
+    for encoding in ["7bit", "8BIT", "Binary"]:
+        assert headers_fault("${disposition}\r\nContent-Transfer-Encoding: ${encoding}") == None
+
+    for encoding in ["base64", "quoted-printable", "x-gzip", "", "7bit, base64"]:
+        assert (
+            headers_fault("${disposition}\r\ncontent-transfer-ENCODING: ${encoding}")
+            == Some(EncodedContent(2))
+        )
+
+    assert (
+        headers_fault(
+            "${disposition}\r\nContent-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: 7bit"
+        )
+        == Some(MalformedHeader(2))
+    )
+
+
+-- A header section of exactly `size` bytes: its lines and the empty line's CRLF.
+private pure func headers_of_size(size: Int) -> String:
+    disposition = "Content-Disposition: form-data; name=a\r\n"
+    -- `X: ` and the two CRLFs are seven bytes beside the padding.
+    padding = repeat("x", size - disposition.byte_length() - 7).join("")
+
+    "${disposition}X: ${padding}"
+
+
+pure test "a part's headers are at most 16 KiB":
+    assert headers_fault(headers_of_size(16_384)) == None
+    assert headers_fault(headers_of_size(16_385)) == Some(HeadersTooLong(2))
+
+    many = repeat("X: y\r\n", 4_000).join("")
+
+    assert headers_fault("${many}Content-Disposition: form-data; name=a") == Some(HeadersTooLong(2))
+    -- Headers that never end are too long once they pass the limit.
+    assert fault_of(FORM, "--XyZ\r\n${many}\r\n--XyZ--") == Some(HeadersTooLong(1))
+
+
+pure test "a media type that is not multipart/form-data":
+    assert fault_of("multipart/mixed; boundary=XyZ", "--XyZ--") == Some(NotFormData)
+    assert fault_of("text/form-data; boundary=XyZ", "--XyZ--") == Some(NotFormData)
+
+
+pure test "a boundary that is missing or not RFC 2046's":
+    long = repeat("b", 71).join("")
+
+    assert fault_of("multipart/form-data", "--XyZ--") == Some(MissingBoundary)
+    assert fault_of("multipart/form-data; boundary=\"\"", "----") == Some(MissingBoundary)
+    assert fault_of("multipart/form-data; boundary=${long}", "--${long}--") == Some(MissingBoundary)
+    assert fault_of("multipart/form-data; boundary=\"a \"", "--a --") == Some(MissingBoundary)
+    assert fault_of("multipart/form-data; boundary=\"a;b\"", "--a;b--") == Some(MissingBoundary)
+
+
+pure test "a body that was cut short":
+    whole = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv"
+
+    assert fault_of(FORM, "") == Some(NoClosingDelimiter)
+    assert fault_of(FORM, "v") == Some(NoClosingDelimiter)
+    assert fault_of(FORM, "--other--") == Some(NoClosingDelimiter)
+    assert fault_of(FORM, whole) == Some(NoClosingDelimiter)
+    assert fault_of(FORM, "${whole}\r\n") == Some(NoClosingDelimiter)
+    assert fault_of(FORM, "${whole}\r\n--XyZ\r\n") == Some(NoClosingDelimiter)
+    assert fault_of(FORM, "${whole}\r\n--XyZ") == Some(MalformedDelimiter)
+
+
+pure test "a delimiter line with something else on it":
+    body = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XyZq\r\n--XyZ--"
+
+    assert fault_of(FORM, body) == Some(MalformedDelimiter)
+    assert fault_of(FORM, "--XyZ-\r\n--XyZ--") == Some(MalformedDelimiter)
+    assert fault_of(FORM, "--XyZ \nv\r\n--XyZ--") == Some(MalformedDelimiter)
+
+
+pure test "a part with no field name":
+    assert headers_fault("Content-Type: text/plain") == Some(MissingName(2))
+    assert headers_fault("Content-Disposition: form-data") == Some(MissingName(2))
+    assert headers_fault("Content-Disposition: form-data; filename=a") == Some(MissingName(2))
+    assert headers_fault("Content-Disposition: attachment; name=a") == Some(MissingName(2))
+    assert fault_of(FORM, "--XyZ\r\n\r\nv\r\n--XyZ--") == Some(MissingName(1))
+
+
+pure test "the error counts parts from one":
+    body = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XyZ\r\n\r\nw\r\n--XyZ--"
+
+    assert fault_of(FORM, body) == Some(MissingName(2))
+
+
+pure test "malformed headers":
+    disposition = "Content-Disposition: form-data; name=a"
+
+    assert headers_fault("Content-Disposition form-data") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}\r\nbad name: x") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}\r\n: x") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}\r\n folded: x") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}\nX-Other: x") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}\r\nX-Other: a\u{7F}b") == Some(MalformedHeader(2))
+    -- In a header that is otherwise ignored, and inside a quoted name.
+    assert headers_fault("${disposition}\r\nX-Other: a\nb") == Some(MalformedHeader(2))
+
+    assert (
+        headers_fault("Content-Disposition: form-data; name=\"a\rb\"")
+        == Some(MalformedHeader(2))
+    )
+
+    assert headers_fault("${disposition}\r\n${disposition}") == Some(MalformedHeader(2))
+
+    assert (
+        headers_fault("${disposition}\r\nContent-Type: a/b\r\nContent-Type: a/b")
+        == Some(MalformedHeader(2))
+    )
+
+    assert headers_fault("Content-Disposition: form-data; name=\"a") == Some(MalformedHeader(2))
+    assert headers_fault("Content-Disposition: form-data; name=\"a\\\"") == Some(MalformedHeader(2))
+    assert headers_fault("Content-Disposition: form-data; name=") == Some(MalformedHeader(2))
+    assert headers_fault("Content-Disposition: form-data; name =a") == Some(MalformedHeader(2))
+    assert headers_fault("Content-Disposition: form-data; name=a b") == Some(MalformedHeader(2))
+    assert headers_fault("Content-Disposition: form-data name=a") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}; NAME=b") == Some(MalformedHeader(2))
+    assert headers_fault("${disposition}; filename=b; filename=c") == Some(MalformedHeader(2))
+
+
+pure test "headers that no empty line ends":
+    disposition = "Content-Disposition: form-data; name=a"
+
+    assert fault_of(FORM, "--XyZ\r\n${disposition}\r\n--XyZ--") == Some(MalformedHeader(1))
+    assert fault_of(FORM, "--XyZ\r\n${disposition}\r\n\r\n--XyZ--") == Some(MalformedHeader(1))
+    assert fault_of(FORM, "--XyZ\r\n--XyZ--") == Some(MalformedHeader(1))
+
+    -- The empty line's CRLF and what follows it are already a delimiter.
+    assert (
+        fault_of(FORM, "--XyZ\r\n${disposition}\r\n\r\n--XyZ\r\n--XyZ--")
+        == Some(MalformedHeader(1))
+    )
+
+    -- A boundary with a colon reads as no header either.
+    assert (
+        fault_of(
+            "multipart/form-data; boundary=\"a:b\"",
+            "--a:b\r\n${disposition}\r\n--a:b\r\nX: y\r\n\r\nv\r\n--a:b--"
+        )
+        == Some(MalformedHeader(1))
+    )
+
+
+pure test "an empty part before a long line has no headers, not long ones":
+    -- The next CRLF is past the limit, so a search not stopped at the part's end would
+    -- count up to it.
+    blanks = repeat(" ", 20_000).join("")
+
+    assert fault_of(FORM, "--XyZ\r\n--XyZ--${blanks}\r\n") == Some(MalformedHeader(1))
+
+
+pure test "headers that never end are too long past the limit":
+    -- One header line and the delimiter's CRLF, with no empty line: counted as the line
+    -- and two bytes more.
+    assert (
+        fault_of(FORM, "--XyZ\r\nX: ${repeat("x", 16_379).join("")}\r\n--XyZ--")
+        == Some(MalformedHeader(1))
+    )
+
+    assert (
+        fault_of(FORM, "--XyZ\r\nX: ${repeat("x", 16_380).join("")}\r\n--XyZ--")
+        == Some(HeadersTooLong(1))
+    )
+
+
+pure test "a header that is not UTF-8":
+    head = "--XyZ\r\nContent-Disposition: form-data; name=\"".to_bytes()
+
+    -- A Latin-1 "é".
+    latin_1: List[UInt8] = [233]
+
+    body = head + latin_1.from_list() + "\"\r\n\r\nv\r\n--XyZ--".to_bytes()
+
+    assert match parts_of(FORM, body):
+        Ok(_): False
+        Err(error): error == Some(MalformedHeader(1))
+
+
+pure test "a part's content type that cannot be read":
+    assert (
+        headers_fault("Content-Disposition: form-data; name=a\r\nContent-Type: text")
+        == Some(UnreadableContentType(2))
+    )
+
+
+pure test "every error says what to do":
+    assert (
+        "${MultipartError.NotFormData}"
+        == "the media type is not multipart/form-data: read such a body only when the request's content-type says so, and send a form with enctype=\"multipart/form-data\""
+    )
+
+    assert (
+        "${MultipartError.MissingBoundary}"
+        == "the content type has no usable boundary: it needs boundary= with 1 to 70 letters, digits or '()+_,-./:=? and spaces, not ending in a space"
+    )
+
+    assert (
+        "${MultipartError.ContentOutsideParts(BeforeFirstPart)}"
+        == "there are bytes before the first delimiter: start the body with --boundary, with no preamble or empty line"
+    )
+
+    assert (
+        "${MultipartError.ContentOutsideParts(AfterLastPart)}"
+        == "there are bytes after the last delimiter: end the body with --boundary-- and at most one CRLF"
+    )
+
+    assert (
+        "${MultipartError.NoClosingDelimiter}"
+        == "the body has no closing --boundary--: it was cut short, for example by a size limit, or its boundary is not the content type's"
+    )
+
+    assert (
+        "${MultipartError.MalformedDelimiter}"
+        == "a boundary in the body is not a whole delimiter line: it is CRLF, --boundary and CRLF, or --boundary-- to close; content cannot hold CRLF --boundary, and a body may have been cut just after one"
+    )
+
+    assert (
+        "${MultipartError.HeadersTooLong(3)}"
+        == "part 3 has more than 16384 bytes of headers: send only content-disposition and content-type, with short names"
+    )
+
+    assert (
+        "${MultipartError.MalformedHeader(3)}"
+        == "part 3 has a malformed header: write each as Name: value in UTF-8, each once, end each line with CRLF and the headers with an empty line, and send a file name as filename=\"...\" in UTF-8, never filename*"
+    )
+
+    assert (
+        "${MultipartError.MissingName(4)}"
+        == "part 4 has no field name: each part needs content-disposition: form-data; name=\"field\""
+    )
+
+    assert (
+        "${MultipartError.UnreadableContentType(5)}"
+        == "part 5 has a content-type that is not a media type: write type/subtype, as text/plain, or leave the header out"
+    )
+
+    assert (
+        "${MultipartError.EncodedContent(6)}"
+        == "part 6 has a content-transfer-encoding that leaves its content encoded: send the bytes as they are, with no such header"
+    )
+
+    assert (
+        "${MultipartError.UnusableFileName(7)}"
+        == "part 7 has a file name that names no file: after its last / or \\ it is empty or only dots and spaces; send the file's own name, as filename=\"photo.jpg\", or filename=\"\" when there is no file"
+    )
+
+
+pure test "many parts":
+    part = "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n"
+    body = repeat(part, 20_000).join("") + "--XyZ--"
+
+    assert match parts_of(FORM, body.to_bytes()):
+        Ok(parts): parts.length() == 20_000
+        Err(_): False

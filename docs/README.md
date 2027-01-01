@@ -4710,6 +4710,9 @@ IPv4 and IPv6 addresses strictly from text, and writes them in RFC 5952's canoni
 form.
 The `media_type` module parses and
 writes RFC 9110 media types, and names the type in common use for a file extension.
+The explicit `multipart` module
+splits a whole `multipart/form-data` body, such as a browser's file upload, into its named
+parts (RFC 7578).
 The `network/http` module reads
 RFC 9112 HTTP/1.1 requests from the bytes a connection has delivered, a part at
 a time, with a rejection and a status for each fault, and writes the response as

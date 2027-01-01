@@ -27,6 +27,7 @@ state required OS permissions.
 | `jwt` | HS256 JSON Web Tokens with required expiry | pure | none |
 | `uuid` | RFC 9562 UUIDs (`uuid4`, `uuid7`, `to_uuid`) | mixed (`uuid4`, `uuid7`) | `Random`; `Clock` (`uuid7`) |
 | `url`, `media_type`, `html`, `sql` | RFC 3986 URLs, RFC 9110 media types, `html"..."` and `sql"..."` templates | pure | none |
+| `multipart` | RFC 7578 `multipart/form-data` bodies, as a browser uploads a file, read into parts (`to_form_parts`) | pure | none |
 | `log` | structured JSON lines to standard error | impure | `Console`, `Clock` |
 | `certificates` | system trust store and TLS 1.3 certificate verification | mixed | `Certificates`, `Clock` |
 | `network/ip_address` | IPv4/IPv6 addresses (`IpAddress`, `to_ip_address`) | pure | none |

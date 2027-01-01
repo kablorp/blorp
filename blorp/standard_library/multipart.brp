@@ -1,0 +1,632 @@
+---
+`multipart/form-data` (RFC 7578), as a browser sends a form with a file: `to_form_parts`
+splits a whole body into its named parts, at the delimiters of RFC 2046, section 5.1.1.
+
+It reads the body once, in time linear in its length, and copies each part's content. A
+part's headers are at most 16 KiB. The number of parts and the size of their content are
+not limited: the caller's limit on the body is the only one. Memory can reach about 45
+times the body.
+
+It is strict: nothing comes before the first delimiter or after the closing one's line,
+no `content-disposition` parameter name holds `*`, so `filename*` is refused, and no
+`content-transfer-encoding` leaves content encoded.
+
+Not here: reading a body as it arrives, writing one, and a `multipart/mixed` nested in a
+part.
+
+Three rules may surprise, beside those `FormPart` gives for names:
+- In a quoted value `\\` escapes only `"` and `\\`, and otherwise stands for itself.
+- CRLF `--boundary` is always a delimiter, never content.
+- Part headers must be UTF-8, so a non-ASCII name sent as ISO-8859-1 is refused.
+
+Import it as `multipart: FormPart, MultipartError, to_form_parts`.
+---
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable,
+        Void
+    _field_scan: byte_value, is_blank, token_end, blanks_end, piece
+    _token: is_token
+    bytes: Bytes, from_list, String methods
+    list: List methods
+    media_type: MediaType, to_media_type, get_parameter
+    option: Option methods
+    order: min
+    string: String methods
+
+
+---
+One part of a form: its field name, the file name and media type when the part gave them,
+and its content exactly as sent.
+
+`file_name` is the last component of the name the sender gave, cut at both `/` and `\`,
+and a non-empty sent name never gives only dots and spaces, or nothing. It is still the sender's choice: do not trust it to be unique, or
+safe in any way beyond holding no separator. Name what you store yourself. `media_type`
+too is only what the sender claims. A browser sends a file input with no file chosen as
+`file_name = Some("")` and empty content.
+
+`name` is never cut. Names and file names are as sent: a browser writes `"`, CR and LF in one as `%22`, `%0D` and `%0A`, and
+does not escape `%`, so they are not decoded.
+---
+record FormPart {
+    name: String,
+    file_name: Option[String],
+    media_type: Option[MediaType],
+    content: Bytes
+}
+
+
+---
+Which side of the parts holds bytes that belong to none.
+---
+fixed union OutsidePlace:
+    BeforeFirstPart
+    AfterLastPart
+
+
+---
+Why `to_form_parts` refused a body. A number is the faulty part's, counting from 1.
+---
+fixed union MultipartError:
+    -- The media type is not `multipart/form-data`.
+    NotFormData
+    -- No `boundary` parameter, or one outside RFC 2046's 1 to 70 characters.
+    MissingBoundary
+    -- A preamble, or anything after the closing delimiter's line.
+    ContentOutsideParts(OutsidePlace)
+    -- The body ends, or never starts, without `--boundary--`.
+    NoClosingDelimiter
+    -- A boundary followed by something that does not end its line.
+    MalformedDelimiter
+    -- More than 16 KiB of headers in one part.
+    HeadersTooLong(Int)
+    -- A header line, a parameter, or no empty line after the headers.
+    MalformedHeader(Int)
+    -- No `content-disposition: form-data` with a `name`.
+    MissingName(Int)
+    UnreadableContentType(Int)
+    -- A `content-transfer-encoding` other than `7bit`, `8bit` or `binary`.
+    EncodedContent(Int)
+    -- A non-empty `filename` whose last component is only dots and spaces, or nothing.
+    UnusableFileName(Int)
+
+
+implements Stringable for MultipartError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NotFormData:
+                "the media type is not multipart/form-data: read such a body only when the request's content-type says so, and send a form with enctype=\"multipart/form-data\""
+            MissingBoundary:
+                "the content type has no usable boundary: it needs boundary= with 1 to 70 letters, digits or '()+_,-./:=? and spaces, not ending in a space"
+            ContentOutsideParts(BeforeFirstPart):
+                "there are bytes before the first delimiter: start the body with --boundary, with no preamble or empty line"
+            ContentOutsideParts(AfterLastPart):
+                "there are bytes after the last delimiter: end the body with --boundary-- and at most one CRLF"
+            NoClosingDelimiter:
+                "the body has no closing --boundary--: it was cut short, for example by a size limit, or its boundary is not the content type's"
+            MalformedDelimiter:
+                "a boundary in the body is not a whole delimiter line: it is CRLF, --boundary and CRLF, or --boundary-- to close; content cannot hold CRLF --boundary, and a body may have been cut just after one"
+            HeadersTooLong(part):
+                "part ${part} has more than ${MAXIMUM_HEADER_BYTES} bytes of headers: send only content-disposition and content-type, with short names"
+            MalformedHeader(part):
+                "part ${part} has a malformed header: write each as Name: value in UTF-8, each once, end each line with CRLF and the headers with an empty line, and send a file name as filename=\"...\" in UTF-8, never filename*"
+            MissingName(part):
+                "part ${part} has no field name: each part needs content-disposition: form-data; name=\"field\""
+            UnreadableContentType(part):
+                "part ${part} has a content-type that is not a media type: write type/subtype, as text/plain, or leave the header out"
+            EncodedContent(part):
+                "part ${part} has a content-transfer-encoding that leaves its content encoded: send the bytes as they are, with no such header"
+            UnusableFileName(part):
+                "part ${part} has a file name that names no file: after its last / or \\ it is empty or only dots and spaces; send the file's own name, as filename=\"photo.jpg\", or filename=\"\" when there is no file"
+
+
+-- What the line of a delimiter says after its `--boundary`.
+private union DelimiterLine:
+    -- The next part, and where it starts.
+    Opening(Int)
+    -- The closing delimiter, with nothing after its line.
+    Closing
+    -- The closing delimiter, with bytes after its line.
+    ClosingThenMore
+    Neither
+
+
+-- A part's headers that are read, as sent, and where its content starts.
+private record Headers {
+    disposition: Option[String],
+    content_type: Option[String],
+    transfer_encoding: Option[String],
+    content_start: Int
+}
+
+
+private record Disposition {
+    name: String,
+    file_name: Option[String]
+}
+
+
+-- A parameter's value, and the offset after it.
+private record Value {
+    text: String,
+    end: Int
+}
+
+
+private TAB: UInt8 = 9
+private SPACE: UInt8 = 32
+private QUOTE: UInt8 = 34
+private SEMICOLON: UInt8 = 59
+private EQUALS: UInt8 = 61
+private SLASH: UInt8 = 47
+private BACKSLASH: UInt8 = 92
+private DOT: UInt8 = 46
+private DELETE: UInt8 = 127
+
+private CRLF: Bytes = "\r\n".to_bytes()
+private DASHES: Bytes = "--".to_bytes()
+
+private MAXIMUM_BOUNDARY_BYTES: Int = 70
+-- A part's header lines and the empty line after them, counted and limited as
+-- `network/http`'s `DEFAULT_LIMITS.header_section_bytes` limits a request's. It bounds what
+-- many header lines or parameters in one part can cost.
+private MAXIMUM_HEADER_BYTES: Int = 16_384
+
+
+-- RFC 2046's `bchars`; the last of a boundary is not the space.
+private BOUNDARY_BYTES: List[UInt8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'()+_,-./:=? "
+    .to_bytes()
+    .to_list()
+
+
+private pure func is_boundary(text: String) -> Bool:
+    (text != "")
+        .and(text.byte_length() <= MAXIMUM_BOUNDARY_BYTES)
+        .and(
+            text
+                .ends_with(" ")
+                .not()
+        )
+        .and(
+            text
+                .to_bytes()
+                .to_list()
+                .all_match(pure func(byte: UInt8) -> Bool:
+                    BOUNDARY_BYTES.contains(byte)
+                )
+        )
+
+
+-- The quoted value whose `"` is at `open`. `\` escapes only `"` and `\`, and otherwise
+-- stands for itself: browsers send it unescaped, as in a Windows path.
+private pure func quoted_at(text: String, open: Int) -> Option[Value]:
+    var content: List[UInt8] = []
+    var position = open + 1
+    var end: Option[Int] = None
+
+    while position < text.byte_length():
+        byte = text.byte_value(position)
+
+        if byte == QUOTE:
+            end = Some(position + 1)
+            break
+
+        following = text.byte_value(position + 1)
+
+        if (byte == BACKSLASH).and((following == QUOTE).or(following == BACKSLASH)):
+            content = content.append(following)
+            position = position + 2
+        else:
+            content = content.append(byte)
+            position = position + 1
+
+    match end:
+        Some(after):
+            -- Only ASCII backslashes were dropped, so the bytes are still UTF-8.
+            Some({
+                text = content
+                    .from_list()
+                    .to_text()
+                    .get_or(""),
+                end = after
+            })
+        None:
+            None
+
+
+private pure func value_at(text: String, start: Int) -> Option[Value]:
+    if text.byte_value(start) == QUOTE:
+        text.quoted_at(start)
+    else:
+        end = text.token_end(start)
+
+        if end == start:
+            None
+        else:
+            Some({ text = text.piece(start, end), end = end })
+
+
+-- The offset after `form-data`, when the value is of that type.
+private pure func form_data_end(text: String) -> Option[Int]:
+    end = text.token_end(0)
+
+    if (
+        (
+            text
+                .piece(0, end)
+                .to_ascii_lowercase()
+        )
+        == "form-data"
+    ):
+        Some(end)
+    else:
+        None
+
+
+-- `form-data` and its parameters, from a `content-disposition` value. A parameter other
+-- than `name` and `filename` is read and ignored, unless its name holds `*`: an extended
+-- parameter (RFC 8187), which RFC 7578, section 4.2, says MUST NOT be used. Reading past
+-- one would make a file look like a text field, or differ from a parser that prefers it.
+private pure func to_disposition(text: String, part: Int) -> Result[Disposition, MultipartError]:
+    after_type ?= text
+        .form_data_end()
+        .to_result(MultipartError.MissingName(part))
+
+    var name: Option[String] = None
+    var file_name: Option[String] = None
+    var position = after_type
+    var well_formed = True
+
+    while position < text.byte_length():
+        semicolon = text.blanks_end(position)
+
+        if text.byte_value(semicolon) != SEMICOLON:
+            well_formed = False
+            break
+
+        start = text.blanks_end(semicolon + 1)
+
+        -- An empty parameter.
+        if (start >= text.byte_length()).or(text.byte_value(start) == SEMICOLON):
+            position = start
+            continue
+
+        name_end = text.token_end(start)
+
+        if (name_end == start).or(text.byte_value(name_end) != EQUALS):
+            well_formed = False
+            break
+
+        parameter = text
+            .piece(start, name_end)
+            .to_ascii_lowercase()
+
+        if parameter.contains("*"):
+            well_formed = False
+            break
+
+        match text.value_at(name_end + 1):
+            None:
+                well_formed = False
+                break
+            Some(value):
+                position = value.end
+
+                if parameter == "name":
+                    well_formed = name.is_none()
+                    name = Some(value.text)
+                else if parameter == "filename":
+                    well_formed = file_name.is_none()
+                    file_name = Some(value.text)
+
+                if well_formed.not():
+                    break
+
+    if well_formed.not():
+        Err(MalformedHeader(part))
+    else:
+        match name:
+            Some(given): Ok({ name = given, file_name = file_name })
+            None: Err(MissingName(part))
+
+
+-- A header line's lowercased name and its value. None for a line that is not UTF-8,
+-- holds a control character other than a tab, or is no `token ":" value`.
+private pure func header_of(line: Bytes) -> Option[(String, String)]:
+    clean = line
+        .to_list()
+        .all_match(pure func(byte: UInt8) -> Bool:
+            (byte == TAB).or((byte >= SPACE).and(byte != DELETE))
+        )
+
+    text ?= line.to_text()
+
+    match text.split_once(":"):
+        Some((name, value)):
+            if clean.and(is_token(name)):
+                Some((name.to_ascii_lowercase(), value.trim()))
+            else:
+                None
+        None:
+            None
+
+
+-- The headers of the part from `start` to `end`, where its closing CRLF is. Each search
+-- for a line's end stops there at the latest, so no part's bytes are searched twice.
+private pure func headers_at(
+    body: Bytes,
+    start: Int,
+    end: Int,
+    part: Int
+) -> Result[Headers, MultipartError]:
+    var disposition: Option[String] = None
+    var content_type: Option[String] = None
+    var transfer_encoding: Option[String] = None
+    var position = start
+    var content_start: Option[Int] = None
+    var fault = MultipartError.MalformedHeader(part)
+
+    while True:
+        -- An empty part's `end` is before its `start`, and the search would pass it.
+        line_end = body
+            .index_of(CRLF, position)
+            .get_or(end)
+            .min(end)
+
+        if line_end + CRLF.length() - start > MAXIMUM_HEADER_BYTES:
+            fault = HeadersTooLong(part)
+            break
+
+        if line_end >= end:
+            break
+
+        if line_end == position:
+            content_start = Some(position + CRLF.length())
+            break
+
+        match header_of(body.slice(position, line_end)):
+            None:
+                break
+            Some((name, value)):
+                if name == "content-disposition":
+                    if disposition.is_some():
+                        break
+
+                    disposition = Some(value)
+                else if name == "content-type":
+                    if content_type.is_some():
+                        break
+
+                    content_type = Some(value)
+                else if name == "content-transfer-encoding":
+                    if transfer_encoding.is_some():
+                        break
+
+                    transfer_encoding = Some(value)
+
+        position = line_end + CRLF.length()
+
+    match content_start:
+        Some(found):
+            Ok({
+                disposition = disposition,
+                content_type = content_type,
+                transfer_encoding = transfer_encoding,
+                content_start = found
+            })
+        None:
+            Err(fault)
+
+
+private pure func declared_type(
+    text: Option[String],
+    part: Int
+) -> Result[Option[MediaType], MultipartError]:
+    match text:
+        None:
+            Ok(None)
+        Some(written):
+            match written.to_media_type():
+                Ok(media): Ok(Some(media))
+                Err(_): Err(UnreadableContentType(part))
+
+
+-- RFC 7578, section 4.7, deprecates `content-transfer-encoding`. The three that leave
+-- bytes as they are pass; another would give content that is still encoded.
+private pure func check_encoding(sent: Option[String], part: Int) -> Result[Void, MultipartError]:
+    match sent:
+        None:
+            Ok(void)
+        Some(encoding):
+            match encoding.to_ascii_lowercase():
+                "7bit" | "8bit" | "binary": Ok(void)
+                _: Err(EncodedContent(part))
+
+
+-- Whether every byte of `text` is a dot or a space. True for empty text, which the caller
+-- refuses too unless the sent name was itself empty.
+private pure func is_dots_and_spaces(text: String) -> Bool:
+    text
+        .to_bytes()
+        .to_list()
+        .all_match(pure func(byte: UInt8) -> Bool:
+            (byte == DOT).or(byte == SPACE)
+        )
+
+
+-- What follows the last `/` or `\`. It is scanned for, since splitting at every separator
+-- would build as many strings as a sender cares to write separators.
+private pure func last_component(path: String) -> String:
+    var start = 0
+
+    for position in 0..path.byte_length():
+        byte = path.byte_value(position)
+
+        if (byte == SLASH).or(byte == BACKSLASH):
+            start = position + 1
+
+    path.piece(start, path.byte_length())
+
+
+-- The `file_name` of a part: the last component of the sent one. RFC 7578, section 4.2:
+-- "do not use directory path information that may be present". Both separators are cut,
+-- whatever the platform, since the sender's may be either. An empty sent name stays, as a
+-- browser sends it for no file; one that names no file is refused, not repaired.
+private pure func to_bare_name(
+    sent: Option[String],
+    part: Int
+) -> Result[Option[String], MultipartError]:
+    match sent:
+        None:
+            Ok(None)
+        Some(path):
+            bare = path.last_component()
+
+            if (path != "").and(bare.is_dots_and_spaces()):
+                Err(UnusableFileName(part))
+            else:
+                Ok(Some(bare))
+
+
+private pure func part_between(
+    body: Bytes,
+    start: Int,
+    end: Int,
+    part: Int
+) -> Result[FormPart, MultipartError]:
+    headers ?= body.headers_at(start, end, part)
+
+    sent ?= headers.disposition.to_result(MultipartError.MissingName(part))
+    disposition ?= sent.to_disposition(part)
+    media ?= headers.content_type.declared_type(part)
+    _ ?= headers.transfer_encoding.check_encoding(part)
+    file_name ?= disposition.file_name.to_bare_name(part)
+
+    Ok({
+        name = disposition.name,
+        file_name = file_name,
+        media_type = media,
+        content = body.slice(headers.content_start, end)
+    })
+
+
+-- What the rest of a delimiter line says, from `after` its boundary. Blanks may pad it
+-- (RFC 2046's `transport-padding`), and `--` closes the body.
+private pure func line_after(body: Bytes, after: Int) -> DelimiterLine:
+    closes = body.occurs_at(DASHES, after)
+
+    var position = if closes:
+        after + DASHES.length()
+    else:
+        after
+
+    while (
+        body
+            .get_or(position, 0)
+            .is_blank()
+    ):
+        position = position + 1
+
+    ends_line = body.occurs_at(CRLF, position)
+
+    if closes.and(
+        (position == body.length()).or(ends_line.and(position + CRLF.length() == body.length()))
+    ):
+        Closing
+    else if ends_line.not():
+        Neither
+    else if closes:
+        ClosingThenMore
+    else:
+        Opening(position + CRLF.length())
+
+
+-- The body starts with its first delimiter, which has no CRLF before it. One that is only
+-- found further on has a preamble, which other parsers may read parts in.
+private pure func check_start(
+    body: Bytes,
+    first: Bytes,
+    delimiter: Bytes
+) -> Result[Void, MultipartError]:
+    if body.starts_with(first):
+        Ok(void)
+    else:
+        match body.index_of(delimiter, 0):
+            Some(_): Err(ContentOutsideParts(BeforeFirstPart))
+            None: Err(NoClosingDelimiter)
+
+
+private pure func parts_between(
+    body: Bytes,
+    boundary: String
+) -> Result[List[FormPart], MultipartError]:
+    first = "--${boundary}".to_bytes()
+    -- CR occurs in it once, at its start, so `index_of`'s comparisons from different
+    -- places do not overlap: the search is linear in the body.
+    delimiter = CRLF + first
+
+    _ ?= body.check_start(first, delimiter)
+
+    var parts: List[FormPart] = []
+    var after = first.length()
+    var fault: Option[MultipartError] = None
+
+    while True:
+        match body.line_after(after):
+            Closing:
+                break
+            ClosingThenMore:
+                fault = Some(ContentOutsideParts(AfterLastPart))
+                break
+            Neither:
+                fault = Some(MalformedDelimiter)
+                break
+            Opening(start):
+                -- From the CRLF that ended this line, which may begin the next delimiter.
+                match body.index_of(delimiter, start - CRLF.length()):
+                    None:
+                        fault = Some(NoClosingDelimiter)
+                        break
+                    Some(end):
+                        match body.part_between(start, end, parts.length() + 1):
+                            Ok(part):
+                                parts = parts.append(part)
+                                after = end + delimiter.length()
+                            Err(error):
+                                fault = Some(error)
+                                break
+
+    match fault:
+        Some(error): Err(error)
+        None: Ok(parts)
+
+
+---
+The parts of a `multipart/form-data` body, in order, with every one of a repeated name
+(as a file input with `multiple` sends them). `media` is the request's `content-type`,
+which holds the boundary, and `body` is the whole body.
+
+The body starts with `--boundary` and ends with `--boundary--`, after which only blanks
+and one CRLF may follow, so a cut or padded upload does not pass for a whole one. Of a
+part's headers, `content-disposition`, `content-type` and `content-transfer-encoding` are
+read.
+---
+pure func to_form_parts(media: MediaType, body: Bytes) -> Result[List[FormPart], MultipartError]:
+    if (media.main_type != "multipart").or(media.subtype != "form-data"):
+        Err(NotFormData)
+    else:
+        boundary = media
+            .get_parameter("boundary")
+            .get_or("")
+
+        if boundary.is_boundary():
+            body.parts_between(boundary)
+        else:
+            Err(MissingBoundary)
